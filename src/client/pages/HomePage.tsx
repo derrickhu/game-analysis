@@ -7,6 +7,7 @@ import { useNavigate } from 'react-router-dom';
 import { CHANNEL_PLATFORMS, PLATFORM_LABEL, type PlatformFilter } from '../../shared/platforms';
 import ReactECharts from '../components/AnalyticsChart';
 import { GameIcon } from '../components/GameIcon';
+import { HomeRevenueRankPanel } from '../components/HomeRevenueRankPanel';
 import { fetchJson } from '../fetchJson';
 
 type RevenueGranularity = 'day' | 'month';
@@ -99,6 +100,7 @@ interface HomeDauResponse {
   activity_monthly?: HomeActivityWindow;
   online_now?: number;
   online_today?: HomeOnlineWindow;
+  earliest_revenue_date?: string | null;
   games?: HomeGameDau[];
   error?: string;
 }
@@ -467,6 +469,8 @@ export function HomePage() {
   const [activityMonthly, setActivityMonthly] = useState<HomeActivityWindow | null>(null);
   const [onlineNow, setOnlineNow] = useState(0);
   const [onlineToday, setOnlineToday] = useState<HomeOnlineWindow | null>(null);
+  const [earliestRevenueDate, setEarliestRevenueDate] = useState<string | null>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
   const [revenueGranularity, setRevenueGranularity] = useState<RevenueGranularity>('day');
   const [legendSelected, setLegendSelected] = useState<Record<string, boolean> | null>(null);
   const [dauLegendSelected, setDauLegendSelected] = useState<Record<string, boolean> | null>(null);
@@ -508,7 +512,9 @@ export function HomePage() {
             ? data.online_today.total[data.online_today.total.length - 1] || 0
             : 0),
       );
+      setEarliestRevenueDate(data.earliest_revenue_date ?? null);
       setGames(data.games || []);
+      setRefreshTick((t) => t + 1);
     } catch (e) {
       setError(String(e instanceof Error ? e.message : e));
     } finally {
@@ -749,6 +755,7 @@ export function HomePage() {
         </div>
 
         <div className="home-telemetry-board">
+          <div className="home-telemetry-charts">
           <div className="home-revenue-grid">
             {(['total', 'wechat', 'douyin'] as const).map((channel) => {
               const meta = CHANNEL_META[channel];
@@ -851,6 +858,23 @@ export function HomePage() {
                 <div className="home-month-chart-empty">暂无在线</div>
               )}
             </section>
+          </div>
+          </div>
+          <div className="home-rank-slot">
+            <HomeRevenueRankPanel
+              dateKey={dateKey}
+              monthFromDate={monthFromDate}
+              monthT1Date={monthT1Date}
+              earliestRevenueDate={earliestRevenueDate}
+              dailyTrend={dailyTrend}
+              monthlyTrend={monthlyTrend}
+              games={games}
+              refreshTick={refreshTick}
+              onSelectGame={(gameKey) => {
+                const target = games.find((item) => item.game_key === gameKey);
+                if (target) openGamePrimary(target);
+              }}
+            />
           </div>
         </div>
       </section>

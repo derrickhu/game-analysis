@@ -59,7 +59,7 @@ import { getJiancaiGameplayOverview, JIANCAI_GAME_KEY } from '../metrics/realtim
 import { getPetTowerGameplayOverview, PET_TOWER_GAME_KEY } from '../metrics/realtime-pettower';
 import { getWujinGameplayOverview, WUJIN_GAME_KEY } from '../metrics/realtime-wujin';
 import { ingestHuahuaSnapshots } from '../jobs/ingest-huahua-snapshot';
-import { getHomeDau } from '../metrics/home-dau';
+import { getHomeDau, getHomeRevenueRank } from '../metrics/home-dau';
 import { getLivePaybackToday } from '../metrics/live-payback';
 import { getOnlineCurve } from '../metrics/online-curve';
 import { getOverview } from '../metrics/realtime-overview';
@@ -833,6 +833,38 @@ export async function registerRealtimeRoutes(app: FastifyInstance): Promise<void
   app.get('/api/realtime/home-dau', async () => {
     const result = await getHomeDau();
     return { ok: true, ...result };
+  });
+
+  /** 经分主页灵活收入排行：支持任意起止日期或全量累计 */
+  app.get('/api/realtime/home-revenue-rank', async (request) => {
+    const query = (request.query || {}) as { from?: string; to?: string; all?: string };
+    const allTime = query.all === '1' || query.all === 'true';
+    const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+    if (!allTime) {
+      if (query.from && !dateRe.test(query.from)) {
+        return { ok: false, code: 'INVALID_FROM_DATE', error: 'from 日期格式需为 YYYY-MM-DD' };
+      }
+      if (query.to && !dateRe.test(query.to)) {
+        return { ok: false, code: 'INVALID_TO_DATE', error: 'to 日期格式需为 YYYY-MM-DD' };
+      }
+      if (query.from && query.to && query.from > query.to) {
+        return { ok: false, code: 'INVALID_DATE_RANGE', error: '起始日期不能晚于结束日期' };
+      }
+    }
+    try {
+      const result = await getHomeRevenueRank({
+        fromDate: query.from,
+        toDate: query.to,
+        allTime,
+      });
+      return { ok: true, ...result };
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'HOME_REVENUE_RANK_FAILED',
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
   });
 
   // 通用 LTV Cohort：所有已接入 SDK 的游戏共用，hotpot 只是首个回算样本。

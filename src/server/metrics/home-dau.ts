@@ -3,6 +3,7 @@ import { getEnabledAnalyticsGames } from '../config/analytics-games';
 import { getDb, getMysqlPool, isMysqlMode } from '../db';
 import {
   ensureLtvTables,
+  getEarliestBusinessDailyRevenueDate,
   listBusinessDailyRevenue,
   listBusinessMonthlyRevenue,
   rebuildBusinessMonthlyRevenue,
@@ -126,7 +127,28 @@ export interface HomeDauResult {
   online_now: number;
   /** 近 24 小时每 5 分钟一个点，最后一个点就是 online_now */
   online_today: HomeOnlineWindow;
+  /** 库里最早有收入数据的日期键（YYYY-MM-DD） */
+  earliest_revenue_date: string | null;
   games: HomeGameDau[];
+}
+
+export interface HomeRevenueRankRow {
+  game_key: string;
+  display_name: string;
+  total_cny: number;
+  wechat_cny: number;
+  douyin_cny: number;
+}
+
+export interface HomeRevenueRankResult {
+  from_date: string;
+  to_date: string;
+  earliest_date: string | null;
+  latest_date: string;
+  total_cny: number;
+  wechat_cny: number;
+  douyin_cny: number;
+  rows: HomeRevenueRankRow[];
 }
 
 function startOfLocalDay(ts: number): number {
@@ -511,7 +533,7 @@ export async function getHomeDau(now = Date.now()): Promise<HomeDauResult> {
   const activityDayKeys = listDayKeys(activityDailyFromTs, fromTs);
   const onlineSamples = listOnlineSamples(now - ONLINE_CURVE_MS, now);
   const onlineQueryFrom = Math.max(0, (onlineSamples[0]?.endTs || now) - ONLINE_BUCKET_MS);
-  const [dauRows, adShowRows, revenueMap, monthlyRowsRaw, dailyRows, activityDailyRows, activityMonthRows, onlineRows, onlineNowRows] =
+  const [dauRows, adShowRows, revenueMap, monthlyRowsRaw, dailyRows, activityDailyRows, activityMonthRows, onlineRows, onlineNowRows, earliestRevenueDate] =
     await Promise.all([
       queryTodayDauRows(fromTs, toTs, gameKeys),
       queryTodayAdShowRows(fromTs, toTs, gameKeys),
@@ -522,6 +544,7 @@ export async function getHomeDau(now = Date.now()): Promise<HomeDauResult> {
       queryActivityByMonth(gameKeys, activityFromDate, todayKey),
       queryOnlineBuckets(onlineQueryFrom, toTs, gameKeys),
       queryOnlineNow(toTs, gameKeys),
+      getEarliestBusinessDailyRevenueDate(gameKeys),
     ]);
   let monthlyRows = monthlyRowsRaw;
   const monthlySplitMissing = monthlyRows.some(
@@ -712,7 +735,71 @@ export async function getHomeDau(now = Date.now()): Promise<HomeDauResult> {
     activity_monthly: activityMonthly,
     online_now,
     online_today: onlineToday,
+    earliest_revenue_date: earliestRevenueDate,
     games,
+  };
+}
+
+const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** 经分主页灵活收入排行：支持任意起止日期或全量累计，返回分渠道真实收入。 */
+export async function getHomeRevenueRank(input: {
+  fromDate?: string;
+  toDate?: string;
+  allTime?: boolean;
+  now?: number;
+}): Promise<HomeRevenueRankResult> {
+  const now = input.now ?? Date.now();
+  const latestDate = formatLocalDate(startOfLocalDay(now) - 1);
+  const enabled = getEnabledAnalyticsGames();
+  const gameKeys = enabled.map((g) => g.gameKey);
+  const earliestDate = await getEarliestBusinessDailyRevenueDate(gameKeys);
+
+  let fromDate: string;
+  let toDate: string;
+  if (input.allTime) {
+    fromDate = earliestDate || latestDate;
+    toDate = latestDate;
+  } else {
+    const rawFrom = input.fromDate && DATE_KEY_RE.test(input.fromDate) ? input.fromDate : latestDate;
+    const rawTo = input.toDate && DATE_KEY_RE.test(input.toDate) ? input.toDate : latestDate;
+    fromDate = rawFrom;
+    toDate = rawTo > latestDate ? latestDate : rawTo;
+  }
+
+  const revenueMap =
+    fromDate <= toDate
+      ? await sumBusinessDailyRevenueByGame(gameKeys, fromDate, toDate)
+      : new Map<string, { wechat_cny: number; douyin_cny: number; total_cny: number }>();
+
+  const rows: HomeRevenueRankRow[] = enabled.map((g) => {
+    const ch = revenueMap.get(g.gameKey);
+    return {
+      game_key: g.gameKey,
+      display_name: g.displayName,
+      total_cny: ch?.total_cny || 0,
+      wechat_cny: ch?.wechat_cny || 0,
+      douyin_cny: ch?.douyin_cny || 0,
+    };
+  });
+
+  rows.sort(
+    (a, b) => b.total_cny - a.total_cny || a.display_name.localeCompare(b.display_name, 'zh-CN'),
+  );
+
+  const wechat_cny = Math.round(rows.reduce((sum, r) => sum + r.wechat_cny, 0) * 100) / 100;
+  const douyin_cny = Math.round(rows.reduce((sum, r) => sum + r.douyin_cny, 0) * 100) / 100;
+  const total_cny = Math.round((wechat_cny + douyin_cny) * 100) / 100;
+
+  return {
+    from_date: fromDate,
+    to_date: toDate,
+    earliest_date: earliestDate,
+    latest_date: latestDate,
+    total_cny,
+    wechat_cny,
+    douyin_cny,
+    rows,
   };
 }
 

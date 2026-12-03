@@ -785,6 +785,25 @@ export async function sumBusinessDailyRevenueByGame(
   return out;
 }
 
+/** 查询 business_daily_inputs 中最早有收入记录的日期键（YYYY-MM-DD）。 */
+export async function getEarliestBusinessDailyRevenueDate(gameKeys: string[]): Promise<string | null> {
+  if (gameKeys.length === 0 || !isMysqlMode()) return null;
+  await ensureLtvTables();
+  const pool = await getMysqlPool();
+  const placeholders = gameKeys.map(() => '?').join(', ');
+  const [rows] = await pool.query(
+    `SELECT MIN(CASE WHEN wechat_ad_revenue_cny > 0 OR IFNULL(douyin_ad_revenue_cny, 0) > 0 THEN date_key END) AS first_nonzero_date,
+            MIN(date_key) AS first_any_date
+       FROM business_daily_inputs
+      WHERE game_key IN (${placeholders})`,
+    gameKeys,
+  );
+  const first = (rows as Array<Record<string, unknown>>)[0];
+  if (!first) return null;
+  const picked = first.first_nonzero_date ?? first.first_any_date;
+  return picked ? String(picked) : null;
+}
+
 export interface BusinessDailyRevenueRow {
   game_key: string;
   date_key: string;
