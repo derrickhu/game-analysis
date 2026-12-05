@@ -17,6 +17,16 @@ export type {
 } from './core/Analytics';
 export { EVENT_NAMES, DEFAULT_SAMPLING_RULES } from './core/EventSchema';
 export type { AnalyticsEvent, EventParamValue } from './core/EventSchema';
+export { GameManageClient, DEFAULT_GAME_MANAGE_BASE_URL } from './core/GameManageClient';
+export type {
+  ManageClaimCodeOptions,
+  ManageClaimCodeReply,
+  ManageConfigReply,
+  ManageDeviceSummary,
+  ManageFetchConfigOptions,
+  ManageGmState,
+  ManageIdentitySummary,
+} from './core/GameManageClient';
 export type {
   TransportAdapter,
   StorageAdapter,

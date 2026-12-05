@@ -22,6 +22,8 @@ import { ingestCloudbaseSnapshots } from './cloudbase-ingest';
 import { recomputeDailyMetrics, recomputeHourlyMetrics } from './metrics';
 import { startScheduler } from './scheduler';
 import { registerRealtimeRoutes } from './routes/realtime';
+import { registerGameManageRoutes } from './routes/game-manage';
+import { ensureGameManageTables } from './game-manage';
 import { findAnalyticsGame } from './config/analytics-games';
 import { initSnapshotStorage } from './snapshot-db';
 import { ensureAllGameIcons, resolveServedGameIconFile } from './game-icons';
@@ -67,7 +69,7 @@ app.addHook('onRequest', async (request, reply) => {
   const password = process.env.GA_BASIC_AUTH_PASSWORD || process.env.GA_ACCESS_PASSWORD;
   if (!password) return;
   const urlPath = (request.url || '').split('?')[0];
-  if (urlPath === '/api/health') return;
+  if (urlPath === '/api/health' || urlPath.startsWith('/api/client/')) return;
   const header = request.headers.authorization || '';
   if (header !== expectedBasicAuthorization(password)) {
     reply.header('WWW-Authenticate', 'Basic realm="Game Analysis"');
@@ -153,6 +155,7 @@ app.post('/api/ingest/cloudbase', async (request) => {
 
 async function start(): Promise<void> {
   await registerRealtimeRoutes(app);
+  await registerGameManageRoutes(app);
 
   const distDir = path.join(config.rootDir, 'dist');
   if (fs.existsSync(path.join(distDir, 'index.html'))) {
@@ -173,6 +176,7 @@ async function start(): Promise<void> {
   try {
     await initializeStorage();
     await initSnapshotStorage();
+    await ensureGameManageTables();
   } catch (error) {
     app.log.error(error, '存储初始化失败');
     process.exit(1);

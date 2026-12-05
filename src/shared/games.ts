@@ -222,6 +222,16 @@ export const ALL_GAMES: GameDescriptor[] = [
     hasSnapshotIngest: false,
     monetization: { ads: true, iap: false, ecpmProfile: 'mori' },
   },
+  {
+    gameKey: 'mohuo',
+    displayName: '墨火问剑',
+    wechatAppId: '',
+    workspaceDir: 'code_4',
+    hasAnalyticsSdk: true,
+    hasSnapshotIngest: false,
+    gameplayPanels: ['level_progress'],
+    monetization: { ads: true, iap: false, ecpmProfile: 'mohuo' },
+  },
 ];
 
 /** 旧客户端 game_key 收到登记游戏的正式 key。xiaochu → petTower。 */

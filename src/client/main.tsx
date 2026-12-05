@@ -7,6 +7,7 @@ import { Navigate, RouterProvider, createBrowserRouter, useLocation } from 'reac
 
 import { BusinessLayout } from './layouts/BusinessLayout';
 import { HomeLayout } from './layouts/HomeLayout';
+import { ManageLayout } from './layouts/ManageLayout';
 import { OpsLayout } from './layouts/OpsLayout';
 import { AttributionPage } from './pages/AttributionPage';
 import { CommercialPage } from './pages/CommercialPage';
@@ -14,6 +15,7 @@ import { DashboardPage } from './pages/DashboardPage';
 import { EventsPage } from './pages/EventsPage';
 import { GameplayPage } from './pages/GameplayPage';
 import { HomePage } from './pages/HomePage';
+import { ManagePage } from './pages/ManagePage';
 import { OpsPage } from './pages/OpsPage';
 import { PlayerSnapshotPage } from './pages/PlayerSnapshotPage';
 import { getPublicBase, installPublicApiPrefix } from './publicBase';
@@ -65,6 +67,11 @@ const router = createBrowserRouter([
       { path: 'player-snapshot', element: <PlayerSnapshotPage /> },
       { path: 'events', element: <EventsPage /> },
     ],
+  },
+  {
+    path: '/manage',
+    element: <ManageLayout />,
+    children: [{ index: true, element: <ManagePage /> }],
   },
   {
     path: '/ops',
