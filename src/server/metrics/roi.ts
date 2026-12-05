@@ -37,6 +37,8 @@ export interface BusinessRoiRow {
   spend_cny: number;
   wechat_clicks: number;
   wechat_ad_revenue_cny: number;
+  douyin_ad_revenue_cny: number;
+  total_real_revenue_cny: number;
   wechat_ad_impressions: number;
   note: string;
   game_new_users: number;
@@ -69,6 +71,8 @@ export interface BusinessRoiResult {
   summary: {
     total_spend_cny: number;
     total_wechat_revenue_cny: number;
+    total_douyin_revenue_cny: number;
+    total_real_revenue_cny: number;
     total_wechat_clicks: number;
     total_wechat_impressions: number;
     total_game_new_users: number;
@@ -314,7 +318,7 @@ function buildCommercialSummary(input: {
 }): BusinessRoiDecisionResult['commercial_summary'] {
   const recordedRows = input.rowsAsc.filter((row) => row.date_key < input.targetDate && row.spend_cny > 0);
   const totalSpend = recordedRows.reduce((sum, row) => sum + row.spend_cny, 0);
-  const totalRevenue = recordedRows.reduce((sum, row) => sum + row.wechat_ad_revenue_cny, 0);
+  const totalRevenue = recordedRows.reduce((sum, row) => sum + row.total_real_revenue_cny, 0);
   const totalImpressions = recordedRows.reduce((sum, row) => sum + row.wechat_ad_impressions, 0);
   const totalNewUsers = recordedRows.reduce((sum, row) => sum + row.game_new_users, 0);
   const d0Roi = ratio(totalRevenue, totalSpend);
@@ -597,11 +601,17 @@ export async function getBusinessRoiOverview(
   const d3LtvByDate = buildLtvAgeMap(ltvRows, 3);
   const d7LtvByDate = buildLtvAgeMap(ltvRows, 7);
 
+  const platformKey = normalizePlatformFilter(platform);
   const rows: BusinessRoiRow[] = inputs.map((input) => {
     const daily = userDailyByDate.get(input.date_key) || { newUsers: 0, estimatedRevenue: 0 };
     const spend = Number(input.spend_cny || 0);
     const clicks = Number(input.wechat_clicks || 0);
-    const revenue = Number(input.wechat_ad_revenue_cny || 0);
+    const wxRevenue = Number(input.wechat_ad_revenue_cny || 0);
+    const dyRevenue = Number(input.douyin_ad_revenue_cny || 0);
+    // 按筛选平台取对应的真实收入：抖音看抖音流量主收入，微信看微信流量主收入，全平台取微信+抖音合计
+    const realRevenue = round2(
+      platformKey === 'douyin' ? dyRevenue : platformKey === 'wechat' ? wxRevenue : wxRevenue + dyRevenue,
+    );
     const impressions = Number(input.wechat_ad_impressions || 0);
     const gameNewUsers = Number(daily.newUsers || 0);
     const estimatedRevenue = round2(Number(daily.estimatedRevenue || 0));
@@ -615,18 +625,20 @@ export async function getBusinessRoiOverview(
       date_key: input.date_key,
       spend_cny: spend,
       wechat_clicks: clicks,
-      wechat_ad_revenue_cny: revenue,
+      wechat_ad_revenue_cny: wxRevenue,
+      douyin_ad_revenue_cny: dyRevenue,
+      total_real_revenue_cny: realRevenue,
       wechat_ad_impressions: impressions,
       note: input.note || '',
       game_new_users: gameNewUsers,
       estimated_ad_revenue_cny: estimatedRevenue,
-      estimated_revenue_diff_cny: round2(estimatedRevenue - revenue),
+      estimated_revenue_diff_cny: round2(estimatedRevenue - realRevenue),
       cpc_cny: ratio(spend, clicks),
       cpi_cny: cpi,
       click_to_new_user_rate: ratio(gameNewUsers, clicks),
-      actual_ecpm_cny: impressions > 0 ? round2((revenue / impressions) * 1000) : null,
-      d0_margin_cny: round2(revenue - spend),
-      d0_roi: ratio(revenue, spend),
+      actual_ecpm_cny: impressions > 0 ? round2((wxRevenue / impressions) * 1000) : null,
+      d0_margin_cny: round2(realRevenue - spend),
+      d0_roi: ratio(realRevenue, spend),
       d3_ltv_cny: d3Ltv,
       d3_roi: d3Ltv !== null && cpi !== null && cpi > 0 ? round4(d3Ltv / cpi) : null,
       d7_ltv_cny: d7Ltv,
@@ -646,7 +658,9 @@ export async function getBusinessRoiOverview(
   });
 
   const totalSpend = rows.reduce((sum, row) => sum + row.spend_cny, 0);
-  const totalRevenue = rows.reduce((sum, row) => sum + row.wechat_ad_revenue_cny, 0);
+  const totalWechatRevenue = rows.reduce((sum, row) => sum + row.wechat_ad_revenue_cny, 0);
+  const totalDouyinRevenue = rows.reduce((sum, row) => sum + row.douyin_ad_revenue_cny, 0);
+  const totalRevenue = rows.reduce((sum, row) => sum + row.total_real_revenue_cny, 0);
   const totalClicks = rows.reduce((sum, row) => sum + row.wechat_clicks, 0);
   const totalImpressions = rows.reduce((sum, row) => sum + row.wechat_ad_impressions, 0);
   const totalNewUsers = rows.reduce((sum, row) => sum + row.game_new_users, 0);
@@ -658,13 +672,15 @@ export async function getBusinessRoiOverview(
     rows,
     summary: {
       total_spend_cny: round2(totalSpend),
-      total_wechat_revenue_cny: round2(totalRevenue),
+      total_wechat_revenue_cny: round2(totalWechatRevenue),
+      total_douyin_revenue_cny: round2(totalDouyinRevenue),
+      total_real_revenue_cny: round2(totalRevenue),
       total_wechat_clicks: totalClicks,
       total_wechat_impressions: totalImpressions,
       total_game_new_users: totalNewUsers,
       avg_cpi_cny: ratio(totalSpend, totalNewUsers),
       avg_cpc_cny: ratio(totalSpend, totalClicks),
-      actual_ecpm_cny: totalImpressions > 0 ? round2((totalRevenue / totalImpressions) * 1000) : null,
+      actual_ecpm_cny: totalImpressions > 0 ? round2((totalWechatRevenue / totalImpressions) * 1000) : null,
       total_d0_margin_cny: round2(totalRevenue - totalSpend),
       d0_roi: ratio(totalRevenue, totalSpend),
     },

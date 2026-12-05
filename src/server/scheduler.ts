@@ -21,6 +21,8 @@ import { recomputeCohortLtv, recomputeUserDaily } from './metrics/ltv';
 import { recomputeRetentionCohorts } from './metrics/retention';
 import { recomputeLevelPassRates } from './metrics/level-pass-rate';
 import { recomputeAttribution } from './metrics/attribution';
+import { recomputeFactTablesForGame } from './fact-tables';
+import { runStudioDataQualityAudit } from './data-governance';
 import { runLoggedTask } from './process-lifecycle';
 import { ensureAllGameIcons } from './game-icons';
 
@@ -181,11 +183,16 @@ export function startScheduler(): void {
           fromDate: userDaily.from_date,
           toDate: userDaily.to_date,
         });
+        const facts = await recomputeFactTablesForGame(game.gameKey, {
+          fromDate: userDaily.from_date,
+          toDate: userDaily.to_date,
+        });
         if (userDaily.rows > 0 || cohort.rows > 0 || retention.rows > 0 || attribution.user_daily_rows > 0) {
           console.log(
             `[scheduler] ltv(${trigger}) ${game.gameKey}: user_daily=${userDaily.rows}, ` +
               `cohort=${cohort.rows}, retention=${retention.rows}, ` +
               `attribution_daily=${attribution.user_daily_rows}, postback=${attribution.postback_rows}, ` +
+              `facts(tut=${facts.tutorial_rows},lvl=${facts.level_rows},ad=${facts.ad_rows},tech=${facts.tech_rows}), ` +
               `range=${userDaily.from_date}~${userDaily.to_date}`,
           );
         }
@@ -349,6 +356,27 @@ export function startScheduler(): void {
       }
     });
   }, { timezone: 'Asia/Shanghai' });
+
+  // 12) 数据质量与外部 Token 过期自动巡检（每小时 32 分跑一次，启动后 25s 首跑）
+  const dqCron = process.env.DATA_QUALITY_AUDIT_CRON || '32 * * * *';
+  const runDqAudit = async (trigger: 'cron' | 'startup') => {
+    try {
+      const summary = await runStudioDataQualityAudit();
+      console.log(
+        `[scheduler] data_quality(${trigger}): open=${summary.open_anomalies} ` +
+          `(P0=${summary.p0_count}, P1=${summary.p1_count}, P2=${summary.p2_count}), ` +
+          `expired_tokens=${summary.expired_tokens.length}`,
+      );
+    } catch (error) {
+      console.error(`[scheduler] data_quality 巡检失败 (${trigger}):`, error);
+    }
+  };
+  cron.schedule(dqCron, () => {
+    runLoggedTask('scheduler/data-quality', () => runDqAudit('cron'));
+  }, { timezone: 'Asia/Shanghai' });
+  setTimeout(() => {
+    runLoggedTask('scheduler/data-quality-startup', () => runDqAudit('startup'));
+  }, 25_000);
 
   const enabledKeys = getEnabledAnalyticsGames().map((g) => g.gameKey);
   console.log(

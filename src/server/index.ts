@@ -23,7 +23,12 @@ import { recomputeDailyMetrics, recomputeHourlyMetrics } from './metrics';
 import { startScheduler } from './scheduler';
 import { registerRealtimeRoutes } from './routes/realtime';
 import { registerGameManageRoutes } from './routes/game-manage';
+import { registerAiSemanticRoutes } from './routes/ai-semantic';
+import { ensureAnalyticsSchema } from './analytics-db';
+import { ensureLtvTables } from './ltv-db';
 import { ensureGameManageTables } from './game-manage';
+import { ensureFactTables } from './fact-tables';
+import { ensureGovernanceTables } from './data-governance';
 import { findAnalyticsGame } from './config/analytics-games';
 import { initSnapshotStorage } from './snapshot-db';
 import { ensureAllGameIcons, resolveServedGameIconFile } from './game-icons';
@@ -90,6 +95,7 @@ app.log.info({
 
 app.get('/api/health', async () => {
   const icons = await ensureAllGameIcons({ autoPull: false });
+  const cfg = getConfig();
   return {
     ok: true,
     ts: Date.now(),
@@ -97,6 +103,12 @@ app.get('/api/health', async () => {
       total: icons.total,
       ready: icons.ready,
       missing: icons.missing,
+    },
+    publisherSync: {
+      wechatEnabled: cfg.wechatPublisher.enabled,
+      wechatGames: cfg.wechatPublisher.gameMappings.map((g) => g.gameKey),
+      douyinEnabled: cfg.douyinPublisher.enabled,
+      douyinGames: cfg.douyinPublisher.gameMappings.map((g) => g.gameKey),
     },
   };
 });
@@ -156,6 +168,7 @@ app.post('/api/ingest/cloudbase', async (request) => {
 async function start(): Promise<void> {
   await registerRealtimeRoutes(app);
   await registerGameManageRoutes(app);
+  await registerAiSemanticRoutes(app);
 
   const distDir = path.join(config.rootDir, 'dist');
   if (fs.existsSync(path.join(distDir, 'index.html'))) {
@@ -175,8 +188,12 @@ async function start(): Promise<void> {
   // 云托管探活看端口是否起来。必须先连上 MySQL，再 listen，避免探活 200 后进程因连库失败退出。
   try {
     await initializeStorage();
+    await ensureAnalyticsSchema();
+    await ensureLtvTables();
     await initSnapshotStorage();
     await ensureGameManageTables();
+    await ensureFactTables();
+    await ensureGovernanceTables();
   } catch (error) {
     app.log.error(error, '存储初始化失败');
     process.exit(1);

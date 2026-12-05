@@ -4,12 +4,21 @@ import { getEstimatedEcpm } from '../config/ecpm';
 import {
   listBusinessDailyInputs,
   listCohortLtvRows,
+  listDouyinPublisherDailyIncome,
   listUserDailyRows,
+  listWechatPublisherSlotEcpm,
   replaceCohortLtvRows,
   replaceUserDailyRows,
   type CohortLtvDailyRow,
   type UserDailyRow,
 } from '../ltv-db';
+import {
+  PROD_ENV_FILTER_SQL,
+  isGmUserKey,
+  loadActiveGmAccountNorms,
+  loadAnonToUserMap,
+  resolveStitchedUserKey,
+} from '../identity-stitching';
 import {
   PLATFORM_SQL,
   PRECOMPUTE_PLATFORMS,
@@ -26,8 +35,67 @@ const MAX_COHORT_AGE_DAY = 30;
 interface RawEventForDaily {
   event_name: string;
   event_ts: number;
-  user_key: string;
+  user_id: string;
+  anonymous_id: string;
   params_json: string | Record<string, unknown>;
+}
+
+export type AdSlotCategory = 'reward' | 'interstitial' | 'template' | 'banner' | 'other';
+
+export function normalizeAdSlotCategory(rawTypeOrSlot: string): AdSlotCategory {
+  const s = String(rawTypeOrSlot || '').trim().toLowerCase();
+  if (!s) return 'other';
+  if (s.includes('reward')) return 'reward';
+  if (s.includes('interstitial') || s === 'inter') return 'interstitial';
+  if (s.includes('template') || s.includes('custom') || s.includes('native')) return 'template';
+  if (s.includes('banner')) return 'banner';
+  return 'other';
+}
+
+export interface SlotEcpmCalibration {
+  /** date_key -> slotCategory -> 真实 eCPM (CNY / 1000 曝光) */
+  wechatByDateSlot: Map<string, Map<AdSlotCategory, number>>;
+  /** date_key -> 仅单一广告位时才可安全回退的日均微信 eCPM */
+  wechatSingleSlotFallback: Map<string, number>;
+  /** date_key -> 抖音流量主日收入 (CNY) */
+  douyinIncomeByDate: Map<string, number>;
+}
+
+export function resolveCalibratedEcpm(input: {
+  gameKey: string;
+  platform: string;
+  dateKey: string;
+  adType: string;
+  scene: string;
+  calibration: SlotEcpmCalibration;
+  douyinShowsOnDate?: number;
+}): number {
+  const slotCat = normalizeAdSlotCategory(input.adType);
+  if (input.platform === 'douyin') {
+    const dyIncome = input.calibration.douyinIncomeByDate.get(input.dateKey) || 0;
+    const dyShows = input.douyinShowsOnDate || 0;
+    if (dyIncome > 0 && dyShows > 0) {
+      return (dyIncome / dyShows) * 1000;
+    }
+    return getEstimatedEcpm(input.gameKey, input.adType, input.scene);
+  }
+
+  // 微信分广告位真实 eCPM 优先（杜绝 ¥0.31 模板广告拉低 ¥41.99 激励视频）
+  const slotMap = input.calibration.wechatByDateSlot.get(input.dateKey);
+  if (slotMap) {
+    const exact = slotMap.get(slotCat);
+    if (exact && exact > 0) return exact;
+    if (slotCat === 'other' && slotMap.size === 1) {
+      const only = Array.from(slotMap.values())[0];
+      if (only > 0) return only;
+    }
+  }
+  // 无分位原始表时，仅当当天未混多种广告位才使用 business_daily_inputs 汇总 eCPM 兜底
+  if (!slotMap || slotMap.size <= 1) {
+    const fallback = input.calibration.wechatSingleSlotFallback.get(input.dateKey);
+    if (fallback && fallback > 0) return fallback;
+  }
+  return getEstimatedEcpm(input.gameKey, input.adType, input.scene);
 }
 
 export interface RecomputeUserDailyResult {
@@ -160,21 +228,38 @@ function diffDays(fromDate: string, toDate: string): number {
   return Math.floor((dateKeyToStartTs(toDate) - dateKeyToStartTs(fromDate)) / 86_400_000);
 }
 
-async function buildActualEcpmMap(
+export async function buildSlotEcpmCalibration(
   gameKey: string,
   fromDate: string,
   toDate: string,
-): Promise<Map<string, number>> {
-  const inputs = await listBusinessDailyInputs(gameKey, fromDate, toDate);
-  const map = new Map<string, number>();
+): Promise<SlotEcpmCalibration> {
+  const [inputs, slotRows, douyinIncomeByDate] = await Promise.all([
+    listBusinessDailyInputs(gameKey, fromDate, toDate),
+    listWechatPublisherSlotEcpm(gameKey, fromDate, toDate),
+    listDouyinPublisherDailyIncome(gameKey, fromDate, toDate),
+  ]);
+
+  const wechatByDateSlot = new Map<string, Map<AdSlotCategory, number>>();
+  for (const row of slotRows) {
+    if (row.ecpm_cny <= 0) continue;
+    const cat = normalizeAdSlotCategory(row.ad_slot);
+    let slotMap = wechatByDateSlot.get(row.date_key);
+    if (!slotMap) {
+      slotMap = new Map();
+      wechatByDateSlot.set(row.date_key, slotMap);
+    }
+    slotMap.set(cat, row.ecpm_cny);
+  }
+
+  const wechatSingleSlotFallback = new Map<string, number>();
   for (const input of inputs) {
     const revenue = Number(input.wechat_ad_revenue_cny || 0);
     const impressions = Number(input.wechat_ad_impressions || 0);
     if (revenue > 0 && impressions > 0) {
-      map.set(input.date_key, (revenue / impressions) * 1000);
+      wechatSingleSlotFallback.set(input.date_key, (revenue / impressions) * 1000);
     }
   }
-  return map;
+  return { wechatByDateSlot, wechatSingleSlotFallback, douyinIncomeByDate };
 }
 
 /**
@@ -238,24 +323,51 @@ async function recomputeUserDailyForPlatform(
   fromDate: string,
   toDate: string,
   platform: string,
-  actualEcpmByDate: Map<string, number>,
+  calibration: SlotEcpmCalibration,
+  gmAccountNorms: ReadonlySet<string>,
 ): Promise<number> {
   const fromTs = dateKeyToStartTs(fromDate);
   const toTs = dateKeyToStartTs(addDays(toDate, 1)) - 1;
-  const firstSeen = await listFirstSeen(gameKey, platform);
+  const [firstSeen, anonMap] = await Promise.all([
+    listFirstSeen(gameKey, platform),
+    loadAnonToUserMap(gameKey, platform),
+  ]);
+  // 同步将匿名 first_seen 合并到实名 user_id（取较早首见日，防止登录前后拆成 2 个新增）
+  for (const [anonId, realUid] of anonMap.entries()) {
+    const anonDate = firstSeen.get(anonId);
+    if (!anonDate) continue;
+    const realDate = firstSeen.get(realUid);
+    if (!realDate || anonDate < realDate) {
+      firstSeen.set(realUid, anonDate);
+    }
+  }
+
   const pool = await getMysqlPool();
   const platformParams = platformSqlParams(platform);
   const [rows] = await pool.query(
-    `SELECT event_name, event_ts, ${USER_KEY_SQL} AS user_key, params_json
+    `SELECT event_name, event_ts, user_id, anonymous_id, params_json
        FROM analytics_events
-      WHERE game_key = ? AND event_ts BETWEEN ? AND ?${PLATFORM_SQL}
+      WHERE game_key = ? AND event_ts BETWEEN ? AND ?${PLATFORM_SQL}${PROD_ENV_FILTER_SQL}
       ORDER BY event_ts ASC`,
     [gameKey, fromTs, toTs, ...platformParams],
   );
+  const rawRows = rows as RawEventForDaily[];
+
+  // 抖音平台预先统计当日有效 ad_show 次数，用于将抖音真实日收入校准到单次曝光
+  const douyinShowsByDate = new Map<string, number>();
+  if (platform === 'douyin') {
+    for (const r of rawRows) {
+      if (r.event_name !== 'ad_show') continue;
+      const uk = resolveStitchedUserKey(r.user_id, r.anonymous_id, anonMap);
+      if (!uk || isGmUserKey(uk, gmAccountNorms)) continue;
+      const dk = toLocalDateKey(Number(r.event_ts));
+      douyinShowsByDate.set(dk, (douyinShowsByDate.get(dk) || 0) + 1);
+    }
+  }
 
   // 是否算"业务活跃"：必须出现至少一个真实用户行为事件，
   // ad_request / ad_error 是系统/SDK 自身行为，不能让"只发了请求没真进游戏"也被算 DAU 和留存。
-  // 与 DAU 行业口径（session_start 起算）保持一致，再额外接受其它玩法/广告展示事件兜底。
+  // 与 DAU 行业口径（session_start 起算）保持一致，再额外接受其它玩法/广告展示/付费事件兜底。
   const BUSINESS_ACTIVE_EVENTS = new Set([
     'session_start',
     'session_end',
@@ -265,18 +377,20 @@ async function recomputeUserDailyForPlatform(
     'level_clear',
     'level_fail',
     'share_app_message',
+    'purchase_complete',
   ]);
 
   const now = Date.now();
   const dailyMap = new Map<string, UserDailyRow>();
-  for (const row of rows as RawEventForDaily[]) {
-    const userKey = String(row.user_key || '');
-    if (!userKey) continue;
+  for (const row of rawRows) {
+    const userKey = resolveStitchedUserKey(row.user_id, row.anonymous_id, anonMap);
+    if (!userKey || isGmUserKey(userKey, gmAccountNorms)) continue;
     const dateKey = toLocalDateKey(Number(row.event_ts));
+    if (dateKey < '2026-01-01') continue;
     const firstSeenDate = firstSeen.get(userKey);
     // 无 session_start 的用户不参与 user_daily / cohort / ROI 新增统计；
     // 原先 fallback 到 dateKey 会把 attribution_touchpoint 等前置事件误算为「当天新增」。
-    if (!firstSeenDate) continue;
+    if (!firstSeenDate || firstSeenDate < '2026-01-01') continue;
     const key = `${dateKey}|${userKey}`;
     let daily = dailyMap.get(key);
     if (!daily) {
@@ -295,6 +409,7 @@ async function recomputeUserDailyForPlatform(
         ad_complete_cnt: 0,
         ad_error_cnt: 0,
         ad_revenue_estimated_cny: 0,
+        iap_revenue_cny: 0,
         level_start_cnt: 0,
         level_clear_cnt: 0,
         level_fail_cnt: 0,
@@ -313,7 +428,7 @@ async function recomputeUserDailyForPlatform(
         daily.session_cnt += 1;
         break;
       case 'session_end':
-        daily.session_duration_ms += readNumber(params.duration_ms ?? params.session_duration_ms);
+        daily.session_duration_ms += Math.max(0, Math.min(86_400_000, readNumber(params.duration_ms ?? params.session_duration_ms)));
         break;
       case 'ad_request':
         daily.ad_request_cnt += 1;
@@ -321,9 +436,15 @@ async function recomputeUserDailyForPlatform(
       case 'ad_show': {
         const adType = String(params.ad_type || 'unknown');
         const scene = String(params.scene || 'unknown');
-        // 若运营已录入当天微信真实 eCPM，则用真实 eCPM 分摊到当天所有广告展示；
-        // 未录入真实曝光/收入的日期再回退到按广告位配置的预估 eCPM。
-        const ecpm = actualEcpmByDate.get(dateKey) ?? getEstimatedEcpm(gameKey, adType, scene);
+        const ecpm = resolveCalibratedEcpm({
+          gameKey,
+          platform,
+          dateKey,
+          adType,
+          scene,
+          calibration,
+          douyinShowsOnDate: douyinShowsByDate.get(dateKey) || 0,
+        });
         daily.ad_show_cnt += 1;
         daily.ad_revenue_estimated_cny += ecpm / 1000;
         break;
@@ -334,6 +455,11 @@ async function recomputeUserDailyForPlatform(
       case 'ad_error':
         daily.ad_error_cnt += 1;
         break;
+      case 'purchase_complete': {
+        const amt = readNumber(params.amount_cny ?? params.revenue_cny ?? params.amount);
+        if (amt > 0) daily.iap_revenue_cny = (daily.iap_revenue_cny || 0) + amt;
+        break;
+      }
       case 'level_start':
         daily.level_start_cnt += 1;
         break;
@@ -352,6 +478,7 @@ async function recomputeUserDailyForPlatform(
   const dailyRows = Array.from(dailyMap.values()).map((row) => ({
     ...row,
     ad_revenue_estimated_cny: round4(row.ad_revenue_estimated_cny),
+    iap_revenue_cny: round4(row.iap_revenue_cny || 0),
   }));
   return replaceUserDailyRows(gameKey, fromDate, toDate, platform, dailyRows);
 }
@@ -373,10 +500,20 @@ async function recomputeUserDailyUnlocked(
     return { game_key: gameKey, from_date: range.fromDate, to_date: range.toDate, rows: 0 };
   }
   const { fromDate, toDate } = range;
-  const actualEcpmByDate = await buildActualEcpmMap(gameKey, fromDate, toDate);
+  const [calibration, gmAccountNorms] = await Promise.all([
+    buildSlotEcpmCalibration(gameKey, fromDate, toDate),
+    loadActiveGmAccountNorms(gameKey),
+  ]);
   let inserted = 0;
   for (const platform of PRECOMPUTE_PLATFORMS) {
-    inserted += await recomputeUserDailyForPlatform(gameKey, fromDate, toDate, platform, actualEcpmByDate);
+    inserted += await recomputeUserDailyForPlatform(
+      gameKey,
+      fromDate,
+      toDate,
+      platform,
+      calibration,
+      gmAccountNorms,
+    );
   }
   return { game_key: gameKey, from_date: fromDate, to_date: toDate, rows: inserted };
 }
@@ -418,19 +555,23 @@ export function buildCohortLtvRows(
       const targetDate = addDays(cohortDate, ageDay);
       let activeUsers = 0;
       let adShowCnt = 0;
-      let revenue = 0;
+      let adRevenue = 0;
+      let iapRevenue = 0;
       for (const rowsForUser of users.values()) {
         let userActiveOnTarget = false;
         for (const row of rowsForUser) {
           const age = diffDays(cohortDate, row.date_key);
           if (age < 0 || age > ageDay) continue;
           adShowCnt += Number(row.ad_show_cnt || 0);
-          revenue += Number(row.ad_revenue_estimated_cny || 0);
+          adRevenue += Number(row.ad_revenue_estimated_cny || 0);
+          iapRevenue += Number(row.iap_revenue_cny || 0);
           if (row.date_key === targetDate && row.is_active) userActiveOnTarget = true;
         }
         if (userActiveOnTarget) activeUsers += 1;
       }
-      const totalRevenue = round4(revenue);
+      const adRevRounded = round4(adRevenue);
+      const iapRevRounded = round4(iapRevenue);
+      const totalRevenue = round4(adRevenue + iapRevenue);
       out.push({
         game_key: gameKey,
         cohort_date: cohortDate,
@@ -440,8 +581,8 @@ export function buildCohortLtvRows(
         active_users: activeUsers,
         retained_users: activeUsers,
         ad_show_cnt: adShowCnt,
-        ad_revenue_estimated_cny: totalRevenue,
-        iap_revenue_cny: 0,
+        ad_revenue_estimated_cny: adRevRounded,
+        iap_revenue_cny: iapRevRounded,
         total_revenue_cny: totalRevenue,
         ltv_cny: round4(totalRevenue / cohortSize),
         retention_rate: round4(activeUsers / cohortSize),

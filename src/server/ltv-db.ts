@@ -20,6 +20,7 @@ export interface UserDailyRow {
   ad_complete_cnt: number;
   ad_error_cnt: number;
   ad_revenue_estimated_cny: number;
+  iap_revenue_cny?: number;
   level_start_cnt: number;
   level_clear_cnt: number;
   level_fail_cnt: number;
@@ -269,6 +270,7 @@ async function migrateMysql(pool: mysql.Pool): Promise<void> {
       ad_complete_cnt INT NOT NULL DEFAULT 0,
       ad_error_cnt INT NOT NULL DEFAULT 0,
       ad_revenue_estimated_cny DOUBLE NOT NULL DEFAULT 0,
+      iap_revenue_cny DOUBLE NOT NULL DEFAULT 0,
       level_start_cnt INT NOT NULL DEFAULT 0,
       level_clear_cnt INT NOT NULL DEFAULT 0,
       level_fail_cnt INT NOT NULL DEFAULT 0,
@@ -282,6 +284,12 @@ async function migrateMysql(pool: mysql.Pool): Promise<void> {
     )
   `);
   await ensurePlatformOnUserDaily(pool);
+  await addMysqlColumnIfMissing(
+    pool,
+    'analytics_user_daily',
+    'iap_revenue_cny',
+    'DOUBLE NOT NULL DEFAULT 0 AFTER ad_revenue_estimated_cny',
+  );
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS analytics_cohort_ltv_daily (
@@ -553,6 +561,7 @@ export async function replaceUserDailyRows(
         'ad_complete_cnt',
         'ad_error_cnt',
         'ad_revenue_estimated_cny',
+        'iap_revenue_cny',
         'level_start_cnt',
         'level_clear_cnt',
         'level_fail_cnt',
@@ -563,7 +572,10 @@ export async function replaceUserDailyRows(
       const placeholders = `(${cols.map(() => '?').join(',')})`;
       const values: unknown[] = [];
       for (const row of rows) {
-        for (const col of cols) values.push((row as unknown as Record<string, unknown>)[col]);
+        for (const col of cols) {
+          const val = (row as unknown as Record<string, unknown>)[col];
+          values.push(col === 'iap_revenue_cny' ? Number(val || 0) : val);
+        }
       }
       await conn.query(
         `INSERT INTO analytics_user_daily (${cols.join(',')})
@@ -619,7 +631,10 @@ export async function replaceCohortLtvRows(
       const placeholders = `(${cols.map(() => '?').join(',')})`;
       const values: unknown[] = [];
       for (const row of rows) {
-        for (const col of cols) values.push((row as unknown as Record<string, unknown>)[col]);
+        for (const col of cols) {
+          const val = (row as unknown as Record<string, unknown>)[col];
+          values.push(col === 'iap_revenue_cny' ? Number(val || 0) : val);
+        }
       }
       await conn.query(
         `INSERT INTO analytics_cohort_ltv_daily (${cols.join(',')})
@@ -644,6 +659,8 @@ export async function listUserDailyRows(gameKey: string, platform = ''): Promise
     `SELECT * FROM analytics_user_daily
       WHERE game_key = ?
         AND (? = '' OR platform = ?)
+        AND date_key >= '2026-01-01'
+        AND first_seen_date >= '2026-01-01'
       ORDER BY first_seen_date ASC, date_key ASC`,
     [gameKey, platform, platform],
   );
@@ -658,15 +675,80 @@ export async function listCohortLtvRows(
 ): Promise<CohortLtvDailyRow[]> {
   await ensureLtvTables();
   const pool = await getMysqlPool();
+  const safeFrom = fromCohortDate < '2026-01-01' ? '2026-01-01' : fromCohortDate;
   const [rows] = await pool.query(
     `SELECT * FROM analytics_cohort_ltv_daily
       WHERE game_key = ?
         AND platform = ?
         AND cohort_date BETWEEN ? AND ?
       ORDER BY cohort_date ASC, age_day ASC`,
-    [gameKey, platform, fromCohortDate, toCohortDate],
+    [gameKey, platform, safeFrom, toCohortDate],
   );
   return rows as CohortLtvDailyRow[];
+}
+
+export interface PublisherSlotEcpmRow {
+  date_key: string;
+  ad_slot: string;
+  exposure_count: number;
+  income_cny: number;
+  ecpm_cny: number;
+}
+
+/** 按日期与广告位拉取微信流量主真实 eCPM，避免模板广告（¥0.31）与激励视频（¥42）混算失真。 */
+export async function listWechatPublisherSlotEcpm(
+  gameKey: string,
+  fromDate: string,
+  toDate: string,
+): Promise<PublisherSlotEcpmRow[]> {
+  await ensureLtvTables();
+  const pool = await getMysqlPool();
+  const [rows] = await pool.query(
+    `SELECT date_key,
+            ad_slot,
+            SUM(exposure_count) AS exposure_count,
+            SUM(income_cny) AS income_cny,
+            CASE WHEN SUM(exposure_count) > 0
+              THEN (SUM(income_cny) / SUM(exposure_count)) * 1000
+              ELSE AVG(ecpm_cny)
+            END AS ecpm_cny
+       FROM wechat_publisher_ad_daily
+      WHERE game_key = ?
+        AND date_key BETWEEN ? AND ?
+      GROUP BY date_key, ad_slot`,
+    [gameKey, fromDate, toDate],
+  );
+  return (rows as Array<Record<string, unknown>>).map((r) => ({
+    date_key: String(r.date_key),
+    ad_slot: String(r.ad_slot || ''),
+    exposure_count: Number(r.exposure_count || 0),
+    income_cny: Number(r.income_cny || 0),
+    ecpm_cny: Number(r.ecpm_cny || 0),
+  }));
+}
+
+/** 按日期拉取抖音流量主真实收入，供抖音平台 Ad LTV 校准使用。 */
+export async function listDouyinPublisherDailyIncome(
+  gameKey: string,
+  fromDate: string,
+  toDate: string,
+): Promise<Map<string, number>> {
+  await ensureLtvTables();
+  const pool = await getMysqlPool();
+  const [rows] = await pool.query(
+    `SELECT date_key, SUM(income_cny) AS income_cny
+       FROM douyin_publisher_ad_daily
+      WHERE game_key = ?
+        AND date_key BETWEEN ? AND ?
+      GROUP BY date_key`,
+    [gameKey, fromDate, toDate],
+  );
+  const out = new Map<string, number>();
+  for (const r of rows as Array<{ date_key: string; income_cny: number }>) {
+    const val = Number(r.income_cny || 0);
+    if (val > 0) out.set(String(r.date_key), val);
+  }
+  return out;
 }
 
 export async function upsertBusinessDailyInput(input: BusinessDailyInputDraft): Promise<BusinessDailyInputRow> {
@@ -981,7 +1063,10 @@ export async function replaceWechatPublisherAdDailyRows(
       const placeholders = `(${cols.map(() => '?').join(',')})`;
       const values: unknown[] = [];
       for (const row of rows) {
-        for (const col of cols) values.push((row as unknown as Record<string, unknown>)[col]);
+        for (const col of cols) {
+          const val = (row as unknown as Record<string, unknown>)[col];
+          values.push(col === 'iap_revenue_cny' ? Number(val || 0) : val);
+        }
       }
       await conn.query(
         `INSERT INTO wechat_publisher_ad_daily (${cols.join(',')})
@@ -1020,7 +1105,10 @@ export async function replaceDouyinPublisherAdDailyRows(
       const placeholders = `(${cols.map(() => '?').join(',')})`;
       const values: unknown[] = [];
       for (const row of rows) {
-        for (const col of cols) values.push((row as unknown as Record<string, unknown>)[col]);
+        for (const col of cols) {
+          const val = (row as unknown as Record<string, unknown>)[col];
+          values.push(col === 'iap_revenue_cny' ? Number(val || 0) : val);
+        }
       }
       await conn.query(
         `INSERT INTO douyin_publisher_ad_daily (${cols.join(',')})
@@ -1147,7 +1235,10 @@ export async function replaceTencentAdsDailyReportRawRows(
       const placeholders = `(${cols.map(() => '?').join(',')})`;
       const values: unknown[] = [];
       for (const row of rows) {
-        for (const col of cols) values.push((row as unknown as Record<string, unknown>)[col]);
+        for (const col of cols) {
+          const val = (row as unknown as Record<string, unknown>)[col];
+          values.push(col === 'iap_revenue_cny' ? Number(val || 0) : val);
+        }
       }
       await conn.query(
         `INSERT INTO tencent_ads_daily_reports_raw (${cols.join(',')})

@@ -19,6 +19,7 @@ export interface AnalyticsEventRow {
   app_version: string;
   sdk_version: string;
   platform: string;
+  env?: string;
   user_id: string;
   anonymous_id: string;
   session_id: string;
@@ -63,6 +64,7 @@ function migrateSqlite(database: Database.Database): void {
       app_version TEXT NOT NULL,
       sdk_version TEXT NOT NULL,
       platform TEXT NOT NULL,
+      env TEXT NOT NULL DEFAULT '',
       user_id TEXT NOT NULL,
       anonymous_id TEXT NOT NULL,
       session_id TEXT NOT NULL,
@@ -179,6 +181,7 @@ async function migrateMysqlEvents(pool: mysql.Pool): Promise<void> {
       app_version VARCHAR(32) NOT NULL,
       sdk_version VARCHAR(32) NOT NULL,
       platform VARCHAR(16) NOT NULL,
+      env VARCHAR(16) NOT NULL DEFAULT '',
       user_id VARCHAR(128) NOT NULL,
       anonymous_id VARCHAR(64) NOT NULL,
       session_id VARCHAR(64) NOT NULL,
@@ -196,6 +199,11 @@ async function migrateMysqlEvents(pool: mysql.Pool): Promise<void> {
       INDEX idx_user (game_key, user_id, event_ts)
     )
   `);
+  await pool.query(
+    `ALTER TABLE analytics_events ADD COLUMN env VARCHAR(16) NOT NULL DEFAULT '' AFTER platform`,
+  ).catch((error: { code?: string }) => {
+    if (error?.code !== 'ER_DUP_FIELDNAME') throw error;
+  });
   await pool.query(`
     CREATE TABLE IF NOT EXISTS analytics_cursor (
       game_key VARCHAR(32) PRIMARY KEY,
@@ -333,7 +341,7 @@ export async function insertEvents(events: AnalyticsEventRow[]): Promise<number>
     const pool = await getMysqlPool();
     const cols = [
       'event_id', 'event_name', 'event_ts', 'ingest_ts', 'game_key',
-      'app_version', 'sdk_version', 'platform', 'user_id', 'anonymous_id',
+      'app_version', 'sdk_version', 'platform', 'env', 'user_id', 'anonymous_id',
       'session_id', 'session_seq', 'device_brand', 'device_model', 'device_system',
       'device_screen_w', 'device_screen_h', 'device_network', 'params_json', 'ingested_at',
     ];
@@ -345,7 +353,10 @@ export async function insertEvents(events: AnalyticsEventRow[]): Promise<number>
       const slice = events.slice(i, i + CHUNK);
       const values: unknown[] = [];
       for (const e of slice) {
-        for (const c of cols) values.push((e as unknown as Record<string, unknown>)[c]);
+        for (const c of cols) {
+          const val = (e as unknown as Record<string, unknown>)[c];
+          values.push(c === 'env' ? String(val || '') : val);
+        }
       }
       const sql = `INSERT IGNORE INTO analytics_events (${cols.join(',')}) VALUES ${slice.map(() => placeholders).join(',')}`;
       const [result] = await pool.query(sql, values);
@@ -357,17 +368,17 @@ export async function insertEvents(events: AnalyticsEventRow[]): Promise<number>
   const stmt = getDb().prepare(
     `INSERT OR IGNORE INTO analytics_events (
       event_id, event_name, event_ts, ingest_ts, game_key,
-      app_version, sdk_version, platform, user_id, anonymous_id,
+      app_version, sdk_version, platform, env, user_id, anonymous_id,
       session_id, session_seq, device_brand, device_model, device_system,
       device_screen_w, device_screen_h, device_network, params_json, ingested_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   let inserted = 0;
   const tx = getDb().transaction((list: AnalyticsEventRow[]) => {
     for (const e of list) {
       const info = stmt.run(
         e.event_id, e.event_name, e.event_ts, e.ingest_ts, e.game_key,
-        e.app_version, e.sdk_version, e.platform, e.user_id, e.anonymous_id,
+        e.app_version, e.sdk_version, e.platform, e.env || '', e.user_id, e.anonymous_id,
         e.session_id, e.session_seq, e.device_brand, e.device_model, e.device_system,
         e.device_screen_w, e.device_screen_h, e.device_network, e.params_json, e.ingested_at,
       );
@@ -401,6 +412,29 @@ export async function deleteOldEvents(expireMs: number): Promise<number> {
     return total;
   }
   const info = getDb().prepare('DELETE FROM analytics_events WHERE event_ts < ?').run(cutoff);
+  return info.changes;
+}
+
+/** 清理超过 retentionDays 天的 analytics_ingest_runs 日志（防止日志表无限膨胀）。 */
+export async function pruneOldIngestRuns(retentionDays = 30): Promise<number> {
+  await ensureMigrated();
+  const safeDays = Math.max(7, Math.floor(retentionDays));
+  const cutoff = Date.now() - safeDays * 86_400_000;
+  if (isMysqlMode()) {
+    const pool = await getMysqlPool();
+    let total = 0;
+    for (let i = 0; i < 20; i++) {
+      const [result] = await pool.query(
+        'DELETE FROM analytics_ingest_runs WHERE started_at < ? LIMIT 10000',
+        [cutoff],
+      );
+      const removed = (result as mysql.ResultSetHeader).affectedRows || 0;
+      total += removed;
+      if (removed < 10000) break;
+    }
+    return total;
+  }
+  const info = getDb().prepare('DELETE FROM analytics_ingest_runs WHERE started_at < ?').run(cutoff);
   return info.changes;
 }
 

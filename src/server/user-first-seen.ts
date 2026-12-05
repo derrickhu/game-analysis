@@ -1,8 +1,11 @@
 import { getMysqlPool } from './db';
+import { PROD_ENV_FILTER_SQL } from './identity-stitching';
 import { platformSqlParams } from './metrics/platform-filter';
 import { toShanghaiDateKey } from './time';
 
 const USER_KEY_SQL = "COALESCE(NULLIF(user_id, ''), anonymous_id)";
+/** 屏蔽客户端出厂时钟重置造成的 2009/2017 脏时间（工作室最早业务起于 2026-01-01） */
+const MIN_VALID_EVENT_TS = Date.UTC(2026, 0, 1, 0, 0, 0) - 8 * 3600_000;
 
 /**
  * 最早一次 session_start。
@@ -16,6 +19,7 @@ SELECT user_key AS uk, MIN(first_ts) AS first_ts
       FROM analytics_user_first_seen
      WHERE game_key = ?
        AND (? = '' OR platform = ?)
+       AND first_ts >= ${MIN_VALID_EVENT_TS}
     UNION ALL
     SELECT ${USER_KEY_SQL} AS user_key, event_ts AS first_ts
       FROM analytics_events
@@ -23,6 +27,7 @@ SELECT user_key AS uk, MIN(first_ts) AS first_ts
        AND event_name = 'session_start'
        AND (? = '' OR platform = ?)
        AND ${USER_KEY_SQL} <> ''
+       AND event_ts >= ${MIN_VALID_EVENT_TS}${PROD_ENV_FILTER_SQL}
   ) first_src
  GROUP BY user_key
 `;
@@ -68,7 +73,13 @@ interface FirstSeenSeed {
 export async function refreshUserFirstSeen(gameKey?: string): Promise<number> {
   await ensureUserFirstSeenTable();
   const pool = await getMysqlPool();
-  const where = [`event_name = 'session_start'`, `${USER_KEY_SQL} <> ''`];
+  const where = [
+    `event_name = 'session_start'`,
+    `${USER_KEY_SQL} <> ''`,
+    `event_ts >= ${MIN_VALID_EVENT_TS}`,
+    `LOWER(IFNULL(platform, '')) NOT IN ('devtools', 'dev', 'editor')`,
+    `LOWER(IFNULL(env, '')) NOT IN ('devtools', 'develop', 'editor')`,
+  ];
   const params: unknown[] = [];
   if (gameKey) {
     where.push('game_key = ?');

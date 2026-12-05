@@ -120,10 +120,11 @@ const ECPM_TABLE: Record<string, number> = {
   'mori.reward': 25,
   'mori._default': 15,
 
-  // mohuo（墨火问剑）全 IAA 激励视频广告位与 RewardGate sceneId 对齐
+  // mohuo（刷宝大侠）全 IAA 激励视频广告位与 RewardGate sceneId 对齐
   'mohuo.reward.offline_double': 26,
   'mohuo.reward.auto_privilege': 28,
   'mohuo.reward.forge_speedup': 25,
+  'mohuo.reward.worldtree_speedup': 25,
   'mohuo.reward.cavern_stamina': 24,
   'mohuo.reward.shop_refresh': 24,
   'mohuo.reward.equip_reforge': 26,

@@ -12,6 +12,7 @@ import {
   type AnalyticsEventRow,
 } from '../analytics-db';
 import { recomputeRealtimeAdMinute } from '../metrics/realtime-ad';
+import { inferEnvFromRaw } from '../identity-stitching';
 import { getTcbApp } from '../tcb-client';
 
 const PAGE_SIZE = 200;
@@ -27,6 +28,7 @@ interface RawCloudEvent {
   app_version?: string;
   sdk_version?: string;
   platform?: string;
+  env?: string;
   user_id?: string;
   anonymous_id?: string;
   session_id?: string;
@@ -52,10 +54,21 @@ interface IngestSummary {
   newAdMinuteRows: number;
 }
 
-// 客户端时钟漂移容忍上限：event_ts 最多比服务端"现在"超前 5 分钟。
-// 一旦超过（玩家手机时间设错、闹钟拨动等），用 ingest_ts（云函数收到事件时刻的服务端时间）兜底，
-// 否则未来时间戳会污染小时桶——曾经触发过 ad_uau=1/active=1 ⇒ 渗透率被算成 100% 的发版误报。
+// 客户端时钟漂移双向容忍上限：
+// - 未来容忍 5 分钟（防闹钟拨快污染小时桶）；
+// - 过去容忍 14 天（允许离线补传，但阻断 2009/2017 出厂重置时钟污染 cohort 与 first_seen）。
 const FUTURE_EVENT_TS_TOLERANCE_MS = 5 * 60_000;
+const PAST_EVENT_TS_TOLERANCE_MS = 14 * 86_400_000;
+
+export function clampEventTimestamp(rawEventTs: number, ingestTs: number, nowMs = Date.now()): { ts: number; clamped: boolean } {
+  const refNow = ingestTs > 0 && ingestTs <= nowMs + FUTURE_EVENT_TS_TOLERANCE_MS ? ingestTs : nowMs;
+  const futureCap = nowMs + FUTURE_EVENT_TS_TOLERANCE_MS;
+  const pastFloor = refNow - PAST_EVENT_TS_TOLERANCE_MS;
+  if (rawEventTs > futureCap || rawEventTs < pastFloor) {
+    return { ts: refNow, clamped: true };
+  }
+  return { ts: rawEventTs, clamped: false };
+}
 
 function normalizeRawEvent(doc: RawCloudEvent, canonicalGameKey: string): AnalyticsEventRow | null {
   const eventId = (doc.event_id || doc._id || '').toString();
@@ -66,12 +79,15 @@ function normalizeRawEvent(doc: RawCloudEvent, canonicalGameKey: string): Analyt
   const device = doc.device || {};
   const ingestTs = Number(doc.ingest_ts) || 0;
   const rawEventTs = Number(doc.event_ts);
-  // event_ts 不允许越过"现在 + 容忍量"。优先用 ingest_ts 兜底（更接近真实事件时刻）；
-  // 没有 ingest_ts 时退化用 Date.now()——这种情况下事件本就是离线补传，时序不准是已知事实。
-  const nowMs = Date.now();
-  const futureCap = nowMs + FUTURE_EVENT_TS_TOLERANCE_MS;
-  const safeEventTs =
-    rawEventTs > futureCap ? (ingestTs > 0 && ingestTs <= futureCap ? ingestTs : nowMs) : rawEventTs;
+  const { ts: safeEventTs, clamped } = clampEventTimestamp(rawEventTs, ingestTs);
+  const paramsObj: Record<string, unknown> =
+    doc.params && typeof doc.params === 'object' && !Array.isArray(doc.params) ? { ...doc.params } : {};
+  if (clamped && paramsObj._ts_clamped === undefined) {
+    paramsObj._ts_clamped = true;
+    paramsObj._raw_event_ts = rawEventTs;
+  }
+  const platform = String(doc.platform || 'unknown');
+  const env = inferEnvFromRaw(doc.env, platform, paramsObj);
   return {
     event_id: eventId,
     event_name: String(doc.event_name),
@@ -80,7 +96,8 @@ function normalizeRawEvent(doc: RawCloudEvent, canonicalGameKey: string): Analyt
     game_key: canonicalGameKey,
     app_version: String(doc.app_version || '0.0.0'),
     sdk_version: String(doc.sdk_version || '0.0.0'),
-    platform: String(doc.platform || 'unknown'),
+    platform,
+    env,
     user_id: String(doc.user_id || ''),
     anonymous_id: String(doc.anonymous_id || ''),
     session_id: String(doc.session_id || ''),
@@ -91,7 +108,7 @@ function normalizeRawEvent(doc: RawCloudEvent, canonicalGameKey: string): Analyt
     device_screen_w: Number(device.screen_w) || 0,
     device_screen_h: Number(device.screen_h) || 0,
     device_network: String(device.network || 'unknown'),
-    params_json: JSON.stringify(doc.params || {}),
+    params_json: JSON.stringify(paramsObj),
     ingested_at: Date.now(),
   };
 }

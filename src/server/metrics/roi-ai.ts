@@ -43,7 +43,9 @@ function buildPrompt(input: {
     .map((row) => ({
       date: row.date_key,
       spend: row.spend_cny,
-      realRevenue: row.wechat_ad_revenue_cny,
+      realRevenue: row.total_real_revenue_cny,
+      wechatRevenue: row.wechat_ad_revenue_cny,
+      douyinRevenue: row.douyin_ad_revenue_cny,
       newUsers: row.game_new_users,
       cpi: row.cpi_cny,
       d0Roi: row.d0_roi,

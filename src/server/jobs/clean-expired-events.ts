@@ -2,11 +2,13 @@ import { ANALYTICS_EVENTS_COLLECTION, ANALYTICS_GAMES } from '../config/analytic
 import {
   countOldEvents,
   deleteOldEvents,
+  pruneOldIngestRuns,
   recordCleanupRun,
   type CleanupRunRecord,
 } from '../analytics-db';
 import { getTcbApp } from '../tcb-client';
 import { refreshUserFirstSeen, withRawRetentionLock } from '../user-first-seen';
+import { recomputeFactTablesForGame } from '../fact-tables';
 import { SNAPSHOT_GAME_KEYS, countOldSnapshots, pruneOldSnapshots, resolveSnapshotRetentionDays } from '../snapshot-db';
 
 /**
@@ -152,9 +154,18 @@ export async function cleanExpiredEvents(options: CleanupOptions = {}): Promise<
         }
         return;
       }
-      // 先把首次出现落表。这一步失败就不要删事件，否则留存回算会把老用户算成新增。
+      // 先把首次出现与 6 张永久 DWD 通用日事实表落库，再删除 7 天前的原始明细，彻底消除 7 天数据断崖。
       await refreshUserFirstSeen();
+      for (const g of ANALYTICS_GAMES) {
+        if (!g.enabled) continue;
+        await recomputeFactTablesForGame(g.gameKey).catch((err) => {
+          console.warn(`[cleanup] pre-prune fact refresh warn (${g.gameKey}):`, err);
+        });
+      }
       summary.localDeleted = await deleteOldEvents(retentionDaysLocal * 86400_000);
+      await pruneOldIngestRuns(30).catch((err) => {
+        console.warn('[cleanup] pruneOldIngestRuns warn:', err);
+      });
       for (const gameKey of SNAPSHOT_GAME_KEYS) {
         summary.snapshotsPruned += await pruneOldSnapshots(gameKey, snapshotRetentionDays);
       }

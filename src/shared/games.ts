@@ -224,8 +224,8 @@ export const ALL_GAMES: GameDescriptor[] = [
   },
   {
     gameKey: 'mohuo',
-    displayName: '墨火问剑',
-    wechatAppId: '',
+    displayName: '刷宝大侠',
+    wechatAppId: 'wx4a84339b407db603',
     workspaceDir: 'code_4',
     hasAnalyticsSdk: true,
     hasSnapshotIngest: false,

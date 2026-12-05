@@ -320,6 +320,21 @@ const SCENE_LABELS: Record<string, Record<string, string>> = {
     double: '结算 - 奖励翻倍',
     revive: '战斗失败 - 复活再战',
   },
+  // mohuo（刷宝大侠）广告位 = code_4 RewardGate sceneId
+  mohuo: {
+    offline_double: '离线聚灵阵 - 看广告双倍领取',
+    auto_privilege: '侠客特权 - 看广告解锁倍速与自动挂机',
+    forge_speedup: '世界之树 - 看广告加速升阶',
+    worldtree_speedup: '世界之树 - 看广告加速升阶',
+    cavern_stamina: '灵脉洞穴 - 看广告补充体力',
+    shop_refresh: '大侠珍宝坊 - 看广告刷新货架',
+    equip_reforge: '神兵锻造 - 看广告免费洗炼词缀',
+    shop_gift_0: '大侠珍宝坊 - 魂晶补给包',
+    shop_gift_1: '大侠珍宝坊 - 心法研习礼',
+    shop_gift_2: '大侠珍宝坊 - 唤灵仙符礼',
+    shop_gift_3: '大侠珍宝坊 - 强化精铁箱',
+    shop_gift_4: '大侠珍宝坊 - 灵尘聚宝袋',
+  },
 };
 
 /**
