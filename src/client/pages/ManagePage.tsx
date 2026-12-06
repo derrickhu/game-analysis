@@ -9,8 +9,11 @@ import {
   MobileOutlined,
   PlusOutlined,
   ReloadOutlined,
+  RocketOutlined,
   SafetyCertificateOutlined,
   SearchOutlined,
+  SwapOutlined,
+  TeamOutlined,
 } from '@ant-design/icons';
 import {
   Alert,
@@ -61,6 +64,8 @@ import {
 } from '../../shared/game-manage';
 import { ALL_GAMES, getGameDescriptor } from '../../shared/games';
 import { GameIcon } from '../components/GameIcon';
+import { ReleaseManagePanel } from '../components/ReleaseManagePanel';
+import { TesterManagePanel } from '../components/TesterManagePanel';
 import { fetchJson } from '../fetchJson';
 
 const { Text, Paragraph } = Typography;
@@ -165,8 +170,9 @@ function copyText(text: string, tip: string): void {
 export function ManagePage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const initialGame = searchParams.get('game') || 'all';
+  const initialTab = searchParams.get('tab') || 'releases';
 
-  const [activeTab, setActiveTab] = useState<string>('gm');
+  const [activeTab, setActiveTab] = useState<string>(initialTab);
   const [gameFilter, setGameFilter] = useState<string>(initialGame);
   const [includeGlobal, setIncludeGlobal] = useState<boolean>(true);
   const [keyword, setKeyword] = useState<string>('');
@@ -183,6 +189,24 @@ export function ManagePage() {
   const watchedAccountType = Form.useWatch('account_type', form);
   const [modalRecentUsers, setModalRecentUsers] = useState<RecentGameUser[]>([]);
   const [modalRecentLoading, setModalRecentLoading] = useState<boolean>(false);
+
+  // OpenID → UnionID 转换器弹窗与行级转换状态
+  const [convertModalOpen, setConvertModalOpen] = useState<boolean>(false);
+  const [convertInput, setConvertInput] = useState<string>('');
+  const [convertGameKey, setConvertGameKey] = useState<string>('all');
+  const [convertLoading, setConvertLoading] = useState<boolean>(false);
+  const [convertingRowId, setConvertingRowId] = useState<number | null>(null);
+  const [convertResult, setConvertResult] = useState<{
+    found: boolean;
+    open_id: string;
+    union_id: string;
+    game_key: string;
+    player_code: string;
+    device_model: string;
+    last_seen_at: number | null;
+    already_global_gm: boolean;
+    hint: string;
+  } | null>(null);
 
   // 真机认领码（6 位诊断码）
   const [claimCodes, setClaimCodes] = useState<PendingClaimCodeRecord[]>([]);
@@ -592,6 +616,119 @@ export function ManagePage() {
     }
   };
 
+  const handleLookupUnionId = async (presetOpenId?: string, presetGameKey?: string) => {
+    const targetOpen = (presetOpenId ?? convertInput).trim();
+    const targetGame = presetGameKey ?? convertGameKey;
+    if (!targetOpen) {
+      message.warning('请输入要转换的 OpenID 或 8 位短码');
+      return;
+    }
+    setConvertLoading(true);
+    setConvertResult(null);
+    try {
+      const res = await fetchJson<{
+        ok: boolean;
+        found?: boolean;
+        open_id?: string;
+        union_id?: string;
+        game_key?: string;
+        player_code?: string;
+        device_model?: string;
+        last_seen_at?: number | null;
+        already_global_gm?: boolean;
+        hint?: string;
+        error?: string;
+      }>('/api/manage/gm/openid-to-unionid', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ open_id: targetOpen, game_key: targetGame }),
+      });
+      if (!res.ok) throw new Error(res.error || '查询失败');
+      setConvertResult({
+        found: Boolean(res.found),
+        open_id: res.open_id || targetOpen,
+        union_id: res.union_id || '',
+        game_key: res.game_key || '',
+        player_code: res.player_code || '',
+        device_model: res.device_model || '',
+        last_seen_at: res.last_seen_at ?? null,
+        already_global_gm: Boolean(res.already_global_gm),
+        hint: res.hint || '',
+      });
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setConvertLoading(false);
+    }
+  };
+
+  const handleConvertRowToUnionId = async (rec: GmAccountRecord) => {
+    setConvertingRowId(rec.id);
+    try {
+      const res = await fetchJson<{
+        ok: boolean;
+        converted?: boolean;
+        union_id?: string;
+        hint?: string;
+        error?: string;
+      }>(`/api/manage/gm/accounts/${rec.id}/convert-to-unionid`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ replace_old: false }),
+      });
+      if (!res.ok) throw new Error(res.error || '转换失败');
+      if (res.converted && res.union_id) {
+        message.success(res.hint || `已转为全局 UnionID GM：${res.union_id}`);
+        await loadAccounts();
+      } else {
+        setConvertInput(rec.account_id_norm);
+        setConvertGameKey(rec.game_key || 'all');
+        setConvertResult({
+          found: false,
+          open_id: rec.account_id_norm,
+          union_id: '',
+          game_key: rec.game_key,
+          player_code: rec.resolved_player_code || '',
+          device_model: rec.label || '',
+          last_seen_at: null,
+          already_global_gm: false,
+          hint: res.hint || '该设备尚未上报 UnionID',
+        });
+        setConvertModalOpen(true);
+      }
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setConvertingRowId(null);
+    }
+  };
+
+  const handleAddConvertedUnionIdAsGm = async (unionId: string, label?: string) => {
+    if (!unionId) return;
+    try {
+      const res = await fetchJson<{ ok: boolean; error?: string }>('/api/manage/gm/accounts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          game_key: MANAGE_ALL_GAMES_KEY,
+          platform: 'wechat',
+          account_type: 'unionid',
+          account_id: unionId,
+          label: label || '由 OpenID 转换的全局 GM',
+          role: 'admin',
+          permissions: ['*'],
+          enabled: true,
+        }),
+      });
+      if (!res.ok) throw new Error(res.error || '录入失败');
+      message.success(`已录为全游戏全局 UnionID GM（${unionId}）！`);
+      setConvertModalOpen(false);
+      await loadAccounts();
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   const handleVerify = async () => {
     if (!verifyUserId.trim() && !verifyUnionId.trim()) {
       message.warning('请输入要校验的 OpenID / 8位短码 或 UnionID');
@@ -734,6 +871,22 @@ export function ManagePage() {
               </Text>
             </div>
           )}
+          {rec.account_type === 'openid' && rec.resolved_union_id && (
+            <Space size={4} style={{ marginTop: 4 }}>
+              <Tag color="purple" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                已同步 UnionID
+              </Tag>
+              <Text code style={{ fontSize: 11 }}>
+                {rec.resolved_union_id}
+              </Text>
+              <Button
+                type="text"
+                size="small"
+                icon={<CopyOutlined />}
+                onClick={() => copyText(rec.resolved_union_id!, '已复制对应 UnionID')}
+              />
+            </Space>
+          )}
         </div>
       ),
     },
@@ -814,10 +967,29 @@ export function ManagePage() {
     {
       title: '操作',
       key: 'actions',
-      width: 118,
+      width: 215,
       fixed: 'right',
       render: (_, rec) => (
         <Space size={4}>
+          {rec.account_type === 'openid' && (
+            <Tooltip
+              title={
+                rec.resolved_union_id
+                  ? `已同步 UnionID (${rec.resolved_union_id})，点击一键升级为全游戏全局 UnionID GM`
+                  : '反查该 OpenID 对应的 UnionID 并一键升级为全游戏全局 GM'
+              }
+            >
+              <Button
+                type={rec.resolved_union_id ? 'primary' : 'default'}
+                size="small"
+                icon={<SwapOutlined />}
+                loading={convertingRowId === rec.id}
+                onClick={() => void handleConvertRowToUnionId(rec)}
+              >
+                转 UnionID
+              </Button>
+            </Tooltip>
+          )}
           <Button type="link" size="small" icon={<EditOutlined />} onClick={() => openEditModal(rec)}>
             编辑
           </Button>
@@ -1227,6 +1399,15 @@ const claim = await GameManageClient.requestClaimCode({
               >
                 真机认领{claimCodes.length > 0 ? ` (${claimCodes.length})` : ''}
               </Button>
+              <Button
+                icon={<SwapOutlined />}
+                onClick={() => {
+                  setConvertResult(null);
+                  setConvertModalOpen(true);
+                }}
+              >
+                OpenID 转 UnionID
+              </Button>
               <Button type="primary" icon={<PlusOutlined />} onClick={() => openCreateModal()}>
                 新增 GM 账号
               </Button>
@@ -1272,14 +1453,39 @@ const claim = await GameManageClient.requestClaimCode({
       <Card>
         <Tabs
           activeKey={activeTab}
-          onChange={setActiveTab}
+          onChange={(nextKey) => {
+            setActiveTab(nextKey);
+            const next = new URLSearchParams(searchParams);
+            next.set('tab', nextKey);
+            setSearchParams(next, { replace: true });
+          }}
           items={[
+            {
+              key: 'releases',
+              label: (
+                <Space size={6}>
+                  <RocketOutlined />
+                  <span>版本管理与发外网</span>
+                </Space>
+              ),
+              children: <ReleaseManagePanel gameFilter={gameFilter} />,
+            },
+            {
+              key: 'testers',
+              label: (
+                <Space size={6}>
+                  <TeamOutlined />
+                  <span>体验成员矩阵（全游生效）</span>
+                </Space>
+              ),
+              children: <TesterManagePanel />,
+            },
             {
               key: 'gm',
               label: (
                 <Space size={6}>
                   <SafetyCertificateOutlined />
-                  <span>GM 账号管理</span>
+                  <span>GM 账号管理（UnionID 核心）</span>
                 </Space>
               ),
               children: (
@@ -1297,7 +1503,7 @@ const claim = await GameManageClient.requestClaimCode({
                     </Col>
                     <Col>
                       <Text type="secondary" style={{ fontSize: 12 }}>
-                        推荐：同一开放平台主体下优先配 1 条 <b>UnionID 全局 GM (*)</b> 通吃全游戏；也支持粘贴 OpenID 或 8 位玩家短码（如 K7M3-9P2A）自动反查。
+                        核心规则：<b>UnionID 命中优先（跨 14 款游戏一键通吃）</b>；客户端主路径仍以 OpenID 非阻塞放行，未下发 UnionID 时自动回退单游戏 OpenID 匹配。
                       </Text>
                     </Col>
                   </Row>
@@ -1921,6 +2127,112 @@ const claim = await GameManageClient.requestClaimCode({
             ]}
           />
         </Form>
+      </Modal>
+
+      <Modal
+        open={convertModalOpen}
+        title={
+          <Space size={8}>
+            <SwapOutlined style={{ color: '#722ed1' }} />
+            <span>OpenID 转 UnionID（一键升级全游戏全局 GM）</span>
+          </Space>
+        }
+        footer={null}
+        width={620}
+        onCancel={() => setConvertModalOpen(false)}
+      >
+        <Space direction="vertical" size={14} style={{ width: '100%' }}>
+          <Alert
+            type="info"
+            showIcon
+            message="工作原理：开放平台已绑定全部 14 款微信小游戏，真机登录一次即自动带出 UnionID"
+            description="微信官方不开放仅凭 OpenID 直接反查 UnionID 的服务端接口；只要该手机在开放平台绑定完成后重新登录过一次游戏（若仍命中旧 7 天缓存，可在游戏设置页连点底部版本号 5 次强制重登），经分即自动入库 OpenID ↔ UnionID 映射，在此直接查询并一键转为全游戏 (*) 全局核心 GM。"
+          />
+
+          <Space.Compact style={{ width: '100%' }}>
+            <Input
+              placeholder="粘贴 OpenID（如 oT3AWx...）、wx:openid 或 8 位玩家短码"
+              value={convertInput}
+              onChange={(e) => setConvertInput(e.target.value)}
+              onPressEnter={() => void handleLookupUnionId()}
+            />
+            <Button
+              type="primary"
+              loading={convertLoading}
+              icon={<SwapOutlined />}
+              onClick={() => void handleLookupUnionId()}
+            >
+              查询转换
+            </Button>
+          </Space.Compact>
+
+          {accounts.filter((a) => a.account_type === 'openid').length > 0 && (
+            <Space wrap size={6}>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                快捷填充已录入的 OpenID：
+              </Text>
+              {accounts
+                .filter((a) => a.account_type === 'openid')
+                .slice(0, 8)
+                .map((a) => (
+                  <Tag
+                    key={a.id}
+                    color={a.resolved_union_id ? 'purple' : 'blue'}
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => {
+                      setConvertInput(a.account_id_norm);
+                      setConvertGameKey(a.game_key || 'all');
+                      void handleLookupUnionId(a.account_id_norm, a.game_key || 'all');
+                    }}
+                  >
+                    {a.label || a.account_id_norm.slice(0, 12)}
+                    {a.resolved_union_id ? ' ✓有UnionID' : ''}
+                  </Tag>
+                ))}
+            </Space>
+          )}
+
+          {convertResult && (
+            <Alert
+              type={convertResult.found ? 'success' : 'warning'}
+              showIcon
+              message={convertResult.found ? '已查到对应 UnionID' : '该 OpenID 暂未同步 UnionID'}
+              description={
+                <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                  <div style={{ fontSize: 12 }}>{convertResult.hint}</div>
+                  {convertResult.found && (
+                    <>
+                      <Space wrap>
+                        <Text strong>UnionID：</Text>
+                        <Text code>{convertResult.union_id}</Text>
+                        <Button
+                          size="small"
+                          icon={<CopyOutlined />}
+                          onClick={() => copyText(convertResult.union_id, '已复制 UnionID')}
+                        >
+                          复制 UnionID
+                        </Button>
+                      </Space>
+                      {!convertResult.already_global_gm && (
+                        <Button
+                          type="primary"
+                          onClick={() =>
+                            void handleAddConvertedUnionIdAsGm(
+                              convertResult.union_id,
+                              convertResult.device_model || undefined,
+                            )
+                          }
+                        >
+                          一键录为全游戏 (*) 全局 UnionID GM
+                        </Button>
+                      )}
+                    </>
+                  )}
+                </Space>
+              }
+            />
+          )}
+        </Space>
       </Modal>
     </Space>
   );

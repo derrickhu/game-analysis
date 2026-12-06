@@ -14,6 +14,7 @@ export interface AttributionTouchpointRow {
   session_id: string;
   event_ts: number;
   provider: string;
+  channel_group?: string;
   channel: string;
   campaign_id: string;
   adgroup_id: string;
@@ -41,6 +42,7 @@ export interface UserAttributionRow {
   match_type: string;
   confidence: number;
   provider: string;
+  channel_group?: string;
   channel: string;
   campaign_id: string;
   adgroup_id: string;
@@ -65,6 +67,7 @@ export interface AttributedUserDailyRow {
   is_new_user: number;
   is_active: number;
   provider: string;
+  channel_group?: string;
   channel: string;
   campaign_id: string;
   adgroup_id: string;
@@ -238,6 +241,17 @@ export async function initAttributionStorage(): Promise<void> {
   await addColumnIfMissing(pool, 'postback_queue', 'attribution_json', 'JSON NOT NULL');
   await addColumnIfMissing(pool, 'user_attribution', 'analytics_platform', "VARCHAR(16) NOT NULL DEFAULT '' AFTER anonymous_id");
   await addColumnIfMissing(pool, 'attributed_user_daily', 'analytics_platform', "VARCHAR(16) NOT NULL DEFAULT '' AFTER anonymous_id");
+  await addColumnIfMissing(pool, 'attribution_touchpoints', 'channel_group', "VARCHAR(32) NOT NULL DEFAULT '' AFTER provider");
+  await addColumnIfMissing(pool, 'user_attribution', 'channel_group', "VARCHAR(32) NOT NULL DEFAULT '' AFTER provider");
+  await addColumnIfMissing(pool, 'attributed_user_daily', 'channel_group', "VARCHAR(32) NOT NULL DEFAULT '' AFTER provider");
+  await pool.query(`
+    CREATE INDEX idx_ua_channel_group
+      ON user_attribution (game_key, channel_group, first_seen_ts)
+  `).catch(() => undefined);
+  await pool.query(`
+    CREATE INDEX idx_aud_channel_group
+      ON attributed_user_daily (game_key, channel_group, first_seen_date)
+  `).catch(() => undefined);
   await pool.query(`
     CREATE INDEX idx_ua_analytics_platform
       ON user_attribution (game_key, analytics_platform, first_seen_ts)
@@ -255,7 +269,7 @@ export async function upsertAttributionTouchpoints(rows: AttributionTouchpointRo
   const pool = await getMysqlPool();
   const cols = [
     'game_key', 'touch_id', 'event_id', 'user_key', 'user_id', 'anonymous_id', 'session_id',
-    'event_ts', 'provider', 'channel', 'campaign_id', 'adgroup_id', 'creative_id',
+    'event_ts', 'provider', 'channel_group', 'channel', 'campaign_id', 'adgroup_id', 'creative_id',
     'click_id', 'gdt_vid', 'launch_scene', 'match_source', 'is_first_touch',
     'raw_json', 'created_at', 'updated_at',
   ];
@@ -270,7 +284,12 @@ export async function upsertAttributionTouchpoints(rows: AttributionTouchpointRo
     const slice = rows.slice(i, i + chunkSize);
     const values: unknown[] = [];
     for (const row of slice) {
-      values.push(...cols.map((col) => (row as unknown as Record<string, unknown>)[col]));
+      values.push(
+        ...cols.map((col) => {
+          const v = (row as unknown as Record<string, unknown>)[col];
+          return col === 'channel_group' ? String(v || '') : v;
+        }),
+      );
     }
     const [result] = await pool.query(
       `INSERT INTO attribution_touchpoints (${cols.join(',')}) VALUES ${slice.map(() => placeholders).join(',')}
@@ -288,7 +307,7 @@ export async function upsertUserAttributions(rows: UserAttributionRow[]): Promis
   const pool = await getMysqlPool();
   const cols = [
     'game_key', 'user_key', 'user_id', 'anonymous_id', 'analytics_platform', 'first_seen_ts', 'attributed_at',
-    'attribution_type', 'match_type', 'confidence', 'provider', 'channel', 'campaign_id',
+    'attribution_type', 'match_type', 'confidence', 'provider', 'channel_group', 'channel', 'campaign_id',
     'adgroup_id', 'creative_id', 'click_id', 'gdt_vid', 'launch_scene', 'touch_id',
     'raw_json', 'updated_at',
   ];
@@ -297,14 +316,27 @@ export async function upsertUserAttributions(rows: UserAttributionRow[]): Promis
     .filter((col) => col !== 'game_key' && col !== 'user_key')
     .map((col) => `${col}=VALUES(${col})`)
     .join(',');
-  const values: unknown[] = [];
-  for (const row of rows) values.push(...cols.map((col) => (row as unknown as Record<string, unknown>)[col]));
-  const [result] = await pool.query(
-    `INSERT INTO user_attribution (${cols.join(',')}) VALUES ${rows.map(() => placeholders).join(',')}
-     ON DUPLICATE KEY UPDATE ${updateSet}`,
-    values,
-  );
-  return (result as mysql.ResultSetHeader).affectedRows || 0;
+  let total = 0;
+  const chunkSize = 200;
+  for (let i = 0; i < rows.length; i += chunkSize) {
+    const slice = rows.slice(i, i + chunkSize);
+    const values: unknown[] = [];
+    for (const row of slice) {
+      values.push(
+        ...cols.map((col) => {
+          const v = (row as unknown as Record<string, unknown>)[col];
+          return col === 'channel_group' ? String(v || '') : v;
+        }),
+      );
+    }
+    const [result] = await pool.query(
+      `INSERT INTO user_attribution (${cols.join(',')}) VALUES ${slice.map(() => placeholders).join(',')}
+       ON DUPLICATE KEY UPDATE ${updateSet}`,
+      values,
+    );
+    total += (result as mysql.ResultSetHeader).affectedRows || 0;
+  }
+  return total;
 }
 
 export async function replaceAttributedUserDaily(
@@ -322,7 +354,7 @@ export async function replaceAttributedUserDaily(
   if (rows.length === 0) return 0;
   const cols = [
     'game_key', 'date_key', 'user_key', 'user_id', 'anonymous_id', 'analytics_platform', 'first_seen_date',
-    'is_new_user', 'is_active', 'provider', 'channel', 'campaign_id', 'adgroup_id',
+    'is_new_user', 'is_active', 'provider', 'channel_group', 'channel', 'campaign_id', 'adgroup_id',
     'creative_id', 'attribution_type', 'match_type', 'confidence', 'session_cnt',
     'ad_show_cnt', 'ad_revenue_estimated_cny', 'tutorial_complete_cnt',
     'order_deliver_cnt', 'max_star_level', 'updated_at',
@@ -332,7 +364,14 @@ export async function replaceAttributedUserDaily(
   for (let i = 0; i < rows.length; i += 200) {
     const slice = rows.slice(i, i + 200);
     const values: unknown[] = [];
-    for (const row of slice) values.push(...cols.map((col) => (row as unknown as Record<string, unknown>)[col]));
+    for (const row of slice) {
+      values.push(
+        ...cols.map((col) => {
+          const v = (row as unknown as Record<string, unknown>)[col];
+          return col === 'channel_group' ? String(v || '') : v;
+        }),
+      );
+    }
     const [result] = await pool.query(
       `INSERT INTO attributed_user_daily (${cols.join(',')}) VALUES ${slice.map(() => placeholders).join(',')}`,
       values,

@@ -232,6 +232,16 @@ export const ALL_GAMES: GameDescriptor[] = [
     gameplayPanels: ['level_progress'],
     monetization: { ads: true, iap: false, ecpmProfile: 'mohuo' },
   },
+  {
+    gameKey: 'naiyou',
+    displayName: '奶油捏捏消',
+    wechatAppId: 'wxea7d98de649f5f58',
+    workspaceDir: 'code_5',
+    hasAnalyticsSdk: true,
+    hasSnapshotIngest: false,
+    gameplayPanels: ['level_progress'],
+    monetization: { ads: true, iap: false, ecpmProfile: 'naiyou' },
+  },
 ];
 
 /** 旧客户端 game_key 收到登记游戏的正式 key。xiaochu → petTower。 */

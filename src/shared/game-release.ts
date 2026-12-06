@@ -1,0 +1,270 @@
+/**
+ * 统一小游戏版本管理（体验服 → 验收 → 提审 → 发外网 / 灰度 / 回滚 / 运行时闸门）共享协议与类型。
+ */
+
+export type ReleaseStage =
+  | 'trial_uploaded'
+  | 'trial_verified'
+  | 'audit_submitted'
+  | 'audit_approved'
+  | 'gray_releasing'
+  | 'released'
+  | 'rejected'
+  | 'rolled_back';
+
+export type ReleaseQaStatus = 'pending' | 'approved' | 'rejected';
+
+export type ReleaseAuthMode = 'third_party' | 'direct_appsecret' | 'unconfigured';
+
+export type ReleaseActionSource = 'web' | 'miniprogram' | 'cli' | 'wechat_callback' | 'system';
+
+export interface ReleaseStageMeta {
+  key: ReleaseStage;
+  label: string;
+  shortLabel: string;
+  color: string;
+  order: number;
+}
+
+export const RELEASE_STAGE_META: Record<ReleaseStage, ReleaseStageMeta> = {
+  trial_uploaded: { key: 'trial_uploaded', label: '体验版待验收', shortLabel: '待验收', color: 'gold', order: 1 },
+  trial_verified: { key: 'trial_verified', label: '体验已验收', shortLabel: '已验收', color: 'cyan', order: 2 },
+  audit_submitted: { key: 'audit_submitted', label: '微信审核中', shortLabel: '审核中', color: 'processing', order: 3 },
+  audit_approved: { key: 'audit_approved', label: '过审待发外网', shortLabel: '待发外网', color: 'blue', order: 4 },
+  gray_releasing: { key: 'gray_releasing', label: '外网灰度中', shortLabel: '灰度中', color: 'purple', order: 5 },
+  released: { key: 'released', label: '已发外网全量', shortLabel: '已发外网', color: 'green', order: 6 },
+  rejected: { key: 'rejected', label: '已打回修复', shortLabel: '已打回', color: 'red', order: 0 },
+  rolled_back: { key: 'rolled_back', label: '已回滚下线', shortLabel: '已回滚', color: 'default', order: 0 },
+};
+
+export interface GameReleaseRecord {
+  id: number;
+  game_key: string;
+  platform: string;
+  version: string;
+  description: string;
+  stage: ReleaseStage;
+  qa_status: ReleaseQaStatus;
+  qa_reviewer: string;
+  qa_notes: string;
+  qa_checked_at: number | null;
+  package_size_kb: number;
+  cdn_data_url: string;
+  git_commit: string;
+  uploaded_by: string;
+  wx_audit_id: string;
+  wx_audit_status: string;
+  wx_audit_reason: string;
+  wx_app_version: number | null;
+  gray_percent: number;
+  released_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface GameReleaseLogRecord {
+  id: number;
+  game_key: string;
+  release_id: number | null;
+  version: string;
+  action: string;
+  actor: string;
+  source: ReleaseActionSource;
+  result: 'ok' | 'guided' | 'failed';
+  detail: string;
+  created_at: number;
+}
+
+export interface GameReleaseControlRecord {
+  game_key: string;
+  min_version: string;
+  latest_version: string;
+  force_update: boolean;
+  maintenance_mode: boolean;
+  notice: string;
+  channel: string;
+  trial_approved_version: string;
+  gray_percent: number;
+  feature_flags: Record<string, boolean | number | string>;
+  updated_by: string;
+  updated_at: number;
+}
+
+export interface WechatHistoryVersionItem {
+  app_version: number;
+  user_version: string;
+  user_desc: string;
+  commit_time: number;
+}
+
+export interface WechatGrayPlanInfo {
+  status: number;
+  gray_percentage: number;
+  support_debuger_first: boolean;
+  support_experiencer_first: boolean;
+}
+
+export interface WechatAuditStatusInfo {
+  audit_id: string;
+  /** 0=审核成功, 1=被拒绝, 2=审核中, 3=已撤回, 4=审核延后 */
+  status: number;
+  status_label: string;
+  reason: string;
+  submit_audit_time?: number;
+}
+
+export interface WechatLiveVersionSnapshot {
+  configured: boolean;
+  app_id: string;
+  third_party_authorized: boolean;
+  auth_mode: ReleaseAuthMode;
+  /** 真实当前线上正式版（仅由第三方平台 getversioninfo.release_info 返回；未授权时为空，绝不拿可回滚历史上一版冒充） */
+  online_version: string;
+  online_desc: string;
+  online_commit_time: number | null;
+  /** 微信 get_history_version 返回的最近可回滚历史版（永远是线上当前版的上一版 N-1，非当前线上版） */
+  last_rollback_version: string;
+  last_rollback_desc: string;
+  last_rollback_commit_time: number | null;
+  /** 真实当前体验版（第三方平台 getversioninfo.exp_info；未授权时为空） */
+  exp_version: string;
+  exp_desc: string;
+  exp_commit_time: number | null;
+  history_versions: WechatHistoryVersionItem[];
+  gray_plan: WechatGrayPlanInfo | null;
+  experiencer_count: number | null;
+  audit_status: WechatAuditStatusInfo | null;
+  account_name: string;
+  principal_name: string;
+  synced_at: number;
+  sync_error: string;
+}
+
+export interface OpenPlatformStatusSummary {
+  configured: boolean;
+  component_app_id: string;
+  has_verify_ticket: boolean;
+  ticket_updated_at: number | null;
+  authorized_count: number;
+  total_wechat_games: number;
+  callback_url: string;
+  event_url_template: string;
+  auth_redirect_url: string;
+}
+
+export interface GameReleaseOverviewRow {
+  game_key: string;
+  display_name: string;
+  wechat_app_id: string;
+  workspace_dir: string;
+  wechat_live: WechatLiveVersionSnapshot;
+  latest_release: GameReleaseRecord | null;
+  control: GameReleaseControlRecord;
+  pending_qa_count: number;
+  ready_to_release_count: number;
+}
+
+export interface GameReleaseDetailPayload {
+  ok: true;
+  game: {
+    game_key: string;
+    display_name: string;
+    wechat_app_id: string;
+    workspace_dir: string;
+  };
+  wechat_live: WechatLiveVersionSnapshot;
+  control: GameReleaseControlRecord;
+  releases: GameReleaseRecord[];
+  logs: GameReleaseLogRecord[];
+  open_platform: OpenPlatformStatusSummary;
+}
+
+export interface ReleaseActionResult {
+  ok: boolean;
+  executed_via: 'third_party' | 'direct_appsecret' | 'guided_only' | 'runtime_control';
+  release?: GameReleaseRecord;
+  control?: GameReleaseControlRecord;
+  wx_errcode?: number;
+  wx_errmsg?: string;
+  message: string;
+  guide_steps?: string[];
+  copy_text?: string;
+  mp_url?: string;
+}
+
+export type TesterRole = 'qa' | 'dev' | 'partner';
+export type TesterScopeMode = 'all' | 'selected';
+export type TesterBindingStatus = 'synced' | 'pending_auth' | 'failed' | 'unbound';
+
+export interface GameTesterBindingRecord {
+  game_key: string;
+  display_name: string;
+  status: TesterBindingStatus;
+  userstr: string;
+  wx_errcode: number | null;
+  wx_errmsg: string;
+  synced_at: number | null;
+}
+
+export interface GameTesterRecord {
+  id: number;
+  wechat_id: string;
+  label: string;
+  role: TesterRole;
+  scope_mode: TesterScopeMode;
+  target_games: string[];
+  enabled: boolean;
+  created_at: number;
+  updated_at: number;
+  bindings: GameTesterBindingRecord[];
+  synced_count: number;
+  pending_count: number;
+  failed_count: number;
+  target_count: number;
+}
+
+export interface GameTesterQuotaRow {
+  game_key: string;
+  display_name: string;
+  wechat_app_id: string;
+  third_party_authorized: boolean;
+  experiencer_count: number | null;
+}
+
+export interface TestersOverviewResponse {
+  ok: boolean;
+  testers: GameTesterRecord[];
+  game_quotas: GameTesterQuotaRow[];
+  open_platform: OpenPlatformStatusSummary;
+}
+
+export interface TesterActionResponse {
+  ok: boolean;
+  tester?: GameTesterRecord;
+  synced_games?: number;
+  pending_games?: number;
+  failed_games?: number;
+  unbound_games?: number;
+  message: string;
+  error?: string;
+}
+
+export function compareSemverStr(a?: string | null, b?: string | null): number {
+  const pa = String(a || '')
+    .trim()
+    .replace(/^v/i, '')
+    .split('.')
+    .map((n) => Number.parseInt(n, 10) || 0);
+  const pb = String(b || '')
+    .trim()
+    .replace(/^v/i, '')
+    .split('.')
+    .map((n) => Number.parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const va = pa[i] ?? 0;
+    const vb = pb[i] ?? 0;
+    if (va !== vb) return va > vb ? 1 : -1;
+  }
+  return 0;
+}

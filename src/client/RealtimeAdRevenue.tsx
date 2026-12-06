@@ -335,6 +335,15 @@ const SCENE_LABELS: Record<string, Record<string, string>> = {
     shop_gift_3: '大侠珍宝坊 - 强化精铁箱',
     shop_gift_4: '大侠珍宝坊 - 灵尘聚宝袋',
   },
+  // naiyou（奶油捏捏消）广告位 = code_5 RewardedAdPlacement
+  naiyou: {
+    victory_double: '通关结算 - 看视频双倍奶油币',
+    crisis_revive: '险情救援 - 看视频清槽推退复活',
+    booster_free: '局内战术道具 - 看视频免费补给',
+    checkin_double: '7日签到 - 看视频双倍领奖',
+    gacha_spin: '幸运扭蛋机 - 看视频再抽一次',
+    offline_double: '离线奶油罐 - 看视频双倍领取',
+  },
 };
 
 /**

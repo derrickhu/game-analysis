@@ -88,6 +88,53 @@ body {
   color: var(--ga-accent) !important;
 }
 
+.app-brand-logo-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 6px 16px rgba(14, 31, 26, 0.24), 0 0 0 1px rgba(46, 204, 122, 0.28);
+  flex-shrink: 0;
+}
+
+.app-brand-logo-wrap-home {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  box-shadow: 0 4px 12px rgba(46, 204, 122, 0.24), 0 0 0 1px rgba(46, 204, 122, 0.36);
+}
+
+.app-brand-logo-svg {
+  display: block;
+}
+
+.app-brand-text {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.1;
+  min-width: 0;
+}
+
+.app-brand-sub {
+  margin-top: 2px;
+  font-family: var(--ga-font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: #15803d;
+}
+
+.pub-game-icon {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  object-fit: cover;
+  display: block;
+}
+
 .app-brand-mark {
   display: grid;
   place-items: center;
@@ -388,9 +435,9 @@ code,
 .app-header-home-badge {
   padding: 3px 10px;
   border-radius: 999px;
-  border: 1px solid rgba(251, 191, 36, 0.32);
-  background: rgba(251, 191, 36, 0.1);
-  color: #fcd34d;
+  border: 1px solid rgba(46, 204, 122, 0.36);
+  background: rgba(46, 204, 122, 0.12);
+  color: #6ee7b7;
   font-family: var(--ga-font-mono);
   font-size: 10px;
   font-weight: 700;

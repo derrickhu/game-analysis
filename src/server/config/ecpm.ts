@@ -131,6 +131,16 @@ const ECPM_TABLE: Record<string, number> = {
   'mohuo.reward': 25,
   'mohuo._default': 15,
 
+  // naiyou（奶油捏捏消）全 IAA 激励视频广告位与 code_5 RewardedAdPlacement 对齐
+  'naiyou.reward.victory_double': 26,
+  'naiyou.reward.crisis_revive': 28,
+  'naiyou.reward.booster_free': 25,
+  'naiyou.reward.checkin_double': 24,
+  'naiyou.reward.gacha_spin': 25,
+  'naiyou.reward.offline_double': 26,
+  'naiyou.reward': 25,
+  'naiyou._default': 15,
+
   // dresssort（一裙又一裙）
   'dresssort.reward.energy': 24,
   'dresssort.reward.pack_column': 24,

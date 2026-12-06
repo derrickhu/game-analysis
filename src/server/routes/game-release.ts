@@ -1,0 +1,528 @@
+import type { FastifyInstance } from 'fastify';
+
+import { type ReleaseActionSource } from '../../shared/game-release';
+import {
+  applyWechatAuditCallbackEvent,
+  getGameReleaseDetail,
+  getReleaseOverview,
+  publishReleaseToExternal,
+  reportTrialRelease,
+  reviewTrialRelease,
+  rollbackGameRelease,
+  submitReleaseForAudit,
+  undoReleaseAudit,
+  updateGameReleaseControl,
+} from '../game-release';
+import {
+  deleteTesterAndUnbind,
+  listTestersOverview,
+  syncAllTesters,
+  syncTesterById,
+  upsertTesterAndSync,
+} from '../game-testers';
+import {
+  completeOpenPlatformAuthCode,
+  createOpenPlatformAuthUrl,
+  fetchMiniGameQrCodeBuffer,
+  getOpenPlatformStatusSummary,
+  handleOpenPlatformCallbackXml,
+  parseOpenPlatformAppEventXml,
+  resolveGameKeyByWechatAppId,
+} from '../wechat-open-platform';
+
+function parseSource(raw?: unknown): ReleaseActionSource {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'miniprogram' || s === 'cli' || s === 'wechat_callback' || s === 'system') return s;
+  return 'web';
+}
+
+export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<void> {
+  // 允许接收微信开放平台推送的 text/xml 回调体
+  app.addContentTypeParser(['text/xml', 'application/xml'], { parseAs: 'string' }, (_req, body, done) => {
+    done(null, typeof body === 'string' ? body : String(body || ''));
+  });
+
+  // =========================================================================
+  // 一、经分管理后台 & 经分小程序受保护接口（受 Basic Auth 保护）
+  // =========================================================================
+
+  app.get('/api/manage/releases/overview', async (request) => {
+    const q = (request.query || {}) as { refresh?: string };
+    const refreshWechat = q.refresh === '1' || q.refresh === 'true';
+    const data = await getReleaseOverview({ refreshWechat });
+    return { ok: true, ...data };
+  });
+
+  app.get('/api/manage/releases/open-platform/status', async () => {
+    const status = await getOpenPlatformStatusSummary();
+    return { ok: true, open_platform: status };
+  });
+
+  app.post('/api/manage/releases/open-platform/auth-url', async (request, reply) => {
+    const body = (request.body || {}) as { redirect_uri?: string };
+    try {
+      const data = await createOpenPlatformAuthUrl(body.redirect_uri);
+      return { ok: true, ...data };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get('/api/manage/releases/:gameKey', async (request, reply) => {
+    const { gameKey } = request.params as { gameKey: string };
+    const q = (request.query || {}) as { refresh?: string };
+    try {
+      return await getGameReleaseDetail(gameKey, {
+        refreshWechat: q.refresh === '1' || q.refresh === 'true',
+      });
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/manage/releases/:gameKey/sync-wechat', async (request, reply) => {
+    const { gameKey } = request.params as { gameKey: string };
+    try {
+      return await getGameReleaseDetail(gameKey, { refreshWechat: true });
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get('/api/manage/releases/:gameKey/qrcode', async (request, reply) => {
+    const { gameKey } = request.params as { gameKey: string };
+    const q = (request.query || {}) as { env?: string; format?: string };
+    const envVersion = q.env === 'release' ? 'release' : 'trial';
+    try {
+      const { buffer, contentType } = await fetchMiniGameQrCodeBuffer(gameKey, envVersion);
+      if (q.format === 'base64') {
+        return {
+          ok: true,
+          game_key: gameKey,
+          env_version: envVersion,
+          data_url: `data:${contentType};base64,${buffer.toString('base64')}`,
+        };
+      }
+      reply.header('Cache-Control', 'private, max-age=300');
+      return reply.type(contentType).send(buffer);
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/manage/releases/report', async (request, reply) => {
+    const b = (request.body || {}) as {
+      game_key?: string;
+      game?: string;
+      app_id?: string;
+      platform?: string;
+      version?: string;
+      description?: string;
+      package_size_kb?: number;
+      cdn_data_url?: string;
+      git_commit?: string;
+      uploaded_by?: string;
+      source?: string;
+    };
+    const resolvedGame =
+      String(b.game_key || b.game || '').trim() ||
+      (b.app_id ? resolveGameKeyByWechatAppId(b.app_id) : '');
+    try {
+      const { record, created } = await reportTrialRelease({
+        game_key: resolvedGame,
+        platform: b.platform,
+        version: String(b.version || ''),
+        description: b.description,
+        package_size_kb: b.package_size_kb,
+        cdn_data_url: b.cdn_data_url,
+        git_commit: b.git_commit,
+        uploaded_by: b.uploaded_by,
+        source: parseSource(b.source),
+      });
+      return { ok: true, created, release: record };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/manage/releases/:id/review', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const releaseId = Number(id);
+    if (!Number.isInteger(releaseId) || releaseId <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的版本记录 ID' });
+    }
+    const b = (request.body || {}) as {
+      decision?: 'approved' | 'rejected';
+      reviewer?: string;
+      notes?: string;
+      source?: string;
+    };
+    if (b.decision !== 'approved' && b.decision !== 'rejected') {
+      return reply.code(400).send({ ok: false, error: 'decision 必须为 approved 或 rejected' });
+    }
+    try {
+      return await reviewTrialRelease(releaseId, {
+        decision: b.decision,
+        reviewer: b.reviewer,
+        notes: b.notes,
+        source: parseSource(b.source),
+      });
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/manage/releases/:id/submit-audit', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const releaseId = Number(id);
+    if (!Number.isInteger(releaseId) || releaseId <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的版本记录 ID' });
+    }
+    const b = (request.body || {}) as {
+      actor?: string;
+      version_desc?: string;
+      skip_qa_check?: boolean;
+      source?: string;
+    };
+    try {
+      return await submitReleaseForAudit(releaseId, {
+        actor: b.actor,
+        version_desc: b.version_desc,
+        skip_qa_check: b.skip_qa_check,
+        source: parseSource(b.source),
+      });
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/manage/releases/:id/undo-audit', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const releaseId = Number(id);
+    if (!Number.isInteger(releaseId) || releaseId <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的版本记录 ID' });
+    }
+    const b = (request.body || {}) as { actor?: string; source?: string };
+    try {
+      return await undoReleaseAudit(releaseId, {
+        actor: b.actor,
+        source: parseSource(b.source),
+      });
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/manage/releases/:id/publish', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const releaseId = Number(id);
+    if (!Number.isInteger(releaseId) || releaseId <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的版本记录 ID' });
+    }
+    const b = (request.body || {}) as {
+      mode?: 'full' | 'gray';
+      gray_percent?: number;
+      confirm_wx_released?: boolean;
+      sync_runtime_control?: boolean;
+      min_version?: string;
+      force_update?: boolean;
+      notice?: string;
+      actor?: string;
+      source?: string;
+    };
+    try {
+      return await publishReleaseToExternal(releaseId, {
+        mode: b.mode === 'gray' ? 'gray' : 'full',
+        gray_percent: b.gray_percent,
+        confirm_wx_released: b.confirm_wx_released,
+        sync_runtime_control: b.sync_runtime_control,
+        min_version: b.min_version,
+        force_update: b.force_update,
+        notice: b.notice,
+        actor: b.actor,
+        source: parseSource(b.source),
+      });
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/manage/releases/:gameKey/rollback', async (request, reply) => {
+    const { gameKey } = request.params as { gameKey: string };
+    const b = (request.body || {}) as {
+      target_version?: string;
+      target_app_version?: number | null;
+      reason?: string;
+      enable_maintenance?: boolean;
+      actor?: string;
+      source?: string;
+    };
+    try {
+      return await rollbackGameRelease(gameKey, {
+        target_version: b.target_version,
+        target_app_version: b.target_app_version,
+        reason: b.reason,
+        enable_maintenance: b.enable_maintenance,
+        actor: b.actor,
+        source: parseSource(b.source),
+      });
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.patch('/api/manage/releases/:gameKey/control', async (request, reply) => {
+    const { gameKey } = request.params as { gameKey: string };
+    const b = (request.body || {}) as {
+      min_version?: string;
+      latest_version?: string;
+      force_update?: boolean;
+      maintenance_mode?: boolean;
+      notice?: string;
+      channel?: string;
+      trial_approved_version?: string;
+      gray_percent?: number;
+      feature_flags?: Record<string, boolean | number | string>;
+      actor?: string;
+      source?: string;
+    };
+    try {
+      const control = await updateGameReleaseControl(gameKey, {
+        ...b,
+        source: parseSource(b.source),
+      });
+      return { ok: true, control };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // 兼容小程序不支持 PATCH 时直接 POST 更新运行时版本闸门
+  app.post('/api/manage/releases/:gameKey/control', async (request, reply) => {
+    const { gameKey } = request.params as { gameKey: string };
+    const b = (request.body || {}) as {
+      min_version?: string;
+      latest_version?: string;
+      force_update?: boolean;
+      maintenance_mode?: boolean;
+      notice?: string;
+      channel?: string;
+      trial_approved_version?: string;
+      gray_percent?: number;
+      feature_flags?: Record<string, boolean | number | string>;
+      actor?: string;
+      source?: string;
+    };
+    try {
+      const control = await updateGameReleaseControl(gameKey, {
+        ...b,
+        source: parseSource(b.source),
+      });
+      return { ok: true, control };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // =========================================================================
+  // 一（续）、全工作室体验成员矩阵接口（一键同步全部 14 款微信小游戏）
+  // =========================================================================
+
+  app.get('/api/manage/testers', async (request) => {
+    const q = (request.query || {}) as { refresh?: string };
+    return listTestersOverview({ refreshWechat: q.refresh === '1' || q.refresh === 'true' });
+  });
+
+  app.post('/api/manage/testers', async (request, reply) => {
+    const b = (request.body || {}) as {
+      wechat_id?: string;
+      label?: string;
+      role?: string;
+      scope_mode?: string;
+      game_keys?: string[];
+    };
+    try {
+      return await upsertTesterAndSync({
+        wechat_id: String(b.wechat_id || ''),
+        label: b.label,
+        role: b.role,
+        scope_mode: b.scope_mode,
+        game_keys: Array.isArray(b.game_keys) ? b.game_keys : undefined,
+      });
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/manage/testers/sync-all', async (request, reply) => {
+    const b = (request.body || {}) as { game_key?: string };
+    try {
+      return await syncAllTesters({ gameKey: b.game_key });
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/manage/testers/:id/sync', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const testerId = Number(id);
+    if (!Number.isInteger(testerId) || testerId <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的体验成员 ID' });
+    }
+    const b = (request.body || {}) as {
+      label?: string;
+      role?: string;
+      scope_mode?: string;
+      game_keys?: string[];
+    };
+    try {
+      return await syncTesterById(testerId, b);
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.delete('/api/manage/testers/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const testerId = Number(id);
+    if (!Number.isInteger(testerId) || testerId <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的体验成员 ID' });
+    }
+    try {
+      return await deleteTesterAndUnbind(testerId);
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // =========================================================================
+  // 二、微信开放平台第三方平台回调路由（由微信签名保护，免 Basic Auth）
+  // =========================================================================
+
+  app.post('/api/wechat/open/callback', async (request, reply) => {
+    const q = (request.query || {}) as {
+      msg_signature?: string;
+      timestamp?: string;
+      nonce?: string;
+    };
+    try {
+      await handleOpenPlatformCallbackXml({
+        xml: typeof request.body === 'string' ? request.body : String(request.body || ''),
+        msgSignature: String(q.msg_signature || ''),
+        timestamp: String(q.timestamp || ''),
+        nonce: String(q.nonce || ''),
+      });
+      return reply.type('text/plain').send('success');
+    } catch (error) {
+      request.log.warn(error, '微信第三方平台回调验签/处理失败');
+      return reply.code(400).type('text/plain').send('fail');
+    }
+  });
+
+  app.post('/api/wechat/open/events/:appId', async (request, reply) => {
+    const { appId } = request.params as { appId: string };
+    const q = (request.query || {}) as {
+      msg_signature?: string;
+      timestamp?: string;
+      nonce?: string;
+    };
+    try {
+      const parsed = await parseOpenPlatformAppEventXml({
+        xml: typeof request.body === 'string' ? request.body : String(request.body || ''),
+        msgSignature: String(q.msg_signature || ''),
+        timestamp: String(q.timestamp || ''),
+        nonce: String(q.nonce || ''),
+      });
+      const gameKey = resolveGameKeyByWechatAppId(appId);
+      if (gameKey && (parsed.event === 'weapp_audit_success' || parsed.event === 'weapp_audit_fail')) {
+        await applyWechatAuditCallbackEvent({
+          gameKey,
+          event: parsed.event,
+          reason: parsed.reason,
+        });
+      }
+      return reply.type('text/plain').send('success');
+    } catch (error) {
+      request.log.warn(error, '微信第三方平台消息事件处理失败');
+      return reply.code(400).type('text/plain').send('fail');
+    }
+  });
+
+  app.get('/api/wechat/open/auth-callback', async (request, reply) => {
+    const q = (request.query || {}) as { auth_code?: string };
+    if (!q.auth_code) {
+      return reply.code(400).type('text/html; charset=utf-8').send('<h3>缺少 auth_code，授权未完成</h3>');
+    }
+    try {
+      const res = await completeOpenPlatformAuthCode(q.auth_code);
+      if (res.game_key) {
+        void syncAllTesters({ gameKey: res.game_key }).catch(() => {
+          // 授权后静默同步预录入体验成员，不阻断回调展示
+        });
+      }
+      return reply
+        .type('text/html; charset=utf-8')
+        .send(
+          `<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;padding:40px;max-width:520px;margin:0 auto">` +
+            `<h2>✅ 微信小游戏第三方授权成功</h2>` +
+            `<p>小游戏：<strong>${res.nick_name || res.authorizer_appid}</strong> (${res.game_key || res.authorizer_appid})</p>` +
+            `<p>现在可以在经分管理端与经分小程序直接提交审核、灰度与发布外网了。</p>` +
+            `<p><a href="/game-analysis/manage?tab=releases">返回经分版本管理中心</a></p></body>`,
+        );
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return reply
+        .code(400)
+        .type('text/html; charset=utf-8')
+        .send(`<h3>授权失败</h3><p>${msg}</p>`);
+    }
+  });
+}

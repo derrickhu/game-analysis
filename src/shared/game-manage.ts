@@ -231,6 +231,9 @@ export interface GmAccountRecord {
   updated_at: number;
   last_hit_at: number | null;
   hit_count: number;
+  /** 仅对 openid 记录生效：从身份档案/认领码反查出的已同步 UnionID（可直接一键转全局 GM） */
+  resolved_union_id?: string;
+  resolved_player_code?: string;
 }
 
 export interface ClientIdentitySummary {
@@ -251,6 +254,20 @@ export interface ClientGmConfig {
   expires_at: number | null;
 }
 
+export interface ClientReleaseControl {
+  min_version: string;
+  latest_version: string;
+  force_update: boolean;
+  maintenance_mode: boolean;
+  notice: string;
+  channel: string;
+  trial_approved_version: string;
+  gray_percent: number;
+  in_gray_bucket: boolean;
+  feature_flags: Record<string, boolean | number | string>;
+  updated_at: number;
+}
+
 export interface ClientGameConfigResponse {
   ok: true;
   schema_version: number;
@@ -260,6 +277,8 @@ export interface ClientGameConfigResponse {
   ttl_sec: number;
   identity: ClientIdentitySummary;
   gm: ClientGmConfig;
+  /** 自主可控运行时版本闸门与灰度开关（向后兼容增量字段） */
+  release_control?: ClientReleaseControl;
   /** 预留：后续通用功能开关统一挂载在此，客户端无需改接口。 */
   features: Record<string, boolean | number | string>;
 }

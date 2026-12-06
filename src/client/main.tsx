@@ -9,6 +9,7 @@ import { BusinessLayout } from './layouts/BusinessLayout';
 import { HomeLayout } from './layouts/HomeLayout';
 import { ManageLayout } from './layouts/ManageLayout';
 import { OpsLayout } from './layouts/OpsLayout';
+import { PublishingLayout } from './layouts/PublishingLayout';
 import { AttributionPage } from './pages/AttributionPage';
 import { CommercialPage } from './pages/CommercialPage';
 import { DashboardPage } from './pages/DashboardPage';
@@ -18,6 +19,7 @@ import { HomePage } from './pages/HomePage';
 import { ManagePage } from './pages/ManagePage';
 import { OpsPage } from './pages/OpsPage';
 import { PlayerSnapshotPage } from './pages/PlayerSnapshotPage';
+import { PublishingPage } from './pages/PublishingPage';
 import { getPublicBase, installPublicApiPrefix } from './publicBase';
 import { antdTheme, registerAnalyticsChartTheme } from './theme';
 import './styles.css';
@@ -51,6 +53,11 @@ const router = createBrowserRouter([
     path: '/',
     element: <HomeLayout />,
     children: [{ index: true, element: <HomePage /> }],
+  },
+  {
+    path: '/publishing',
+    element: <PublishingLayout />,
+    children: [{ index: true, element: <PublishingPage /> }],
   },
   {
     path: '/business',

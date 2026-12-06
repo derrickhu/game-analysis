@@ -1,6 +1,11 @@
 import { getMysqlPool } from '../db';
 import { ensureUserFirstSeenTable } from '../user-first-seen';
 import {
+  classifyChannelGroup,
+  resolveWechatSceneSemantic,
+} from '../../shared/publishing';
+import { runGiftCodeBackfillForGame } from '../publishing-db';
+import {
   initAttributionStorage,
   replaceAttributedUserDaily,
   upsertAttributionTouchpoints,
@@ -242,12 +247,16 @@ function touchpointFromEvent(row: RawEventRow): AttributionTouchpointRow | null 
   const params = parseParams(row.params_json);
   const isTouchEvent = row.event_name === 'attribution_touchpoint';
   const provider = str(params.provider || params.attr_provider || params.attribution_first_provider);
-  const campaignId = str(params.campaign_id || params.attr_campaign_id);
+  const campaignId = str(params.campaign_id || params.attr_campaign_id || params.utm_campaign);
   const adgroupId = str(params.adgroup_id || params.attr_adgroup_id);
-  const creativeId = str(params.creative_id || params.attr_creative_id);
+  const creativeId = str(params.creative_id || params.attr_creative_id || params.utm_content);
   const clickId = str(params.click_id || params.attr_click_id);
   const gdtVid = str(params.gdt_vid || params.attr_gdt_vid);
   const launchScene = str(params.launch_scene || params.attr_launch_scene || params.attribution_first_launch_scene);
+  const fromGame = str(params.from_game);
+  const cpsId = str(params.cps_id);
+  const creatorId = str(params.creator_id || params.kol_id);
+  const inviterId = str(params.inviter_id || params.from_uid || params.share_uid);
   const hasSignal =
     isTouchEvent ||
     provider ||
@@ -256,12 +265,46 @@ function touchpointFromEvent(row: RawEventRow): AttributionTouchpointRow | null 
     creativeId ||
     clickId ||
     gdtVid ||
-    launchScene;
+    launchScene ||
+    fromGame ||
+    cpsId ||
+    creatorId ||
+    inviterId;
   if (!hasSignal || !row.user_key) return null;
 
   const source = str(params.touch_source || (isTouchEvent ? 'touchpoint' : row.event_name));
   const touchId = str(params.touch_id) || `${row.event_id}:${source}`;
-  const normalizedProvider = provider || (clickId || gdtVid ? 'tencent_ads' : 'unknown');
+  const sceneSemantic = resolveWechatSceneSemantic(launchScene);
+  const rawChannel = str(params.channel || params.attr_channel || params.utm_source);
+  const normalizedChannel =
+    rawChannel && !/^scene_\d+$/i.test(rawChannel)
+      ? rawChannel
+      : sceneSemantic?.channel || rawChannel || (clickId || gdtVid ? 'tencent_ads' : 'unknown');
+  const normalizedProvider =
+    provider ||
+    (clickId || gdtVid
+      ? 'tencent_ads'
+      : fromGame
+        ? 'studio_matrix'
+        : cpsId
+          ? 'cps'
+          : creatorId
+            ? 'creator_content'
+            : inviterId
+              ? 'share'
+              : sceneSemantic?.channel_group || 'unknown');
+  const channelGroup = classifyChannelGroup({
+    channelGroup: str(params.channel_group || params.attr_channel_group),
+    provider: normalizedProvider,
+    channel: normalizedChannel,
+    launchScene,
+    clickId,
+    gdtVid,
+    fromGame,
+    cpsId,
+    creatorId,
+    inviterId,
+  });
   return {
     game_key: '',
     touch_id: touchId,
@@ -272,14 +315,15 @@ function touchpointFromEvent(row: RawEventRow): AttributionTouchpointRow | null 
     session_id: row.session_id || '',
     event_ts: Number(row.event_ts),
     provider: normalizedProvider,
-    channel: str(params.channel || params.attr_channel || normalizedProvider),
+    channel_group: channelGroup,
+    channel: normalizedChannel || normalizedProvider,
     campaign_id: campaignId,
     adgroup_id: adgroupId,
     creative_id: creativeId,
     click_id: clickId,
     gdt_vid: gdtVid,
     launch_scene: launchScene,
-    match_source: str(params.match_source || params.attr_match_source) || 'none',
+    match_source: str(params.match_source || params.attr_match_source) || (sceneSemantic ? 'wechat_scene' : 'none'),
     is_first_touch: bool(params.is_first_touch) ? 1 : 0,
     raw_json: JSON.stringify(params),
     created_at: Date.now(),
@@ -401,6 +445,24 @@ export async function resolveUserAttribution(gameKey: string): Promise<number> {
     const provider = touch?.provider || 'organic';
     const type = touch ? attributionType(raw, provider) : 'organic';
     const match = touch ? matchType(raw, provider) : 'organic';
+    const sceneSem = resolveWechatSceneSemantic(touch?.launch_scene);
+    const channel =
+      touch?.channel && !/^scene_\d+$/i.test(touch.channel)
+        ? touch.channel
+        : sceneSem?.channel || touch?.channel || provider;
+    const channelGroup = classifyChannelGroup({
+      channelGroup: str(touch?.channel_group || raw.channel_group),
+      provider,
+      channel,
+      launchScene: touch?.launch_scene || '',
+      clickId: touch?.click_id || '',
+      gdtVid: touch?.gdt_vid || '',
+      fromGame: str(raw.from_game),
+      cpsId: str(raw.cps_id),
+      creatorId: str(raw.creator_id || raw.kol_id),
+      inviterId: str(raw.inviter_id),
+      attributionType: type,
+    });
     return {
       game_key: gameKey,
       user_key: user.user_key,
@@ -413,7 +475,8 @@ export async function resolveUserAttribution(gameKey: string): Promise<number> {
       match_type: match,
       confidence: confidenceFor(match, type),
       provider,
-      channel: touch?.channel || provider,
+      channel_group: channelGroup,
+      channel,
       campaign_id: touch?.campaign_id || '',
       adgroup_id: touch?.adgroup_id || '',
       creative_id: touch?.creative_id || '',
@@ -425,7 +488,10 @@ export async function resolveUserAttribution(gameKey: string): Promise<number> {
       updated_at: now,
     };
   });
-  return upsertUserAttributions(rows);
+  const count = await upsertUserAttributions(rows);
+  // 轨 D：自动对 7 天内非付费点击用户执行口令码反向染色
+  await runGiftCodeBackfillForGame(gameKey).catch(() => undefined);
+  return count;
 }
 
 export async function recomputeAttributedUserDaily(
@@ -441,7 +507,7 @@ export async function recomputeAttributedUserDaily(
        ud.game_key, ud.date_key, ud.user_key, ud.platform AS analytics_platform,
        ud.first_seen_date, ud.is_new_user, ud.is_active,
        ud.session_cnt, ud.ad_show_cnt, ud.ad_revenue_estimated_cny,
-       ua.user_id, ua.anonymous_id, ua.provider, ua.channel, ua.campaign_id, ua.adgroup_id,
+       ua.user_id, ua.anonymous_id, ua.provider, ua.channel_group, ua.channel, ua.campaign_id, ua.adgroup_id,
        ua.creative_id, ua.attribution_type, ua.match_type, ua.confidence
      FROM analytics_user_daily ud
      LEFT JOIN user_attribution ua ON ud.game_key = ua.game_key AND ud.user_key = ua.user_key
@@ -495,6 +561,7 @@ export async function recomputeAttributedUserDaily(
       is_new_user: num(row.is_new_user),
       is_active: num(row.is_active),
       provider,
+      channel_group: str(row.channel_group) || classifyChannelGroup({ provider, channel: str(row.channel) || provider }),
       channel: str(row.channel) || provider,
       campaign_id: str(row.campaign_id),
       adgroup_id: str(row.adgroup_id),

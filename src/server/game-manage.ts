@@ -31,6 +31,7 @@ import {
   toClientIdentitySummary,
   upsertPlayerIdentity,
 } from './game-identity';
+import { resolveClientReleaseControl } from './game-release';
 
 const DEFAULT_CLIENT_TTL_SEC = 300;
 
@@ -176,7 +177,286 @@ export async function listGmAccounts(query: ListGmAccountsQuery = {}): Promise<G
     `SELECT * FROM game_gm_accounts ${whereSql} ORDER BY enabled DESC, (game_key = '*') DESC, (account_type = 'unionid') DESC, updated_at DESC, id DESC`,
     params,
   );
-  return (rows as Array<Record<string, unknown>>).map(mapRow);
+  const accounts = (rows as Array<Record<string, unknown>>).map(mapRow);
+  await enrichOpenIdGmAccountsWithUnionId(accounts);
+  return accounts;
+}
+
+/**
+ * 为 OpenID 类型的 GM 记录批量关联身份档案/认领码中已上报的 UnionID，
+ * 便于后台直接一键「OpenID 转全局 UnionID GM」。
+ */
+async function enrichOpenIdGmAccountsWithUnionId(accounts: GmAccountRecord[]): Promise<void> {
+  const openIds = Array.from(
+    new Set(
+      accounts
+        .filter((a) => a.account_type === 'openid' && a.account_id_norm)
+        .map((a) => a.account_id_norm),
+    ),
+  );
+  if (openIds.length === 0) return;
+
+  try {
+    await ensureGameIdentityTables();
+    const pool = await getMysqlPool();
+    const placeholders = openIds.map(() => '?').join(', ');
+    const [idRows] = await pool.query(
+      `SELECT game_key, open_id, union_id, player_code, last_seen_at
+         FROM game_player_identities
+        WHERE open_id IN (${placeholders})
+        ORDER BY (union_id <> '') DESC, last_seen_at DESC`,
+      openIds,
+    );
+    const byGameOpen = new Map<string, { union_id: string; player_code: string }>();
+    const byOpenAny = new Map<string, { union_id: string; player_code: string }>();
+    for (const r of idRows as Array<Record<string, unknown>>) {
+      const gk = String(r.game_key || '');
+      const oid = String(r.open_id || '');
+      const uid = String(r.union_id || '').trim();
+      const pcode = String(r.player_code || '').trim();
+      const key = `${gk}::${oid}`;
+      if (!byGameOpen.has(key) || (uid && !byGameOpen.get(key)?.union_id)) {
+        byGameOpen.set(key, { union_id: uid, player_code: pcode });
+      }
+      if (!byOpenAny.has(oid) || (uid && !byOpenAny.get(oid)?.union_id)) {
+        byOpenAny.set(oid, { union_id: uid, player_code: pcode });
+      }
+    }
+
+    // 也补查近期认领码表（防止某次 5 连点带上了 union_id）
+    const [claimRows] = await pool.query(
+      `SELECT game_key, open_id, union_id, player_code
+         FROM game_identity_claim_codes
+        WHERE open_id IN (${placeholders}) AND union_id <> ''
+        ORDER BY created_at DESC`,
+      openIds,
+    );
+    for (const r of claimRows as Array<Record<string, unknown>>) {
+      const gk = String(r.game_key || '');
+      const oid = String(r.open_id || '');
+      const uid = String(r.union_id || '').trim();
+      const pcode = String(r.player_code || '').trim();
+      const key = `${gk}::${oid}`;
+      if (uid && !byGameOpen.get(key)?.union_id) {
+        byGameOpen.set(key, { union_id: uid, player_code: pcode || byGameOpen.get(key)?.player_code || '' });
+      }
+      if (uid && !byOpenAny.get(oid)?.union_id) {
+        byOpenAny.set(oid, { union_id: uid, player_code: pcode || byOpenAny.get(oid)?.player_code || '' });
+      }
+    }
+
+    for (const acc of accounts) {
+      if (acc.account_type !== 'openid') continue;
+      const hit =
+        byGameOpen.get(`${acc.game_key}::${acc.account_id_norm}`) ||
+        byOpenAny.get(acc.account_id_norm);
+      if (hit) {
+        if (hit.union_id) acc.resolved_union_id = hit.union_id;
+        if (hit.player_code) acc.resolved_player_code = hit.player_code;
+      }
+    }
+  } catch {
+    // 关联失败不影响 GM 列表正常返回
+  }
+}
+
+export interface OpenIdToUnionIdLookupResult {
+  found: boolean;
+  open_id: string;
+  union_id: string;
+  game_key: string;
+  platform: string;
+  player_code: string;
+  device_model: string;
+  last_seen_at: number | null;
+  already_global_gm: boolean;
+  hint: string;
+}
+
+/**
+ * 经分管理端「OpenID 转 UnionID」反查接口：
+ * 支持粘贴纯 OpenID、wx:openid 或 8 位玩家短码，自动从身份档案与认领码库反查已上报的 UnionID。
+ * （注：微信官方对小游戏不提供仅凭 OpenID 服务端直查 UnionID 的接口，必须待玩家在开放平台绑定后至少重登一次由 jscode2session 带出。）
+ */
+export async function lookupUnionIdByOpenId(input: {
+  openId: string;
+  gameKey?: string;
+}): Promise<OpenIdToUnionIdLookupResult> {
+  await ensureGameManageTables();
+  await ensureGameIdentityTables();
+  const pool = await getMysqlPool();
+
+  let raw = String(input.openId || '').trim();
+  let gameKey =
+    input.gameKey && input.gameKey !== 'all' && input.gameKey !== MANAGE_ALL_GAMES_KEY
+      ? resolveCanonicalGameKey(input.gameKey)
+      : '';
+
+  let openId = normalizeManageAccountId(raw);
+  let unionId = '';
+  let platform = 'wechat';
+  let playerCode = '';
+  let deviceModel = '';
+  let lastSeenAt: number | null = null;
+
+  if (isPlayerCodeLike(raw)) {
+    const byCode = await findPlayerIdentityByCode(raw);
+    if (byCode) {
+      openId = byCode.open_id;
+      unionId = byCode.union_id;
+      gameKey = byCode.game_key;
+      platform = byCode.platform;
+      playerCode = byCode.player_code;
+      deviceModel = byCode.device_model || byCode.device_brand;
+      lastSeenAt = byCode.last_seen_at;
+    }
+  }
+
+  if (openId && !unionId) {
+    const params: unknown[] = [openId];
+    const gameClause = gameKey ? 'AND game_key = ?' : '';
+    if (gameKey) params.push(gameKey);
+
+    const [rows] = await pool.query(
+      `SELECT * FROM game_player_identities
+        WHERE open_id = ? ${gameClause}
+        ORDER BY (union_id <> '') DESC, last_seen_at DESC
+        LIMIT 1`,
+      params,
+    );
+    const first = (rows as Array<Record<string, unknown>>)[0];
+    if (first) {
+      unionId = String(first.union_id || '').trim();
+      gameKey = String(first.game_key || gameKey);
+      platform = String(first.platform || platform);
+      playerCode = String(first.player_code || playerCode);
+      deviceModel = String(first.device_model || first.device_brand || deviceModel);
+      lastSeenAt = Number(first.last_seen_at || 0) || null;
+    }
+  }
+
+  if (openId && !unionId) {
+    const [claimRows] = await pool.query(
+      `SELECT * FROM game_identity_claim_codes
+        WHERE open_id = ? AND union_id <> ''
+        ORDER BY created_at DESC
+        LIMIT 1`,
+      [openId],
+    );
+    const first = (claimRows as Array<Record<string, unknown>>)[0];
+    if (first) {
+      unionId = String(first.union_id || '').trim();
+      gameKey = String(first.game_key || gameKey);
+      platform = String(first.platform || platform);
+      playerCode = String(first.player_code || playerCode);
+      deviceModel = String(first.device_model || first.device_brand || deviceModel);
+      lastSeenAt = Number(first.created_at || 0) || lastSeenAt;
+    }
+  }
+
+  let alreadyGlobalGm = false;
+  if (unionId) {
+    const [gmRows] = await pool.query(
+      `SELECT id FROM game_gm_accounts
+        WHERE account_type = 'unionid' AND account_id_norm = ? AND game_key = '*' AND enabled = 1
+        LIMIT 1`,
+      [unionId],
+    );
+    alreadyGlobalGm = (gmRows as Array<unknown>).length > 0;
+  }
+
+  const found = unionId.length > 0;
+  const hint = found
+    ? alreadyGlobalGm
+      ? `已查到 UnionID（${unionId}），且该 UnionID 已在全局 GM 白名单中生效。`
+      : `转换成功！可一键将 ${unionId} 录为全游戏 (*) 全局核心 GM。`
+    : '该 OpenID 暂未在开放平台绑定后重新登录上报 UnionID（微信不提供仅凭 OpenID 反查 UnionID 的接口）。请用该手机重新进一次游戏（若仍命中旧登录缓存，进设置页连点底部版本号 5 次即可强制重登刷新 UnionID），随后点此按钮即可一键转换！';
+
+  return {
+    found,
+    open_id: openId,
+    union_id: unionId,
+    game_key: gameKey,
+    platform,
+    player_code: playerCode,
+    device_model: deviceModel,
+    last_seen_at: lastSeenAt,
+    already_global_gm: alreadyGlobalGm,
+    hint,
+  };
+}
+
+/**
+ * 将一条单游戏 OpenID GM 账号一键转换为全游戏 (*) UnionID 核心 GM。
+ */
+export async function convertGmAccountToUnionId(
+  id: number,
+  opts?: { replaceOld?: boolean },
+): Promise<{
+  converted: boolean;
+  union_id: string;
+  record?: GmAccountRecord;
+  created?: boolean;
+  removed_old_id?: number | null;
+  hint: string;
+}> {
+  await ensureGameManageTables();
+  const pool = await getMysqlPool();
+  const [rows] = await pool.query(`SELECT * FROM game_gm_accounts WHERE id = ? LIMIT 1`, [id]);
+  const first = (rows as Array<Record<string, unknown>>)[0];
+  if (!first) {
+    throw new Error('GM 账号记录不存在');
+  }
+  const current = mapRow(first);
+  if (current.account_type === 'unionid') {
+    return {
+      converted: true,
+      union_id: current.account_id_norm,
+      record: current,
+      created: false,
+      removed_old_id: null,
+      hint: '该账号本身已是 UnionID GM',
+    };
+  }
+
+  const lookup = await lookupUnionIdByOpenId({
+    openId: current.account_id_norm,
+    gameKey: current.game_key,
+  });
+  if (!lookup.found || !lookup.union_id) {
+    return {
+      converted: false,
+      union_id: '',
+      hint: lookup.hint,
+    };
+  }
+
+  const { record, created } = await upsertGmAccount({
+    game_key: MANAGE_ALL_GAMES_KEY,
+    platform: 'wechat',
+    account_type: 'unionid',
+    account_id: lookup.union_id,
+    label: current.label || lookup.device_model || `由 ${current.game_key} OpenID 转换`,
+    role: current.role,
+    permissions: current.permissions,
+    enabled: current.enabled,
+    expires_at: current.expires_at,
+  });
+
+  let removedOldId: number | null = null;
+  if (opts?.replaceOld === true) {
+    await deleteGmAccount(current.id);
+    removedOldId = current.id;
+  }
+
+  return {
+    converted: true,
+    union_id: lookup.union_id,
+    record,
+    created,
+    removed_old_id: removedOldId,
+    hint: `已成功转换为全游戏全局 UnionID GM（${lookup.union_id}），14 款绑定微信小游戏全部自动生效！`,
+  };
 }
 
 export interface CreateGmAccountInput {
@@ -538,6 +818,15 @@ export async function resolveClientGameConfig(
     playerCode: rawPlayerCode,
   });
 
+  const releaseControl = gameKey
+    ? await resolveClientReleaseControl({
+        gameKey,
+        openId: effectiveOpenId,
+        unionId: effectiveUnionId,
+        appVersion: input.appVersion,
+      }).catch(() => undefined)
+    : undefined;
+
   const baseResponse: ClientGameConfigResponse = {
     ok: true,
     schema_version: GAME_MANAGE_SCHEMA_VERSION,
@@ -555,7 +844,8 @@ export async function resolveClientGameConfig(
       label: '',
       expires_at: null,
     },
-    features: {},
+    release_control: releaseControl,
+    features: releaseControl?.feature_flags || {},
   };
 
   if (!gameKey || allCandidates.size === 0) {
@@ -598,8 +888,21 @@ export async function resolveClientGameConfig(
     return { response: baseResponse, matchedRecords: [] };
   }
 
-  // 优先级：单游戏 > 全局；同级按精准平台 > 全平台、UnionID > OpenID、admin > tester、最近更新排序
+  // 核心路径优先级：
+  // 1) UnionID 命中永远优先作为核心主线（只要携带了 UnionID 且命中 UnionID 规则，跨全游戏直接生效）
+  // 2) 未传 UnionID 或无 UnionID 规则命中时，无缝回退到 OpenID 路径（绝不阻断 OpenID）
+  // 3) 同级再按 单游戏 > 全局、精准平台 > 全平台、admin > tester、最近更新排序
+  const isUnionHit = (rec: GmAccountRecord): number =>
+    rec.account_type === 'unionid' &&
+    (unionIdCandidates.has(rec.account_id_norm) || unionIdCandidates.has(rec.account_id))
+      ? 1
+      : 0;
+
   matched.sort((a, b) => {
+    const aUnionHit = isUnionHit(a);
+    const bUnionHit = isUnionHit(b);
+    if (aUnionHit !== bUnionHit) return bUnionHit - aUnionHit;
+
     const aGameScore = a.game_key === gameKey ? 1 : 0;
     const bGameScore = b.game_key === gameKey ? 1 : 0;
     if (aGameScore !== bGameScore) return bGameScore - aGameScore;
@@ -607,10 +910,6 @@ export async function resolveClientGameConfig(
     const aPlatScore = a.platform !== MANAGE_ALL_PLATFORMS_KEY ? 1 : 0;
     const bPlatScore = b.platform !== MANAGE_ALL_PLATFORMS_KEY ? 1 : 0;
     if (aPlatScore !== bPlatScore) return bPlatScore - aPlatScore;
-
-    const aUnionScore = a.account_type === 'unionid' ? 1 : 0;
-    const bUnionScore = b.account_type === 'unionid' ? 1 : 0;
-    if (aUnionScore !== bUnionScore) return bUnionScore - aUnionScore;
 
     const aRoleScore = a.role === 'admin' ? 1 : 0;
     const bRoleScore = b.role === 'admin' ? 1 : 0;
@@ -620,17 +919,11 @@ export async function resolveClientGameConfig(
   });
 
   const primary = matched[0];
-  const scope: GmMatchScope = matched.some((m) => m.game_key === gameKey) ? 'game' : 'global';
+  const primaryByUnion = isUnionHit(primary) === 1;
+  const scope: GmMatchScope = primary.game_key === gameKey ? 'game' : 'global';
   const role: GmRole = matched.some((m) => m.role === 'admin') ? 'admin' : 'tester';
   const mergedPerms = normalizeGmPermissions(matched.flatMap((m) => m.permissions));
-
-  const matchedByUnion = matched.some(
-    (m) =>
-      m.account_type === 'unionid' &&
-      (unionIdCandidates.has(m.account_id_norm) || unionIdCandidates.has(m.account_id)),
-  );
-  const matchedBy: GmMatchedBy =
-    primary.account_type === 'unionid' || matchedByUnion ? 'unionid' : 'openid';
+  const matchedBy: GmMatchedBy = primaryByUnion ? 'unionid' : 'openid';
 
   const expiresAt = matched.some((m) => m.expires_at === null)
     ? null

@@ -1,0 +1,318 @@
+import type { FastifyInstance } from 'fastify';
+
+import { ALL_GAMES, resolveCanonicalGameKey } from '../../shared/games';
+import { CHANNEL_GROUP_META, WECHAT_SCENE_MAP } from '../../shared/publishing';
+import {
+  deleteChannelCost,
+  deleteGiftCodeMap,
+  deletePromoCreative,
+  getOcpxGateStatus,
+  getPublishingDigest,
+  insertChannelCosts,
+  listChannelCosts,
+  listGiftCodeMaps,
+  listPromoCreatives,
+  runGiftCodeBackfillForGame,
+  upsertGiftCodeMaps,
+  upsertPromoCreatives,
+  type UpsertChannelCostInput,
+  type UpsertGiftCodeInput,
+  type UpsertPromoCreativeInput,
+} from '../publishing-db';
+import { recomputeAttribution } from '../metrics/attribution';
+
+function pickGameKey(queryOrBody: { game_key?: string; game?: string } | undefined): string {
+  const raw = queryOrBody?.game_key || queryOrBody?.game || '';
+  return raw ? resolveCanonicalGameKey(raw) : ALL_GAMES[0]?.gameKey || 'biehuang';
+}
+
+/**
+ * 全渠道发行归因与资产台账接口（/api/publishing/*）：
+ * - 对齐 game-skills/30-pub/publishing-attribution-loop 四轨归因协议；
+ * - 同时服务 Web「发行中心」、外部 AI Agent（Antigravity Skills）及 generate_pub_review.py。
+ */
+export async function registerPublishingRoutes(app: FastifyInstance): Promise<void> {
+  // 0) 微信 scene 语义字典与 7 大渠道组枚举（兼容 /api/publishing/scenes）
+  app.get('/api/publishing/scenes', async () => ({
+    ok: true,
+    channel_groups: Object.fromEntries(
+      Object.entries(CHANNEL_GROUP_META).map(([k, v]) => [k, v.label]),
+    ),
+    scenes: WECHAT_SCENE_MAP,
+  }));
+
+  // 1) 全渠道发行总账（7 大渠道组 Blended ROAS + 创意基因排行 + 口令码染色 + oCPX 门禁）
+  app.get('/api/publishing/digest', async (request, reply) => {
+    const q = (request.query || {}) as {
+      game_key?: string;
+      game?: string;
+      from?: string;
+      to?: string;
+      days?: string;
+    };
+    const gameKey = pickGameKey(q);
+    try {
+      return await getPublishingDigest({
+        gameKey,
+        fromDate: q.from,
+        toDate: q.to,
+        days: q.days ? Number(q.days) : undefined,
+      });
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // 2) 创意基因台账（promo_creatives）查询与批量/单条登记
+  app.get('/api/publishing/creatives', async (request) => {
+    const q = (request.query || {}) as {
+      game_key?: string;
+      game?: string;
+      status?: string;
+      channel_group?: string;
+      limit?: string;
+    };
+    const items = await listPromoCreatives({
+      gameKey: q.game_key || q.game,
+      status: q.status,
+      channelGroup: q.channel_group,
+      limit: q.limit ? Number(q.limit) : undefined,
+    });
+    return { ok: true, count: items.length, creatives: items };
+  });
+
+  app.post('/api/publishing/creatives', async (request, reply) => {
+    const body = request.body as
+      | UpsertPromoCreativeInput
+      | UpsertPromoCreativeInput[]
+      | { game_key?: string; game?: string; creatives?: UpsertPromoCreativeInput[]; items?: UpsertPromoCreativeInput[] }
+      | undefined;
+    try {
+      let items: UpsertPromoCreativeInput[] = [];
+      let defaultGameKey: string | undefined;
+      if (Array.isArray(body)) {
+        items = body;
+      } else if (body && Array.isArray((body as { creatives?: unknown }).creatives)) {
+        items = (body as { creatives: UpsertPromoCreativeInput[] }).creatives;
+        defaultGameKey = (body as { game_key?: string; game?: string }).game_key || (body as { game?: string }).game;
+      } else if (body && Array.isArray((body as { items?: unknown }).items)) {
+        items = (body as { items: UpsertPromoCreativeInput[] }).items;
+        defaultGameKey = (body as { game_key?: string; game?: string }).game_key || (body as { game?: string }).game;
+      } else if (body && typeof body === 'object') {
+        items = [body as UpsertPromoCreativeInput];
+      }
+      if (items.length === 0) {
+        return reply.code(400).send({ ok: false, error: '请提供至少 1 条创意记录（creative_id + game_key）' });
+      }
+      const res = await upsertPromoCreatives(items, defaultGameKey);
+      return { ok: true, ...res };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.delete('/api/publishing/creatives/:gameKey/:creativeId', async (request, reply) => {
+    const { gameKey, creativeId } = request.params as { gameKey: string; creativeId: string };
+    const deleted = await deletePromoCreative(gameKey, creativeId);
+    if (!deleted) {
+      return reply.code(404).send({ ok: false, error: '创意记录不存在' });
+    }
+    return { ok: true, deleted: true };
+  });
+
+  // 3) 全渠道成本总账（channel_cost_ledger）
+  app.get('/api/publishing/costs', async (request) => {
+    const q = (request.query || {}) as {
+      game_key?: string;
+      game?: string;
+      from?: string;
+      to?: string;
+      channel_group?: string;
+      limit?: string;
+    };
+    const items = await listChannelCosts({
+      gameKey: q.game_key || q.game,
+      fromDate: q.from,
+      toDate: q.to,
+      channelGroup: q.channel_group,
+      limit: q.limit ? Number(q.limit) : undefined,
+    });
+    const totalCost = Math.round(items.reduce((sum, r) => sum + r.cost_cny, 0) * 100) / 100;
+    return { ok: true, count: items.length, total_cost_cny: totalCost, costs: items };
+  });
+
+  app.post('/api/publishing/costs', async (request, reply) => {
+    const body = request.body as
+      | UpsertChannelCostInput
+      | UpsertChannelCostInput[]
+      | { game_key?: string; game?: string; costs?: UpsertChannelCostInput[]; items?: UpsertChannelCostInput[] }
+      | undefined;
+    try {
+      let items: UpsertChannelCostInput[] = [];
+      let defaultGameKey: string | undefined;
+      if (Array.isArray(body)) {
+        items = body;
+      } else if (body && Array.isArray((body as { costs?: unknown }).costs)) {
+        items = (body as { costs: UpsertChannelCostInput[] }).costs;
+        defaultGameKey = (body as { game_key?: string; game?: string }).game_key || (body as { game?: string }).game;
+      } else if (body && Array.isArray((body as { items?: unknown }).items)) {
+        items = (body as { items: UpsertChannelCostInput[] }).items;
+        defaultGameKey = (body as { game_key?: string; game?: string }).game_key || (body as { game?: string }).game;
+      } else if (body && typeof body === 'object') {
+        items = [body as UpsertChannelCostInput];
+      }
+      if (items.length === 0) {
+        return reply.code(400).send({ ok: false, error: '请提供至少 1 条成本记录' });
+      }
+      const res = await insertChannelCosts(items, defaultGameKey);
+      return { ok: true, ...res };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.delete('/api/publishing/costs/:id', async (request, reply) => {
+    const id = Number((request.params as { id: string }).id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的成本记录 ID' });
+    }
+    const deleted = await deleteChannelCost(id);
+    if (!deleted) {
+      return reply.code(404).send({ ok: false, error: '成本记录不存在' });
+    }
+    return { ok: true, deleted: true };
+  });
+
+  // 4) 域外种草口令码反向染色映射（gift_code_attribution_map）
+  app.get('/api/publishing/gift-codes', async (request) => {
+    const q = (request.query || {}) as {
+      game_key?: string;
+      game?: string;
+      status?: string;
+    };
+    const items = await listGiftCodeMaps({
+      gameKey: q.game_key || q.game,
+      status: q.status,
+    });
+    return { ok: true, count: items.length, gift_codes: items, codes: items };
+  });
+
+  app.post('/api/publishing/gift-codes', async (request, reply) => {
+    const body = request.body as
+      | UpsertGiftCodeInput
+      | UpsertGiftCodeInput[]
+      | {
+          game_key?: string;
+          game?: string;
+          codes?: UpsertGiftCodeInput[];
+          gift_codes?: UpsertGiftCodeInput[];
+          items?: UpsertGiftCodeInput[];
+        }
+      | undefined;
+    try {
+      let items: UpsertGiftCodeInput[] = [];
+      let defaultGameKey: string | undefined;
+      if (Array.isArray(body)) {
+        items = body;
+      } else if (body && Array.isArray((body as { codes?: unknown }).codes)) {
+        items = (body as { codes: UpsertGiftCodeInput[] }).codes;
+        defaultGameKey = (body as { game_key?: string; game?: string }).game_key || (body as { game?: string }).game;
+      } else if (body && Array.isArray((body as { gift_codes?: unknown }).gift_codes)) {
+        items = (body as { gift_codes: UpsertGiftCodeInput[] }).gift_codes;
+        defaultGameKey = (body as { game_key?: string; game?: string }).game_key || (body as { game?: string }).game;
+      } else if (body && Array.isArray((body as { items?: unknown }).items)) {
+        items = (body as { items: UpsertGiftCodeInput[] }).items;
+        defaultGameKey = (body as { game_key?: string; game?: string }).game_key || (body as { game?: string }).game;
+      } else if (body && typeof body === 'object') {
+        items = [body as UpsertGiftCodeInput];
+      }
+      if (items.length === 0) {
+        return reply.code(400).send({ ok: false, error: '请提供至少 1 条口令码映射' });
+      }
+      const res = await upsertGiftCodeMaps(items, defaultGameKey);
+      return { ok: true, ...res };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.delete('/api/publishing/gift-codes/:gameKey/:code', async (request, reply) => {
+    const { gameKey, code } = request.params as { gameKey: string; code: string };
+    const deleted = await deleteGiftCodeMap(gameKey, code);
+    if (!deleted) {
+      return reply.code(404).send({ ok: false, error: '口令码映射不存在' });
+    }
+    return { ok: true, deleted: true };
+  });
+
+  // 5) 手动触发口令码 7 天防串账反向染色 & 可选归因重算
+  app.post('/api/publishing/backfill', async (request, reply) => {
+    const body = (request.body || {}) as {
+      game_key?: string;
+      game?: string;
+      recompute_attribution?: boolean;
+      from?: string;
+      to?: string;
+    };
+    const gameKey = pickGameKey(body);
+    try {
+      let recompute: unknown = null;
+      if (body.recompute_attribution) {
+        recompute = await recomputeAttribution(gameKey, {
+          fromDate: body.from,
+          toDate: body.to,
+        });
+      }
+      const backfill = await runGiftCodeBackfillForGame(gameKey);
+      return { ok: true, backfill, recompute };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // 5b) 兼容按需重算指定时间窗归因（POST /api/publishing/recompute）
+  app.post('/api/publishing/recompute', async (request, reply) => {
+    const body = (request.body || {}) as {
+      game_key?: string;
+      game?: string;
+      from?: string;
+      to?: string;
+    };
+    const gameKey = pickGameKey(body);
+    try {
+      const res = await recomputeAttribution(gameKey, {
+        fromDate: body.from,
+        toDate: body.to,
+      });
+      return { ok: true, ...res };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // 6) oCPX 生产回传三项门禁独立查询
+  app.get('/api/publishing/ocpx-gates', async (request) => {
+    const q = (request.query || {}) as { game_key?: string; game?: string; days?: string };
+    const gameKey = pickGameKey(q);
+    const gate = await getOcpxGateStatus(gameKey, q.days ? Number(q.days) : 7);
+    return { ok: true, ...gate };
+  });
+}

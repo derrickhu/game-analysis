@@ -1,0 +1,395 @@
+/**
+ * 全渠道发行归因、创意基因台账、成本总账与口令码反向染色共享协议。
+ *
+ * 与以下三处保持 1:1 字段与枚举对齐：
+ * - game-skills: publishing-attribution-loop/references/four-track-attribution-spec.md
+ * - game-skills: publishing-attribution-loop/scripts/wechat_scene_map.json
+ * - publish_sdk: packages/sdk-ts/src/analytics/PublishAnalytics.ts
+ */
+
+export type ChannelGroup =
+  | 'paid_ua'
+  | 'official_pool'
+  | 'creator_content'
+  | 'cps_partner'
+  | 'studio_matrix'
+  | 'social_viral'
+  | 'organic_other';
+
+export const CHANNEL_GROUP_ORDER: ChannelGroup[] = [
+  'paid_ua',
+  'official_pool',
+  'creator_content',
+  'cps_partner',
+  'studio_matrix',
+  'social_viral',
+  'organic_other',
+];
+
+export const CHANNEL_GROUP_META: Record<
+  ChannelGroup,
+  { label: string; shortLabel: string; color: string; description: string }
+> = {
+  paid_ua: {
+    label: '付费买量',
+    shortLabel: '付费买量',
+    color: '#2563EB',
+    description: '腾讯广告（朋友圈/视频号/优量汇）、巨量引擎、TikTok/Meta',
+  },
+  official_pool: {
+    label: '平台官方池与搜一搜',
+    shortLabel: '官方池/搜索',
+    color: '#059669',
+    description: '微信推广池、搜一搜、游戏圈、PC 发现页、TapTap 推荐位',
+  },
+  creator_content: {
+    label: '视频号/达人/内容种草',
+    shortLabel: '视频号/达人',
+    color: '#7C3AED',
+    description: '微信视频号短视频/直播、抖音发行人/星图、公众号、小红书 KOC、B站 UP 主',
+  },
+  cps_partner: {
+    label: 'CPS联运与生态换量',
+    shortLabel: 'CPS/换量',
+    color: '#D97706',
+    description: '微信 CPS 组件、第三方分销、非竞品 1:1 联盟换量、外部 App 跳转',
+  },
+  studio_matrix: {
+    label: '工作室跨游矩阵互推',
+    shortLabel: '矩阵互推',
+    color: '#0D9488',
+    description: '幸运呱自有 15 款小游戏互推浮窗/试玩任务墙（共享 UnionID）',
+  },
+  social_viral: {
+    label: '社交分享与裂变',
+    shortLabel: '社交裂变',
+    color: '#DB2777',
+    description: '单聊/群聊求助卡片、炫耀战绩卡、朋友圈单页分享',
+  },
+  organic_other: {
+    label: '其他自然流量与复访',
+    shortLabel: '自然/复访',
+    color: '#64748B',
+    description: '扫码、最近使用/我的小程序/桌面快捷图标、其他未标明自然量',
+  },
+};
+
+export interface WechatSceneSemantic {
+  channel_group: ChannelGroup;
+  channel: string;
+  label: string;
+}
+
+/** 微信小游戏 launch_scene → 语义渠道字典（与 wechat_scene_map.json 1:1 同步） */
+export const WECHAT_SCENE_MAP: Record<string, WechatSceneSemantic> = {
+  '1001': { channel_group: 'organic_other', channel: 'wx_discover_recent', label: '发现栏小程序主入口' },
+  '1005': { channel_group: 'official_pool', channel: 'wx_search', label: '微信顶部搜索结果' },
+  '1006': { channel_group: 'official_pool', channel: 'wx_search', label: '发现栏小程序搜索' },
+  '1007': { channel_group: 'social_viral', channel: 'wx_share_single', label: '单人聊天分享卡片' },
+  '1008': { channel_group: 'social_viral', channel: 'wx_share_group', label: '群聊分享卡片' },
+  '1011': { channel_group: 'organic_other', channel: 'wx_qrcode', label: '扫描二维码' },
+  '1012': { channel_group: 'organic_other', channel: 'wx_qrcode', label: '长按图片识别二维码' },
+  '1013': { channel_group: 'organic_other', channel: 'wx_qrcode', label: '相册选取二维码' },
+  '1023': { channel_group: 'organic_other', channel: 'wx_desktop_revisit', label: '安卓桌面图标复访' },
+  '1027': { channel_group: 'official_pool', channel: 'wx_search_recent', label: '顶部搜索使用过的小程序' },
+  '1035': { channel_group: 'creator_content', channel: 'wx_official_account', label: '公众号自定义菜单' },
+  '1037': { channel_group: 'cps_partner', channel: 'wx_miniprogram_jump', label: '其他小程序/小游戏跳转' },
+  '1038': { channel_group: 'cps_partner', channel: 'wx_miniprogram_jump', label: '从其他小程序返回' },
+  '1042': { channel_group: 'official_pool', channel: 'wx_search', label: '搜一搜添加好友/搜索' },
+  '1044': { channel_group: 'social_viral', channel: 'wx_share_group', label: '带shareTicket群分享卡片' },
+  '1045': { channel_group: 'paid_ua', channel: 'wx_moments_ad', label: '朋友圈广告' },
+  '1046': { channel_group: 'paid_ua', channel: 'wx_moments_ad', label: '朋友圈广告详情页' },
+  '1047': { channel_group: 'organic_other', channel: 'wx_wxacode', label: '扫描小程序码' },
+  '1048': { channel_group: 'organic_other', channel: 'wx_wxacode', label: '长按识别小程序码' },
+  '1049': { channel_group: 'organic_other', channel: 'wx_wxacode', label: '相册识别小程序码' },
+  '1053': { channel_group: 'official_pool', channel: 'wx_search', label: '搜一搜结果页' },
+  '1058': { channel_group: 'creator_content', channel: 'wx_official_account', label: '公众号文章' },
+  '1069': { channel_group: 'cps_partner', channel: 'wx_app_jump', label: '外部App跳转' },
+  '1074': { channel_group: 'creator_content', channel: 'wx_official_account', label: '公众号会话下发' },
+  '1079': { channel_group: 'official_pool', channel: 'wx_game_center', label: '微信游戏中心' },
+  '1082': { channel_group: 'creator_content', channel: 'wx_official_account', label: '公众号模板消息' },
+  '1084': { channel_group: 'paid_ua', channel: 'wx_moments_ad', label: '朋友圈广告原生页' },
+  '1089': { channel_group: 'organic_other', channel: 'wx_revisit_bar', label: '聊天主界面下拉最近使用' },
+  '1095': { channel_group: 'paid_ua', channel: 'wx_ad_component', label: '小程序广告组件' },
+  '1103': { channel_group: 'organic_other', channel: 'wx_revisit_bar', label: '发现栏我的小程序' },
+  '1104': { channel_group: 'organic_other', channel: 'wx_revisit_bar', label: '聊天主界面下拉我的小程序' },
+  '1117': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '微信小游戏推荐流' },
+  '1131': { channel_group: 'organic_other', channel: 'wx_revisit_float', label: '浮窗打开' },
+  '1154': { channel_group: 'social_viral', channel: 'wx_moments_share', label: '朋友圈单页模式' },
+  '1155': { channel_group: 'social_viral', channel: 'wx_moments_share', label: '朋友圈单页打开小游戏' },
+  '1157': { channel_group: 'creator_content', channel: 'wx_official_account', label: '服务号跳转' },
+  '1158': { channel_group: 'creator_content', channel: 'wx_official_account', label: '群工具/公众号消息' },
+  '1168': { channel_group: 'cps_partner', channel: 'wx_app_jump', label: '外部移动应用直达' },
+  '1175': { channel_group: 'creator_content', channel: 'wx_channels_profile', label: '视频号主页' },
+  '1176': { channel_group: 'creator_content', channel: 'wx_channels_live', label: '视频号直播间挂载' },
+  '1177': { channel_group: 'creator_content', channel: 'wx_channels_live', label: '视频号直播商品/游戏组件' },
+  '1184': { channel_group: 'creator_content', channel: 'wx_channels_video', label: '视频号短视频挂载' },
+  '1187': { channel_group: 'official_pool', channel: 'wx_game_circle', label: '微信游戏圈/发现游戏' },
+  '1193': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '小游戏推广池/发现页' },
+  '1194': { channel_group: 'creator_content', channel: 'wx_channels_video', label: '视频号短视频扩展链接' },
+  '1195': { channel_group: 'creator_content', channel: 'wx_channels_video', label: '视频号主页扩展链接' },
+  '1200': { channel_group: 'creator_content', channel: 'wx_channels_live', label: '视频号直播间游戏挂载' },
+  '1201': { channel_group: 'creator_content', channel: 'wx_channels_video', label: '视频号活动/推广挂载' },
+  '1216': { channel_group: 'creator_content', channel: 'wx_channels_video', label: '视频号推广组件' },
+  '1228': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '微信小游戏推广池入口' },
+  '1230': { channel_group: 'official_pool', channel: 'wx_game_circle', label: '微信游戏圈内容直达' },
+  '1231': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '微信游戏推荐卡片' },
+  '1256': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '小游戏PC端/发现推荐' },
+  '1257': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '小游戏官方任务/活动池' },
+};
+
+const VALID_CHANNEL_GROUPS = new Set<string>(CHANNEL_GROUP_ORDER);
+
+export function normalizeChannelGroup(value: unknown): ChannelGroup | null {
+  const s = String(value || '').trim().toLowerCase();
+  if (VALID_CHANNEL_GROUPS.has(s)) return s as ChannelGroup;
+  return null;
+}
+
+export function resolveWechatSceneSemantic(scene: unknown): WechatSceneSemantic | null {
+  const raw = String(scene || '').trim().replace(/^scene_/i, '');
+  if (!raw) return null;
+  return WECHAT_SCENE_MAP[raw] || null;
+}
+
+/**
+ * 统一四轨渠道归类器：严格按「显式 channel_group → 付费点击 → 合作/矩阵/裂变参数 → 微信 scene 语义字典 → 兜底」判定。
+ */
+export function classifyChannelGroup(input: {
+  channelGroup?: string;
+  provider?: string;
+  channel?: string;
+  launchScene?: string;
+  clickId?: string;
+  gdtVid?: string;
+  fromGame?: string;
+  cpsId?: string;
+  creatorId?: string;
+  inviterId?: string;
+  attributionType?: string;
+}): ChannelGroup {
+  const explicit = normalizeChannelGroup(input.channelGroup);
+  if (explicit) return explicit;
+
+  if (input.clickId || input.gdtVid) return 'paid_ua';
+  if (input.fromGame) return 'studio_matrix';
+  if (input.cpsId) return 'cps_partner';
+  if (input.creatorId) return 'creator_content';
+  if (input.inviterId || input.attributionType === 'share') return 'social_viral';
+
+  const combined = `${input.provider || ''} ${input.channel || ''}`.toLowerCase();
+  if (
+    combined.includes('tencent_ads') ||
+    combined.includes('ocean') ||
+    combined.includes('qianchuan') ||
+    combined.includes('gdt') ||
+    combined.includes('moments_ad') ||
+    combined.includes('ad_component') ||
+    combined.includes('paid') ||
+    combined.includes('meta') ||
+    combined.includes('tiktok_ads')
+  ) {
+    return 'paid_ua';
+  }
+  if (combined.includes('studio_matrix') || combined.includes('matrix')) return 'studio_matrix';
+  if (combined.includes('cps') || combined.includes('alliance') || combined.includes('swap') || combined.includes('miniprogram_jump') || combined.includes('app_jump')) {
+    return 'cps_partner';
+  }
+  if (
+    combined.includes('wx_channels') ||
+    combined.includes('official_account') ||
+    combined.includes('kol') ||
+    combined.includes('koc') ||
+    combined.includes('creator') ||
+    combined.includes('xhs') ||
+    combined.includes('xiaohongshu') ||
+    combined.includes('bili') ||
+    combined.includes('douyin') ||
+    combined.includes('kuaishou')
+  ) {
+    return 'creator_content';
+  }
+  if (
+    combined.includes('wx_search') ||
+    combined.includes('game_pool') ||
+    combined.includes('game_circle') ||
+    combined.includes('game_center') ||
+    combined.includes('taptap') ||
+    combined.includes('official_pool')
+  ) {
+    return 'official_pool';
+  }
+  if (combined.includes('share') || combined.includes('viral')) return 'social_viral';
+
+  const byScene = resolveWechatSceneSemantic(input.launchScene || input.channel);
+  if (byScene) return byScene.channel_group;
+
+  return 'organic_other';
+}
+
+export type CreativeFormat =
+  | 'video_9x16'
+  | 'video_16x9'
+  | 'playable'
+  | 'image_card'
+  | 'kol_script'
+  | 'other';
+
+export type CreativeStatus = 'fresh' | 'winning' | 'fatiguing' | 'retired';
+
+export interface PromoCreativeRecord {
+  game_key: string;
+  creative_id: string;
+  channel_group: ChannelGroup;
+  format: CreativeFormat;
+  hook_type: string;
+  visual_style: string;
+  core_mechanic_tag: string;
+  title: string;
+  preview_url: string;
+  asset_source_path: string;
+  script_summary: string;
+  status: CreativeStatus;
+  created_at: number;
+  updated_at: number;
+}
+
+export type ChannelCostType =
+  | 'ad_spend'
+  | 'video_boost'
+  | 'kol_fee'
+  | 'koc_fee'
+  | 'cps_payable'
+  | 'other';
+
+export interface ChannelCostRecord {
+  id: number;
+  game_key: string;
+  date_key: string;
+  channel_group: ChannelGroup;
+  channel: string;
+  campaign_id: string;
+  creative_id: string;
+  cost_cny: number;
+  cost_type: ChannelCostType;
+  note: string;
+  source: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface GiftCodeAttributionRecord {
+  game_key: string;
+  gift_code: string;
+  provider: string;
+  channel_group: ChannelGroup;
+  channel: string;
+  campaign_id: string;
+  creator_id: string;
+  creative_id: string;
+  cost_cny: number;
+  note: string;
+  status: 'active' | 'paused' | 'expired';
+  expires_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface PublishingChannelGroupRow {
+  channel_group: ChannelGroup;
+  label: string;
+  new_users: number;
+  cost_cny: number;
+  cpi_cny: number | null;
+  d1_retained_users: number;
+  d1_retention_rate: number | null;
+  ad_show_cnt: number;
+  avg_ad_show_per_user: number | null;
+  revenue_estimated_cny: number;
+  avg_ltv_estimated_cny: number | null;
+  estimated_roas: number | null;
+  estimated_roas_with_incentive: number | null;
+}
+
+export interface PublishingCreativeRankRow {
+  creative_id: string;
+  title: string;
+  channel_group: ChannelGroup;
+  hook_type: string;
+  format: string;
+  visual_style: string;
+  status: CreativeStatus;
+  new_users: number;
+  cost_cny: number;
+  cpi_cny: number | null;
+  d1_retention_rate: number | null;
+  avg_ad_show_per_user: number | null;
+  avg_ltv_estimated_cny: number | null;
+  estimated_roas: number | null;
+}
+
+export interface PublishingCodeBackfillRow {
+  code: string;
+  gift_code: string;
+  provider: string;
+  channel_group: ChannelGroup;
+  channel: string;
+  campaign_id: string;
+  creator_id: string;
+  creative_id: string;
+  cost_cny: number;
+  users: number;
+  backfilled_users: number;
+  cpi_cny: number | null;
+  d1_retention_rate: number | null;
+  avg_ltv_estimated_cny: number | null;
+}
+
+export interface OcpxGateCheckItem {
+  key: 'click_id_coverage' | 'level1_clear_rate' | 'ad_exposure_rate';
+  label: string;
+  threshold_label: string;
+  actual_value: number | null;
+  sample_size: number;
+  passed: boolean;
+  detail: string;
+}
+
+export interface OcpxGateReport {
+  game_key: string;
+  window_days: number;
+  mode: 'dry_run' | 'live';
+  ready_for_live: boolean;
+  checks: OcpxGateCheckItem[];
+}
+
+export interface PublishingDigestResponse {
+  ok: true;
+  game_key: string;
+  from_date: string;
+  to_date: string;
+  meta: {
+    generated_at: number;
+    data_source: 'user_attribution' | 'analytics_fallback';
+    wechat_incentive_multiplier: number;
+  };
+  summary: {
+    total_new_users: number;
+    known_channel_users: number;
+    code_backfill_users: number;
+    organic_users: number;
+    total_cost_cny: number;
+    paid_ad_spend_cny: number;
+    ledger_cost_cny: number;
+    blended_cpi_cny: number | null;
+    total_revenue_cny: number;
+    real_publisher_revenue_cny: number;
+    estimated_cohort_revenue_cny: number;
+    blended_roas: number | null;
+    blended_roas_with_incentive: number | null;
+  };
+  channel_groups: PublishingChannelGroupRow[];
+  creative_rankings: PublishingCreativeRankRow[];
+  code_backfills: PublishingCodeBackfillRow[];
+  ocpx_gate: OcpxGateReport;
+}

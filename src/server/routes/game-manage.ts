@@ -16,8 +16,10 @@ import {
 } from '../game-identity';
 import {
   approveClaimCodeAsGm,
+  convertGmAccountToUnionId,
   deleteGmAccount,
   listGmAccounts,
+  lookupUnionIdByOpenId,
   resolveClientGameConfig,
   searchRecentGameUsers,
   updateGmAccount,
@@ -281,6 +283,38 @@ export async function registerGameManageRoutes(app: FastifyInstance): Promise<vo
     }
   });
 
+  // 兼容微信小程序不支持 PATCH 时走 POST 更新 GM 账号状态
+  app.post('/api/manage/gm/accounts/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const numId = Number(id);
+    if (!Number.isInteger(numId) || numId <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的记录 ID' });
+    }
+    const body = (request.body || {}) as {
+      game_key?: string;
+      platform?: string;
+      account_type?: string;
+      account_id?: string;
+      label?: string;
+      role?: string;
+      permissions?: string[];
+      enabled?: boolean;
+      expires_at?: number | null;
+    };
+    try {
+      const record = await updateGmAccount(numId, body);
+      if (!record) {
+        return reply.code(404).send({ ok: false, error: 'GM 账号记录不存在' });
+      }
+      return { ok: true, record };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
   app.delete('/api/manage/gm/accounts/:id', async (request, reply) => {
     const { id } = request.params as { id: string };
     const numId = Number(id);
@@ -292,6 +326,44 @@ export async function registerGameManageRoutes(app: FastifyInstance): Promise<vo
       return reply.code(404).send({ ok: false, error: 'GM 账号记录不存在' });
     }
     return { ok: true, id: numId };
+  });
+
+  // OpenID → UnionID 反查转换（支持纯 OpenID、wx:openid、8 位玩家短码）
+  app.post('/api/manage/gm/openid-to-unionid', async (request, reply) => {
+    const b = (request.body || {}) as {
+      open_id?: string;
+      account_id?: string;
+      game_key?: string;
+      game?: string;
+    };
+    const openId = String(b.open_id || b.account_id || '').trim();
+    if (!openId) {
+      return reply.code(400).send({ ok: false, error: '请填写要转换的 OpenID 或 8 位玩家短码' });
+    }
+    const result = await lookupUnionIdByOpenId({
+      openId,
+      gameKey: b.game_key || b.game,
+    });
+    return { ok: true, ...result };
+  });
+
+  // 将现有单游戏 OpenID GM 账号一键升级为全游戏全局 UnionID 核心 GM
+  app.post('/api/manage/gm/accounts/:id/convert-to-unionid', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const numId = Number(id);
+    if (!Number.isInteger(numId) || numId <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的记录 ID' });
+    }
+    const b = (request.body || {}) as { replace_old?: boolean };
+    try {
+      const res = await convertGmAccountToUnionId(numId, { replaceOld: b.replace_old === true });
+      return { ok: true, ...res };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   });
 
   app.post('/api/manage/gm/verify', async (request, reply) => {
