@@ -8,7 +8,9 @@ import { CHANNEL_PLATFORMS, PLATFORM_LABEL, type PlatformFilter } from '../../sh
 import ReactECharts from '../components/AnalyticsChart';
 import { GameIcon } from '../components/GameIcon';
 import { HomeRevenueRankPanel } from '../components/HomeRevenueRankPanel';
+import { useAppearance } from '../context/AppearanceContext';
 import { fetchJson } from '../fetchJson';
+import type { ThemePalette } from '../theme/themes';
 
 type RevenueGranularity = 'day' | 'month';
 type RevenueChannel = 'total' | 'wechat' | 'douyin';
@@ -210,7 +212,10 @@ function buildTrendChartOption(input: {
   totals: number[];
   legendSelected: Record<string, boolean> | null;
   formatValue: (value: number) => string;
+  chartTheme: ThemePalette['chart'];
+  accentColor: string;
 }): EChartsOption {
+  const ct = input.chartTheme;
   const selected: Record<string, boolean> = { 合计: true };
   for (const game of input.games) selected[game.display_name] = false;
   if (input.legendSelected) {
@@ -221,11 +226,11 @@ function buildTrendChartOption(input: {
   return {
     tooltip: {
       trigger: 'axis',
-      backgroundColor: 'rgba(255, 255, 255, 0.98)',
-      borderColor: '#e5e7eb',
+      backgroundColor: ct.tooltipBg,
+      borderColor: ct.tooltipBorder,
       borderWidth: 1,
-      textStyle: { color: '#0f172a', fontSize: 12 },
-      extraCssText: 'border-radius:8px;box-shadow:0 8px 24px rgba(15,23,42,0.10);',
+      textStyle: { color: ct.tooltipText, fontSize: 12 },
+      extraCssText: 'border-radius:8px;box-shadow:0 8px 24px rgba(15,23,42,0.14);',
       valueFormatter: (value) =>
         typeof value === 'number' ? input.formatValue(value) : String(value ?? ''),
     },
@@ -236,12 +241,12 @@ function buildTrendChartOption(input: {
       itemHeight: 6,
       itemWidth: 10,
       itemGap: 8,
-      inactiveColor: '#cbd5e1',
-      textStyle: { fontSize: 10.5, color: '#475569' },
-      pageIconColor: '#2563eb',
-      pageIconInactiveColor: '#cbd5e1',
+      inactiveColor: ct.legendInactive,
+      textStyle: { fontSize: 10.5, color: ct.legendText },
+      pageIconColor: input.accentColor,
+      pageIconInactiveColor: ct.legendInactive,
       pageIconSize: 9,
-      pageTextStyle: { color: '#64748b', fontSize: 10 },
+      pageTextStyle: { color: ct.axisLabel, fontSize: 10 },
       selected,
       selectedMode: true,
     },
@@ -250,12 +255,12 @@ function buildTrendChartOption(input: {
       type: 'category',
       data: input.buckets,
       boundaryGap: false,
-      axisLine: { show: true, lineStyle: { color: '#e5e7eb' } },
+      axisLine: { show: true, lineStyle: { color: ct.axisLine } },
       axisTick: { show: false },
       axisLabel: {
         fontSize: 10,
         margin: 5,
-        color: '#64748b',
+        color: ct.axisLabel,
         hideOverlap: Boolean(input.clock) || !input.isDaily,
         interval: input.clock
           ? clockAxisInterval(input.buckets)
@@ -273,10 +278,10 @@ function buildTrendChartOption(input: {
       axisLabel: {
         fontSize: 10,
         margin: 6,
-        color: '#64748b',
+        color: ct.axisLabel,
         formatter: (value: number) => (value >= 10000 ? `${(value / 10000).toFixed(1)}万` : String(value)),
       },
-      splitLine: { lineStyle: { type: 'dashed', color: '#eef2f6' } },
+      splitLine: { lineStyle: { type: 'dashed', color: ct.splitLine } },
     },
     series: [
       {
@@ -288,7 +293,7 @@ function buildTrendChartOption(input: {
         z: 3,
         lineStyle: { width: 2, type: 'solid' as const, color: input.color },
         itemStyle: { color: input.color },
-        areaStyle: { opacity: 0.1 },
+        areaStyle: { opacity: 0.11 },
         data: input.totals,
       },
       ...input.games.map((game) => ({
@@ -310,15 +315,25 @@ function buildRevenueChartOption(input: {
   games: HomeMonthlyGameSeries[];
   totals: number[];
   legendSelected: Record<string, boolean> | null;
+  chartTheme: ThemePalette['chart'];
+  accentColor: string;
 }): EChartsOption {
+  const color =
+    input.channel === 'wechat'
+      ? input.chartTheme.channelWechat
+      : input.channel === 'douyin'
+        ? input.chartTheme.channelDouyin
+        : input.chartTheme.channelTotal;
   return buildTrendChartOption({
-    color: CHANNEL_META[input.channel].color,
+    color,
     isDaily: input.isDaily,
     buckets: input.buckets,
     games: input.games.map((game) => ({ display_name: game.display_name, values: game.revenue })),
     totals: input.totals,
     legendSelected: input.legendSelected,
     formatValue: (value) => `${formatYuan(value)} 元`,
+    chartTheme: input.chartTheme,
+    accentColor: input.accentColor,
   });
 }
 
@@ -350,10 +365,12 @@ function GameSparkline({
   values,
   tone,
   title,
+  chartTheme,
 }: {
   values: number[];
   tone: 'gold' | 'teal' | 'muted';
   title: string;
+  chartTheme: ThemePalette['chart'];
 }) {
   const gradId = useId().replace(/:/g, '');
   const width = 62;
@@ -377,7 +394,7 @@ function GameSparkline({
           y1={height - 5}
           x2={width - padX}
           y2={height - 5}
-          stroke="#cbd5e1"
+          stroke={chartTheme.sparkFlat}
           strokeWidth="1.4"
           strokeDasharray="2.5 2.5"
         />
@@ -385,7 +402,7 @@ function GameSparkline({
     );
   }
 
-  const strokeColor = tone === 'gold' ? '#d97706' : '#0d9488';
+  const strokeColor = tone === 'gold' ? chartTheme.channelTotal : chartTheme.activityDau;
   const innerW = width - padX * 2;
   const innerH = height - padY * 2;
   const pts = recent.map((v, idx) => {
@@ -453,6 +470,7 @@ function calcPlatformHeatPct(
  */
 export function HomePage() {
   const navigate = useNavigate();
+  const { palette } = useAppearance();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [dateKey, setDateKey] = useState('');
@@ -567,11 +585,13 @@ export function HomePage() {
             games: picked.games,
             totals: picked.totals,
             legendSelected,
+            chartTheme: palette.chart,
+            accentColor: palette.vars['--ga-accent'],
           }),
         ];
       }),
     ) as Record<RevenueChannel, EChartsOption>;
-  }, [dailyTrend, isDaily, legendSelected, monthlyTrend]);
+  }, [dailyTrend, isDaily, legendSelected, monthlyTrend, palette]);
 
   const activityWindow = isDaily ? activityDaily : activityMonthly;
   const activityOptions = useMemo(() => {
@@ -580,10 +600,11 @@ export function HomePage() {
       metrics.map((metric) => {
         const branch = metric === 'dau' ? activityWindow?.dau : activityWindow?.ad_show;
         const meta = ACTIVITY_META[metric];
+        const color = metric === 'dau' ? palette.chart.activityDau : palette.chart.activityAd;
         return [
           metric,
           buildTrendChartOption({
-            color: meta.color,
+            color,
             isDaily,
             buckets: activityWindow?.buckets || [],
             games: (branch?.games || []).map((game) => ({
@@ -593,16 +614,18 @@ export function HomePage() {
             totals: branch?.total || [],
             legendSelected: metric === 'dau' ? dauLegendSelected : adLegendSelected,
             formatValue: (value) => `${formatCount(value)} ${meta.unit}`,
+            chartTheme: palette.chart,
+            accentColor: palette.vars['--ga-accent'],
           }),
         ];
       }),
     ) as Record<ActivityMetric, EChartsOption>;
-  }, [activityWindow, adLegendSelected, dauLegendSelected, isDaily]);
+  }, [activityWindow, adLegendSelected, dauLegendSelected, isDaily, palette]);
 
   const onlineOption = useMemo(
     () =>
       buildTrendChartOption({
-        color: '#2563eb',
+        color: palette.chart.activityOnline,
         isDaily: false,
         clock: true,
         buckets: onlineToday?.buckets || [],
@@ -613,8 +636,10 @@ export function HomePage() {
         totals: onlineToday?.total || [],
         legendSelected: onlineLegendSelected,
         formatValue: (value) => `${formatCount(value)} 人`,
+        chartTheme: palette.chart,
+        accentColor: palette.vars['--ga-accent'],
       }),
-    [onlineLegendSelected, onlineToday],
+    [onlineLegendSelected, onlineToday, palette],
   );
 
   /** 每款游戏的近 14 日微缩曲线与当前实时在线人数索引 */
@@ -948,7 +973,12 @@ export function HomePage() {
                     </div>
                   </div>
                   <div className="home-card-banner-right">
-                    <GameSparkline values={sparkValues} tone={sparkTone} title={sparkTitle} />
+                    <GameSparkline
+                      values={sparkValues}
+                      tone={sparkTone}
+                      title={sparkTitle}
+                      chartTheme={palette.chart}
+                    />
                   </div>
                 </button>
 

@@ -21,7 +21,8 @@ import { OpsPage } from './pages/OpsPage';
 import { PlayerSnapshotPage } from './pages/PlayerSnapshotPage';
 import { PublishingPage } from './pages/PublishingPage';
 import { getPublicBase, installPublicApiPrefix } from './publicBase';
-import { antdTheme, registerAnalyticsChartTheme } from './theme';
+import { AppearanceProvider, useAppearance } from './context/AppearanceContext';
+import { registerAnalyticsChartTheme } from './theme';
 import './styles.css';
 
 registerAnalyticsChartTheme();
@@ -88,10 +89,19 @@ const router = createBrowserRouter([
   { path: '*', element: <Navigate to="/" replace /> },
 ], { basename: getPublicBase() || undefined });
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
+function ThemedRoot() {
+  const { antdTheme } = useAppearance();
+  return (
     <ConfigProvider locale={zhCN} theme={antdTheme}>
       <RouterProvider router={router} />
     </ConfigProvider>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <AppearanceProvider>
+      <ThemedRoot />
+    </AppearanceProvider>
   </React.StrictMode>,
 );

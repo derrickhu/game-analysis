@@ -3,7 +3,8 @@ import ReactECharts from 'echarts-for-react';
 import type { EChartsOption } from 'echarts';
 import type { EChartsReactProps } from 'echarts-for-react';
 
-import { ECHARTS_THEME_NAME, polishChartOption } from '../theme/echartsTheme';
+import { useAppearance } from '../context/AppearanceContext';
+import { ECHARTS_THEME_DARK, ECHARTS_THEME_NAME, polishChartOption } from '../theme/echartsTheme';
 
 export type AnalyticsChartProps = Omit<EChartsReactProps, 'option' | 'theme'> & {
   option: EChartsOption | Record<string, unknown>;
@@ -14,7 +15,7 @@ export type AnalyticsChartProps = Omit<EChartsReactProps, 'option' | 'theme'> & 
 };
 
 /**
- * 统一图表壳：注册主题 + 专业默认样式（渐变柱 / 平滑曲线 / 暗色 tooltip）。
+ * 统一图表壳：自动响应当前浅色/暗色皮肤主题 + 专业默认样式。
  */
 export function AnalyticsChart({
   option,
@@ -27,6 +28,9 @@ export function AnalyticsChart({
   className,
   ...rest
 }: AnalyticsChartProps) {
+  const { palette } = useAppearance();
+  const activeTheme = palette.isDark ? ECHARTS_THEME_DARK : ECHARTS_THEME_NAME;
+
   const polished = useMemo(() => {
     try {
       return polishChartOption(option);
@@ -38,7 +42,8 @@ export function AnalyticsChart({
 
   const chart = (
     <ReactECharts
-      theme={ECHARTS_THEME_NAME}
+      key={activeTheme}
+      theme={activeTheme}
       option={polished}
       notMerge={notMerge}
       lazyUpdate={lazyUpdate}

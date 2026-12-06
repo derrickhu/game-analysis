@@ -12,6 +12,7 @@ import {
 import { tokens } from './tokens';
 
 export const ECHARTS_THEME_NAME = 'gp-analytics';
+export const ECHARTS_THEME_DARK = 'gp-analytics-dark';
 
 const axisCommon = {
   axisLine: { show: false },
@@ -120,6 +121,98 @@ export function registerAnalyticsChartTheme(): void {
       borderColor: tokens.color.border,
       handleStyle: { color: chartColors.primary },
       textStyle: { color: tokens.color.textMuted },
+    },
+  });
+
+  const axisDark = {
+    axisLine: { show: false },
+    axisTick: { show: false },
+    axisLabel: {
+      color: '#8b98ae',
+      fontSize: 11,
+      fontFamily: tokens.font.sans,
+      margin: 10,
+    },
+    splitLine: {
+      show: true,
+      lineStyle: {
+        color: '#1e2534',
+        type: 'dashed' as const,
+        width: 1,
+      },
+    },
+    splitArea: { show: false },
+  };
+
+  echarts.registerTheme(ECHARTS_THEME_DARK, {
+    color: [...CHART_SERIES_PALETTE],
+    backgroundColor: 'transparent',
+    textStyle: {
+      color: '#cbd5e1',
+      fontFamily: tokens.font.sans,
+      fontSize: 12,
+    },
+    title: {
+      textStyle: {
+        color: '#f1f5f9',
+        fontWeight: 650,
+        fontSize: 14,
+        fontFamily: tokens.font.sans,
+      },
+      subtextStyle: { color: '#8b98ae', fontSize: 12 },
+    },
+    legend: {
+      textStyle: {
+        color: '#94a3b8',
+        fontSize: 12,
+        fontFamily: tokens.font.sans,
+      },
+      inactiveColor: '#3a4458',
+    },
+    tooltip: {
+      backgroundColor: 'rgba(18, 22, 31, 0.96)',
+      borderColor: '#2a3345',
+      borderWidth: 1,
+      textStyle: {
+        color: '#f1f5f9',
+        fontSize: 12,
+        fontFamily: tokens.font.sans,
+      },
+      extraCssText: 'border-radius:10px;box-shadow:0 12px 30px rgba(0,0,0,0.45);',
+    },
+    categoryAxis: axisDark,
+    valueAxis: { ...axisDark, axisLine: { show: false } },
+    logAxis: axisDark,
+    timeAxis: axisDark,
+    line: {
+      itemStyle: { borderWidth: 2 },
+      lineStyle: { width: 2.25 },
+      symbolSize: 6,
+      symbol: 'circle',
+      smooth: 0.32,
+    },
+    bar: {
+      itemStyle: { borderRadius: [5, 5, 2, 2] },
+      barMaxWidth: 38,
+      barGap: '28%',
+    },
+    pie: {
+      itemStyle: {
+        borderColor: '#12161f',
+        borderWidth: 2.5,
+      },
+    },
+    funnel: {
+      itemStyle: {
+        borderColor: '#12161f',
+        borderWidth: 2,
+      },
+    },
+    dataZoom: {
+      fillerColor: 'rgba(59, 130, 246, 0.18)',
+      borderColor: '#222836',
+      handleStyle: { color: '#60a5fa' },
+      textStyle: { color: '#8b98ae' },
     },
   });
 }
