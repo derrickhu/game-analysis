@@ -14,6 +14,8 @@ import {
 import { toLocalDateKey } from './ltv';
 import { isPlatformFilterActive } from './platform-filter';
 import { buildTencentAdsDryRunPayload } from '../postbacks/tencent-ads';
+import { ensurePublishingTables, listGiftCodeMaps, type GiftCodeAttributionRow } from '../publishing-db';
+import { classifyChannelGroup, resolveWeChatScene } from '../wechat-scene-map';
 
 const USER_KEY_SQL = "COALESCE(NULLIF(user_id, ''), anonymous_id)";
 
@@ -226,14 +228,18 @@ function matchType(params: Record<string, unknown>, provider: string): string {
   const match = str(params.match_source || params.attr_match_source);
   if (match === 'gdt_vid' || match === 'click_id' || match === 'cb') return 'deterministic';
   if (match === 'campaign_params' || match === 'utm') return 'parameter';
+  if (match === 'code_backfill') return 'code_backfill';
+  if (match === 'scene') return 'scene';
   if (provider === 'organic') return 'organic';
   return 'fallback';
 }
 
 function confidenceFor(match: string, type: string): number {
   if (match === 'deterministic') return 1;
-  if (match === 'parameter') return 0.75;
+  if (match === 'parameter') return 0.85;
+  if (match === 'code_backfill') return 0.8;
   if (type === 'share') return 0.7;
+  if (match === 'scene') return 0.65;
   if (type === 'organic') return 0.5;
   return 0.2;
 }
@@ -385,43 +391,151 @@ function selectRegistrationDayFirstTouch(
   return onRegistrationDay.reduce((min, t) => (t.event_ts < min.event_ts ? t : min));
 }
 
+interface RedeemAttributionEvent {
+  user_key: string;
+  event_ts: number;
+  code: string;
+}
+
+const BACKFILL_ELIGIBLE_PROVIDERS = new Set([
+  '',
+  'organic',
+  'unknown',
+  'wx_search',
+  'wx_search_recent',
+  'wx_discover_recent',
+  'wx_game_pool',
+  'wx_wxacode',
+  'wx_qrcode',
+]);
+
+async function listRedeemAttributionByUser(gameKey: string): Promise<Map<string, RedeemAttributionEvent[]>> {
+  const pool = await getMysqlPool();
+  const [rows] = await pool.query(
+    `SELECT ${USER_KEY_SQL} AS user_key, event_ts, params_json
+       FROM analytics_events
+      WHERE game_key = ?
+        AND event_name = 'redeem_attribution'
+        AND ${USER_KEY_SQL} <> ''
+      ORDER BY event_ts ASC`,
+    [gameKey],
+  );
+  const out = new Map<string, RedeemAttributionEvent[]>();
+  for (const r of rows as Array<{ user_key: string; event_ts: number; params_json: unknown }>) {
+    const p = parseJsonObject(r.params_json);
+    const code = str(p.code).toUpperCase();
+    if (!r.user_key || !code) continue;
+    const list = out.get(r.user_key) || [];
+    list.push({ user_key: r.user_key, event_ts: Number(r.event_ts || 0), code });
+    out.set(r.user_key, list);
+  }
+  return out;
+}
+
 export async function resolveUserAttribution(gameKey: string): Promise<number> {
-  await initAttributionStorage();
-  const [firstSeen, touchpointsByUser] = await Promise.all([
+  await Promise.all([initAttributionStorage(), ensurePublishingTables()]);
+  const [firstSeen, touchpointsByUser, giftCodeMaps, redeemsByUser] = await Promise.all([
     listFirstSeen(gameKey),
     listTouchpointsByUser(gameKey),
+    listGiftCodeMaps(gameKey),
+    listRedeemAttributionByUser(gameKey),
   ]);
+  const giftMapByCode = new Map<string, GiftCodeAttributionRow>(
+    giftCodeMaps.map((g) => [g.code.toUpperCase(), g]),
+  );
   const now = Date.now();
+  const SEVEN_DAYS_MS = 7 * 86_400_000;
+
   const rows: UserAttributionRow[] = firstSeen.map((user) => {
+    const firstSeenTs = Number(user.first_seen_ts || 0);
     const touch = selectRegistrationDayFirstTouch(
-      Number(user.first_seen_ts || 0),
+      firstSeenTs,
       touchpointsByUser.get(user.user_key),
     );
     const raw = touch ? parseJsonObject(touch.raw_json) : {};
-    const provider = touch?.provider || 'organic';
-    const type = touch ? attributionType(raw, provider) : 'organic';
-    const match = touch ? matchType(raw, provider) : 'organic';
+    let provider = touch?.provider || 'organic';
+    let channel = touch?.channel || provider;
+    let campaignId = touch?.campaign_id || '';
+    const adgroupId = touch?.adgroup_id || '';
+    let creativeId = touch?.creative_id || '';
+    const clickId = touch?.click_id || '';
+    const gdtVid = touch?.gdt_vid || '';
+    const launchScene = touch?.launch_scene || '';
+    let type = touch ? attributionType(raw, provider) : 'organic';
+    let match = touch ? matchType(raw, provider) : 'organic';
+    let mergedRaw: Record<string, unknown> = { ...raw };
+
+    // 轨 C：微信 scene 语义翻译（消除 organic / 裸 scene_xxxx 黑盒）
+    if ((provider === 'organic' || provider === 'unknown') && launchScene && !clickId && !gdtVid) {
+      const mapped = resolveWeChatScene(launchScene);
+      if (mapped) {
+        channel = mapped.channel;
+        mergedRaw.channel_group = mapped.channelGroup;
+        if (mapped.channelGroup !== 'organic_other') {
+          provider = mapped.channel;
+          match = 'scene';
+          type = mapped.channelGroup === 'social_viral' ? 'share' : 'scene';
+        }
+      }
+    }
+
+    // 轨 D：域外口令码 7 天内反向染色（绝不覆盖确定性付费点击 gdt_vid / click_id）
+    const hasDeterministicPaid = Boolean(clickId || gdtVid || match === 'deterministic');
+    if (!hasDeterministicPaid && BACKFILL_ELIGIBLE_PROVIDERS.has(provider.toLowerCase()) && giftMapByCode.size > 0) {
+      const redeems = redeemsByUser.get(user.user_key) || [];
+      const hit = redeems.find(
+        (ev) =>
+          giftMapByCode.has(ev.code) &&
+          (firstSeenTs <= 0 || (ev.event_ts >= firstSeenTs - 86_400_000 && ev.event_ts <= firstSeenTs + SEVEN_DAYS_MS)),
+      );
+      if (hit) {
+        const gm = giftMapByCode.get(hit.code)!;
+        provider = gm.provider;
+        channel = gm.channel;
+        campaignId = gm.campaign_id || campaignId;
+        creativeId = gm.creative_id || creativeId;
+        type = 'code_backfill';
+        match = 'code_backfill';
+        mergedRaw = {
+          ...mergedRaw,
+          channel_group: gm.channel_group,
+          code_backfill_code: gm.code,
+          creator_id: gm.creator_id,
+          hook_type: gm.hook_type,
+        };
+      }
+    }
+
+    if (!mergedRaw.channel_group) {
+      mergedRaw.channel_group = classifyChannelGroup({
+        provider,
+        channel,
+        launchScene,
+        attributionType: type,
+      });
+    }
+
     return {
       game_key: gameKey,
       user_key: user.user_key,
       user_id: user.user_id || '',
       anonymous_id: user.anonymous_id || '',
       analytics_platform: str(user.analytics_platform),
-      first_seen_ts: Number(user.first_seen_ts || 0),
-      attributed_at: touch?.event_ts || Number(user.first_seen_ts || 0),
+      first_seen_ts: firstSeenTs,
+      attributed_at: touch?.event_ts || firstSeenTs,
       attribution_type: type,
       match_type: match,
       confidence: confidenceFor(match, type),
       provider,
-      channel: touch?.channel || provider,
-      campaign_id: touch?.campaign_id || '',
-      adgroup_id: touch?.adgroup_id || '',
-      creative_id: touch?.creative_id || '',
-      click_id: touch?.click_id || '',
-      gdt_vid: touch?.gdt_vid || '',
-      launch_scene: touch?.launch_scene || '',
+      channel,
+      campaign_id: campaignId,
+      adgroup_id: adgroupId,
+      creative_id: creativeId,
+      click_id: clickId,
+      gdt_vid: gdtVid,
+      launch_scene: launchScene,
       touch_id: touch?.touch_id || '',
-      raw_json: stringifyJson(touch?.raw_json),
+      raw_json: stringifyJson(mergedRaw),
       updated_at: now,
     };
   });

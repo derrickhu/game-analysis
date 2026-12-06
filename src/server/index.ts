@@ -24,11 +24,13 @@ import { startScheduler } from './scheduler';
 import { registerRealtimeRoutes } from './routes/realtime';
 import { registerGameManageRoutes } from './routes/game-manage';
 import { registerAiSemanticRoutes } from './routes/ai-semantic';
+import { registerPublishingRoutes } from './routes/publishing';
 import { ensureAnalyticsSchema } from './analytics-db';
 import { ensureLtvTables } from './ltv-db';
 import { ensureGameManageTables } from './game-manage';
 import { ensureFactTables } from './fact-tables';
 import { ensureGovernanceTables } from './data-governance';
+import { ensurePublishingTables } from './publishing-db';
 import { findAnalyticsGame } from './config/analytics-games';
 import { initSnapshotStorage } from './snapshot-db';
 import { ensureAllGameIcons, resolveServedGameIconFile } from './game-icons';
@@ -169,6 +171,7 @@ async function start(): Promise<void> {
   await registerRealtimeRoutes(app);
   await registerGameManageRoutes(app);
   await registerAiSemanticRoutes(app);
+  await registerPublishingRoutes(app);
 
   const distDir = path.join(config.rootDir, 'dist');
   if (fs.existsSync(path.join(distDir, 'index.html'))) {
@@ -194,6 +197,7 @@ async function start(): Promise<void> {
     await ensureGameManageTables();
     await ensureFactTables();
     await ensureGovernanceTables();
+    await ensurePublishingTables();
   } catch (error) {
     app.log.error(error, '存储初始化失败');
     process.exit(1);
