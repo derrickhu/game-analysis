@@ -1,6 +1,8 @@
 import { getMysqlPool, isMysqlMode } from './db';
+import { getConfig } from './config';
 import { getEnabledAnalyticsGames } from './config/analytics-games';
-import { ALL_GAMES } from '../shared/games';
+import { ALL_GAMES, resolveCanonicalGameKey } from '../shared/games';
+import { toShanghaiDateKey, toShanghaiHourKey } from './time';
 
 /**
  * 数据治理与 AI Agent 语义底座：
@@ -275,13 +277,15 @@ export async function runStudioDataQualityAudit(): Promise<DataQualityAuditSumma
   const detected: Array<Omit<BiAnomalyRow, 'status' | 'first_detected_at' | 'last_detected_at'>> = [];
   const expiredTokens: Array<{ provider: string; game_key: string; expired_days: number }> = [];
 
-  // 1) 外部平台 OAuth Token 过期/临期巡检
+  // 1) 外部平台 OAuth Token 过期/临期巡检（跳过按需自动续期的 2h client_credential 缓存：wechat_publisher / douyin_publisher）
   const [tokenRows] = await pool.query(
     `SELECT provider, game_key, subject_id, expires_at FROM external_api_tokens`,
   );
   const canonicalKeys = new Set(ALL_GAMES.map((g) => g.gameKey));
+  const autoRefreshingClientCredProviders = new Set(['wechat_publisher', 'douyin_publisher']);
   for (const row of tokenRows as Array<{ provider: string; game_key: string; expires_at: number }>) {
     if (!canonicalKeys.has(row.game_key)) continue;
+    if (autoRefreshingClientCredProviders.has(row.provider)) continue;
     const exp = Number(row.expires_at || 0);
     if (exp <= 0) continue;
     const diffDays = Math.round((now - exp) / 86_400_000);
@@ -449,6 +453,78 @@ export async function runStudioDataQualityAudit(): Promise<DataQualityAuditSumma
         title: `business_daily_inputs 存在未登记历史脏 Key「${r.game_key}」`,
         detail: `含 ${r.cnt} 天记录（毛收入 ¥${r.rev}），需核对是否已合并至规范 game_key 后清理。`,
         metric_value: Number(r.rev || 0),
+        threshold_value: 0,
+      });
+    }
+  }
+
+  // 4) 微信流量主“有埋点曝光却无流量主收入”与“汇总接口延迟超 24h”自动巡检
+  const shanghaiHour = Number(toShanghaiHourKey(now).slice(11, 13));
+  const configuredWxKeys = new Set(
+    getConfig().wechatPublisher.gameMappings.map((m) => resolveCanonicalGameKey(m.gameKey)),
+  );
+  if (shanghaiHour >= 12 && configuredWxKeys.size > 0) {
+    const yesterday = toShanghaiDateKey(now - 86_400_000);
+    const [adShowRows] = await pool.query(
+      `SELECT game_key, SUM(ad_show_cnt) AS shows
+         FROM analytics_user_daily
+        WHERE date_key = ? AND platform = 'wechat'
+        GROUP BY game_key
+       HAVING SUM(ad_show_cnt) >= 5`,
+      [yesterday],
+    );
+    const [bizYdayRows] = await pool.query(
+      `SELECT game_key, wechat_ad_revenue_cny, wechat_ad_impressions
+         FROM business_daily_inputs
+        WHERE date_key = ?`,
+      [yesterday],
+    );
+    const bizYdayMap = new Map<string, { rev: number; imp: number }>();
+    for (const r of bizYdayRows as Array<{ game_key: string; wechat_ad_revenue_cny: number; wechat_ad_impressions: number }>) {
+      bizYdayMap.set(String(r.game_key), {
+        rev: Number(r.wechat_ad_revenue_cny || 0),
+        imp: Number(r.wechat_ad_impressions || 0),
+      });
+    }
+    for (const r of adShowRows as Array<{ game_key: string; shows: number }>) {
+      const gKey = resolveCanonicalGameKey(String(r.game_key));
+      if (!configuredWxKeys.has(gKey)) continue;
+      const shows = Number(r.shows || 0);
+      const biz = bizYdayMap.get(gKey);
+      if (!biz || (biz.imp <= 0 && biz.rev <= 0)) {
+        detected.push({
+          anomaly_key: `publisher_missing_revenue:${gKey}`,
+          game_key: gKey,
+          severity: 'P1',
+          category: 'publisher_sync',
+          title: `昨日（${yesterday}）微信有 ${shows} 次广告曝光，但流量主收入仍为 0`,
+          detail: `次日 12:00 后微信 adpos_general 与 adunit_general 均未返回 ${yesterday} 数据，请排查小游戏流量主开通状态、广告位绑定或 AppSecret 权限。`,
+          metric_value: shows,
+          threshold_value: 5,
+        });
+      }
+    }
+
+    const dayBeforeYesterday = toShanghaiDateKey(now - 2 * 86_400_000);
+    const [staleFallbackRows] = await pool.query(
+      `SELECT game_key, COUNT(*) AS cnt
+         FROM wechat_publisher_ad_daily
+        WHERE date_key = ?
+          AND JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$._source')) = 'adunit_fallback'
+        GROUP BY game_key`,
+      [dayBeforeYesterday],
+    );
+    for (const r of staleFallbackRows as Array<{ game_key: string; cnt: number }>) {
+      const gKey = String(r.game_key);
+      if (!configuredWxKeys.has(gKey)) continue;
+      detected.push({
+        anomaly_key: `publisher_adpos_delayed:${gKey}`,
+        game_key: gKey,
+        severity: 'P2',
+        category: 'publisher_sync',
+        title: `${dayBeforeYesterday} 微信汇总接口延迟超 24h（当前由明细兜底）`,
+        detail: `微信 publisher_adpos_general 仍未补发 ${dayBeforeYesterday} 精准汇总行，看板当前以 publisher_adunit_general 聚合数据展示，待官方出数后将自动校准。`,
+        metric_value: Number(r.cnt || 0),
         threshold_value: 0,
       });
     }

@@ -64,68 +64,182 @@ interface WechatPublisherAdunitResponse extends WechatPublisherBaseResponse {
 }
 
 const tokenCache = new Map<string, WechatAccessTokenCacheEntry>();
+const tokenLocks = new Map<string, Promise<string>>();
+const STABLE_TOKEN_URL = 'https://api.weixin.qq.com/cgi-bin/stable_token';
+const FETCH_TIMEOUT_MS = 15_000;
+const MAX_PAGES = 50;
 
-async function getAccessToken(mapping: WechatPublisherGameMapping): Promise<string> {
-  const cached = tokenCache.get(mapping.appId);
-  if (cached && cached.expiresAt > Date.now() + 60_000) {
-    return cached.accessToken;
-  }
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
+function isWechatTokenError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /\b(40001|40014|42001)\b|access[_ ]token|invalid credential|expired/i.test(message);
+}
+
+function isWechatRetryableError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /system error|errcode=-1|ret=-1|timeout|aborted|ECONNRESET|ETIMEDOUT|fetch failed/i.test(message);
+}
+
+async function invalidateWechatToken(mapping: WechatPublisherGameMapping): Promise<void> {
+  tokenCache.delete(mapping.appId);
   const tokenGameKey = resolveCanonicalGameKey(mapping.gameKey);
-  const stored = await getExternalApiToken({
-    provider: 'wechat_publisher',
-    gameKey: tokenGameKey,
-    subjectId: mapping.appId,
-  }) ?? (tokenGameKey === mapping.gameKey ? null : await getExternalApiToken({
-    provider: 'wechat_publisher',
-    gameKey: mapping.gameKey,
-    subjectId: mapping.appId,
-  }));
-  if (stored?.access_token && stored.expires_at > Date.now() + 60_000) {
-    tokenCache.set(mapping.appId, {
-      accessToken: stored.access_token,
-      expiresAt: stored.expires_at,
-    });
-    return stored.access_token;
-  }
-
-  const url = new URL('https://api.weixin.qq.com/cgi-bin/token');
-  url.searchParams.set('grant_type', 'client_credential');
-  url.searchParams.set('appid', mapping.appId);
-  url.searchParams.set('secret', mapping.appSecret);
-
-  const response = await fetch(url, {
-    headers: { 'User-Agent': 'GameAnalysisWechatPublisher/1.0' },
-  });
-  const json = (await response.json()) as WechatTokenResponse;
-  if (!response.ok || !json.access_token) {
-    throw new Error(`微信 access_token 获取失败: ${json.errmsg || response.statusText}`);
-  }
-
-  const expiresIn = Math.max(60, Number(json.expires_in || 7200));
-  const expiresAt = Date.now() + (expiresIn - 60) * 1000;
-  tokenCache.set(mapping.appId, {
-    accessToken: json.access_token,
-    expiresAt,
-  });
   await upsertExternalApiToken({
     provider: 'wechat_publisher',
     gameKey: tokenGameKey,
     subjectId: mapping.appId,
-    accessToken: json.access_token,
-    expiresAt,
-    metadata: { appId: mapping.appId },
+    accessToken: '',
+    expiresAt: 0,
+    metadata: { appId: mapping.appId, invalidated: true },
   });
-  return json.access_token;
+}
+
+async function fetchStableAccessToken(
+  mapping: WechatPublisherGameMapping,
+  forceRefresh: boolean,
+): Promise<{ accessToken: string; expiresAt: number }> {
+  const response = await fetch(STABLE_TOKEN_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': 'GameAnalysisWechatPublisher/1.0',
+    },
+    body: JSON.stringify({
+      grant_type: 'client_credential',
+      appid: mapping.appId,
+      secret: mapping.appSecret,
+      force_refresh: forceRefresh,
+    }),
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
+  const json = (await response.json()) as WechatTokenResponse;
+  if (!response.ok || !json.access_token) {
+    throw new Error(`微信 stable_token 获取失败: ${json.errmsg || response.statusText} (errcode=${json.errcode ?? response.status})`);
+  }
+
+  const expiresIn = Math.max(60, Number(json.expires_in || 7200));
+  const expiresAt = Date.now() + (expiresIn - 60) * 1000;
+  return { accessToken: json.access_token, expiresAt };
+}
+
+async function getAccessToken(
+  mapping: WechatPublisherGameMapping,
+  opts: { skipCache?: boolean; forceRefresh?: boolean } = {},
+): Promise<string> {
+  if (!opts.skipCache && !opts.forceRefresh) {
+    const pending = tokenLocks.get(mapping.appId);
+    if (pending) return pending;
+  }
+
+  const load = async (): Promise<string> => {
+    if (!opts.skipCache && !opts.forceRefresh) {
+      const cached = tokenCache.get(mapping.appId);
+      if (cached && cached.expiresAt > Date.now() + 60_000) {
+        return cached.accessToken;
+      }
+
+      const tokenGameKey = resolveCanonicalGameKey(mapping.gameKey);
+      const stored =
+        (await getExternalApiToken({
+          provider: 'wechat_publisher',
+          gameKey: tokenGameKey,
+          subjectId: mapping.appId,
+        })) ??
+        (tokenGameKey === mapping.gameKey
+          ? null
+          : await getExternalApiToken({
+              provider: 'wechat_publisher',
+              gameKey: mapping.gameKey,
+              subjectId: mapping.appId,
+            }));
+      if (stored?.access_token && stored.expires_at > Date.now() + 60_000) {
+        tokenCache.set(mapping.appId, {
+          accessToken: stored.access_token,
+          expiresAt: stored.expires_at,
+        });
+        return stored.access_token;
+      }
+    }
+
+    const tokenGameKey = resolveCanonicalGameKey(mapping.gameKey);
+    const { accessToken, expiresAt } = await fetchStableAccessToken(mapping, Boolean(opts.forceRefresh));
+    tokenCache.set(mapping.appId, { accessToken, expiresAt });
+    await upsertExternalApiToken({
+      provider: 'wechat_publisher',
+      gameKey: tokenGameKey,
+      subjectId: mapping.appId,
+      accessToken,
+      expiresAt,
+      metadata: { appId: mapping.appId, tokenMode: 'stable_token' },
+    });
+    return accessToken;
+  };
+
+  if (opts.skipCache || opts.forceRefresh) {
+    return load();
+  }
+  const promise = load().finally(() => {
+    tokenLocks.delete(mapping.appId);
+  });
+  tokenLocks.set(mapping.appId, promise);
+  return promise;
+}
+
+async function withWechatRetry<T>(
+  mapping: WechatPublisherGameMapping,
+  action: string,
+  fn: (accessToken: string) => Promise<T>,
+): Promise<T> {
+  let lastError: unknown;
+  let lastToken = '';
+  let skipCache = false;
+  let forceRefresh = false;
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      if (attempt > 0 && !skipCache) {
+        await sleep(600 * 2 ** (attempt - 1));
+      }
+      const token = await getAccessToken(mapping, { skipCache, forceRefresh });
+      lastToken = token;
+      skipCache = false;
+      forceRefresh = false;
+      return await fn(token);
+    } catch (error) {
+      lastError = error;
+      if (isWechatTokenError(error) && attempt < 2) {
+        console.warn(
+          `[wechat_publisher] ${mapping.gameKey} ${action} token 失效，刷新重试 attempt=${attempt + 1}:`,
+          error instanceof Error ? error.message : error,
+        );
+        await invalidateWechatToken(mapping);
+        // 第一次先用 stable_token(force_refresh=false) 获取当前有效共享 token；若第二次仍失效才 force_refresh=true
+        skipCache = true;
+        forceRefresh = attempt >= 1 && Boolean(lastToken);
+        continue;
+      }
+      if (isWechatRetryableError(error) && attempt < 2) {
+        console.warn(
+          `[wechat_publisher] ${mapping.gameKey} ${action} 可重试失败 attempt=${attempt + 1}:`,
+          error instanceof Error ? error.message : error,
+        );
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw lastError;
 }
 
 function assertPublisherResponseOk(action: string, json: WechatPublisherBaseResponse): void {
   const ret = json.base_resp?.ret;
   if (ret !== undefined && ret !== 0) {
-    throw new Error(`微信流量主 ${action} 调用失败: ${json.base_resp?.err_msg || ret}`);
+    throw new Error(`微信流量主 ${action} 调用失败: ${json.base_resp?.err_msg || ret} (ret=${ret})`);
   }
   if (json.errcode !== undefined && json.errcode !== 0) {
-    throw new Error(`微信流量主 ${action} 调用失败: ${json.errmsg || json.errcode}`);
+    throw new Error(`微信流量主 ${action} 调用失败: ${json.errmsg || json.errcode} (errcode=${json.errcode})`);
   }
 }
 
@@ -134,32 +248,39 @@ export async function getWechatPublisherAdposGeneral(input: {
   fromDate: string;
   toDate: string;
 }): Promise<{ rows: WechatPublisherAdposRow[]; total: number }> {
-  const accessToken = await getAccessToken(input.mapping);
-  const rows: WechatPublisherAdposRow[] = [];
-  let page = 1;
-  let total = 0;
+  return withWechatRetry(input.mapping, 'publisher_adpos_general', async (accessToken) => {
+    const rows: WechatPublisherAdposRow[] = [];
+    let page = 1;
+    let total = 0;
 
-  do {
-    const url = new URL('https://api.weixin.qq.com/publisher/stat');
-    url.searchParams.set('action', 'publisher_adpos_general');
-    url.searchParams.set('access_token', accessToken);
-    url.searchParams.set('page', String(page));
-    url.searchParams.set('page_size', '200');
-    url.searchParams.set('start_date', input.fromDate);
-    url.searchParams.set('end_date', input.toDate);
+    do {
+      const url = new URL('https://api.weixin.qq.com/publisher/stat');
+      url.searchParams.set('action', 'publisher_adpos_general');
+      url.searchParams.set('access_token', accessToken);
+      url.searchParams.set('page', String(page));
+      url.searchParams.set('page_size', '200');
+      url.searchParams.set('start_date', input.fromDate);
+      url.searchParams.set('end_date', input.toDate);
 
-    const response = await fetch(url, {
-      headers: { 'User-Agent': 'GameAnalysisWechatPublisher/1.0' },
-    });
-    const json = (await response.json()) as WechatPublisherAdposResponse;
-    assertPublisherResponseOk('publisher_adpos_general', json);
+      const response = await fetch(url, {
+        headers: { 'User-Agent': 'GameAnalysisWechatPublisher/1.0' },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+      if (!response.ok) {
+        throw new Error(`微信流量主 publisher_adpos_general HTTP ${response.status}`);
+      }
+      const json = (await response.json()) as WechatPublisherAdposResponse;
+      assertPublisherResponseOk('publisher_adpos_general', json);
 
-    rows.push(...(json.list || []));
-    total = Number(json.total_num || rows.length);
-    page += 1;
-  } while (rows.length < total);
+      const list = json.list || [];
+      rows.push(...list);
+      total = Number(json.total_num || rows.length);
+      if (list.length === 0) break;
+      page += 1;
+    } while (rows.length < total && page <= MAX_PAGES);
 
-  return { rows, total };
+    return { rows, total: rows.length };
+  });
 }
 
 export async function getWechatPublisherAdunitGeneral(input: {
@@ -167,32 +288,39 @@ export async function getWechatPublisherAdunitGeneral(input: {
   fromDate: string;
   toDate: string;
 }): Promise<{ rows: WechatPublisherAdunitRow[]; total: number }> {
-  const accessToken = await getAccessToken(input.mapping);
-  const rows: WechatPublisherAdunitRow[] = [];
-  let page = 1;
-  let total = 0;
+  return withWechatRetry(input.mapping, 'publisher_adunit_general', async (accessToken) => {
+    const rows: WechatPublisherAdunitRow[] = [];
+    let page = 1;
+    let total = 0;
 
-  do {
-    const url = new URL('https://api.weixin.qq.com/publisher/stat');
-    url.searchParams.set('action', 'publisher_adunit_general');
-    url.searchParams.set('access_token', accessToken);
-    url.searchParams.set('page', String(page));
-    url.searchParams.set('page_size', '200');
-    url.searchParams.set('start_date', input.fromDate);
-    url.searchParams.set('end_date', input.toDate);
+    do {
+      const url = new URL('https://api.weixin.qq.com/publisher/stat');
+      url.searchParams.set('action', 'publisher_adunit_general');
+      url.searchParams.set('access_token', accessToken);
+      url.searchParams.set('page', String(page));
+      url.searchParams.set('page_size', '200');
+      url.searchParams.set('start_date', input.fromDate);
+      url.searchParams.set('end_date', input.toDate);
 
-    const response = await fetch(url, {
-      headers: { 'User-Agent': 'GameAnalysisWechatPublisher/1.0' },
-    });
-    const json = (await response.json()) as WechatPublisherAdunitResponse;
-    assertPublisherResponseOk('publisher_adunit_general', json);
+      const response = await fetch(url, {
+        headers: { 'User-Agent': 'GameAnalysisWechatPublisher/1.0' },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+      if (!response.ok) {
+        throw new Error(`微信流量主 publisher_adunit_general HTTP ${response.status}`);
+      }
+      const json = (await response.json()) as WechatPublisherAdunitResponse;
+      assertPublisherResponseOk('publisher_adunit_general', json);
 
-    rows.push(...(json.list || []));
-    total = Number(json.total_num || rows.length);
-    page += 1;
-  } while (rows.length < total);
+      const list = json.list || [];
+      rows.push(...list);
+      total = Number(json.total_num || rows.length);
+      if (list.length === 0) break;
+      page += 1;
+    } while (rows.length < total && page <= MAX_PAGES);
 
-  return { rows, total };
+    return { rows, total: rows.length };
+  });
 }
 
 interface WechatAccountBasicInfoResponse extends WechatPublisherBaseResponse {
@@ -225,24 +353,25 @@ function normalizeWechatHeadImageUrl(rawUrl: string): string {
 export async function getWechatAccountBasicInfo(
   mapping: WechatPublisherGameMapping,
 ): Promise<WechatMinigameBasicInfo> {
-  const accessToken = await getAccessToken(mapping);
-  const url = new URL('https://api.weixin.qq.com/cgi-bin/account/getaccountbasicinfo');
-  url.searchParams.set('access_token', accessToken);
+  return withWechatRetry(mapping, 'getaccountbasicinfo', async (accessToken) => {
+    const url = new URL('https://api.weixin.qq.com/cgi-bin/account/getaccountbasicinfo');
+    url.searchParams.set('access_token', accessToken);
 
-  const response = await fetch(url, {
-    headers: { 'User-Agent': 'GameAnalysisWechatPublisher/1.0' },
-    signal: AbortSignal.timeout(10_000),
+    const response = await fetch(url, {
+      headers: { 'User-Agent': 'GameAnalysisWechatPublisher/1.0' },
+      signal: AbortSignal.timeout(10_000),
+    });
+    const json = (await response.json()) as WechatAccountBasicInfoResponse;
+    assertPublisherResponseOk('getaccountbasicinfo', json);
+
+    const headImageUrl = normalizeWechatHeadImageUrl(json.head_image_info?.head_image_url || '');
+    if (!headImageUrl) {
+      throw new Error(`微信小游戏 ${mapping.appId} 未返回 head_image_url`);
+    }
+    return {
+      appId: json.appid || mapping.appId,
+      nickname: json.nickname || mapping.gameKey,
+      headImageUrl,
+    };
   });
-  const json = (await response.json()) as WechatAccountBasicInfoResponse;
-  assertPublisherResponseOk('getaccountbasicinfo', json);
-
-  const headImageUrl = normalizeWechatHeadImageUrl(json.head_image_info?.head_image_url || '');
-  if (!headImageUrl) {
-    throw new Error(`微信小游戏 ${mapping.appId} 未返回 head_image_url`);
-  }
-  return {
-    appId: json.appid || mapping.appId,
-    nickname: json.nickname || mapping.gameKey,
-    headImageUrl,
-  };
 }

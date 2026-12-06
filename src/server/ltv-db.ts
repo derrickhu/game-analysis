@@ -1030,50 +1030,56 @@ export async function listBusinessMonthlyRevenue(
 
 export async function replaceWechatPublisherAdDailyRows(
   gameKey: string,
-  fromDate: string,
-  toDate: string,
+  _fromDate: string,
+  _toDate: string,
   rows: WechatPublisherAdDailyRow[],
 ): Promise<number> {
+  // 保护性写入：空返回绝不 DELETE 历史已入库数据，防止上游接口偶发返空导致历史 eCPM 校准底座被清空。
+  if (rows.length === 0) return 0;
   await ensureLtvTables();
   const pool = await getMysqlPool();
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
+    const targetDates = [...new Set(rows.map((r) => r.date_key).filter(Boolean))];
+    if (targetDates.length === 0) {
+      await conn.commit();
+      return 0;
+    }
+    const datePlaceholders = targetDates.map(() => '?').join(',');
     await conn.query(
       `DELETE FROM wechat_publisher_ad_daily
-        WHERE game_key = ? AND date_key BETWEEN ? AND ?`,
-      [gameKey, fromDate, toDate],
+        WHERE game_key = ? AND date_key IN (${datePlaceholders})`,
+      [gameKey, ...targetDates],
     );
-    if (rows.length > 0) {
-      const cols = [
-        'game_key',
-        'date_key',
-        'slot_id',
-        'ad_slot',
-        'req_succ_count',
-        'exposure_count',
-        'exposure_rate',
-        'click_count',
-        'click_rate',
-        'income_cny',
-        'ecpm_cny',
-        'raw_json',
-        'updated_at',
-      ];
-      const placeholders = `(${cols.map(() => '?').join(',')})`;
-      const values: unknown[] = [];
-      for (const row of rows) {
-        for (const col of cols) {
-          const val = (row as unknown as Record<string, unknown>)[col];
-          values.push(col === 'iap_revenue_cny' ? Number(val || 0) : val);
-        }
+    const cols = [
+      'game_key',
+      'date_key',
+      'slot_id',
+      'ad_slot',
+      'req_succ_count',
+      'exposure_count',
+      'exposure_rate',
+      'click_count',
+      'click_rate',
+      'income_cny',
+      'ecpm_cny',
+      'raw_json',
+      'updated_at',
+    ];
+    const placeholders = `(${cols.map(() => '?').join(',')})`;
+    const values: unknown[] = [];
+    for (const row of rows) {
+      for (const col of cols) {
+        const val = (row as unknown as Record<string, unknown>)[col];
+        values.push(col === 'iap_revenue_cny' ? Number(val || 0) : val);
       }
-      await conn.query(
-        `INSERT INTO wechat_publisher_ad_daily (${cols.join(',')})
-         VALUES ${rows.map(() => placeholders).join(',')}`,
-        values,
-      );
     }
+    await conn.query(
+      `INSERT INTO wechat_publisher_ad_daily (${cols.join(',')})
+       VALUES ${rows.map(() => placeholders).join(',')}`,
+      values,
+    );
     await conn.commit();
     return rows.length;
   } catch (error) {
@@ -1086,36 +1092,42 @@ export async function replaceWechatPublisherAdDailyRows(
 
 export async function replaceDouyinPublisherAdDailyRows(
   gameKey: string,
-  fromDate: string,
-  toDate: string,
+  _fromDate: string,
+  _toDate: string,
   rows: DouyinPublisherAdDailyRow[],
 ): Promise<number> {
+  // 保护性写入：空返回绝不 DELETE 历史已入库数据。
+  if (rows.length === 0) return 0;
   await ensureLtvTables();
   const pool = await getMysqlPool();
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
+    const targetDates = [...new Set(rows.map((r) => r.date_key).filter(Boolean))];
+    if (targetDates.length === 0) {
+      await conn.commit();
+      return 0;
+    }
+    const datePlaceholders = targetDates.map(() => '?').join(',');
     await conn.query(
       `DELETE FROM douyin_publisher_ad_daily
-        WHERE game_key = ? AND date_key BETWEEN ? AND ?`,
-      [gameKey, fromDate, toDate],
+        WHERE game_key = ? AND date_key IN (${datePlaceholders})`,
+      [gameKey, ...targetDates],
     );
-    if (rows.length > 0) {
-      const cols = ['game_key', 'date_key', 'host_name', 'income_cny', 'raw_json', 'updated_at'];
-      const placeholders = `(${cols.map(() => '?').join(',')})`;
-      const values: unknown[] = [];
-      for (const row of rows) {
-        for (const col of cols) {
-          const val = (row as unknown as Record<string, unknown>)[col];
-          values.push(col === 'iap_revenue_cny' ? Number(val || 0) : val);
-        }
+    const cols = ['game_key', 'date_key', 'host_name', 'income_cny', 'raw_json', 'updated_at'];
+    const placeholders = `(${cols.map(() => '?').join(',')})`;
+    const values: unknown[] = [];
+    for (const row of rows) {
+      for (const col of cols) {
+        const val = (row as unknown as Record<string, unknown>)[col];
+        values.push(col === 'iap_revenue_cny' ? Number(val || 0) : val);
       }
-      await conn.query(
-        `INSERT INTO douyin_publisher_ad_daily (${cols.join(',')})
-         VALUES ${rows.map(() => placeholders).join(',')}`,
-        values,
-      );
     }
+    await conn.query(
+      `INSERT INTO douyin_publisher_ad_daily (${cols.join(',')})
+       VALUES ${rows.map(() => placeholders).join(',')}`,
+      values,
+    );
     await conn.commit();
     return rows.length;
   } catch (error) {
@@ -1173,6 +1185,107 @@ export async function listPublisherGamesWithDate(
     [dateKey, ...gameKeys],
   );
   return new Set((rows as Array<{ game_key: string }>).map((row) => String(row.game_key)));
+}
+
+export type WechatPublisherDateSource = 'adpos' | 'adunit_fallback';
+
+/** 返回微信流量主指定日期已入库游戏的数据来源：精准汇总 (adpos) 还是明细兜底 (adunit_fallback)。 */
+export async function listWechatPublisherDateStatus(
+  dateKey: string,
+  gameKeys: string[],
+): Promise<Map<string, WechatPublisherDateSource>> {
+  const result = new Map<string, WechatPublisherDateSource>();
+  if (!isMysqlMode() || gameKeys.length === 0 || !dateKey) return result;
+  await ensureLtvTables();
+  const pool = await getMysqlPool();
+  const placeholders = gameKeys.map(() => '?').join(', ');
+  const [rows] = await pool.query(
+    `SELECT game_key,
+            SUM(CASE WHEN JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$._source')) = 'adunit_fallback' THEN 1 ELSE 0 END) AS fallback_cnt,
+            COUNT(*) AS total_cnt
+       FROM wechat_publisher_ad_daily
+      WHERE date_key = ?
+        AND game_key IN (${placeholders})
+      GROUP BY game_key`,
+    [dateKey, ...gameKeys],
+  );
+  for (const row of rows as Array<{ game_key: string; fallback_cnt: number; total_cnt: number }>) {
+    if (Number(row.total_cnt || 0) <= 0) continue;
+    const isFallback = Number(row.fallback_cnt || 0) > 0;
+    result.set(String(row.game_key), isFallback ? 'adunit_fallback' : 'adpos');
+  }
+  return result;
+}
+
+/** 查询单款游戏在日期区间内已入库为精准 adpos 的日期集合，防止兜底数据反向覆盖已校准的精准行。 */
+export async function listWechatAdposFinalizedDates(
+  gameKey: string,
+  fromDate: string,
+  toDate: string,
+): Promise<Set<string>> {
+  const out = new Set<string>();
+  if (!isMysqlMode() || !gameKey || !fromDate || !toDate) return out;
+  await ensureLtvTables();
+  const pool = await getMysqlPool();
+  const [rows] = await pool.query(
+    `SELECT DISTINCT date_key
+       FROM wechat_publisher_ad_daily
+      WHERE game_key = ?
+        AND date_key BETWEEN ? AND ?
+        AND IFNULL(JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$._source')), 'adpos') <> 'adunit_fallback'`,
+    [gameKey, fromDate, toDate],
+  );
+  for (const row of rows as Array<{ date_key: string }>) {
+    out.add(String(row.date_key));
+  }
+  return out;
+}
+
+/**
+ * 识别指定日期“预期应该有流量主数据”的活跃候选游戏：
+ * 1) 当日我方埋点有真实广告曝光 (analytics_user_daily.ad_show_cnt > 0)；
+ * 2) 或近 lookbackDays 天内该平台流量主表有收入/曝光记录。
+ * 避免长期 0 流量的测试游戏把每小时补拉任务拖成全司空跑。
+ */
+export async function listActivePublisherCandidateGames(
+  source: keyof typeof PUBLISHER_RAW_TABLE,
+  dateKey: string,
+  lookbackDays = 7,
+): Promise<Set<string>> {
+  const candidates = new Set<string>();
+  if (!isMysqlMode() || !dateKey) return candidates;
+  await ensureLtvTables();
+  const pool = await getMysqlPool();
+  const table = PUBLISHER_RAW_TABLE[source];
+
+  const startDateObj = new Date(`${dateKey}T00:00:00+08:00`);
+  startDateObj.setDate(startDateObj.getDate() - Math.max(1, lookbackDays - 1));
+  const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`);
+  const fromDate = `${startDateObj.getFullYear()}-${pad(startDateObj.getMonth() + 1)}-${pad(startDateObj.getDate())}`;
+
+  const [adRows] = await pool.query(
+    `SELECT DISTINCT game_key
+       FROM analytics_user_daily
+      WHERE date_key = ?
+        AND platform = ?
+        AND ad_show_cnt > 0`,
+    [dateKey, source],
+  );
+  for (const row of adRows as Array<{ game_key: string }>) {
+    candidates.add(String(row.game_key));
+  }
+
+  const [recentPubRows] = await pool.query(
+    `SELECT DISTINCT game_key
+       FROM ${table}
+      WHERE date_key BETWEEN ? AND ?`,
+    [fromDate, dateKey],
+  );
+  for (const row of recentPubRows as Array<{ game_key: string }>) {
+    candidates.add(String(row.game_key));
+  }
+
+  return candidates;
 }
 
 export async function recordWechatPublisherIngestRun(input: WechatPublisherIngestRunDraft): Promise<void> {

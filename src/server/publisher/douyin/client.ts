@@ -62,6 +62,7 @@ const TOKEN_URL = 'https://minigame.zijieapi.com/mgplatform/api/apps/v2/token';
 const AD_DATA_URL = 'https://minigame.zijieapi.com/mgplatform/api/apps/ad/income/query';
 const PAGE_SIZE = 500;
 const MAX_RANGE_DAYS = 31;
+const FETCH_TIMEOUT_MS = 15_000;
 
 function assertCapacityOk(action: string, json: DouyinCapacityBaseResponse): void {
   const statusCode = json.BaseResp?.StatusCode;
@@ -83,13 +84,20 @@ function sleep(ms: number): Promise<void> {
 
 function isTokenError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return /access_token|过期|不正确|11016/.test(message);
+  return /access[_ ]token|过期|不正确|invalid|11016|28001003/i.test(message);
 }
 
-/** 官方文档：-1 系统错误、11001 appid 无法解析，建议重试。 */
+/** 官方文档：-1 系统错误、11001 appid 无法解析、28001429 限流，以及网络超时均可重试。 */
 function isRetryableCapacityError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return /系统错误|appid无法解析|err_no=-1|err_no=11001|StatusCode=-1/.test(message);
+  return /系统错误|appid无法解析|rate limit|too many requests|err_no=-1|err_no=11001|StatusCode=-1|StatusCode=28001429|timeout|aborted|ECONNRESET|ETIMEDOUT|fetch failed/i.test(
+    message,
+  );
+}
+
+function isRateLimitError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /rate limit|too many requests|StatusCode=28001429/i.test(message);
 }
 
 function toNumber(value: unknown): number {
@@ -187,6 +195,7 @@ async function loadDouyinPublisherAccessToken(mapping: DouyinPublisherGameMappin
       secret: mapping.appSecret,
       grant_type: 'client_credential',
     }),
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   const json = (await response.json()) as DouyinTokenResponse;
   const accessToken = json.data?.access_token;
@@ -248,6 +257,7 @@ async function fetchAdIncomePage(input: {
         page_size: PAGE_SIZE,
       },
     }),
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   const json = (await response.json()) as DouyinAdIncomeQueryResponse;
   if (!response.ok) {
@@ -315,18 +325,23 @@ export async function getDouyinPublisherAdIncome(input: {
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
       if (attempt > 0) {
-        await sleep(800 * 2 ** (attempt - 1));
+        const baseDelay = isRateLimitError(lastError) ? 1500 : 800;
+        await sleep(baseDelay * 2 ** (attempt - 1));
       }
       return await fetchDouyinPublisherAdData(input);
     } catch (error) {
       lastError = error;
-      if (isTokenError(error)) {
+      if (isTokenError(error) && attempt < 3) {
+        console.warn(
+          `[douyin_publisher] ${input.mapping.gameKey} ad/income/query token 失效，清空缓存重试 attempt=${attempt + 1}:`,
+          error instanceof Error ? error.message : error,
+        );
         await invalidateDouyinPublisherToken(input.mapping);
         continue;
       }
       if (isRetryableCapacityError(error) && attempt < 3) {
         console.warn(
-          `[douyin_publisher] ad/income/query 可重试失败 attempt=${attempt + 1}:`,
+          `[douyin_publisher] ${input.mapping.gameKey} ad/income/query 可重试失败 attempt=${attempt + 1}:`,
           error instanceof Error ? error.message : error,
         );
         continue;

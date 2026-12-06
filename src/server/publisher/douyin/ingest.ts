@@ -163,20 +163,26 @@ export async function ingestDouyinPublisherBusinessInputs(options: {
   fromDate?: string;
   toDate?: string;
   gameKey?: string;
+  gameKeys?: string[];
   triggerSource?: 'cron' | 'startup' | 'manual';
 } = {}): Promise<DouyinPublisherIngestSummary> {
   const startedAt = Date.now();
   const triggerSource = options.triggerSource || 'manual';
   const config = getConfig().douyinPublisher;
   const toDate = options.toDate || yesterday();
-  const lookbackDays = Math.max(1, Math.min(90, Number(process.env.DOUYIN_PUBLISHER_INGEST_LOOKBACK_DAYS) || 90));
+  // 日常定时/启动轮询默认回拉 7 天（避免重复拉 90 天触发抖音 28001429 限流）；手动 backfill 默认 90 天。
+  const defaultLookback =
+    triggerSource === 'manual'
+      ? Number(process.env.DOUYIN_PUBLISHER_INGEST_LOOKBACK_DAYS) || 90
+      : Number(process.env.DOUYIN_PUBLISHER_ROUTINE_LOOKBACK_DAYS) || 7;
+  const lookbackDays = Math.max(1, Math.min(90, defaultLookback));
   const fromDate = options.fromDate || addDays(toDate, -(lookbackDays - 1));
   const recordRun = async (summary: DouyinPublisherIngestSummary, errorMessage = '') => {
     try {
       const finishedAt = Date.now();
       await recordDouyinPublisherIngestRun({
         trigger_source: triggerSource,
-        game_key: options.gameKey,
+        game_key: options.gameKey || (options.gameKeys?.length === 1 ? options.gameKeys[0] : ''),
         from_date: summary.from_date,
         to_date: summary.to_date,
         ok: summary.ok,
@@ -197,7 +203,12 @@ export async function ingestDouyinPublisherBusinessInputs(options: {
     return summary;
   }
 
-  const mappings = config.gameMappings.filter((mapping) => !options.gameKey || mapping.gameKey === options.gameKey);
+  const filterSet = options.gameKeys && options.gameKeys.length > 0 ? new Set(options.gameKeys) : null;
+  const mappings = config.gameMappings.filter((mapping) => {
+    if (options.gameKey && mapping.gameKey !== options.gameKey) return false;
+    if (filterSet && !filterSet.has(mapping.gameKey)) return false;
+    return true;
+  });
   const games: DouyinPublisherIngestGameSummary[] = [];
   for (const mapping of mappings) {
     games.push(await ingestMapping(mapping, fromDate, toDate));

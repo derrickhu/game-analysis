@@ -10,8 +10,12 @@ import { ingestTencentAdsBusinessInputs } from './jobs/ingest-tencent-ads';
 import { ingestTencentAdsInsights } from './jobs/ingest-tencent-ads-insights';
 import { ingestDouyinPublisherBusinessInputs } from './publisher/douyin/ingest';
 import { ingestWechatPublisherBusinessInputs } from './publisher/wechat/ingest';
-import { listPublisherGamesWithDate } from './ltv-db';
-import { toShanghaiDateKey } from './time';
+import {
+  listActivePublisherCandidateGames,
+  listPublisherGamesWithDate,
+  listWechatPublisherDateStatus,
+} from './ltv-db';
+import { toShanghaiDateKey, toShanghaiHourKey } from './time';
 import { resolveCanonicalGameKey } from '../shared/games';
 import { ingestHuahuaSnapshots } from './jobs/ingest-huahua-snapshot';
 import { ingestHotpotSnapshots } from './jobs/ingest-hotpot-snapshot';
@@ -32,16 +36,65 @@ function publisherYesterday(): string {
   return toShanghaiDateKey(Date.now() - 86_400_000);
 }
 
-/** 每个已配置游戏在昨天都有流量主原始行，才算拉全。查库失败时继续拉，避免漏数。 */
-async function publisherYesterdayComplete(source: 'wechat' | 'douyin', gameKeys: string[]): Promise<boolean> {
+function currentShanghaiHour(): number {
+  return Number(toShanghaiHourKey(Date.now()).slice(11, 13));
+}
+
+/**
+ * 精准计算本轮仍需拉取的微信流量主游戏列表：
+ * - 昨日已落盘精准汇总 (adpos) 的游戏直接跳过；
+ * - 昨日当前为明细兜底 (adunit_fallback) 的游戏继续纳入，以便微信汇总出数后自动精准覆盖；
+ * - 昨日尚无数据的游戏：启动/上午 8~9 点全量扫描（确保新开通流量的游戏首日被发现），
+ *   其余时段仅针对“昨日埋点有曝光或近 7 天有收入”的活跃游戏补拉，避免零流量测试游拖成全司空跑。
+ */
+async function resolvePendingWechatPublisherGames(
+  trigger: 'cron' | 'startup',
+  gameKeys: string[],
+): Promise<string[]> {
   const keys = [...new Set(gameKeys.filter(Boolean))];
-  if (keys.length === 0) return false;
+  if (keys.length === 0) return [];
+  const yday = publisherYesterday();
+  const hour = currentShanghaiHour();
+  const broadSweep = trigger === 'startup' || hour === 8 || hour === 9;
   try {
-    const present = await listPublisherGamesWithDate(source, publisherYesterday(), keys);
-    return keys.every((key) => present.has(key));
+    const [statusMap, activeCandidates] = await Promise.all([
+      listWechatPublisherDateStatus(yday, keys),
+      listActivePublisherCandidateGames('wechat', yday, 7),
+    ]);
+    return keys.filter((key) => {
+      const status = statusMap.get(key);
+      if (status === 'adpos') return false;
+      if (status === 'adunit_fallback') return true;
+      return broadSweep || activeCandidates.has(key);
+    });
   } catch (error) {
-    console.warn(`[scheduler] 检查${source === 'wechat' ? '微信' : '抖音'}昨日收入是否拉全失败，继续拉取:`, error);
-    return false;
+    console.warn('[scheduler] 检查微信昨日收入状态失败，降级为全量拉取:', error);
+    return keys;
+  }
+}
+
+/** 精准计算本轮仍需拉取的抖音流量主游戏列表，避免零流量游戏每小时空跑撞限流。 */
+async function resolvePendingDouyinPublisherGames(
+  trigger: 'cron' | 'startup',
+  gameKeys: string[],
+): Promise<string[]> {
+  const keys = [...new Set(gameKeys.filter(Boolean))];
+  if (keys.length === 0) return [];
+  const yday = publisherYesterday();
+  const hour = currentShanghaiHour();
+  const broadSweep = trigger === 'startup' || hour === 8 || hour === 9;
+  try {
+    const [present, activeCandidates] = await Promise.all([
+      listPublisherGamesWithDate('douyin', yday, keys),
+      listActivePublisherCandidateGames('douyin', yday, 7),
+    ]);
+    return keys.filter((key) => {
+      if (present.has(key)) return false;
+      return broadSweep || activeCandidates.has(key);
+    });
+  } catch (error) {
+    console.warn('[scheduler] 检查抖音昨日收入状态失败，降级为全量拉取:', error);
+    return keys;
   }
 }
 
@@ -282,26 +335,32 @@ export function startScheduler(): void {
     void runTencentAdsInsightsIngest('startup');
   }, 18_000);
 
-  // 9) 微信流量主日报：上海时间 8:00–22:00 每小时拉一次，截止昨天。
-  // 已配置游戏的昨天都有原始行就跳过；平台经常上午还没出数，缺任何一款就继续拉。
-  const wechatPublisherCron = process.env.WECHAT_PUBLISHER_INGEST_CRON || '5 8-22 * * *';
+  // 9) 微信流量主日报：上海时间 8:00–23:00 每小时 + 00:05/02:05 深夜补拉一次，截止昨天。
+  // 精准按缺数/待校准游戏补拉（双源融合：adpos 优先 + adunit 明细按日兜底），已精准拉齐的游戏直接跳过。
+  const wechatPublisherCron = process.env.WECHAT_PUBLISHER_INGEST_CRON || '5 0,2,8-23 * * *';
   const runWechatPublisherIngest = async (trigger: 'cron' | 'startup') => {
     try {
       const mappings = getConfig().wechatPublisher.gameMappings;
-      if (mappings.length > 0 && await publisherYesterdayComplete('wechat', mappings.map((mapping) => resolveCanonicalGameKey(mapping.gameKey)))) {
-        console.log(`[scheduler] wechat_publisher(${trigger}) 昨日收入已拉全，跳过`);
+      if (mappings.length === 0) return;
+      const allKeys = mappings.map((mapping) => resolveCanonicalGameKey(mapping.gameKey));
+      const pendingKeys = await resolvePendingWechatPublisherGames(trigger, allKeys);
+      if (pendingKeys.length === 0) {
+        console.log(`[scheduler] wechat_publisher(${trigger}) 昨日活跃游戏收入已全部精准拉齐，跳过`);
         return;
       }
-      const result = await ingestWechatPublisherBusinessInputs({ triggerSource: trigger });
+      const result = await ingestWechatPublisherBusinessInputs({
+        triggerSource: trigger,
+        gameKeys: pendingKeys,
+      });
       const summary = result.games
         .map((game) =>
           game.error
             ? `${game.game_key}:${game.app_id}:error=${game.error}`
-            : `${game.game_key}:${game.app_id}:fetched=${game.fetched_rows},raw=${game.saved_raw_rows},business=${game.saved_business_rows}`,
+            : `${game.game_key}:${game.app_id}:fetched=${game.fetched_rows}${game.fallback_days > 0 ? `,fb=${game.fallback_days}d` : ''},raw=${game.saved_raw_rows},business=${game.saved_business_rows}`,
         )
         .join('; ');
       console.log(
-        `[scheduler] wechat_publisher(${trigger}) range=${result.from_date}~${result.to_date} ok=${result.ok} ${summary}`,
+        `[scheduler] wechat_publisher(${trigger}) targets=${pendingKeys.length}/${allKeys.length} range=${result.from_date}~${result.to_date} ok=${result.ok} ${summary}`,
       );
     } catch (error) {
       console.error(`[scheduler] 微信流量主自动补录失败 (${trigger}):`, error);
@@ -314,16 +373,22 @@ export function startScheduler(): void {
     void runWechatPublisherIngest('startup');
   }, 15_000);
 
-  // 10) 抖音流量主日报：与微信错开 15 分钟，同样是 8:00–22:00 每小时一次。昨天都拉全则跳过。
-  const douyinPublisherCron = process.env.DOUYIN_PUBLISHER_INGEST_CRON || '20 8-22 * * *';
+  // 10) 抖音流量主日报：与微信错开 15 分钟，8:00–23:00 每小时 + 00:20 一次，仅针对缺数活跃游戏补拉。
+  const douyinPublisherCron = process.env.DOUYIN_PUBLISHER_INGEST_CRON || '20 0,8-23 * * *';
   const runDouyinPublisherIngest = async (trigger: 'cron' | 'startup') => {
     try {
       const mappings = getConfig().douyinPublisher.gameMappings;
-      if (mappings.length > 0 && await publisherYesterdayComplete('douyin', mappings.map((mapping) => mapping.gameKey))) {
-        console.log(`[scheduler] douyin_publisher(${trigger}) 昨日收入已拉全，跳过`);
+      if (mappings.length === 0) return;
+      const allKeys = mappings.map((mapping) => mapping.gameKey);
+      const pendingKeys = await resolvePendingDouyinPublisherGames(trigger, allKeys);
+      if (pendingKeys.length === 0) {
+        console.log(`[scheduler] douyin_publisher(${trigger}) 昨日活跃游戏收入已拉齐，跳过`);
         return;
       }
-      const result = await ingestDouyinPublisherBusinessInputs({ triggerSource: trigger });
+      const result = await ingestDouyinPublisherBusinessInputs({
+        triggerSource: trigger,
+        gameKeys: pendingKeys,
+      });
       const summary = result.games
         .map((game) =>
           game.error
@@ -332,7 +397,7 @@ export function startScheduler(): void {
         )
         .join('; ');
       console.log(
-        `[scheduler] douyin_publisher(${trigger}) range=${result.from_date}~${result.to_date} ok=${result.ok} ${summary}`,
+        `[scheduler] douyin_publisher(${trigger}) targets=${pendingKeys.length}/${allKeys.length} range=${result.from_date}~${result.to_date} ok=${result.ok} ${summary}`,
       );
     } catch (error) {
       console.error(`[scheduler] 抖音流量主自动补录失败 (${trigger}):`, error);
