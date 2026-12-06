@@ -109,17 +109,17 @@ const ACTIVITY_META: Record<
   ActivityMetric,
   { title: string; unit: string; color: string; empty: string }
 > = {
-  dau: { title: '总日活', unit: '人', color: '#14b8a6', empty: '暂无日活' },
-  ad: { title: '总曝光', unit: '次', color: '#fb923c', empty: '暂无曝光' },
+  dau: { title: '总日活', unit: '人', color: '#0d9488', empty: '暂无日活' },
+  ad: { title: '总曝光', unit: '次', color: '#ea580c', empty: '暂无曝光' },
 };
 
 const CHANNEL_META: Record<
   RevenueChannel,
   { title: string; color: string; empty: string }
 > = {
-  total: { title: '总收入', color: '#fbbf25', empty: '暂无总收益' },
-  wechat: { title: '微信收入', color: '#12b982', empty: '暂无微信收益' },
-  douyin: { title: '抖音收入', color: '#f43f5e', empty: '暂无抖音收益' },
+  total: { title: '总收入', color: '#d97706', empty: '暂无总收益' },
+  wechat: { title: '微信收入', color: '#059669', empty: '暂无微信收益' },
+  douyin: { title: '抖音收入', color: '#e11d48', empty: '暂无抖音收益' },
 };
 
 function formatCount(n: number): string {
@@ -221,10 +221,11 @@ function buildTrendChartOption(input: {
   return {
     tooltip: {
       trigger: 'axis',
-      backgroundColor: 'rgba(11, 18, 32, 0.95)',
-      borderColor: 'rgba(251, 191, 36, 0.32)',
-      textStyle: { color: '#f1f5f9', fontSize: 12 },
-      extraCssText: 'border-radius:10px;box-shadow:0 12px 28px rgba(0,0,0,0.45);backdrop-filter:blur(8px);',
+      backgroundColor: 'rgba(255, 255, 255, 0.98)',
+      borderColor: '#e5e7eb',
+      borderWidth: 1,
+      textStyle: { color: '#0f172a', fontSize: 12 },
+      extraCssText: 'border-radius:8px;box-shadow:0 8px 24px rgba(15,23,42,0.10);',
       valueFormatter: (value) =>
         typeof value === 'number' ? input.formatValue(value) : String(value ?? ''),
     },
@@ -235,25 +236,26 @@ function buildTrendChartOption(input: {
       itemHeight: 6,
       itemWidth: 10,
       itemGap: 8,
-      inactiveColor: 'rgba(148, 163, 184, 0.38)',
-      textStyle: { fontSize: 10.5, color: '#cbd5e2' },
-      pageIconColor: '#fbbf24',
-      pageIconInactiveColor: '#334156',
+      inactiveColor: '#cbd5e1',
+      textStyle: { fontSize: 10.5, color: '#475569' },
+      pageIconColor: '#2563eb',
+      pageIconInactiveColor: '#cbd5e1',
       pageIconSize: 9,
-      pageTextStyle: { color: '#95a4b8', fontSize: 10 },
+      pageTextStyle: { color: '#64748b', fontSize: 10 },
       selected,
       selectedMode: true,
     },
-    grid: { left: 4, right: input.clock || input.isDaily ? 14 : 8, top: 20, bottom: 2, containLabel: true },
+    grid: { left: 4, right: input.clock || input.isDaily ? 14 : 8, top: 22, bottom: 2, containLabel: true },
     xAxis: {
       type: 'category',
       data: input.buckets,
       boundaryGap: false,
-      axisLine: { show: true, lineStyle: { color: 'rgba(148, 163, 184, 0.16)' } },
+      axisLine: { show: true, lineStyle: { color: '#e5e7eb' } },
+      axisTick: { show: false },
       axisLabel: {
         fontSize: 10,
         margin: 5,
-        color: '#95a4b8',
+        color: '#64748b',
         hideOverlap: Boolean(input.clock) || !input.isDaily,
         interval: input.clock
           ? clockAxisInterval(input.buckets)
@@ -271,22 +273,22 @@ function buildTrendChartOption(input: {
       axisLabel: {
         fontSize: 10,
         margin: 6,
-        color: '#95a4b8',
+        color: '#64748b',
         formatter: (value: number) => (value >= 10000 ? `${(value / 10000).toFixed(1)}万` : String(value)),
       },
-      splitLine: { lineStyle: { type: 'dashed', color: 'rgba(148, 163, 184, 0.12)' } },
+      splitLine: { lineStyle: { type: 'dashed', color: '#eef2f6' } },
     },
     series: [
       {
         name: '合计',
         type: 'line' as const,
-        smooth: 0.36,
+        smooth: 0.32,
         showSymbol: false,
         symbolSize: 5,
         z: 3,
-        lineStyle: { width: 2.5, type: 'solid' as const, color: input.color },
+        lineStyle: { width: 2, type: 'solid' as const, color: input.color },
         itemStyle: { color: input.color },
-        areaStyle: { opacity: 0.24 },
+        areaStyle: { opacity: 0.1 },
         data: input.totals,
       },
       ...input.games.map((game) => ({
@@ -375,15 +377,15 @@ function GameSparkline({
           y1={height - 5}
           x2={width - padX}
           y2={height - 5}
-          stroke="rgba(226, 232, 240, 0.28)"
-          strokeWidth="1.5"
+          stroke="#cbd5e1"
+          strokeWidth="1.4"
           strokeDasharray="2.5 2.5"
         />
       </svg>
     );
   }
 
-  const strokeColor = tone === 'gold' ? '#fbbf24' : '#2dd4bf';
+  const strokeColor = tone === 'gold' ? '#d97706' : '#0d9488';
   const innerW = width - padX * 2;
   const innerH = height - padY * 2;
   const pts = recent.map((v, idx) => {
@@ -412,8 +414,8 @@ function GameSparkline({
       <title>{title}</title>
       <defs>
         <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor={strokeColor} stopOpacity="0.45" />
-          <stop offset="100%" stopColor={strokeColor} stopOpacity="0.02" />
+          <stop offset="0%" stopColor={strokeColor} stopOpacity="0.22" />
+          <stop offset="100%" stopColor={strokeColor} stopOpacity="0.01" />
         </linearGradient>
       </defs>
       <path d={areaPath} fill={`url(#${gradId})`} />
@@ -600,7 +602,7 @@ export function HomePage() {
   const onlineOption = useMemo(
     () =>
       buildTrendChartOption({
-        color: '#38bdf9',
+        color: '#2563eb',
         isDaily: false,
         clock: true,
         buckets: onlineToday?.buckets || [],

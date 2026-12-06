@@ -2,7 +2,7 @@ import type { ThemeConfig } from 'antd';
 
 import { tokens } from './tokens';
 
-/** Ant Design 6 主题：与 token 对齐，统一卡片/表格/页签观感 */
+/** Ant Design 统一清晰主题：零厚重阴影、零花哨渐变，强层级与高可读性 */
 export const antdTheme: ThemeConfig = {
   cssVar: { prefix: 'ga' },
   hashed: false,
@@ -16,7 +16,7 @@ export const antdTheme: ThemeConfig = {
     colorTextSecondary: tokens.color.textSecondary,
     colorTextTertiary: tokens.color.textMuted,
     colorBorder: tokens.color.border,
-    colorBorderSecondary: tokens.color.border,
+    colorBorderSecondary: '#eef0f4',
     colorBgLayout: tokens.color.bg,
     colorBgContainer: tokens.color.bgElevated,
     colorBgElevated: tokens.color.bgElevated,
@@ -25,8 +25,8 @@ export const antdTheme: ThemeConfig = {
     borderRadiusLG: tokens.radius.lg,
     borderRadiusSM: tokens.radius.sm,
     fontFamily: tokens.font.sans,
-    fontSize: 14,
-    controlHeight: 36,
+    fontSize: 13.5,
+    controlHeight: 34,
     wireframe: false,
     boxShadow: tokens.shadow.sm,
     boxShadowSecondary: tokens.shadow.md,
@@ -34,45 +34,51 @@ export const antdTheme: ThemeConfig = {
   components: {
     Layout: {
       headerBg: tokens.color.bgElevated,
-      headerPadding: '0 28px',
-      headerHeight: 'auto',
+      headerPadding: '0 24px',
+      headerHeight: 56,
       bodyBg: tokens.color.bg,
     },
     Card: {
       borderRadiusLG: tokens.radius.lg,
-      paddingLG: 20,
-      headerFontSize: 15,
-      headerFontSizeSM: 14,
-      colorBorderSecondary: tokens.color.border,
+      paddingLG: 18,
+      headerFontSize: 14.5,
+      headerFontSizeSM: 13.5,
+      colorBorderSecondary: '#eef0f4',
     },
     Tabs: {
-      itemColor: tokens.color.textSecondary,
-      itemSelectedColor: tokens.color.accent,
-      itemHoverColor: tokens.color.accentHover,
+      itemColor: tokens.color.textMuted,
+      itemSelectedColor: tokens.color.text,
+      itemHoverColor: tokens.color.text,
       inkBarColor: tokens.color.accent,
-      titleFontSize: 14,
-      horizontalItemPadding: '10px 16px',
+      titleFontSize: 13.5,
+      horizontalItemPadding: '10px 14px',
       cardBg: tokens.color.bgSubtle,
     },
     Table: {
       headerBg: tokens.color.bgSubtle,
-      headerColor: tokens.color.textSecondary,
-      rowHoverBg: tokens.color.accentSoft,
-      borderColor: tokens.color.border,
-      cellPaddingBlock: 12,
+      headerColor: tokens.color.textMuted,
+      rowHoverBg: '#f8fafc',
+      borderColor: '#eef0f4',
+      cellPaddingBlock: 11,
       cellPaddingInline: 14,
     },
     Statistic: {
       titleFontSize: 12,
-      contentFontSize: 28,
+      contentFontSize: 26,
     },
     Button: {
-      primaryShadow: '0 2px 10px rgba(29, 78, 216, 0.28)',
+      primaryShadow: '0 1px 2px rgba(37, 99, 235, 0.20)',
       borderRadius: tokens.radius.sm,
-      fontWeight: 560,
+      fontWeight: 550,
     },
     Select: {
       borderRadius: tokens.radius.sm,
+    },
+    Segmented: {
+      trackBg: '#f1f5f9',
+      itemSelectedBg: '#ffffff',
+      itemColor: '#64748b',
+      itemSelectedColor: '#0f172a',
     },
     Tag: {
       borderRadiusSM: 6,

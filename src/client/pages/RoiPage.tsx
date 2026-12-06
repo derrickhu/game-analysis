@@ -176,22 +176,6 @@ interface RoiDecisionResponse {
   code?: string;
 }
 
-interface RoiAiAnalysisResponse {
-  ok: boolean;
-  model?: string;
-  generated_at?: number;
-  analysis?: string;
-  input_summary?: {
-    from_date: string;
-    to_date: string;
-    decision_date: string;
-    roi_rows: number;
-    ltv_cohorts: number;
-  };
-  error?: string;
-  code?: string;
-}
-
 interface MonetizationResponse {
   ok: boolean;
   ad_penetration_rate?: number;
@@ -395,25 +379,6 @@ async function fetchRoiDecision(
   return (await res.json()) as RoiDecisionResponse;
 }
 
-async function fetchRoiAiAnalysis(
-  gameKey: string,
-  baselineDays: number,
-  maturityDay: 3 | 7,
-  platform: PlatformFilter,
-): Promise<RoiAiAnalysisResponse> {
-  const res = await fetch('/api/realtime/business-roi-ai-analysis', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      game: gameKey,
-      baseline_days: baselineDays,
-      maturity_day: maturityDay,
-      platform,
-    }),
-  });
-  return (await res.json()) as RoiAiAnalysisResponse;
-}
-
 async function fetchMonetizationData(
   gameKey: string,
   range: [Dayjs, Dayjs],
@@ -465,11 +430,8 @@ export function RoiPage({ displayRange }: { displayRange?: [Dayjs, Dayjs] } = {}
   const [acquisition, setAcquisition] = useState<AcquisitionIntelligenceResponse | null>(null);
   const [baselineDays, setBaselineDays] = useState(7);
   const [maturityDay, setMaturityDay] = useState<3 | 7>(7);
-  const [aiAnalysis, setAiAnalysis] = useState<RoiAiAnalysisResponse | null>(null);
   const [decisionLoading, setDecisionLoading] = useState(false);
-  const [aiLoading, setAiLoading] = useState(false);
   const requestSeqRef = useRef(0);
-  const aiRequestKeyRef = useRef<string | null>(null);
 
   const loadAll = useCallback(
     async (nextGameKey: string, range?: [Dayjs, Dayjs]) => {
@@ -537,32 +499,6 @@ export function RoiPage({ displayRange }: { displayRange?: [Dayjs, Dayjs] } = {}
     void loadDecision(baselineDays, maturityDay);
   }, [baselineDays, gameKey, loadDecision, maturityDay, platform]);
 
-  const onAiAnalyze = async () => {
-    setAiLoading(true);
-    try {
-      const json = await fetchRoiAiAnalysis(gameKey, baselineDays, maturityDay, platform);
-      if (!json.ok) {
-        message.error(`AI 分析失败: ${json.error || json.code}`);
-        setAiAnalysis(json);
-        return;
-      }
-      setAiAnalysis(json);
-      message.success('AI 分析完成');
-    } catch (error) {
-      message.error(`AI 分析异常: ${String(error)}`);
-    } finally {
-      setAiLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    if (!decision?.target_date || aiAnalysis?.ok || aiLoading) return;
-    const key = `${gameKey}-${decision.target_date}-${baselineDays}-${maturityDay}-${platform}`;
-    if (aiRequestKeyRef.current === key) return;
-    aiRequestKeyRef.current = key;
-    void onAiAnalyze();
-  }, [aiAnalysis?.ok, aiLoading, baselineDays, decision?.target_date, gameKey, maturityDay, platform]);
-
   const onDelete = async (dateKey: string) => {
     const res = await fetch(
       `/api/realtime/business-inputs?game=${encodeURIComponent(gameKey)}&date_key=${encodeURIComponent(dateKey)}`,
@@ -589,7 +525,6 @@ export function RoiPage({ displayRange }: { displayRange?: [Dayjs, Dayjs] } = {}
   const projectedD30Ltv = coreMetrics?.projected_d30_ltv_cny ?? decision?.commercial_summary?.early_d30_ltv_cny ?? decision?.baseline?.weighted_d30_ltv_cny ?? null;
   const d30Basis = coreMetrics?.d30_roas_basis ?? (decision?.baseline?.predicted_d30_roi !== null && decision?.baseline?.predicted_d30_roi !== undefined ? 'mature' : projectedD30Roi !== null ? 'early' : 'insufficient');
   const headline = commercialDecision?.headline || decision?.conclusion || decision?.commercial_summary?.verdict_label || '正在生成商业化结论';
-  const aiAvailable = aiAnalysis?.ok && aiAnalysis.analysis;
   const acquisitionSummary = acquisition?.summary;
   const acquisitionOpportunities = acquisition?.opportunities || [];
   const topTargeting = acquisition?.targeting_rankings || [];
@@ -779,20 +714,6 @@ export function RoiPage({ displayRange }: { displayRange?: [Dayjs, Dayjs] } = {}
               </Card>
             </Col>
           </Row>
-          <Card size="small" title="AI 经营建议">
-            {aiAvailable ? (
-              <pre style={{ whiteSpace: 'pre-wrap', margin: 0, fontFamily: 'inherit', maxHeight: 160, overflow: 'auto' }}>
-                {aiAnalysis.analysis}
-              </pre>
-            ) : (
-              <Space>
-                <Text type="secondary">规则分析已可用，AI 建议暂未生成或暂不可用。</Text>
-                <Button size="small" loading={aiLoading} onClick={() => void onAiAnalyze()}>
-                  生成 AI 建议
-                </Button>
-              </Space>
-            )}
-          </Card>
         </Space>
       </Card>
 

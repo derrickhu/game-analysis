@@ -58,7 +58,7 @@ export const CHANNEL_GROUP_META: Record<
     label: '工作室跨游矩阵互推',
     shortLabel: '矩阵互推',
     color: '#0D9488',
-    description: '幸运呱自有 15 款小游戏互推浮窗/试玩任务墙（共享 UnionID）',
+    description: '工作室自有 15 款小游戏互推浮窗/试玩任务墙（共享 UnionID）',
   },
   social_viral: {
     label: '社交分享与裂变',

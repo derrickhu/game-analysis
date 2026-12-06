@@ -1,8 +1,15 @@
-import { Tabs } from 'antd';
 import { useLocation, useNavigate } from 'react-router-dom';
 
+const NAV_ITEMS = [
+  { key: 'home', label: '总览', path: '/' },
+  { key: 'publishing', label: '发行中心', path: '/publishing' },
+  { key: 'business', label: '业务分析', path: '/business/dashboard' },
+  { key: 'manage', label: '游戏管理', path: '/manage' },
+  { key: 'ops', label: '系统运维', path: '/ops' },
+] as const;
+
 /**
- * 顶级导航：总览 / 发行中心 / 业务分析 / 游戏管理 / 系统运维
+ * 统一顶级水平导航（Stripe / Linear 清晰风格）：内嵌在全站唯一的 56px 顶栏中，切页零抖动。
  */
 export function TopLevelTabs() {
   const navigate = useNavigate();
@@ -18,25 +25,21 @@ export function TopLevelTabs() {
           : 'home';
 
   return (
-    <Tabs
-      type="card"
-      className="app-nav-primary"
-      activeKey={activeKey}
-      onChange={(key) => {
-        if (key === 'home') navigate('/');
-        else if (key === 'publishing') navigate('/publishing');
-        else if (key === 'business') navigate('/business/dashboard');
-        else if (key === 'manage') navigate('/manage');
-        else navigate('/ops');
-      }}
-      items={[
-        { key: 'home', label: '总览' },
-        { key: 'publishing', label: '发行中心' },
-        { key: 'business', label: '业务分析' },
-        { key: 'manage', label: '游戏管理' },
-        { key: 'ops', label: '系统运维' },
-      ]}
-      style={{ marginBottom: 0 }}
-    />
+    <nav className="app-top-nav" aria-label="主导航">
+      {NAV_ITEMS.map((item) => {
+        const active = item.key === activeKey;
+        return (
+          <button
+            key={item.key}
+            type="button"
+            className={`app-top-nav-item${active ? ' is-active' : ''}`}
+            aria-current={active ? 'page' : undefined}
+            onClick={() => navigate(item.path)}
+          >
+            {item.label}
+          </button>
+        );
+      })}
+    </nav>
   );
 }

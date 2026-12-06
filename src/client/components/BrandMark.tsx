@@ -1,30 +1,17 @@
-import { Typography } from 'antd';
 import { Link } from 'react-router-dom';
 
-const { Title } = Typography;
-
-interface BrandMarkProps {
-  /** 深色一体式顶栏（总览驾驶舱）使用紧凑暗色样式 */
-  compact?: boolean;
-}
-
 /**
- * 深圳幸运呱科技有限公司官方品牌标志（源自 official_site/assets/logo.svg）。
- * 全站顶栏统一使用此组件，替代原临时 GP 占位标。
+ * 统一品牌标志：采用公司正式图标（不含文字名称），搭配高端产品主标题「GameOS · AI 原生游戏全栈平台」。
  */
-export function BrandMark({ compact = false }: BrandMarkProps) {
-  const size = compact ? 30 : 38;
+export function BrandMark() {
   return (
-    <Link to="/" className="app-brand app-brand-link" aria-label="幸运呱 · 游戏研运发中枢">
-      <span
-        className={compact ? 'app-brand-logo-wrap app-brand-logo-wrap-home' : 'app-brand-logo-wrap'}
-        aria-hidden
-      >
+    <Link to="/" className="app-brand app-brand-link" aria-label="GameOS · AI 原生游戏全栈平台">
+      <span className="app-brand-logo-wrap" aria-hidden>
         <svg
           xmlns="http://www.w3.org/2000/svg"
           viewBox="0 0 128 128"
-          width={size}
-          height={size}
+          width={30}
+          height={30}
           className="app-brand-logo-svg"
         >
           <rect width="128" height="128" rx="28" fill="#0E1F1A" />
@@ -50,11 +37,10 @@ export function BrandMark({ compact = false }: BrandMarkProps) {
           />
         </svg>
       </span>
-      <span className="app-brand-text">
-        <Title level={3} className={compact ? 'app-title app-title-home' : 'app-title'}>
-          幸运呱 · 研运发中枢
-        </Title>
-        {!compact && <span className="app-brand-sub">LUCKYGUA STUDIO OS</span>}
+      <span className="app-brand-lockup">
+        <span className="app-brand-name">GameOS</span>
+        <span className="app-brand-sep" aria-hidden />
+        <span className="app-brand-tagline">AI 原生游戏全栈平台</span>
       </span>
     </Link>
   );

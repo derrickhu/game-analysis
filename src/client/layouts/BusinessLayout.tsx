@@ -1,10 +1,9 @@
-import { Button, DatePicker, Layout, Select, Space, Tabs, Tag, Tooltip, Typography, message } from 'antd';
+import { Button, DatePicker, Select, Space, Tabs, Tag, Tooltip, Typography, message } from 'antd';
 import dayjs, { type Dayjs } from 'dayjs';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 
 import { ALL_GAMES, getGameDescriptor } from '../../shared/games';
 import { PLATFORM_OPTIONS, type PlatformFilter } from '../../shared/platforms';
-import { BrandMark } from '../components/BrandMark';
 import { AnalyticsFilterProvider, useAnalyticsFilter } from '../context/AnalyticsFilterContext';
 import {
   WINDOW_OPTIONS,
@@ -12,10 +11,9 @@ import {
   resolveWindow,
   type WindowValue,
 } from '../timeWindow';
-import { TopLevelTabs } from './TopLevelTabs';
+import { AppShell } from './AppShell';
 
 const { RangePicker } = DatePicker;
-const { Header, Content } = Layout;
 const { Text } = Typography;
 
 /**
@@ -216,18 +214,15 @@ function BusinessHeaderControls() {
 export function BusinessLayout() {
   return (
     <AnalyticsFilterProvider>
-      <Layout className="app-shell">
-        <Header className="app-header">
-          <BrandMark />
-          <BusinessHeaderControls />
-        </Header>
-
-        <Content className="app-content">
-          <TopLevelTabs />
+      <AppShell>
+        <div className="business-toolbar">
           <BusinessSubTabs />
-          <Outlet />
-        </Content>
-      </Layout>
+          <div className="business-toolbar-controls">
+            <BusinessHeaderControls />
+          </div>
+        </div>
+        <Outlet />
+      </AppShell>
     </AnalyticsFilterProvider>
   );
 }

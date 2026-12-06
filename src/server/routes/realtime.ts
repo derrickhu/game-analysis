@@ -90,7 +90,6 @@ import {
   getAttributionOverview,
   recomputeAttribution,
 } from '../metrics/attribution';
-import { analyzeRoiWithDeepSeek } from '../metrics/roi-ai';
 import { getTencentAdsDailyReport } from '../tencent-ads';
 import {
   BUCKET_SIZE_MS,
@@ -175,13 +174,6 @@ interface BusinessRoiDecisionQuery {
   target_date?: string;
   baseline_days?: string;
   maturity_day?: string;
-  platform?: string;
-}
-
-interface BusinessRoiAiBody {
-  game?: string;
-  baseline_days?: number;
-  maturity_day?: number;
   platform?: string;
 }
 
@@ -1111,29 +1103,6 @@ export async function registerRealtimeRoutes(app: FastifyInstance): Promise<void
       platform: query.platform,
     });
     return { ok: true, ...result };
-  });
-
-  // AI 盈利分析：汇总真实 ROI、LTV/留存、规则决策与预算建议后交给 DeepSeek 做结论分析。
-  app.post('/api/realtime/business-roi-ai-analysis', async (request) => {
-    const body = (request.body || {}) as BusinessRoiAiBody;
-    const gameKey = body.game || 'hotpot';
-    if (!findAnalyticsGame(gameKey)) {
-      return { ok: false, code: 'UNKNOWN_GAME', error: `unknown game: ${gameKey}` };
-    }
-    try {
-      const result = await analyzeRoiWithDeepSeek(gameKey, {
-        baselineDays: Number(body.baseline_days) || 7,
-        maturityDay: Number(body.maturity_day) === 7 ? 7 : 3,
-        platform: body.platform,
-      });
-      return { ok: true, ...result };
-    } catch (error) {
-      return {
-        ok: false,
-        code: 'AI_ANALYSIS_FAILED',
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
   });
 
   app.post('/api/realtime/business-inputs', async (request) => {
