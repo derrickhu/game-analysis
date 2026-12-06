@@ -75,17 +75,15 @@ export function CommandPalette() {
     }));
 
     const moodActions: CommandAction[] = [
-      { id: 'amb-snow', group: '氛围与萌宠', title: '氛围 · 冬日初雪 ❄', subtitle: '轻柔三层景深飘雪', keywords: '雪 下雪 snow 氛围', run: () => { updatePrefs({ ambient: 'snow' }); close(); } },
-      { id: 'amb-sakura', group: '氛围与萌宠', title: '氛围 · 春风樱瓣 ✿', subtitle: '柔粉花瓣缓速飘落', keywords: '樱花 sakura 花瓣 氛围', run: () => { updatePrefs({ ambient: 'sakura' }); close(); } },
-      { id: 'amb-fireflies', group: '氛围与萌宠', title: '氛围 · 仲夏萤火 ✦', subtitle: '呼吸微光粒子（绝配暗色皮肤）', keywords: '萤火 fireflies 星光 氛围', run: () => { updatePrefs({ ambient: 'fireflies' }); close(); } },
-      { id: 'amb-rain', group: '氛围与萌宠', title: '氛围 · 静谧细雨 ☂', subtitle: '专注雨丝与水波涟漪', keywords: '雨 下雨 rain 氛围', run: () => { updatePrefs({ ambient: 'rain' }); close(); } },
-      { id: 'amb-aurora', group: '氛围与萌宠', title: '氛围 · 顶栏微光极光 ◌', subtitle: '极简丝带光晕，零粒子', keywords: '极光 aurora 氛围', run: () => { updatePrefs({ ambient: 'aurora' }); close(); } },
-      { id: 'amb-off', group: '氛围与萌宠', title: '关闭氛围特效', subtitle: '极净模式', keywords: '关闭 off 极净 无特效', run: () => { updatePrefs({ ambient: 'off' }); close(); } },
-      { id: 'pet-follow', group: '氛围与萌宠', title: '萌宠 · 开启轻跟随光标', subtitle: '保持安全距离轻快跟随', keywords: '萌宠 跟随 follow pet 蛙 猫', run: () => { updatePrefs({ petMode: 'follow' }); close(); } },
-      { id: 'pet-corner', group: '氛围与萌宠', title: '萌宠 · 角落陪伴模式', subtitle: '栖息右下角，可自由拖拽', keywords: '萌宠 角落 corner pet', run: () => { updatePrefs({ petMode: 'corner' }); close(); } },
-      { id: 'pet-frog', group: '氛围与萌宠', title: '切换萌宠 · 星蛙小宠', subtitle: '公司绿蛙原型 + 漂浮小橙星', keywords: '青蛙 星蛙 frog pet', run: () => { updatePrefs({ petSpecies: 'frog', petMode: 'corner' }); close(); } },
-      { id: 'pet-cat', group: '氛围与萌宠', title: '切换萌宠 · 灵动小猫', subtitle: '致敬经典 Oneko 桌面小猫', keywords: '猫 小猫 cat oneko pet', run: () => { updatePrefs({ petSpecies: 'cat', petMode: 'corner' }); close(); } },
-      { id: 'pet-hide', group: '氛围与萌宠', title: '萌宠 · 暂时收起隐藏', subtitle: '顶栏外观浮层可随时唤醒', keywords: '隐藏 收起 hide pet', run: () => { updatePrefs({ petMode: 'hidden' }); close(); } },
+      { id: 'amb-snow', group: '氛围与灵宠', title: '氛围 · 柔光初雪 ❄', subtitle: '三层景深微光雪花轻缓飘落', keywords: '雪 下雪 snow 氛围', run: () => { updatePrefs({ ambient: 'snow' }); close(); } },
+      { id: 'amb-fireflies', group: '氛围与灵宠', title: '氛围 · 星尘微光 ✦', subtitle: 'AI 原生神经微光粒子连线', keywords: '星尘 萤火 fireflies ai 星光 氛围', run: () => { updatePrefs({ ambient: 'fireflies' }); close(); } },
+      { id: 'amb-sakura', group: '氛围与灵宠', title: '氛围 · 春风樱瓣 ✿', subtitle: '柔粉花瓣缓速飘落', keywords: '樱花 sakura 花瓣 氛围', run: () => { updatePrefs({ ambient: 'sakura' }); close(); } },
+      { id: 'amb-rain', group: '氛围与灵宠', title: '氛围 · 静谧细雨 ☂', subtitle: '专注雨丝与水波涟漪', keywords: '雨 下雨 rain 氛围', run: () => { updatePrefs({ ambient: 'rain' }); close(); } },
+      { id: 'amb-aurora', group: '氛围与灵宠', title: '氛围 · 顶栏极光丝带 ◌', subtitle: '极简流光丝带，零粒子', keywords: '极光 aurora 氛围', run: () => { updatePrefs({ ambient: 'aurora' }); close(); } },
+      { id: 'amb-off', group: '氛围与灵宠', title: '关闭氛围特效', subtitle: '极净模式', keywords: '关闭 off 极净 无特效', run: () => { updatePrefs({ ambient: 'off' }); close(); } },
+      { id: 'pet-frog', group: '氛围与灵宠', title: '灵宠 · 星蛙 AI 自主陪伴', subtitle: '自主漫步、靠近即停、点击互动', keywords: '青蛙 星蛙 frog pet 自主', run: () => { updatePrefs({ petSpecies: 'frog', petMode: 'auto' }); close(); } },
+      { id: 'pet-cat', group: '氛围与灵宠', title: '灵宠 · 灵动小猫自主陪伴', subtitle: '自主漫步、靠近即停、点击互动', keywords: '猫 小猫 cat oneko pet', run: () => { updatePrefs({ petSpecies: 'cat', petMode: 'auto' }); close(); } },
+      { id: 'pet-hide', group: '氛围与灵宠', title: '灵宠 · 暂时收起隐藏', subtitle: '顶栏外观浮层可随时唤醒', keywords: '隐藏 收起 hide pet', run: () => { updatePrefs({ petMode: 'hidden' }); close(); } },
     ];
 
     return [...navActions, ...gameActions, ...themeActions, ...moodActions];

@@ -31,6 +31,7 @@ export function AppShell({ children, dense = false, headerRight }: AppShellProps
 
   return (
     <Layout className="app-shell">
+      <div className="app-ambient-mesh" aria-hidden />
       <AmbientCanvas />
       <Header className="app-header">
         <div className="app-header-left">
@@ -47,7 +48,7 @@ export function AppShell({ children, dense = false, headerRight }: AppShellProps
             title="打开全局快捷指令 (⌘K)"
           >
             <SearchOutlined className="app-cmdk-ico" />
-            <span>快速跳转</span>
+            <span>AI 指令 / 跳转</span>
             <kbd className="app-cmdk-kbd">⌘K</kbd>
           </button>
           <MoodSwitcher />

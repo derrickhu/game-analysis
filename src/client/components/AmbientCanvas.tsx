@@ -253,22 +253,32 @@ export function AmbientCanvas() {
           else if (f.x < -10) f.x = width + 10;
 
           if (isDark) {
+            const g = ctx.createRadialGradient(f.x, f.y, 0, f.x, f.y, f.r * 2.3);
+            g.addColorStop(0, `rgba(248, 250, 252, ${Math.min(0.95, f.alpha * 1.05)})`);
+            g.addColorStop(0.45, `rgba(199, 210, 254, ${f.alpha * 0.48})`);
+            g.addColorStop(1, 'rgba(199, 210, 254, 0)');
+            ctx.fillStyle = g;
+            ctx.beginPath();
+            ctx.arc(f.x, f.y, f.r * 2.3, 0, Math.PI * 2);
+            ctx.fill();
+            // 前景雪粒绘制柔和四角微光晶核
+            if (f.depth === 2) {
+              ctx.save();
+              ctx.translate(f.x, f.y);
+              ctx.globalAlpha = f.alpha * 0.72;
+              ctx.fillStyle = '#f8fafc';
+              drawFourPointStar(ctx, f.r * 0.95);
+              ctx.restore();
+            }
+          } else {
+            // 浅色皮肤：淡靛银微蓝柔晕 + 纯白雪核，清晰柔和绝不发脏
             const g = ctx.createRadialGradient(f.x, f.y, 0, f.x, f.y, f.r * 1.9);
-            g.addColorStop(0, `rgba(241, 245, 249, ${f.alpha * 0.92})`);
-            g.addColorStop(1, 'rgba(241, 245, 249, 0)');
+            g.addColorStop(0, `rgba(255, 255, 255, ${Math.min(0.95, f.alpha + 0.25)})`);
+            g.addColorStop(0.55, `rgba(129, 140, 248, ${f.alpha * 0.42})`);
+            g.addColorStop(1, 'rgba(129, 140, 248, 0)');
             ctx.fillStyle = g;
             ctx.beginPath();
             ctx.arc(f.x, f.y, f.r * 1.9, 0, Math.PI * 2);
-            ctx.fill();
-          } else {
-            // 浅色皮肤：淡冰银微蓝柔晕 + 纯白雪核，清晰柔和绝不发脏
-            const g = ctx.createRadialGradient(f.x, f.y, 0, f.x, f.y, f.r * 1.85);
-            g.addColorStop(0, `rgba(255, 255, 255, ${Math.min(0.95, f.alpha + 0.25)})`);
-            g.addColorStop(0.55, `rgba(147, 187, 229, ${f.alpha * 0.58})`);
-            g.addColorStop(1, 'rgba(147, 187, 229, 0)');
-            ctx.fillStyle = g;
-            ctx.beginPath();
-            ctx.arc(f.x, f.y, f.r * 1.85, 0, Math.PI * 2);
             ctx.fill();
           }
         }
@@ -300,7 +310,9 @@ export function AmbientCanvas() {
           ctx.restore();
         }
       } else if (effect === 'fireflies') {
-        for (const ff of fireflies) {
+        // AI 原生星尘微光 + 近邻微弱神经光丝
+        for (let i = 0; i < fireflies.length; i++) {
+          const ff = fireflies[i];
           ff.phase += ff.pulseSpeed;
           ff.x += ff.vx + Math.cos(ff.phase * 0.7) * 0.18;
           ff.y += ff.vy + Math.sin(ff.phase * 0.6) * 0.14;
@@ -308,20 +320,39 @@ export function AmbientCanvas() {
           else if (ff.x > width + 16) ff.x = -16;
           if (ff.y < -16) ff.y = height + 16;
           else if (ff.y > height + 16) ff.y = -16;
-
-          const glow = 0.2 + 0.8 * (0.5 + 0.5 * Math.sin(ff.phase));
+        }
+        ctx.lineWidth = 0.75;
+        for (let i = 0; i < fireflies.length; i++) {
+          const a = fireflies[i];
+          for (let j = i + 1; j < fireflies.length; j++) {
+            const b = fireflies[j];
+            const dist = Math.hypot(a.x - b.x, a.y - b.y);
+            if (dist < 115) {
+              const lineAlpha = (1 - dist / 115) * (isDark ? 0.14 : 0.08);
+              ctx.strokeStyle = isDark
+                ? `rgba(129, 140, 248, ${lineAlpha})`
+                : `rgba(91, 92, 230, ${lineAlpha})`;
+              ctx.beginPath();
+              ctx.moveTo(a.x, a.y);
+              ctx.lineTo(b.x, b.y);
+              ctx.stroke();
+            }
+          }
+        }
+        for (const ff of fireflies) {
+          const glow = 0.25 + 0.75 * (0.5 + 0.5 * Math.sin(ff.phase));
           const rgb = ff.warm
             ? isDark
-              ? '252, 211, 77'
-              : '217, 119, 6'
+              ? '129, 140, 248'
+              : '91, 92, 230'
             : isDark
               ? '52, 211, 153'
               : '16, 185, 129';
-          const alpha = glow * (isDark ? 0.75 : 0.42);
-          const radius = ff.r * (isDark ? 4.2 : 3.2);
+          const alpha = glow * (isDark ? 0.78 : 0.44);
+          const radius = ff.r * (isDark ? 4.4 : 3.2);
           const g = ctx.createRadialGradient(ff.x, ff.y, 0, ff.x, ff.y, radius);
           g.addColorStop(0, `rgba(${rgb}, ${alpha})`);
-          g.addColorStop(0.35, `rgba(${rgb}, ${alpha * 0.38})`);
+          g.addColorStop(0.35, `rgba(${rgb}, ${alpha * 0.36})`);
           g.addColorStop(1, `rgba(${rgb}, 0)`);
           ctx.fillStyle = g;
           ctx.beginPath();

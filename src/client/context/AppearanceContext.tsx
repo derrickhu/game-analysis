@@ -14,7 +14,7 @@ import { buildAntdTheme, getThemePalette, type ThemeId, type ThemePalette } from
 export type AmbientEffect = 'off' | 'snow' | 'sakura' | 'fireflies' | 'rain' | 'aurora';
 export type AmbientIntensity = 'subtle' | 'medium';
 export type PetSpecies = 'frog' | 'cat';
-export type PetMode = 'corner' | 'follow' | 'hidden';
+export type PetMode = 'auto' | 'hidden';
 
 export interface AppearancePrefs {
   themeId: ThemeId;
@@ -31,18 +31,19 @@ export interface CelebrationBurst {
   y?: number;
 }
 
-const STORAGE_KEY = 'gameos_appearance_v1';
+const STORAGE_KEY = 'gameos_appearance_v2';
 
+/** 精选默认旗舰组合：极夜星曜（Linear/Cursor AI 原生深邃玻璃）+ 柔光初雪 + 自主灵动星蛙 */
 const DEFAULT_PREFS: AppearancePrefs = {
-  themeId: 'porcelain',
+  themeId: 'obsidian',
   autoDayNight: false,
   ambient: 'snow',
   ambientIntensity: 'subtle',
   petSpecies: 'frog',
-  petMode: 'corner',
+  petMode: 'auto',
 };
 
-const VALID_THEMES = new Set<ThemeId>(['porcelain', 'paper', 'mist', 'rose', 'midnight', 'forest']);
+const VALID_THEMES = new Set<ThemeId>(['obsidian', 'alabaster', 'ivory', 'glacier', 'amethyst', 'forest']);
 const VALID_AMBIENTS = new Set<AmbientEffect>(['off', 'snow', 'sakura', 'fireflies', 'rain', 'aurora']);
 
 function loadPrefs(): AppearancePrefs {
@@ -57,10 +58,7 @@ function loadPrefs(): AppearancePrefs {
       ambient: parsed.ambient && VALID_AMBIENTS.has(parsed.ambient) ? parsed.ambient : DEFAULT_PREFS.ambient,
       ambientIntensity: parsed.ambientIntensity === 'medium' ? 'medium' : 'subtle',
       petSpecies: parsed.petSpecies === 'cat' ? 'cat' : 'frog',
-      petMode:
-        parsed.petMode === 'follow' || parsed.petMode === 'hidden' || parsed.petMode === 'corner'
-          ? parsed.petMode
-          : DEFAULT_PREFS.petMode,
+      petMode: parsed.petMode === 'hidden' ? 'hidden' : 'auto',
     };
   } catch {
     return DEFAULT_PREFS;
@@ -132,9 +130,9 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
     if (!prefs.autoDayNight) return prefs.themeId;
     const base = getThemePalette(prefs.themeId);
     if (nightTick) {
-      return base.isDark ? prefs.themeId : 'midnight';
+      return base.isDark ? prefs.themeId : 'obsidian';
     }
-    return base.isDark ? 'porcelain' : prefs.themeId;
+    return base.isDark ? 'alabaster' : prefs.themeId;
   }, [prefs.autoDayNight, prefs.themeId, nightTick]);
 
   const palette = useMemo(() => getThemePalette(effectiveThemeId), [effectiveThemeId]);
