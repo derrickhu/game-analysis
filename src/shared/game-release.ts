@@ -16,7 +16,22 @@ export type ReleaseQaStatus = 'pending' | 'approved' | 'rejected';
 
 export type ReleaseAuthMode = 'third_party' | 'direct_appsecret' | 'unconfigured';
 
-export type ReleaseActionSource = 'web' | 'miniprogram' | 'cli' | 'wechat_callback' | 'system';
+export type ReleasePlatform = 'wechat' | 'douyin';
+
+export function normalizeReleasePlatform(raw?: string | null): ReleasePlatform {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'douyin' || s === 'dy' || s === 'tt' || s === 'bytedance') return 'douyin';
+  return 'wechat';
+}
+
+export type ReleaseActionSource = 'web' | 'miniprogram' | 'cli' | 'wechat_callback' | 'douyin_callback' | 'system';
+
+export function getReleaseStageLabel(stage: ReleaseStage, platform: ReleasePlatform = 'wechat'): string {
+  if (stage === 'audit_submitted') {
+    return platform === 'douyin' ? '抖音审核中' : '微信审核中';
+  }
+  return RELEASE_STAGE_META[stage]?.label || stage;
+}
 
 export interface ReleaseStageMeta {
   key: ReleaseStage;
@@ -57,6 +72,10 @@ export interface GameReleaseRecord {
   wx_audit_reason: string;
   wx_app_version: number | null;
   gray_percent: number;
+  qr_data_url?: string;
+  qr_short_url?: string;
+  qr_expire_at?: number | null;
+  test_channel?: string;
   released_at: number | null;
   created_at: number;
   updated_at: number;
@@ -152,31 +171,83 @@ export interface OpenPlatformStatusSummary {
   auth_redirect_url: string;
 }
 
+export interface DouyinAuditStatusInfo {
+  status: number;
+  status_label: string;
+  reason: string;
+  host_names?: string[];
+  audit_version?: string;
+  submit_audit_time?: number;
+}
+
+export interface DouyinLiveVersionSnapshot {
+  configured: boolean;
+  app_id: string;
+  third_party_authorized: boolean;
+  auth_mode: ReleaseAuthMode;
+  online_version: string;
+  online_desc: string;
+  online_commit_time: number | null;
+  exp_version: string;
+  exp_desc: string;
+  exp_commit_time: number | null;
+  exp_channel: string;
+  exp_qr_data_url: string;
+  exp_qr_short_url: string;
+  exp_qr_expire_at: number | null;
+  audit_status: DouyinAuditStatusInfo | null;
+  account_name: string;
+  console_url: string;
+  synced_at: number;
+  sync_error: string;
+}
+
+export interface DouyinOpenPlatformStatusSummary {
+  configured: boolean;
+  component_app_id: string;
+  has_verify_ticket: boolean;
+  ticket_updated_at: number | null;
+  authorized_count: number;
+  total_douyin_games: number;
+  callback_url: string;
+  event_url_template: string;
+  auth_redirect_url: string;
+}
+
 export interface GameReleaseOverviewRow {
   game_key: string;
   display_name: string;
   wechat_app_id: string;
+  douyin_app_id: string;
   workspace_dir: string;
   wechat_live: WechatLiveVersionSnapshot;
+  douyin_live: DouyinLiveVersionSnapshot;
   latest_release: GameReleaseRecord | null;
+  latest_douyin_release: GameReleaseRecord | null;
   control: GameReleaseControlRecord;
   pending_qa_count: number;
   ready_to_release_count: number;
+  douyin_pending_qa_count: number;
+  douyin_ready_to_release_count: number;
 }
 
 export interface GameReleaseDetailPayload {
   ok: true;
+  platform: ReleasePlatform;
   game: {
     game_key: string;
     display_name: string;
     wechat_app_id: string;
+    douyin_app_id: string;
     workspace_dir: string;
   };
   wechat_live: WechatLiveVersionSnapshot;
+  douyin_live: DouyinLiveVersionSnapshot;
   control: GameReleaseControlRecord;
   releases: GameReleaseRecord[];
   logs: GameReleaseLogRecord[];
   open_platform: OpenPlatformStatusSummary;
+  douyin_open_platform: DouyinOpenPlatformStatusSummary;
 }
 
 export interface ReleaseActionResult {

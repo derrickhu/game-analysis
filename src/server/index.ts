@@ -81,7 +81,8 @@ app.addHook('onRequest', async (request, reply) => {
   if (
     urlPath === '/api/health' ||
     urlPath.startsWith('/api/client/') ||
-    urlPath.startsWith('/api/wechat/open/')
+    urlPath.startsWith('/api/wechat/open/') ||
+    urlPath.startsWith('/api/douyin/open/')
   ) {
     return;
   }

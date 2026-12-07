@@ -48,11 +48,14 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import {
   RELEASE_STAGE_META,
+  getReleaseStageLabel,
+  type DouyinOpenPlatformStatusSummary,
   type GameReleaseDetailPayload,
   type GameReleaseOverviewRow,
   type GameReleaseRecord,
   type OpenPlatformStatusSummary,
   type ReleaseActionResult,
+  type ReleasePlatform,
   type WechatHistoryVersionItem,
 } from '../../shared/game-release';
 import { ALL_GAMES } from '../../shared/games';
@@ -65,15 +68,37 @@ interface OverviewResponse {
   ok: boolean;
   games?: GameReleaseOverviewRow[];
   open_platform?: OpenPlatformStatusSummary;
+  douyin_open_platform?: DouyinOpenPlatformStatusSummary;
   synced_at?: number;
   error?: string;
 }
 
 interface QrResponse {
   ok: boolean;
+  platform?: ReleasePlatform;
   data_url?: string;
+  short_url?: string;
+  expire_at?: number | null;
+  test_channel?: string;
+  version?: string;
   error?: string;
 }
+
+interface QrMetaState {
+  data_url: string;
+  short_url: string;
+  expire_at: number | null;
+  test_channel: string;
+  version: string;
+}
+
+const EMPTY_QR_META: QrMetaState = {
+  data_url: '',
+  short_url: '',
+  expire_at: null,
+  test_channel: '',
+  version: '',
+};
 
 interface ReleaseManagePanelProps {
   gameFilter: string;
@@ -96,23 +121,29 @@ function copyText(text: string, tip: string): void {
 }
 
 export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
+  const [activePlatform, setActivePlatform] = useState<ReleasePlatform>('wechat');
+  const [onlyConfiguredDouyin, setOnlyConfiguredDouyin] = useState<boolean>(true);
   const [rows, setRows] = useState<GameReleaseOverviewRow[]>([]);
   const [openPlatform, setOpenPlatform] = useState<OpenPlatformStatusSummary | null>(null);
+  const [douyinOpenPlatform, setDouyinOpenPlatform] =
+    useState<DouyinOpenPlatformStatusSummary | null>(null);
   const [syncedAt, setSyncedAt] = useState<number>(0);
   const [loading, setLoading] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string>('');
 
   // 单游戏版本工作台抽屉
   const [drawerGameKey, setDrawerGameKey] = useState<string>('');
+  const [drawerPlatform, setDrawerPlatform] = useState<ReleasePlatform>('wechat');
   const [detail, setDetail] = useState<GameReleaseDetailPayload | null>(null);
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
-  const [trialQrUrl, setTrialQrUrl] = useState<string>('');
+  const [trialQrMeta, setTrialQrMeta] = useState<QrMetaState>(EMPTY_QR_META);
   const [releaseQrUrl, setReleaseQrUrl] = useState<string>('');
   const [qrLoading, setQrLoading] = useState<boolean>(false);
 
   // 快捷二维码弹窗
   const [quickQrGame, setQuickQrGame] = useState<GameReleaseOverviewRow | null>(null);
-  const [quickTrialQr, setQuickTrialQr] = useState<string>('');
+  const [quickQrPlatform, setQuickQrPlatform] = useState<ReleasePlatform>('wechat');
+  const [quickTrialQrMeta, setQuickTrialQrMeta] = useState<QrMetaState>(EMPTY_QR_META);
   const [quickReleaseQr, setQuickReleaseQr] = useState<string>('');
   const [quickQrLoading, setQuickQrLoading] = useState<boolean>(false);
 
@@ -145,20 +176,26 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
   const [authUrlLoading, setAuthUrlLoading] = useState<boolean>(false);
   const [authUrls, setAuthUrls] = useState<{ pc_auth_url: string; mobile_auth_url: string } | null>(null);
 
+  // 抖音第三方服务商接入与授权弹窗
+  const [douyinOpenModalOpen, setDouyinOpenModalOpen] = useState<boolean>(false);
+  const [douyinAuthUrlLoading, setDouyinAuthUrlLoading] = useState<boolean>(false);
+  const [douyinAuthUrl, setDouyinAuthUrl] = useState<string>('');
+
   // 引导回执弹窗（非第三方授权模式操作时展示透明说明与复制文案）
   const [guideResult, setGuideResult] = useState<ReleaseActionResult | null>(null);
 
-  const loadOverview = useCallback(async (refreshWechat = false) => {
+  const loadOverview = useCallback(async (refreshRemote = false) => {
     setLoading(true);
     setLoadError('');
     try {
-      const url = refreshWechat
+      const url = refreshRemote
         ? '/api/manage/releases/overview?refresh=1'
         : '/api/manage/releases/overview';
       const data = await fetchJson<OverviewResponse>(url);
       if (!data.ok) throw new Error(data.error || '加载版本总览失败');
       setRows(data.games || []);
       setOpenPlatform(data.open_platform || null);
+      setDouyinOpenPlatform(data.douyin_open_platform || null);
       setSyncedAt(data.synced_at || Date.now());
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : String(err));
@@ -172,18 +209,22 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
   }, [loadOverview]);
 
   const loadDetail = useCallback(
-    async (gameKey: string, refreshWechat = false) => {
+    async (gameKey: string, platform: ReleasePlatform, refreshRemote = false) => {
       if (!gameKey) return;
       setDetailLoading(true);
       try {
-        const url = refreshWechat
-          ? `/api/manage/releases/${encodeURIComponent(gameKey)}?refresh=1`
-          : `/api/manage/releases/${encodeURIComponent(gameKey)}`;
+        const qs = new URLSearchParams({ platform });
+        if (refreshRemote) qs.set('refresh', '1');
+        const url = `/api/manage/releases/${encodeURIComponent(gameKey)}?${qs.toString()}`;
         const data = await fetchJson<GameReleaseDetailPayload>(url);
         setDetail(data);
+        const liveOnline =
+          platform === 'douyin'
+            ? data.douyin_live.online_version
+            : data.wechat_live.online_version;
         controlForm.setFieldsValue({
           min_version: data.control.min_version,
-          latest_version: data.control.latest_version || data.wechat_live.online_version || '',
+          latest_version: data.control.latest_version || liveOnline || '',
           force_update: data.control.force_update,
           maintenance_mode: data.control.maintenance_mode,
           gray_percent: data.control.gray_percent,
@@ -202,62 +243,125 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
     [controlForm],
   );
 
-  const loadQrCodesForDrawer = useCallback(async (gameKey: string) => {
-    setQrLoading(true);
-    setTrialQrUrl('');
-    setReleaseQrUrl('');
-    try {
-      const [trial, rel] = await Promise.all([
-        fetchJson<QrResponse>(
-          `/api/manage/releases/${encodeURIComponent(gameKey)}/qrcode?env=trial&format=base64`,
-        ).catch(() => ({ ok: false } as QrResponse)),
-        fetchJson<QrResponse>(
-          `/api/manage/releases/${encodeURIComponent(gameKey)}/qrcode?env=release&format=base64`,
-        ).catch(() => ({ ok: false } as QrResponse)),
-      ]);
-      if (trial.ok && trial.data_url) setTrialQrUrl(trial.data_url);
-      if (rel.ok && rel.data_url) setReleaseQrUrl(rel.data_url);
-    } finally {
-      setQrLoading(false);
-    }
-  }, []);
-
-  const openWorkbench = useCallback(
-    (gameKey: string) => {
-      setDrawerGameKey(gameKey);
-      void loadDetail(gameKey, false);
-      void loadQrCodesForDrawer(gameKey);
+  const loadQrCodesForDrawer = useCallback(
+    async (gameKey: string, platform: ReleasePlatform) => {
+      setQrLoading(true);
+      setTrialQrMeta(EMPTY_QR_META);
+      setReleaseQrUrl('');
+      try {
+        const [trial, rel] = await Promise.all([
+          fetchJson<QrResponse>(
+            `/api/manage/releases/${encodeURIComponent(gameKey)}/qrcode?platform=${platform}&env=trial&format=base64`,
+          ).catch(() => ({ ok: false }) as QrResponse),
+          fetchJson<QrResponse>(
+            `/api/manage/releases/${encodeURIComponent(gameKey)}/qrcode?platform=${platform}&env=release&format=base64`,
+          ).catch(() => ({ ok: false }) as QrResponse),
+        ]);
+        if (trial.ok && trial.data_url) {
+          setTrialQrMeta({
+            data_url: trial.data_url,
+            short_url: trial.short_url || '',
+            expire_at: trial.expire_at ?? null,
+            test_channel: trial.test_channel || '',
+            version: trial.version || '',
+          });
+        }
+        if (rel.ok && rel.data_url) setReleaseQrUrl(rel.data_url);
+      } finally {
+        setQrLoading(false);
+      }
     },
-    [loadDetail, loadQrCodesForDrawer],
+    [],
   );
 
-  const openQuickQr = useCallback(async (row: GameReleaseOverviewRow) => {
-    setQuickQrGame(row);
-    setQuickTrialQr('');
-    setQuickReleaseQr('');
-    setQuickQrLoading(true);
-    try {
-      const [trial, rel] = await Promise.all([
-        fetchJson<QrResponse>(
-          `/api/manage/releases/${encodeURIComponent(row.game_key)}/qrcode?env=trial&format=base64`,
-        ).catch(() => ({ ok: false } as QrResponse)),
-        fetchJson<QrResponse>(
-          `/api/manage/releases/${encodeURIComponent(row.game_key)}/qrcode?env=release&format=base64`,
-        ).catch(() => ({ ok: false } as QrResponse)),
-      ]);
-      if (trial.ok && trial.data_url) setQuickTrialQr(trial.data_url);
-      if (rel.ok && rel.data_url) setQuickReleaseQr(rel.data_url);
-    } finally {
-      setQuickQrLoading(false);
-    }
-  }, []);
+  const openWorkbench = useCallback(
+    (gameKey: string, platform: ReleasePlatform = activePlatform) => {
+      setDrawerGameKey(gameKey);
+      setDrawerPlatform(platform);
+      void loadDetail(gameKey, platform, false);
+      void loadQrCodesForDrawer(gameKey, platform);
+    },
+    [activePlatform, loadDetail, loadQrCodesForDrawer],
+  );
+
+  const switchDrawerPlatform = useCallback(
+    (nextPlatform: ReleasePlatform) => {
+      if (!drawerGameKey || nextPlatform === drawerPlatform) return;
+      setDrawerPlatform(nextPlatform);
+      void loadDetail(drawerGameKey, nextPlatform, false);
+      void loadQrCodesForDrawer(drawerGameKey, nextPlatform);
+    },
+    [drawerGameKey, drawerPlatform, loadDetail, loadQrCodesForDrawer],
+  );
+
+  const openQuickQr = useCallback(
+    async (row: GameReleaseOverviewRow, platform: ReleasePlatform = activePlatform) => {
+      setQuickQrGame(row);
+      setQuickQrPlatform(platform);
+      setQuickTrialQrMeta(EMPTY_QR_META);
+      setQuickReleaseQr('');
+      setQuickQrLoading(true);
+      try {
+        const [trial, rel] = await Promise.all([
+          fetchJson<QrResponse>(
+            `/api/manage/releases/${encodeURIComponent(row.game_key)}/qrcode?platform=${platform}&env=trial&format=base64`,
+          ).catch(() => ({ ok: false }) as QrResponse),
+          fetchJson<QrResponse>(
+            `/api/manage/releases/${encodeURIComponent(row.game_key)}/qrcode?platform=${platform}&env=release&format=base64`,
+          ).catch(() => ({ ok: false }) as QrResponse),
+        ]);
+        if (trial.ok && trial.data_url) {
+          setQuickTrialQrMeta({
+            data_url: trial.data_url,
+            short_url: trial.short_url || '',
+            expire_at: trial.expire_at ?? null,
+            test_channel: trial.test_channel || '',
+            version: trial.version || '',
+          });
+        }
+        if (rel.ok && rel.data_url) setQuickReleaseQr(rel.data_url);
+      } finally {
+        setQuickQrLoading(false);
+      }
+    },
+    [activePlatform],
+  );
 
   const filteredRows = useMemo(() => {
-    if (!gameFilter || gameFilter === 'all' || gameFilter === '*') return rows;
-    return rows.filter((r) => r.game_key === gameFilter);
-  }, [rows, gameFilter]);
+    let list = rows;
+    if (gameFilter && gameFilter !== 'all' && gameFilter !== '*') {
+      list = list.filter((r) => r.game_key === gameFilter);
+    }
+    if (activePlatform === 'douyin' && onlyConfiguredDouyin) {
+      list = list.filter((r) => Boolean(r.douyin_app_id || r.latest_douyin_release));
+    }
+    if (activePlatform === 'douyin') {
+      list = [...list].sort((a, b) => {
+        const aHas = a.douyin_app_id ? 1 : 0;
+        const bHas = b.douyin_app_id ? 1 : 0;
+        if (aHas !== bHas) return bHas - aHas;
+        const aTime = a.latest_douyin_release?.updated_at || 0;
+        const bTime = b.latest_douyin_release?.updated_at || 0;
+        return bTime - aTime;
+      });
+    }
+    return list;
+  }, [rows, gameFilter, activePlatform, onlyConfiguredDouyin]);
 
   const kpis = useMemo(() => {
+    if (activePlatform === 'douyin') {
+      const configuredRows = rows.filter((r) => Boolean(r.douyin_app_id));
+      const total = configuredRows.length;
+      const onlineCount = configuredRows.filter(
+        (r) =>
+          Boolean(r.douyin_live?.online_version) ||
+          r.latest_douyin_release?.stage === 'released',
+      ).length;
+      const pendingQa = rows.reduce((s, r) => s + (r.douyin_pending_qa_count || 0), 0);
+      const readyExternal = rows.reduce((s, r) => s + (r.douyin_ready_to_release_count || 0), 0);
+      const maintCount = configuredRows.filter((r) => r.control.maintenance_mode).length;
+      return { total, onlineCount, pendingQa, readyExternal, maintCount };
+    }
     const total = rows.length;
     const onlineCount = rows.filter(
       (r) => Boolean(r.wechat_live.online_version || r.wechat_live.last_rollback_version),
@@ -266,10 +370,24 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
     const readyExternal = rows.reduce((s, r) => s + r.ready_to_release_count, 0);
     const maintCount = rows.filter((r) => r.control.maintenance_mode).length;
     return { total, onlineCount, pendingQa, readyExternal, maintCount };
-  }, [rows]);
+  }, [rows, activePlatform]);
+
+  const douyinConfiguredCount = useMemo(
+    () => rows.filter((r) => Boolean(r.douyin_app_id)).length,
+    [rows],
+  );
+  const douyinPendingTotal = useMemo(
+    () => rows.reduce((s, r) => s + (r.douyin_pending_qa_count || 0), 0),
+    [rows],
+  );
 
   const allWechatAppIdsText = useMemo(
     () => ALL_GAMES.map((g) => g.wechatAppId).filter(Boolean).join(';'),
+    [],
+  );
+
+  const allDouyinAppIdsText = useMemo(
+    () => ALL_GAMES.map((g) => g.douyinAppId).filter(Boolean).join(';'),
     [],
   );
 
@@ -295,7 +413,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
       setReviewTarget(null);
       setReviewNotes('');
       void loadOverview(false);
-      if (drawerGameKey) void loadDetail(drawerGameKey, false);
+      if (drawerGameKey) void loadDetail(drawerGameKey, drawerPlatform, false);
     } catch (err) {
       message.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -321,7 +439,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
         message.error(res.message);
       }
       void loadOverview(false);
-      if (drawerGameKey) void loadDetail(drawerGameKey, false);
+      if (drawerGameKey) void loadDetail(drawerGameKey, drawerPlatform, false);
     } catch (err) {
       message.error(err instanceof Error ? err.message : String(err));
     }
@@ -337,10 +455,15 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
           body: JSON.stringify({ actor: '胡毅', source: 'web' }),
         },
       );
-      if (res.ok) message.success(res.message);
-      else message.error(res.message);
+      if (res.executed_via === 'guided_only') {
+        setGuideResult(res);
+      } else if (res.ok) {
+        message.success(res.message);
+      } else {
+        message.error(res.message);
+      }
       void loadOverview(false);
-      if (drawerGameKey) void loadDetail(drawerGameKey, false);
+      if (drawerGameKey) void loadDetail(drawerGameKey, drawerPlatform, false);
     } catch (err) {
       message.error(err instanceof Error ? err.message : String(err));
     }
@@ -388,7 +511,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
         message.error(res.message);
       }
       void loadOverview(false);
-      if (drawerGameKey) void loadDetail(drawerGameKey, false);
+      if (drawerGameKey) void loadDetail(drawerGameKey, drawerPlatform, false);
     } catch (err) {
       message.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -405,6 +528,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            platform: 'wechat',
             target_version: item.user_version,
             target_app_version: item.app_version,
             reason: `人工触发回滚至历史版本 v${item.user_version}`,
@@ -421,7 +545,37 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
         message.error(res.message);
       }
       void loadOverview(false);
-      void loadDetail(drawerGameKey, true);
+      void loadDetail(drawerGameKey, drawerPlatform, true);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDouyinRollback = async () => {
+    if (!drawerGameKey) return;
+    try {
+      const res = await fetchJson<ReleaseActionResult>(
+        `/api/manage/releases/${encodeURIComponent(drawerGameKey)}/rollback`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            platform: 'douyin',
+            reason: '人工触发抖音线上版本回滚至上一稳定版本',
+            actor: '胡毅',
+            source: 'web',
+          }),
+        },
+      );
+      if (res.executed_via === 'guided_only') {
+        setGuideResult(res);
+      } else if (res.ok) {
+        message.success(res.message);
+      } else {
+        message.error(res.message);
+      }
+      void loadOverview(false);
+      void loadDetail(drawerGameKey, 'douyin', true);
     } catch (err) {
       message.error(err instanceof Error ? err.message : String(err));
     }
@@ -462,7 +616,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
       if (!res.ok) throw new Error(res.error || '保存失败');
       message.success('运行时版本闸门已保存并实时下发到小游戏端');
       void loadOverview(false);
-      void loadDetail(drawerGameKey, false);
+      void loadDetail(drawerGameKey, drawerPlatform, false);
     } catch (err) {
       message.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -494,6 +648,29 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
       message.error(err instanceof Error ? err.message : String(err));
     } finally {
       setAuthUrlLoading(false);
+    }
+  };
+
+  const handleGenerateDouyinAuthUrl = async () => {
+    setDouyinAuthUrlLoading(true);
+    try {
+      const res = await fetchJson<{
+        ok: boolean;
+        auth_url?: string;
+        error?: string;
+      }>('/api/manage/releases/douyin-open-platform/auth-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      if (!res.ok || !res.auth_url) {
+        throw new Error(res.error || '生成抖音授权链接失败');
+      }
+      setDouyinAuthUrl(res.auth_url);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDouyinAuthUrlLoading(false);
     }
   };
 
@@ -687,14 +864,228 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
       fixed: 'right',
       render: (_, row) => (
         <Space size={6}>
-          <Button size="small" icon={<QrcodeOutlined />} onClick={() => void openQuickQr(row)}>
+          <Button
+            size="small"
+            icon={<QrcodeOutlined />}
+            onClick={() => void openQuickQr(row, 'wechat')}
+          >
             体验码
           </Button>
           <Button
             type="primary"
             size="small"
             icon={<RocketOutlined />}
-            onClick={() => openWorkbench(row.game_key)}
+            onClick={() => openWorkbench(row.game_key, 'wechat')}
+          >
+            版本工作台
+          </Button>
+        </Space>
+      ),
+    },
+  ];
+
+  const douyinOverviewColumns: ColumnsType<GameReleaseOverviewRow> = [
+    {
+      title: '小游戏（抖音）',
+      dataIndex: 'game_key',
+      width: 220,
+      fixed: 'left',
+      render: (gk: string, row) => (
+        <Space size={10}>
+          <GameIcon gameKey={gk} name={row.display_name} className="manage-game-icon" />
+          <div>
+            <div style={{ fontWeight: 600, fontSize: 13 }}>{row.display_name}</div>
+            <Text type="secondary" style={{ fontSize: 11 }}>
+              {gk} · {row.douyin_app_id || '未绑定抖音 AppID'}
+            </Text>
+          </div>
+        </Space>
+      ),
+    },
+    {
+      title: '抖音线上外网版本',
+      key: 'dy_online',
+      width: 230,
+      render: (_, row) => {
+        const dl = row.douyin_live;
+        if (dl?.online_version) {
+          return (
+            <Space direction="vertical" size={2}>
+              <Tag color="green" style={{ fontWeight: 600, marginInlineEnd: 0 }}>
+                线上 v{dl.online_version}
+              </Tag>
+              <Text type="secondary" style={{ fontSize: 11 }} ellipsis={{ tooltip: dl.online_desc }}>
+                {formatTs(dl.online_commit_time)} {dl.online_desc ? `· ${dl.online_desc}` : ''}
+              </Text>
+            </Space>
+          );
+        }
+        if (row.latest_douyin_release?.stage === 'released') {
+          return (
+            <Space direction="vertical" size={2}>
+              <Tag color="green" style={{ marginInlineEnd: 0 }}>
+                台账已发布 v{row.latest_douyin_release.version}
+              </Tag>
+              <Text type="secondary" style={{ fontSize: 11 }}>
+                {formatTs(row.latest_douyin_release.released_at)}
+              </Text>
+            </Space>
+          );
+        }
+        return (
+          <Space direction="vertical" size={2}>
+            <Tag>{dl?.third_party_authorized ? '暂未发外网' : '待服务商授权拉取'}</Tag>
+            {dl?.sync_error && (
+              <Text type="danger" style={{ fontSize: 11 }}>
+                {dl.sync_error.slice(0, 48)}
+              </Text>
+            )}
+          </Space>
+        );
+      },
+    },
+    {
+      title: '抖音测试版 / 审核中（CLI 自动上报）',
+      key: 'dy_trial',
+      width: 280,
+      render: (_, row) => {
+        const dl = row.douyin_live;
+        const rel = row.latest_douyin_release;
+        const expVer = dl?.exp_version || rel?.version || '';
+        const expDesc = dl?.exp_desc || rel?.description || '';
+        const expTime = dl?.exp_commit_time || rel?.updated_at || null;
+        const expChannel = dl?.exp_channel || rel?.test_channel || '';
+        const qrExpire = dl?.exp_qr_expire_at ?? rel?.qr_expire_at ?? null;
+        const isExpired = Boolean(qrExpire && qrExpire < Date.now());
+        if (!expVer && !dl?.audit_status) {
+          return (
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              等待 release_minigame.mjs --platform dy 自动上报
+            </Text>
+          );
+        }
+        const meta = rel
+          ? RELEASE_STAGE_META[rel.stage] || RELEASE_STAGE_META.trial_uploaded
+          : RELEASE_STAGE_META.trial_uploaded;
+        const stageLabel = rel ? getReleaseStageLabel(rel.stage, 'douyin') : '测试版待验收';
+        return (
+          <Space direction="vertical" size={2}>
+            <Space size={6} wrap>
+              {expVer && (
+                <Text strong style={{ fontSize: 13 }}>
+                  测试 v{expVer}
+                </Text>
+              )}
+              {expChannel && (
+                <Tag color="geekblue" style={{ marginInlineEnd: 0 }}>
+                  通道 {expChannel}
+                </Tag>
+              )}
+              {dl?.audit_status ? (
+                <Tag
+                  color={
+                    dl.audit_status.status === 0
+                      ? 'blue'
+                      : dl.audit_status.status === 1
+                        ? 'red'
+                        : 'processing'
+                  }
+                  style={{ marginInlineEnd: 0 }}
+                >
+                  {dl.audit_status.status_label}
+                </Tag>
+              ) : rel ? (
+                <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
+                  {stageLabel}
+                </Tag>
+              ) : null}
+              {isExpired && (
+                <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+                  测试码已过期
+                </Tag>
+              )}
+            </Space>
+            <Text type="secondary" style={{ fontSize: 11 }} ellipsis={{ tooltip: expDesc }}>
+              {formatTs(expTime)}
+              {expDesc ? ` · ${expDesc}` : ''}
+            </Text>
+          </Space>
+        );
+      },
+    },
+    {
+      title: '小游戏端自主闸门',
+      key: 'dy_control',
+      width: 190,
+      render: (_, row) => {
+        const c = row.control;
+        return (
+          <Space wrap size={4}>
+            {c.maintenance_mode ? (
+              <Tag color="red" icon={<StopOutlined />}>
+                维护熔断中
+              </Tag>
+            ) : (
+              <Tag color="default">正常对外</Tag>
+            )}
+            {c.min_version && (
+              <Tag color={c.force_update ? 'volcano' : 'blue'}>
+                {c.force_update ? '强更' : '最低'} ≥ v{c.min_version}
+              </Tag>
+            )}
+            {c.gray_percent > 0 && <Tag color="purple">端内灰度 {c.gray_percent}%</Tag>}
+          </Space>
+        );
+      },
+    },
+    {
+      title: '抖音直发通道 & 控制台',
+      key: 'dy_channel',
+      width: 190,
+      render: (_, row) => (
+        <Space direction="vertical" size={2}>
+          {row.douyin_live?.third_party_authorized ? (
+            <Tag color="green">服务商直发已授权</Tag>
+          ) : row.douyin_live?.configured ? (
+            <Tooltip title="已配 AppSecret（可实时拉抖音正式码）+ CLI 自动上报测试码；授权抖音第三方服务商后可一键提审/发外网/回滚">
+              <Tag color="cyan">直连 + CLI 自动上报</Tag>
+            </Tooltip>
+          ) : (
+            <Tag color="default">未配抖音密钥</Tag>
+          )}
+          {row.douyin_live?.console_url && (
+            <a
+              href={row.douyin_live.console_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              style={{ fontSize: 11 }}
+            >
+              抖音开放平台后台 ↗
+            </a>
+          )}
+        </Space>
+      ),
+    },
+    {
+      title: '操作',
+      key: 'dy_action',
+      width: 215,
+      fixed: 'right',
+      render: (_, row) => (
+        <Space size={6}>
+          <Button
+            size="small"
+            icon={<QrcodeOutlined />}
+            disabled={!row.douyin_app_id && !row.latest_douyin_release}
+            onClick={() => void openQuickQr(row, 'douyin')}
+          >
+            测试码
+          </Button>
+          <Button
+            type="primary"
+            size="small"
+            icon={<RocketOutlined />}
+            onClick={() => openWorkbench(row.game_key, 'douyin')}
           >
             版本工作台
           </Button>
@@ -707,16 +1098,22 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
     {
       title: '版本 / 阶段',
       key: 'ver',
-      width: 200,
+      width: 220,
       render: (_, rec) => {
         const meta = RELEASE_STAGE_META[rec.stage] || RELEASE_STAGE_META.trial_uploaded;
+        const stageLabel = getReleaseStageLabel(rec.stage, drawerPlatform);
         return (
           <Space direction="vertical" size={2}>
-            <Space size={6}>
+            <Space size={6} wrap>
               <Text strong style={{ fontSize: 14 }}>
                 v{rec.version}
               </Text>
-              <Tag color={meta.color}>{meta.label}</Tag>
+              <Tag color={meta.color}>{stageLabel}</Tag>
+              {rec.test_channel && (
+                <Tag color="geekblue" style={{ marginInlineEnd: 0 }}>
+                  通道 {rec.test_channel}
+                </Tag>
+              )}
             </Space>
             <Text type="secondary" style={{ fontSize: 11 }}>
               {formatTs(rec.updated_at)} · {rec.uploaded_by || 'devtools'}
@@ -741,8 +1138,24 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
           )}
           {rec.wx_audit_reason && (
             <Text type="danger" style={{ fontSize: 11 }}>
-              微信审核意见：{rec.wx_audit_reason}
+              {drawerPlatform === 'douyin' ? '抖音审核意见' : '微信审核意见'}：{rec.wx_audit_reason}
             </Text>
+          )}
+          {rec.qr_short_url && (
+            <Space size={6}>
+              <Text type="secondary" style={{ fontSize: 11 }}>
+                测试短链：
+              </Text>
+              <Button
+                type="link"
+                size="small"
+                style={{ padding: 0, height: 'auto', fontSize: 11 }}
+                icon={<CopyOutlined />}
+                onClick={() => copyText(rec.qr_short_url || '', '已复制抖音测试短链')}
+              >
+                一键复制
+              </Button>
+            </Space>
           )}
         </Space>
       ),
@@ -850,13 +1263,70 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
     },
   ];
 
+  const isDouyinOverview = activePlatform === 'douyin';
+  const isDouyinDrawer = drawerPlatform === 'douyin';
+  const isDouyinQuickQr = quickQrPlatform === 'douyin';
+  const isDouyinPublish = publishTarget?.platform === 'douyin' || isDouyinDrawer;
+  const isDouyinGuide = Boolean(guideResult?.mp_url && guideResult.mp_url.includes('open-douyin.com'));
+
   return (
     <Space direction="vertical" size={14} style={{ width: '100%' }}>
+      {/* 渠道切换栏：微信小游戏 / 抖音小游戏 */}
+      <Card size="small" bodyStyle={{ padding: '10px 14px' }}>
+        <Space wrap style={{ width: '100%', justifyContent: 'space-between' }}>
+          <Space wrap size={12}>
+            <Radio.Group
+              value={activePlatform}
+              onChange={(e) => setActivePlatform(e.target.value as ReleasePlatform)}
+              optionType="button"
+              buttonStyle="solid"
+            >
+              <Radio.Button value="wechat">
+                微信小游戏（{rows.length}）
+              </Radio.Button>
+              <Radio.Button value="douyin">
+                <Space size={6}>
+                  <span>抖音小游戏（{douyinConfiguredCount}）</span>
+                  {douyinPendingTotal > 0 && <Badge count={douyinPendingTotal} size="small" />}
+                </Space>
+              </Radio.Button>
+            </Radio.Group>
+            {isDouyinOverview && (
+              <Checkbox
+                checked={onlyConfiguredDouyin}
+                onChange={(e) => setOnlyConfiguredDouyin(e.target.checked)}
+              >
+                仅展示已接入抖音的小游戏（{douyinConfiguredCount}）
+              </Checkbox>
+            )}
+          </Space>
+          <Space wrap>
+            <Button
+              size="small"
+              icon={<SettingOutlined />}
+              onClick={() =>
+                isDouyinOverview ? setDouyinOpenModalOpen(true) : setOpenModalOpen(true)
+              }
+            >
+              {isDouyinOverview ? '抖音第三方服务商配置' : '微信第三方平台配置'}
+            </Button>
+            <Button
+              size="small"
+              icon={<ReloadOutlined />}
+              loading={loading}
+              onClick={() => void loadOverview(true)}
+            >
+              {isDouyinOverview ? '全量同步抖音' : '全量同步微信'}
+            </Button>
+          </Space>
+        </Space>
+      </Card>
+
       <Row gutter={[12, 12]}>
         <Col xs={12} md={6}>
           <Card size="small">
             <Statistic
-              title="已接入小游戏 / 已发外网"
+              title={isDouyinOverview ? '已接入抖音小游戏 / 已发外网' : '已接入小游戏 / 已发外网'}
               value={kpis.onlineCount}
               suffix={`/ ${kpis.total}`}
               valueStyle={{ color: '#0f766e' }}
@@ -866,7 +1336,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
         <Col xs={12} md={6}>
           <Card size="small">
             <Statistic
-              title="待体验服验收版本"
+              title={isDouyinOverview ? '待抖音测试版验收' : '待体验服验收版本'}
               value={kpis.pendingQa}
               suffix="个"
               valueStyle={{ color: kpis.pendingQa > 0 ? '#d97706' : undefined }}
@@ -884,50 +1354,103 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
           </Card>
         </Col>
         <Col xs={12} md={6}>
-          <Card size="small" hoverable onClick={() => setOpenModalOpen(true)}>
-            <Statistic
-              title="微信第三方直发授权"
-              value={openPlatform?.authorized_count ?? 0}
-              suffix={`/ ${openPlatform?.total_wechat_games ?? 14}`}
-              valueStyle={{
-                color:
-                  (openPlatform?.authorized_count ?? 0) > 0 ? '#16a34a' : '#722ed1',
-              }}
-            />
-          </Card>
+          {isDouyinOverview ? (
+            <Card size="small" hoverable onClick={() => setDouyinOpenModalOpen(true)}>
+              <Statistic
+                title="抖音服务商直发授权"
+                value={douyinOpenPlatform?.authorized_count ?? 0}
+                suffix={`/ ${douyinOpenPlatform?.total_douyin_games ?? douyinConfiguredCount}`}
+                valueStyle={{
+                  color:
+                    (douyinOpenPlatform?.authorized_count ?? 0) > 0 ? '#16a34a' : '#722ed1',
+                }}
+              />
+            </Card>
+          ) : (
+            <Card size="small" hoverable onClick={() => setOpenModalOpen(true)}>
+              <Statistic
+                title="微信第三方直发授权"
+                value={openPlatform?.authorized_count ?? 0}
+                suffix={`/ ${openPlatform?.total_wechat_games ?? 14}`}
+                valueStyle={{
+                  color:
+                    (openPlatform?.authorized_count ?? 0) > 0 ? '#16a34a' : '#722ed1',
+                }}
+              />
+            </Card>
+          )}
         </Col>
       </Row>
 
-      <Alert
-        type={openPlatform && openPlatform.authorized_count > 0 ? 'info' : 'warning'}
-        showIcon
-        message={
-          openPlatform && openPlatform.authorized_count > 0
-            ? `已接入微信第三方平台直发（${openPlatform.authorized_count}/${openPlatform.total_wechat_games} 款已授权）`
-            : '重要：需完成 1 次公司自用「第三方平台」授权（免全网发布），才能实时拉取微信「当前线上版 / 审核中版本 / 体验版」并一键发外网'
-        }
-        description={
-          <div style={{ fontSize: 12 }}>
-            微信官方限制：普通 AppSecret 只能拉取<b>可回滚的历史上一版（N-1，不含当前线上最新版）</b>与太阳码，无法拉取当前线上最新版（如 1.0.6）、审核中版本（如 1.0.4）与体验版，也无法直接调提审/发外网。
-            只需在 <code>open.weixin.qq.com</code> 用本公司主体创建 1 个自用「第三方平台」（<b>无需全网发布</b>，直接把 14 款游戏填进 20 个测试授权名额）并扫码授权一次即可永久全量拉齐；同时 AI 每次通过 <code>upload_wx.mjs</code> 上传的体验版会自动同步进来，<b>无需任何手动登记</b>。
-          </div>
-        }
-        action={
-          <Space wrap>
-            <Button size="small" type="primary" icon={<SettingOutlined />} onClick={() => setOpenModalOpen(true)}>
-              第三方平台一键配置
-            </Button>
-            <Button
-              size="small"
-              icon={<ReloadOutlined />}
-              loading={loading}
-              onClick={() => void loadOverview(true)}
-            >
-              全量同步微信
-            </Button>
-          </Space>
-        }
-      />
+      {isDouyinOverview ? (
+        <Alert
+          type={douyinOpenPlatform && douyinOpenPlatform.authorized_count > 0 ? 'success' : 'info'}
+          showIcon
+          message={
+            douyinOpenPlatform && douyinOpenPlatform.authorized_count > 0
+              ? `抖音第三方服务商直发已就绪（${douyinOpenPlatform.authorized_count}/${douyinOpenPlatform.total_douyin_games} 款已授权）`
+              : '抖音双引擎已就绪：CLI 自动传测试码 + AppSecret 实时正式码（后续补配「第三方服务商」后一键解锁零跳转提审/发外网/回滚）'
+          }
+          description={
+            <div style={{ fontSize: 12 }}>
+              <b>引擎 1（已可用）</b>：每次运行标准流水线 <code>release_minigame.mjs --platform dy</code> 上传抖音测试版后，CLI 自动把测试版二维码、短链与通道号上报到此处与幸运呱小程序（<b>免本地传图</b>），并自动拉取抖音正式版码；提审与发外网<b>严格由管理员手动触发</b>。
+              <br />
+              <b>引擎 2（已预埋待激活）</b>：在抖音开放平台申请「第三方服务商应用」并填入 4 个 <code>DOUYIN_OPEN_COMPONENT_*</code> 环境变量后，无需改代码即可直接在本页和小程序内一键调抖音 OpenAPI 提审 / 撤回 / 发外网 / 回滚并自动接收审核结果推送。
+            </div>
+          }
+          action={
+            <Space wrap>
+              <Button
+                size="small"
+                type="primary"
+                icon={<SettingOutlined />}
+                onClick={() => setDouyinOpenModalOpen(true)}
+              >
+                服务商配置 & 授权
+              </Button>
+              <Button
+                size="small"
+                icon={<ReloadOutlined />}
+                loading={loading}
+                onClick={() => void loadOverview(true)}
+              >
+                同步抖音
+              </Button>
+            </Space>
+          }
+        />
+      ) : (
+        <Alert
+          type={openPlatform && openPlatform.authorized_count > 0 ? 'info' : 'warning'}
+          showIcon
+          message={
+            openPlatform && openPlatform.authorized_count > 0
+              ? `已接入微信第三方平台直发（${openPlatform.authorized_count}/${openPlatform.total_wechat_games} 款已授权）`
+              : '重要：需完成 1 次公司自用「第三方平台」授权（免全网发布），才能实时拉取微信「当前线上版 / 审核中版本 / 体验版」并一键发外网'
+          }
+          description={
+            <div style={{ fontSize: 12 }}>
+              微信官方限制：普通 AppSecret 只能拉取<b>可回滚的历史上一版（N-1，不含当前线上最新版）</b>与太阳码，无法拉取当前线上最新版（如 1.0.6）、审核中版本（如 1.0.4）与体验版，也无法直接调提审/发外网。
+              只需在 <code>open.weixin.qq.com</code> 用本公司主体创建 1 个自用「第三方平台」（<b>无需全网发布</b>，直接把 14 款游戏填进 20 个测试授权名额）并扫码授权一次即可永久全量拉齐；同时 AI 每次通过 <code>upload_wx.mjs</code> 上传的体验版会自动同步进来，<b>无需任何手动登记</b>。
+            </div>
+          }
+          action={
+            <Space wrap>
+              <Button size="small" type="primary" icon={<SettingOutlined />} onClick={() => setOpenModalOpen(true)}>
+                第三方平台一键配置
+              </Button>
+              <Button
+                size="small"
+                icon={<ReloadOutlined />}
+                loading={loading}
+                onClick={() => void loadOverview(true)}
+              >
+                全量同步微信
+              </Button>
+            </Space>
+          }
+        />
+      )}
 
       {loadError && <Alert type="error" showIcon message={loadError} />}
 
@@ -936,7 +1459,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
         title={
           <Space>
             <RocketOutlined style={{ color: '#0f766e' }} />
-            <span>全游戏版本总览矩阵</span>
+            <span>{isDouyinOverview ? '抖音小游戏版本总览矩阵' : '微信小游戏版本总览矩阵'}</span>
             {syncedAt > 0 && (
               <Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>
                 最近同步 {formatTs(syncedAt)}
@@ -949,7 +1472,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
           rowKey="game_key"
           size="small"
           loading={loading}
-          columns={overviewColumns}
+          columns={isDouyinOverview ? douyinOverviewColumns : overviewColumns}
           dataSource={filteredRows}
           scroll={{ x: 1280 }}
           pagination={false}
@@ -963,16 +1486,37 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
         onClose={() => setDrawerGameKey('')}
         title={
           detail ? (
-            <Space size={10}>
+            <Space size={10} wrap>
               <GameIcon
                 gameKey={detail.game.game_key}
                 name={detail.game.display_name}
                 className="manage-game-icon"
               />
               <span>{detail.game.display_name} · 版本管理工作台</span>
-              <Tag color="blue">{detail.game.wechat_app_id}</Tag>
-              {detail.wechat_live.online_version && (
-                <Tag color="green">外网 v{detail.wechat_live.online_version}</Tag>
+              <Radio.Group
+                size="small"
+                value={drawerPlatform}
+                onChange={(e) => switchDrawerPlatform(e.target.value as ReleasePlatform)}
+                optionType="button"
+                buttonStyle="solid"
+              >
+                <Radio.Button value="wechat">微信</Radio.Button>
+                <Radio.Button value="douyin">抖音</Radio.Button>
+              </Radio.Group>
+              <Tag color={isDouyinDrawer ? 'magenta' : 'blue'}>
+                {isDouyinDrawer
+                  ? detail.game.douyin_app_id || '未配抖音 AppID'
+                  : detail.game.wechat_app_id || '无 AppID'}
+              </Tag>
+              {(isDouyinDrawer
+                ? detail.douyin_live.online_version
+                : detail.wechat_live.online_version) && (
+                <Tag color="green">
+                  外网 v
+                  {isDouyinDrawer
+                    ? detail.douyin_live.online_version
+                    : detail.wechat_live.online_version}
+                </Tag>
               )}
             </Space>
           ) : (
@@ -985,9 +1529,12 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
               size="small"
               icon={<ReloadOutlined />}
               loading={detailLoading}
-              onClick={() => void loadDetail(drawerGameKey, true)}
+              onClick={() => {
+                void loadDetail(drawerGameKey, drawerPlatform, true);
+                void loadQrCodesForDrawer(drawerGameKey, drawerPlatform);
+              }}
             >
-              同步微信
+              {isDouyinDrawer ? '同步抖音' : '同步微信'}
             </Button>
           )
         }
@@ -998,135 +1545,298 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
           </div>
         ) : detail ? (
           <Space direction="vertical" size={16} style={{ width: '100%' }}>
-            {/* 微信官方三栏版本视图：线上版本 / 审核版本 / 体验版本 */}
-            <Row gutter={12}>
-              <Col xs={24} md={8}>
-                <Card size="small" title="线上版本（外网）">
-                  {detail.wechat_live.online_version ? (
-                    <Space direction="vertical" size={4}>
-                      <Tag color="green" style={{ fontSize: 15, padding: '2px 8px' }}>
-                        v{detail.wechat_live.online_version}
-                      </Tag>
-                      <Text type="secondary" style={{ fontSize: 12 }}>
-                        {formatTs(detail.wechat_live.online_commit_time)}
-                      </Text>
-                      <Text style={{ fontSize: 12 }}>{detail.wechat_live.online_desc || '—'}</Text>
-                    </Space>
-                  ) : detail.wechat_live.last_rollback_version ? (
-                    <Space direction="vertical" size={4}>
-                      <Tag color="blue">已上线 · 待第三方授权拉取最新版</Tag>
-                      <Text type="secondary" style={{ fontSize: 12 }}>
-                        微信可回滚上一历史版：v{detail.wechat_live.last_rollback_version}（非当前线上版）
-                      </Text>
-                      <Button type="link" size="small" style={{ padding: 0 }} onClick={() => setOpenModalOpen(true)}>
-                        配置第三方授权拉齐当前线上版 ›
-                      </Button>
-                    </Space>
-                  ) : (
-                    <Text type="secondary">暂未发布外网</Text>
-                  )}
-                </Card>
-              </Col>
-              <Col xs={24} md={8}>
-                <Card size="small" title="审核版本">
-                  {detail.wechat_live.audit_status ? (
-                    <Space direction="vertical" size={4}>
-                      <Tag
-                        color={
-                          detail.wechat_live.audit_status.status === 0
-                            ? 'green'
-                            : detail.wechat_live.audit_status.status === 1
-                              ? 'red'
-                              : 'processing'
-                        }
-                        style={{ fontSize: 14, padding: '2px 8px' }}
-                      >
-                        {detail.wechat_live.audit_status.status_label}
-                      </Tag>
-                      <Text type="secondary" style={{ fontSize: 12 }}>
-                        审核单号：{detail.wechat_live.audit_status.audit_id}
-                      </Text>
-                      {detail.wechat_live.audit_status.reason && (
-                        <Text type="danger" style={{ fontSize: 12 }}>
-                          {detail.wechat_live.audit_status.reason}
+            {/* 三栏版本视图：线上版本 / 审核版本 / 体验(测试)版本 */}
+            {isDouyinDrawer ? (
+              <Row gutter={12}>
+                <Col xs={24} md={8}>
+                  <Card size="small" title="抖音线上版本（外网）">
+                    {detail.douyin_live.online_version ? (
+                      <Space direction="vertical" size={4}>
+                        <Tag color="green" style={{ fontSize: 15, padding: '2px 8px' }}>
+                          v{detail.douyin_live.online_version}
+                        </Tag>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          {formatTs(detail.douyin_live.online_commit_time)}
                         </Text>
-                      )}
-                    </Space>
-                  ) : (
-                    <Space direction="vertical" size={4}>
-                      <Text type="secondary" style={{ fontSize: 12 }}>
-                        {detail.wechat_live.third_party_authorized
-                          ? '当前无审核中版本'
-                          : '需第三方授权才能拉取微信审核中状态'}
-                      </Text>
-                    </Space>
-                  )}
-                </Card>
-              </Col>
-              <Col xs={24} md={8}>
-                <Card size="small" title="体验版本（自动同步）">
-                  {detail.wechat_live.exp_version || detail.releases[0] ? (
-                    <Space direction="vertical" size={4}>
-                      <Tag color="cyan" style={{ fontSize: 15, padding: '2px 8px' }}>
-                        v{detail.wechat_live.exp_version || detail.releases[0]?.version}
-                      </Tag>
-                      <Text type="secondary" style={{ fontSize: 12 }}>
-                        {formatTs(
-                          detail.wechat_live.exp_commit_time || detail.releases[0]?.updated_at,
+                        <Text style={{ fontSize: 12 }}>{detail.douyin_live.online_desc || '—'}</Text>
+                      </Space>
+                    ) : (
+                      <Space direction="vertical" size={4}>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          {detail.douyin_live.third_party_authorized
+                            ? '暂未发布抖音外网版本'
+                            : '需完成抖音第三方服务商授权后自动拉取线上版'}
+                        </Text>
+                        {!detail.douyin_live.third_party_authorized && (
+                          <Button
+                            type="link"
+                            size="small"
+                            style={{ padding: 0 }}
+                            onClick={() => setDouyinOpenModalOpen(true)}
+                          >
+                            查看服务商接入配置 ›
+                          </Button>
                         )}
+                      </Space>
+                    )}
+                  </Card>
+                </Col>
+                <Col xs={24} md={8}>
+                  <Card size="small" title="抖音审核版本">
+                    {detail.douyin_live.audit_status ? (
+                      <Space direction="vertical" size={4}>
+                        <Tag
+                          color={
+                            detail.douyin_live.audit_status.status === 0
+                              ? 'green'
+                              : detail.douyin_live.audit_status.status === 1
+                                ? 'red'
+                                : 'processing'
+                          }
+                          style={{ fontSize: 14, padding: '2px 8px' }}
+                        >
+                          {detail.douyin_live.audit_status.status_label}
+                          {detail.douyin_live.audit_status.audit_version
+                            ? ` · v${detail.douyin_live.audit_status.audit_version}`
+                            : ''}
+                        </Tag>
+                        {detail.douyin_live.audit_status.host_names &&
+                          detail.douyin_live.audit_status.host_names.length > 0 && (
+                            <Text type="secondary" style={{ fontSize: 12 }}>
+                              宿主：{detail.douyin_live.audit_status.host_names.join(', ')}
+                            </Text>
+                          )}
+                        {detail.douyin_live.audit_status.reason && (
+                          <Text type="danger" style={{ fontSize: 12 }}>
+                            {detail.douyin_live.audit_status.reason}
+                          </Text>
+                        )}
+                      </Space>
+                    ) : (
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        {detail.douyin_live.third_party_authorized
+                          ? '当前无审核中版本'
+                          : '待服务商授权后实时拉取抖音审核进度'}
                       </Text>
-                      <Text style={{ fontSize: 12 }} ellipsis={{ tooltip: true }}>
-                        {detail.wechat_live.exp_desc || detail.releases[0]?.description || 'AI 自动上传同步'}
+                    )}
+                  </Card>
+                </Col>
+                <Col xs={24} md={8}>
+                  <Card size="small" title="抖音测试版本（CLI 自动同步）">
+                    {detail.douyin_live.exp_version || detail.releases[0] ? (
+                      <Space direction="vertical" size={4}>
+                        <Space size={6} wrap>
+                          <Tag color="cyan" style={{ fontSize: 15, padding: '2px 8px' }}>
+                            v{detail.douyin_live.exp_version || detail.releases[0]?.version}
+                          </Tag>
+                          {(detail.douyin_live.exp_channel || detail.releases[0]?.test_channel) && (
+                            <Tag color="geekblue">
+                              通道 {detail.douyin_live.exp_channel || detail.releases[0]?.test_channel}
+                            </Tag>
+                          )}
+                        </Space>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          {formatTs(
+                            detail.douyin_live.exp_commit_time || detail.releases[0]?.updated_at,
+                          )}
+                        </Text>
+                        <Text style={{ fontSize: 12 }} ellipsis={{ tooltip: true }}>
+                          {detail.douyin_live.exp_desc ||
+                            detail.releases[0]?.description ||
+                            'tmg upload 自动上传同步'}
+                        </Text>
+                      </Space>
+                    ) : (
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        等待 release_minigame.mjs --platform dy 自动上传同步
                       </Text>
-                    </Space>
-                  ) : (
-                    <Text type="secondary" style={{ fontSize: 12 }}>
-                      等待 AI 上传或第三方授权自动拉取
-                    </Text>
-                  )}
-                </Card>
-              </Col>
-            </Row>
+                    )}
+                  </Card>
+                </Col>
+              </Row>
+            ) : (
+              <Row gutter={12}>
+                <Col xs={24} md={8}>
+                  <Card size="small" title="线上版本（外网）">
+                    {detail.wechat_live.online_version ? (
+                      <Space direction="vertical" size={4}>
+                        <Tag color="green" style={{ fontSize: 15, padding: '2px 8px' }}>
+                          v{detail.wechat_live.online_version}
+                        </Tag>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          {formatTs(detail.wechat_live.online_commit_time)}
+                        </Text>
+                        <Text style={{ fontSize: 12 }}>{detail.wechat_live.online_desc || '—'}</Text>
+                      </Space>
+                    ) : detail.wechat_live.last_rollback_version ? (
+                      <Space direction="vertical" size={4}>
+                        <Tag color="blue">已上线 · 待第三方授权拉取最新版</Tag>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          微信可回滚上一历史版：v{detail.wechat_live.last_rollback_version}（非当前线上版）
+                        </Text>
+                        <Button type="link" size="small" style={{ padding: 0 }} onClick={() => setOpenModalOpen(true)}>
+                          配置第三方授权拉齐当前线上版 ›
+                        </Button>
+                      </Space>
+                    ) : (
+                      <Text type="secondary">暂未发布外网</Text>
+                    )}
+                  </Card>
+                </Col>
+                <Col xs={24} md={8}>
+                  <Card size="small" title="审核版本">
+                    {detail.wechat_live.audit_status ? (
+                      <Space direction="vertical" size={4}>
+                        <Tag
+                          color={
+                            detail.wechat_live.audit_status.status === 0
+                              ? 'green'
+                              : detail.wechat_live.audit_status.status === 1
+                                ? 'red'
+                                : 'processing'
+                          }
+                          style={{ fontSize: 14, padding: '2px 8px' }}
+                        >
+                          {detail.wechat_live.audit_status.status_label}
+                        </Tag>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          审核单号：{detail.wechat_live.audit_status.audit_id}
+                        </Text>
+                        {detail.wechat_live.audit_status.reason && (
+                          <Text type="danger" style={{ fontSize: 12 }}>
+                            {detail.wechat_live.audit_status.reason}
+                          </Text>
+                        )}
+                      </Space>
+                    ) : (
+                      <Space direction="vertical" size={4}>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          {detail.wechat_live.third_party_authorized
+                            ? '当前无审核中版本'
+                            : '需第三方授权才能拉取微信审核中状态'}
+                        </Text>
+                      </Space>
+                    )}
+                  </Card>
+                </Col>
+                <Col xs={24} md={8}>
+                  <Card size="small" title="体验版本（自动同步）">
+                    {detail.wechat_live.exp_version || detail.releases[0] ? (
+                      <Space direction="vertical" size={4}>
+                        <Tag color="cyan" style={{ fontSize: 15, padding: '2px 8px' }}>
+                          v{detail.wechat_live.exp_version || detail.releases[0]?.version}
+                        </Tag>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          {formatTs(
+                            detail.wechat_live.exp_commit_time || detail.releases[0]?.updated_at,
+                          )}
+                        </Text>
+                        <Text style={{ fontSize: 12 }} ellipsis={{ tooltip: true }}>
+                          {detail.wechat_live.exp_desc || detail.releases[0]?.description || 'AI 自动上传同步'}
+                        </Text>
+                      </Space>
+                    ) : (
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        等待 AI 上传或第三方授权自动拉取
+                      </Text>
+                    )}
+                  </Card>
+                </Col>
+              </Row>
+            )}
 
-            {/* 顶部实时概览 + 双太阳码 */}
+            {/* 顶部实时概览 + 双码 */}
             <Row gutter={12}>
               <Col xs={24} md={14}>
-                <Card size="small" title="微信主体与通道信息">
-                  <Descriptions size="small" column={2}>
-                    <Descriptions.Item label="主体名称" span={2}>
-                      {detail.wechat_live.principal_name || '深圳幸运呱科技有限公司'}
-                    </Descriptions.Item>
-                    <Descriptions.Item label="微信灰度计划">
-                      {detail.wechat_live.gray_plan && detail.wechat_live.gray_plan.status === 1 ? (
-                        <Tag color="purple">
-                          灰度中 {detail.wechat_live.gray_plan.gray_percentage}%
-                        </Tag>
-                      ) : (
-                        '无进行中灰度'
-                      )}
-                    </Descriptions.Item>
-                    <Descriptions.Item label="体验成员数">
-                      {detail.wechat_live.experiencer_count != null
-                        ? `${detail.wechat_live.experiencer_count} 人`
-                        : '—'}
-                    </Descriptions.Item>
-                    <Descriptions.Item label="微信直发通道" span={2}>
-                      {detail.wechat_live.third_party_authorized ? (
-                        <Tag color="green">第三方平台已授权（支持实时拉全三栏 + 一键提审/发外网/回滚）</Tag>
-                      ) : (
-                        <Space size={6}>
-                          <Tag color="cyan">AppSecret 直连（仅历史/灰度/太阳码）</Tag>
-                          <Button type="link" size="small" onClick={() => setOpenModalOpen(true)}>
-                            配置第三方平台拉全线上/审核/体验版
-                          </Button>
-                        </Space>
-                      )}
-                    </Descriptions.Item>
-                  </Descriptions>
-                </Card>
+                {isDouyinDrawer ? (
+                  <Card size="small" title="抖音通道与控制台信息">
+                    <Descriptions size="small" column={2}>
+                      <Descriptions.Item label="抖音 AppID">
+                        <Text code>{detail.game.douyin_app_id || '未配置'}</Text>
+                      </Descriptions.Item>
+                      <Descriptions.Item label="测试通道">
+                        {detail.douyin_live.exp_channel || trialQrMeta.test_channel || '默认通道'}
+                      </Descriptions.Item>
+                      <Descriptions.Item label="测试码有效期">
+                        {detail.douyin_live.exp_qr_expire_at || trialQrMeta.expire_at
+                          ? formatTs(detail.douyin_live.exp_qr_expire_at || trialQrMeta.expire_at)
+                          : '随最新 CLI 上传更新'}
+                      </Descriptions.Item>
+                      <Descriptions.Item label="抖音控制台">
+                        {detail.douyin_live.console_url ? (
+                          <a
+                            href={detail.douyin_live.console_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            打开抖音开放平台 ↗
+                          </a>
+                        ) : (
+                          '—'
+                        )}
+                      </Descriptions.Item>
+                      <Descriptions.Item label="抖音直发通道" span={2}>
+                        {detail.douyin_live.third_party_authorized ? (
+                          <Tag color="green">
+                            第三方服务商已授权（支持一键提审 / 撤回 / 发外网 / 回滚）
+                          </Tag>
+                        ) : (
+                          <Space size={6} wrap>
+                            <Tag color="cyan">AppSecret 直连 + CLI 自动回传测试码</Tag>
+                            <Button
+                              type="link"
+                              size="small"
+                              style={{ padding: 0 }}
+                              onClick={() => setDouyinOpenModalOpen(true)}
+                            >
+                              配置服务商一键提审/发外网
+                            </Button>
+                          </Space>
+                        )}
+                      </Descriptions.Item>
+                    </Descriptions>
+                  </Card>
+                ) : (
+                  <Card size="small" title="微信主体与通道信息">
+                    <Descriptions size="small" column={2}>
+                      <Descriptions.Item label="主体名称" span={2}>
+                        {detail.wechat_live.principal_name || '深圳幸运呱科技有限公司'}
+                      </Descriptions.Item>
+                      <Descriptions.Item label="微信灰度计划">
+                        {detail.wechat_live.gray_plan && detail.wechat_live.gray_plan.status === 1 ? (
+                          <Tag color="purple">
+                            灰度中 {detail.wechat_live.gray_plan.gray_percentage}%
+                          </Tag>
+                        ) : (
+                          '无进行中灰度'
+                        )}
+                      </Descriptions.Item>
+                      <Descriptions.Item label="体验成员数">
+                        {detail.wechat_live.experiencer_count != null
+                          ? `${detail.wechat_live.experiencer_count} 人`
+                          : '—'}
+                      </Descriptions.Item>
+                      <Descriptions.Item label="微信直发通道" span={2}>
+                        {detail.wechat_live.third_party_authorized ? (
+                          <Tag color="green">第三方平台已授权（支持实时拉全三栏 + 一键提审/发外网/回滚）</Tag>
+                        ) : (
+                          <Space size={6}>
+                            <Tag color="cyan">AppSecret 直连（仅历史/灰度/太阳码）</Tag>
+                            <Button type="link" size="small" onClick={() => setOpenModalOpen(true)}>
+                              配置第三方平台拉全线上/审核/体验版
+                            </Button>
+                          </Space>
+                        )}
+                      </Descriptions.Item>
+                    </Descriptions>
+                  </Card>
+                )}
               </Col>
               <Col xs={24} md={10}>
-                <Card size="small" title="扫码直达（微信实时生成）">
+                <Card
+                  size="small"
+                  title={isDouyinDrawer ? '抖音 App 扫码直达' : '扫码直达（微信实时生成）'}
+                >
                   {qrLoading ? (
                     <div style={{ textAlign: 'center', padding: 32 }}>
                       <Spin />
@@ -1134,24 +1844,37 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
                   ) : (
                     <Row gutter={8} justify="space-around" style={{ textAlign: 'center' }}>
                       <Col span={12}>
-                        {trialQrUrl ? (
+                        {trialQrMeta.data_url ? (
                           <img
-                            src={trialQrUrl}
-                            alt="体验版太阳码"
+                            src={trialQrMeta.data_url}
+                            alt={isDouyinDrawer ? '抖音测试码' : '体验版太阳码'}
                             style={{ width: 120, height: 120, borderRadius: 8, border: '1px solid #eee' }}
                           />
                         ) : (
                           <div style={{ height: 120, lineHeight: '120px', color: '#999', fontSize: 12 }}>
-                            暂无体验版码
+                            {isDouyinDrawer ? '待 CLI 上传回传' : '暂无体验版码'}
                           </div>
                         )}
-                        <div style={{ marginTop: 4, fontSize: 12, fontWeight: 600 }}>体验服码</div>
+                        <div style={{ marginTop: 4, fontSize: 12, fontWeight: 600 }}>
+                          {isDouyinDrawer ? '抖音测试码' : '体验服码'}
+                        </div>
+                        {isDouyinDrawer && trialQrMeta.short_url && (
+                          <Button
+                            type="link"
+                            size="small"
+                            icon={<CopyOutlined />}
+                            style={{ padding: 0, fontSize: 11 }}
+                            onClick={() => copyText(trialQrMeta.short_url, '已复制抖音测试短链')}
+                          >
+                            复制短链
+                          </Button>
+                        )}
                       </Col>
                       <Col span={12}>
                         {releaseQrUrl ? (
                           <img
                             src={releaseQrUrl}
-                            alt="正式版太阳码"
+                            alt={isDouyinDrawer ? '抖音正式码' : '正式版太阳码'}
                             style={{ width: 120, height: 120, borderRadius: 8, border: '1px solid #eee' }}
                           />
                         ) : (
@@ -1159,7 +1882,9 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
                             尚未发外网
                           </div>
                         )}
-                        <div style={{ marginTop: 4, fontSize: 12, fontWeight: 600 }}>外网正式码</div>
+                        <div style={{ marginTop: 4, fontSize: 12, fontWeight: 600 }}>
+                          {isDouyinDrawer ? '抖音正式码' : '外网正式码'}
+                        </div>
                       </Col>
                     </Row>
                   )}
@@ -1173,7 +1898,11 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
               title={
                 <Space>
                   <SafetyCertificateOutlined style={{ color: '#0f766e' }} />
-                  <span>体验服版本验收 → 提审 → 发外网流水线</span>
+                  <span>
+                    {isDouyinDrawer
+                      ? '抖音测试版验收 → 提审 → 发外网流水线（全程人工可控）'
+                      : '体验服版本验收 → 提审 → 发外网流水线'}
+                  </span>
                   <Badge count={detail.releases.length} color="#0f766e" />
                 </Space>
               }
@@ -1185,8 +1914,9 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
                 dataSource={detail.releases}
                 pagination={{ pageSize: 8, hideOnSinglePage: true }}
                 locale={{
-                  emptyText:
-                    'AI 每次通过 upload_wx.mjs / release_wx.mjs 上传体验版，或授权第三方平台后，微信体验版将自动出现在此列表（无需手动登记）。',
+                  emptyText: isDouyinDrawer
+                    ? '每次通过 release_minigame.mjs --platform dy 上传抖音测试版后，版本与测试二维码将自动上报至此列表（绝不自动提审或发外网）。'
+                    : 'AI 每次通过 upload_wx.mjs / release_wx.mjs 上传体验版，或授权第三方平台后，微信体验版将自动出现在此列表（无需手动登记）。',
                 }}
               />
             </Card>
@@ -1197,7 +1927,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
               title={
                 <Space>
                   <ThunderboltOutlined style={{ color: '#722ed1' }} />
-                  <span>小游戏端自主外网版本闸门（publish_sdk 实时生效，不依赖微信审核）</span>
+                  <span>小游戏端自主外网版本闸门（publish_sdk 实时生效，不依赖平台审核）</span>
                 </Space>
               }
             >
@@ -1236,7 +1966,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
                   </Col>
                   <Col xs={24} md={14}>
                     <Form.Item label="更新 / 维护公告文案 (notice)" name="notice">
-                      <Input placeholder="如：新版本已发布，请重启微信小游戏体验全新关卡" />
+                      <Input placeholder="如：新版本已发布，请重启小游戏体验全新关卡" />
                     </Form.Item>
                   </Col>
                 </Row>
@@ -1256,62 +1986,83 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
               </Form>
             </Card>
 
-            {/* 微信可回滚历史版本（注意：get_history_version 仅包含上一版及更早的可回滚版本，不含当前线上最新版） */}
-            <Card size="small" title="微信可回滚历史版本（上一版及更早，不含当前线上最新版）">
-              {detail.wechat_live.history_versions.length === 0 ? (
-                <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无微信可回滚历史版本" />
-              ) : (
-                <Table<WechatHistoryVersionItem>
-                  rowKey={(r) => `${r.app_version}_${r.user_version}`}
-                  size="small"
-                  pagination={false}
-                  dataSource={detail.wechat_live.history_versions}
-                  columns={[
-                    {
-                      title: '历史版本号',
-                      dataIndex: 'user_version',
-                      width: 140,
-                      render: (v: string, _, idx) => (
-                        <Space size={4}>
-                          <Tag color={idx === 0 ? 'blue' : 'default'}>v{v}</Tag>
-                          {idx === 0 && <Text type="secondary" style={{ fontSize: 11 }}>上一版</Text>}
-                        </Space>
-                      ),
-                    },
-                    {
-                      title: '微信构建号',
-                      dataIndex: 'app_version',
-                      width: 110,
-                    },
-                    {
-                      title: '历史发布时间',
-                      dataIndex: 'commit_time',
-                      width: 150,
-                      render: (t: number) => formatTs(t),
-                    },
-                    {
-                      title: '版本备注',
-                      dataIndex: 'user_desc',
-                      render: (d: string) => d || '—',
-                    },
-                    {
-                      title: '操作',
-                      width: 115,
-                      render: (_, item) => (
-                        <Popconfirm
-                          title={`确认回滚到历史版本 v${item.user_version}？`}
-                          onConfirm={() => void handleRollback(item)}
-                        >
-                          <Button size="small" danger icon={<RollbackOutlined />}>
-                            回滚到此版
-                          </Button>
-                        </Popconfirm>
-                      ),
-                    },
-                  ]}
-                />
-              )}
-            </Card>
+            {/* 平台线上回滚区域 */}
+            {isDouyinDrawer ? (
+              <Card size="small" title="抖音线上版本回滚（回退至上一线上稳定版 N-1）">
+                <Space
+                  style={{ width: '100%', justifyContent: 'space-between' }}
+                  wrap
+                >
+                  <div style={{ fontSize: 12, color: '#555' }}>
+                    抖音 OpenAPI <code>/openapi/v1/microapp/package/rollback</code> 支持将当前线上版本一键回滚到上一发布版本；未授权服务商时将同步台账并给出抖音开放平台回滚指引。
+                  </div>
+                  <Popconfirm
+                    title="确认立即回滚抖音线上版本至上一稳定版？"
+                    onConfirm={() => void handleDouyinRollback()}
+                  >
+                    <Button danger size="small" icon={<RollbackOutlined />}>
+                      回滚抖音线上版
+                    </Button>
+                  </Popconfirm>
+                </Space>
+              </Card>
+            ) : (
+              <Card size="small" title="微信可回滚历史版本（上一版及更早，不含当前线上最新版）">
+                {detail.wechat_live.history_versions.length === 0 ? (
+                  <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无微信可回滚历史版本" />
+                ) : (
+                  <Table<WechatHistoryVersionItem>
+                    rowKey={(r) => `${r.app_version}_${r.user_version}`}
+                    size="small"
+                    pagination={false}
+                    dataSource={detail.wechat_live.history_versions}
+                    columns={[
+                      {
+                        title: '历史版本号',
+                        dataIndex: 'user_version',
+                        width: 140,
+                        render: (v: string, _, idx) => (
+                          <Space size={4}>
+                            <Tag color={idx === 0 ? 'blue' : 'default'}>v{v}</Tag>
+                            {idx === 0 && <Text type="secondary" style={{ fontSize: 11 }}>上一版</Text>}
+                          </Space>
+                        ),
+                      },
+                      {
+                        title: '微信构建号',
+                        dataIndex: 'app_version',
+                        width: 110,
+                      },
+                      {
+                        title: '历史发布时间',
+                        dataIndex: 'commit_time',
+                        width: 150,
+                        render: (t: number) => formatTs(t),
+                      },
+                      {
+                        title: '版本备注',
+                        dataIndex: 'user_desc',
+                        render: (d: string) => d || '—',
+                      },
+                      {
+                        title: '操作',
+                        width: 115,
+                        render: (_, item) => (
+                          <Popconfirm
+                            title={`确认回滚到历史版本 v${item.user_version}？`}
+                            onConfirm={() => void handleRollback(item)}
+                          >
+                            <Button size="small" danger icon={<RollbackOutlined />}>
+                              回滚到此版
+                            </Button>
+                          </Popconfirm>
+                        ),
+                      },
+                    ]}
+                  />
+                )}
+              </Card>
+            )}
 
             {/* 完整发布审计时间线 */}
             <Card size="small" title="发布操作审计日志">
@@ -1351,13 +2102,17 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
         ) : null}
       </Drawer>
 
-      {/* 快捷体验码弹窗 */}
+      {/* 快捷体验码 / 抖音测试码弹窗 */}
       <Modal
         open={Boolean(quickQrGame)}
-        title={quickQrGame ? `${quickQrGame.display_name} · 微信实时太阳码` : '体验码'}
+        title={
+          quickQrGame
+            ? `${quickQrGame.display_name} · ${isDouyinQuickQr ? '抖音扫码测试 / 正式码' : '微信实时太阳码'}`
+            : '体验码'
+        }
         footer={null}
         onCancel={() => setQuickQrGame(null)}
-        width={480}
+        width={520}
       >
         {quickQrLoading ? (
           <div style={{ textAlign: 'center', padding: 48 }}>
@@ -1366,33 +2121,66 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
         ) : (
           <Row gutter={16} justify="space-around" style={{ textAlign: 'center', padding: '12px 0' }}>
             <Col span={12}>
-              {quickTrialQr ? (
+              {quickTrialQrMeta.data_url ? (
                 <img
-                  src={quickTrialQr}
-                  alt="体验版太阳码"
+                  src={quickTrialQrMeta.data_url}
+                  alt={isDouyinQuickQr ? '抖音测试码' : '体验版太阳码'}
                   style={{ width: 180, height: 180, borderRadius: 10, border: '1px solid #eee' }}
                 />
               ) : (
-                <Empty description="暂无体验版码" />
+                <Empty
+                  description={isDouyinQuickQr ? '暂无测试码（请先执行 --platform dy 上传）' : '暂无体验版码'}
+                />
               )}
-              <div style={{ marginTop: 8, fontWeight: 600 }}>体验服太阳码 (trial)</div>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                体验成员微信扫码直达体验服
-              </Text>
+              <div style={{ marginTop: 8, fontWeight: 600 }}>
+                {isDouyinQuickQr ? '抖音测试码 (trial)' : '体验服太阳码 (trial)'}
+              </div>
+              <Space direction="vertical" size={2}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  {isDouyinQuickQr
+                    ? `${quickTrialQrMeta.version ? `v${quickTrialQrMeta.version} · ` : ''}${quickTrialQrMeta.test_channel ? `通道 ${quickTrialQrMeta.test_channel} · ` : ''}抖音 App 扫码体验`
+                    : '体验成员微信扫码直达体验服'}
+                </Text>
+                {isDouyinQuickQr && quickTrialQrMeta.expire_at && (
+                  <Text
+                    type={quickTrialQrMeta.expire_at < Date.now() ? 'danger' : 'secondary'}
+                    style={{ fontSize: 11 }}
+                  >
+                    有效期至 {formatTs(quickTrialQrMeta.expire_at)}
+                  </Text>
+                )}
+                {isDouyinQuickQr && quickTrialQrMeta.short_url && (
+                  <Button
+                    size="small"
+                    icon={<CopyOutlined />}
+                    onClick={() => copyText(quickTrialQrMeta.short_url, '已复制抖音测试短链')}
+                  >
+                    复制测试短链
+                  </Button>
+                )}
+              </Space>
             </Col>
             <Col span={12}>
               {quickReleaseQr ? (
                 <img
                   src={quickReleaseQr}
-                  alt="正式版太阳码"
+                  alt={isDouyinQuickQr ? '抖音正式码' : '正式版太阳码'}
                   style={{ width: 180, height: 180, borderRadius: 10, border: '1px solid #eee' }}
                 />
               ) : (
-                <Empty description="尚未发外网" />
+                <Empty description="尚未发外网或未配置 AppSecret" />
               )}
-              <div style={{ marginTop: 8, fontWeight: 600 }}>外网正式码 (release)</div>
+              <div style={{ marginTop: 8, fontWeight: 600 }}>
+                {isDouyinQuickQr ? '抖音正式码 (release)' : '外网正式码 (release)'}
+              </div>
               <Text type="secondary" style={{ fontSize: 12 }}>
-                当前外网 v{quickQrGame?.wechat_live.online_version || '—'}
+                当前外网 v
+                {isDouyinQuickQr
+                  ? quickQrGame?.douyin_live?.online_version ||
+                    (quickQrGame?.latest_douyin_release?.stage === 'released'
+                      ? quickQrGame.latest_douyin_release.version
+                      : '—')
+                  : quickQrGame?.wechat_live.online_version || '—'}
               </Text>
             </Col>
           </Row>
@@ -1404,8 +2192,8 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
         open={Boolean(reviewTarget)}
         title={
           reviewTarget?.decision === 'approved'
-            ? `确认体验服 v${reviewTarget.release.version} 验收通过？`
-            : `打回体验服 v${reviewTarget?.release.version}`
+            ? `确认${isDouyinDrawer ? '抖音测试版' : '体验服'} v${reviewTarget.release.version} 验收通过？`
+            : `打回${isDouyinDrawer ? '抖音测试版' : '体验服'} v${reviewTarget?.release.version}`
         }
         confirmLoading={reviewBusy}
         okText={reviewTarget?.decision === 'approved' ? '确认验收通过' : '确认打回修复'}
@@ -1435,7 +2223,11 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
       {/* 发外网 / 分阶段灰度确认窗 */}
       <Modal
         open={Boolean(publishTarget)}
-        title={publishTarget ? `自主发外网控制 · v${publishTarget.version}` : '发外网'}
+        title={
+          publishTarget
+            ? `自主发外网控制（${isDouyinPublish ? '抖音' : '微信'}）· v${publishTarget.version}`
+            : '发外网'
+        }
         confirmLoading={publishBusy}
         okText={publishMode === 'gray' ? `开启 ${publishGrayPct}% 灰度发外网` : '确认全量发外网'}
         onOk={() => void handleConfirmPublish()}
@@ -1451,7 +2243,10 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
               buttonStyle="solid"
               options={[
                 { label: '全量发外网 (100%)', value: 'full' },
-                { label: '分阶段灰度放量 (1%~99%)', value: 'gray' },
+                {
+                  label: isDouyinPublish ? '端内分阶段灰度 (1%~99%)' : '分阶段灰度放量 (1%~99%)',
+                  value: 'gray',
+                },
               ]}
             />
 
@@ -1509,26 +2304,37 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
               </Row>
             )}
 
-            {!detail?.wechat_live.third_party_authorized && publishMode === 'full' && (
-              <Alert
-                type="warning"
-                showIcon
-                message="当前处于 AppSecret 直连模式"
-                description={
-                  <Space direction="vertical" size={6}>
-                    <div style={{ fontSize: 12 }}>
-                      小游戏端版本闸门会立刻生效；微信侧代码包发布需完成「第三方平台授权」或前往 MP 后台点击「发布」。
-                    </div>
-                    <Checkbox
-                      checked={publishConfirmWx}
-                      onChange={(e) => setPublishConfirmWx(e.target.checked)}
-                    >
-                      我已在微信 MP 后台点过「发布」，直接将该版标记为「已发外网全量」
-                    </Checkbox>
-                  </Space>
-                }
-              />
-            )}
+            {!(isDouyinPublish
+              ? detail?.douyin_live.third_party_authorized
+              : detail?.wechat_live.third_party_authorized) &&
+              publishMode === 'full' && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  message={
+                    isDouyinPublish
+                      ? '当前处于抖音 AppSecret 直连模式（服务商尚未授权）'
+                      : '当前处于 AppSecret 直连模式'
+                  }
+                  description={
+                    <Space direction="vertical" size={6}>
+                      <div style={{ fontSize: 12 }}>
+                        {isDouyinPublish
+                          ? '小游戏端版本闸门会立刻生效；抖音侧代码包发布需完成「第三方服务商授权」或前往抖音开放平台后台点击「发布」。'
+                          : '小游戏端版本闸门会立刻生效；微信侧代码包发布需完成「第三方平台授权」或前往 MP 后台点击「发布」。'}
+                      </div>
+                      <Checkbox
+                        checked={publishConfirmWx}
+                        onChange={(e) => setPublishConfirmWx(e.target.checked)}
+                      >
+                        {isDouyinPublish
+                          ? '我已在抖音开放平台后台点过「发布」，直接将该版标记为「已发外网全量」'
+                          : '我已在微信 MP 后台点过「发布」，直接将该版标记为「已发外网全量」'}
+                      </Checkbox>
+                    </Space>
+                  }
+                />
+              )}
           </Space>
         )}
       </Modal>
@@ -1536,7 +2342,11 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
       {/* 操作引导回执弹窗 */}
       <Modal
         open={Boolean(guideResult)}
-        title="已同步自主版本控制台账（微信侧指引）"
+        title={
+          isDouyinGuide
+            ? '已同步自主版本控制台账（抖音侧指引）'
+            : '已同步自主版本控制台账（微信侧指引）'
+        }
         footer={[
           guideResult?.copy_text && (
             <Button
@@ -1553,7 +2363,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
               type="primary"
               onClick={() => window.open(guideResult.mp_url, '_blank', 'noopener')}
             >
-              打开微信公众平台 MP
+              {isDouyinGuide ? '打开抖音开放平台' : '打开微信公众平台 MP'}
             </Button>
           ),
           <Button key="close" onClick={() => setGuideResult(null)}>
@@ -1576,6 +2386,139 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
             )}
           </Space>
         )}
+      </Modal>
+
+      {/* 抖音开放平台第三方服务商配置与一键授权弹窗 */}
+      <Modal
+        open={douyinOpenModalOpen}
+        title="抖音开放平台 · 第三方服务商一键直发配置"
+        footer={null}
+        width={680}
+        onCancel={() => setDouyinOpenModalOpen(false)}
+      >
+        <Space direction="vertical" size={14} style={{ width: '100%' }}>
+          <Alert
+            type={
+              douyinOpenPlatform?.configured && douyinOpenPlatform.has_verify_ticket
+                ? 'success'
+                : 'info'
+            }
+            showIcon
+            message={
+              douyinOpenPlatform?.configured
+                ? douyinOpenPlatform.has_verify_ticket
+                  ? `抖音第三方服务商已就绪（已授权 ${douyinOpenPlatform.authorized_count} / ${douyinOpenPlatform.total_douyin_games} 款抖音小游戏）`
+                  : '环境变量已配置，正在等待抖音推送 component_ticket（通常 10 分钟内）'
+                : '服务端双引擎已预埋就绪：在抖音开放平台完成「第三方服务商应用」申请并填入 4 个环境变量即可零改码解锁一键提审/发外网/回滚'
+            }
+            description="抖音官方规定 /openapi/v2/microapp/package/audit、/revoke_audit、/release、/rollback、/versions 必须携带第三方服务商 authorizer_access_token。服务端 SHA1+AES-256-CBC 加解密、Ticket 托管、审核回调与授权链接均已在经分后端内置就绪。"
+          />
+
+          <Descriptions size="small" bordered column={1}>
+            <Descriptions.Item label="授权事件接收 URL">
+              <Space>
+                <Text code>{douyinOpenPlatform?.callback_url}</Text>
+                <Button
+                  type="text"
+                  size="small"
+                  icon={<CopyOutlined />}
+                  onClick={() =>
+                    copyText(douyinOpenPlatform?.callback_url || '', '已复制抖音回调 URL')
+                  }
+                />
+              </Space>
+            </Descriptions.Item>
+            <Descriptions.Item label="消息与事件接收 URL">
+              <Space>
+                <Text code>{douyinOpenPlatform?.event_url_template}</Text>
+                <Button
+                  type="text"
+                  size="small"
+                  icon={<CopyOutlined />}
+                  onClick={() =>
+                    copyText(douyinOpenPlatform?.event_url_template || '', '已复制抖音事件 URL')
+                  }
+                />
+              </Space>
+            </Descriptions.Item>
+            <Descriptions.Item label="授权回调跳转 URL">
+              <Space>
+                <Text code>{douyinOpenPlatform?.auth_redirect_url}</Text>
+                <Button
+                  type="text"
+                  size="small"
+                  icon={<CopyOutlined />}
+                  onClick={() =>
+                    copyText(
+                      douyinOpenPlatform?.auth_redirect_url || '',
+                      '已复制抖音授权回调 URL',
+                    )
+                  }
+                />
+              </Space>
+            </Descriptions.Item>
+            <Descriptions.Item label="需注入的 4 个云托管环境变量">
+              <Paragraph code style={{ margin: 0, fontSize: 12 }}>
+                DOUYIN_OPEN_COMPONENT_APPID{'\n'}
+                DOUYIN_OPEN_COMPONENT_SECRET{'\n'}
+                DOUYIN_OPEN_TOKEN{'\n'}
+                DOUYIN_OPEN_AES_KEY
+              </Paragraph>
+            </Descriptions.Item>
+            <Descriptions.Item label={`当前已绑定抖音小游戏 AppID（共 ${douyinConfiguredCount} 款）`}>
+              <Space direction="vertical" size={4} style={{ width: '100%' }}>
+                <Text code style={{ fontSize: 11, wordBreak: 'break-all' }}>
+                  {allDouyinAppIdsText || '暂无'}
+                </Text>
+                {allDouyinAppIdsText && (
+                  <Button
+                    size="small"
+                    icon={<CopyOutlined />}
+                    onClick={() => copyText(allDouyinAppIdsText, '已复制全部抖音小游戏 AppID')}
+                  >
+                    一键复制抖音 AppID
+                  </Button>
+                )}
+              </Space>
+            </Descriptions.Item>
+          </Descriptions>
+
+          {douyinOpenPlatform?.configured && douyinOpenPlatform.has_verify_ticket && (
+            <Space direction="vertical" size={8} style={{ width: '100%' }}>
+              <Button
+                type="primary"
+                loading={douyinAuthUrlLoading}
+                onClick={() => void handleGenerateDouyinAuthUrl()}
+              >
+                生成抖音小游戏一键扫码授权链接
+              </Button>
+              {douyinAuthUrl && (
+                <Alert
+                  type="success"
+                  message="抖音授权链接已生成，使用对应抖音小游戏管理员账号登录确认授权"
+                  description={
+                    <Space wrap>
+                      <Button
+                        type="primary"
+                        size="small"
+                        onClick={() => window.open(douyinAuthUrl, '_blank', 'noopener')}
+                      >
+                        打开抖音授权页
+                      </Button>
+                      <Button
+                        size="small"
+                        icon={<CopyOutlined />}
+                        onClick={() => copyText(douyinAuthUrl, '已复制抖音授权链接')}
+                      >
+                        复制授权链接
+                      </Button>
+                    </Space>
+                  }
+                />
+              )}
+            </Space>
+          )}
+        </Space>
       </Modal>
 
       {/* 微信开放平台第三方平台配置与一键授权弹窗 */}

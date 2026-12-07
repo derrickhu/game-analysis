@@ -1,9 +1,11 @@
 import type { FastifyInstance } from 'fastify';
 
-import { type ReleaseActionSource } from '../../shared/game-release';
+import { normalizeReleasePlatform, type ReleaseActionSource } from '../../shared/game-release';
 import {
+  applyDouyinAuditCallbackEvent,
   applyWechatAuditCallbackEvent,
   getGameReleaseDetail,
+  getLatestTrialQrMeta,
   getReleaseOverview,
   publishReleaseToExternal,
   reportTrialRelease,
@@ -13,6 +15,15 @@ import {
   undoReleaseAudit,
   updateGameReleaseControl,
 } from '../game-release';
+import {
+  completeDouyinOpenAuthCode,
+  createDouyinOpenAuthUrl,
+  fetchDouyinMiniGameQrCodeBuffer,
+  getDouyinOpenPlatformStatusSummary,
+  handleDouyinOpenCallbackPayload,
+  parseDouyinOpenAppEventPayload,
+  resolveGameKeyByDouyinAppId,
+} from '../douyin-open-platform';
 import {
   deleteTesterAndUnbind,
   listTestersOverview,
@@ -32,7 +43,7 @@ import {
 
 function parseSource(raw?: unknown): ReleaseActionSource {
   const s = String(raw || '').trim().toLowerCase();
-  if (s === 'miniprogram' || s === 'cli' || s === 'wechat_callback' || s === 'system') return s;
+  if (s === 'miniprogram' || s === 'cli' || s === 'wechat_callback' || s === 'douyin_callback' || s === 'system') return s;
   return 'web';
 }
 
@@ -54,8 +65,29 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
   });
 
   app.get('/api/manage/releases/open-platform/status', async () => {
-    const status = await getOpenPlatformStatusSummary();
-    return { ok: true, open_platform: status };
+    const [status, douyinStatus] = await Promise.all([
+      getOpenPlatformStatusSummary(),
+      getDouyinOpenPlatformStatusSummary(),
+    ]);
+    return { ok: true, open_platform: status, douyin_open_platform: douyinStatus };
+  });
+
+  app.get('/api/manage/releases/douyin-open-platform/status', async () => {
+    const douyinStatus = await getDouyinOpenPlatformStatusSummary();
+    return { ok: true, douyin_open_platform: douyinStatus };
+  });
+
+  app.post('/api/manage/releases/douyin-open-platform/auth-url', async (request, reply) => {
+    const body = (request.body || {}) as { redirect_uri?: string };
+    try {
+      const data = await createDouyinOpenAuthUrl(body.redirect_uri);
+      return { ok: true, ...data };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   });
 
   app.post('/api/manage/releases/open-platform/auth-url', async (request, reply) => {
@@ -73,10 +105,13 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
 
   app.get('/api/manage/releases/:gameKey', async (request, reply) => {
     const { gameKey } = request.params as { gameKey: string };
-    const q = (request.query || {}) as { refresh?: string };
+    const q = (request.query || {}) as { refresh?: string; platform?: string };
     try {
+      const refresh = q.refresh === '1' || q.refresh === 'true';
       return await getGameReleaseDetail(gameKey, {
-        refreshWechat: q.refresh === '1' || q.refresh === 'true',
+        platform: q.platform,
+        refreshWechat: refresh,
+        refreshDouyin: refresh,
       });
     } catch (error) {
       return reply.code(400).send({
@@ -89,7 +124,19 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
   app.post('/api/manage/releases/:gameKey/sync-wechat', async (request, reply) => {
     const { gameKey } = request.params as { gameKey: string };
     try {
-      return await getGameReleaseDetail(gameKey, { refreshWechat: true });
+      return await getGameReleaseDetail(gameKey, { platform: 'wechat', refreshWechat: true });
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/manage/releases/:gameKey/sync-douyin', async (request, reply) => {
+    const { gameKey } = request.params as { gameKey: string };
+    try {
+      return await getGameReleaseDetail(gameKey, { platform: 'douyin', refreshDouyin: true });
     } catch (error) {
       return reply.code(400).send({
         ok: false,
@@ -100,14 +147,40 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
 
   app.get('/api/manage/releases/:gameKey/qrcode', async (request, reply) => {
     const { gameKey } = request.params as { gameKey: string };
-    const q = (request.query || {}) as { env?: string; format?: string };
+    const q = (request.query || {}) as { env?: string; format?: string; platform?: string };
     const envVersion = q.env === 'release' ? 'release' : 'trial';
+    const platform = normalizeReleasePlatform(q.platform);
     try {
+      if (platform === 'douyin') {
+        const latestQr = envVersion === 'trial' ? await getLatestTrialQrMeta(gameKey, 'douyin') : null;
+        const { buffer, contentType } = await fetchDouyinMiniGameQrCodeBuffer(
+          gameKey,
+          envVersion,
+          latestQr?.qr_data_url,
+        );
+        if (q.format === 'base64') {
+          return {
+            ok: true,
+            game_key: gameKey,
+            platform: 'douyin',
+            env_version: envVersion,
+            data_url: `data:${contentType};base64,${buffer.toString('base64')}`,
+            short_url: latestQr?.qr_short_url || '',
+            expire_at: latestQr?.qr_expire_at ?? null,
+            test_channel: latestQr?.test_channel || '',
+            version: latestQr?.version || '',
+          };
+        }
+        reply.header('Cache-Control', 'private, max-age=120');
+        return reply.type(contentType).send(buffer);
+      }
+
       const { buffer, contentType } = await fetchMiniGameQrCodeBuffer(gameKey, envVersion);
       if (q.format === 'base64') {
         return {
           ok: true,
           game_key: gameKey,
+          platform: 'wechat',
           env_version: envVersion,
           data_url: `data:${contentType};base64,${buffer.toString('base64')}`,
         };
@@ -134,21 +207,39 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
       cdn_data_url?: string;
       git_commit?: string;
       uploaded_by?: string;
+      qr_data_url?: string;
+      qr_short_url?: string;
+      qr_expire_at?: number | null;
+      test_channel?: string;
       source?: string;
     };
+    const appIdClean = String(b.app_id || '').trim();
+    const inferredPlatform = b.platform
+      ? normalizeReleasePlatform(b.platform)
+      : appIdClean.startsWith('tt')
+        ? 'douyin'
+        : 'wechat';
     const resolvedGame =
       String(b.game_key || b.game || '').trim() ||
-      (b.app_id ? resolveGameKeyByWechatAppId(b.app_id) : '');
+      (appIdClean
+        ? inferredPlatform === 'douyin'
+          ? resolveGameKeyByDouyinAppId(appIdClean)
+          : resolveGameKeyByWechatAppId(appIdClean)
+        : '');
     try {
       const { record, created } = await reportTrialRelease({
         game_key: resolvedGame,
-        platform: b.platform,
+        platform: inferredPlatform,
         version: String(b.version || ''),
         description: b.description,
         package_size_kb: b.package_size_kb,
         cdn_data_url: b.cdn_data_url,
         git_commit: b.git_commit,
         uploaded_by: b.uploaded_by,
+        qr_data_url: b.qr_data_url,
+        qr_short_url: b.qr_short_url,
+        qr_expire_at: b.qr_expire_at,
+        test_channel: b.test_channel,
         source: parseSource(b.source),
       });
       return { ok: true, created, release: record };
@@ -277,6 +368,7 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
   app.post('/api/manage/releases/:gameKey/rollback', async (request, reply) => {
     const { gameKey } = request.params as { gameKey: string };
     const b = (request.body || {}) as {
+      platform?: string;
       target_version?: string;
       target_app_version?: number | null;
       reason?: string;
@@ -286,6 +378,7 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
     };
     try {
       return await rollbackGameRelease(gameKey, {
+        platform: b.platform,
         target_version: b.target_version,
         target_app_version: b.target_app_version,
         reason: b.reason,
@@ -523,6 +616,75 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
         .code(400)
         .type('text/html; charset=utf-8')
         .send(`<h3>授权失败</h3><p>${msg}</p>`);
+    }
+  });
+
+  // =========================================================================
+  // 三、抖音开放平台第三方服务商（ISV）回调路由（由抖音签名保护，免 Basic Auth）
+  // =========================================================================
+
+  app.post('/api/douyin/open/callback', async (request, reply) => {
+    const q = (request.query || {}) as { msg_signature?: string; timestamp?: string; nonce?: string };
+    try {
+      await handleDouyinOpenCallbackPayload({
+        rawBody: request.body,
+        msgSignature: String(q.msg_signature || ''),
+        timestamp: String(q.timestamp || ''),
+        nonce: String(q.nonce || ''),
+      });
+      return reply.type('text/plain').send('success');
+    } catch (error) {
+      request.log.warn(error, '抖音第三方服务商回调验签/处理失败');
+      return reply.code(400).type('text/plain').send('fail');
+    }
+  });
+
+  app.post('/api/douyin/open/events/:appId', async (request, reply) => {
+    const { appId } = request.params as { appId: string };
+    const q = (request.query || {}) as { msg_signature?: string; timestamp?: string; nonce?: string };
+    try {
+      const parsed = await parseDouyinOpenAppEventPayload({
+        rawBody: request.body,
+        msgSignature: String(q.msg_signature || ''),
+        timestamp: String(q.timestamp || ''),
+        nonce: String(q.nonce || ''),
+      });
+      const gameKey = resolveGameKeyByDouyinAppId(appId);
+      if (gameKey && (parsed.event === 'PACKAGE_AUDIT' || parsed.status === 1 || parsed.status === 2)) {
+        await applyDouyinAuditCallbackEvent({
+          gameKey,
+          status: parsed.status,
+          reason: parsed.reason,
+          version: parsed.version,
+        });
+      }
+      return reply.type('text/plain').send('success');
+    } catch (error) {
+      request.log.warn(error, '抖音第三方服务商审核事件处理失败');
+      return reply.code(400).type('text/plain').send('fail');
+    }
+  });
+
+  app.get('/api/douyin/open/auth-callback', async (request, reply) => {
+    const q = (request.query || {}) as { authorization_code?: string; auth_code?: string };
+    const code = String(q.authorization_code || q.auth_code || '').trim();
+    if (!code) {
+      return reply.code(400).type('text/html; charset=utf-8').send('<h3>缺少 authorization_code，抖音授权未完成</h3>');
+    }
+    try {
+      const res = await completeDouyinOpenAuthCode(code);
+      return reply
+        .type('text/html; charset=utf-8')
+        .send(
+          `<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;padding:40px;max-width:520px;margin:0 auto">` +
+            `<h2>✅ 抖音小游戏第三方服务商授权成功</h2>` +
+            `<p>小游戏：<strong>${res.nick_name || res.authorizer_appid}</strong> (${res.game_key || res.authorizer_appid})</p>` +
+            `<p>现在可以在经分后台与幸运呱管理小程序直接一键提交抖音审核、手动发外网与回滚了。</p>` +
+            `<p><a href="/game-analysis/manage?tab=releases">返回经分版本管理中心</a></p></body>`,
+        );
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return reply.code(400).type('text/html; charset=utf-8').send(`<h3>抖音授权失败</h3><p>${msg}</p>`);
     }
   });
 }

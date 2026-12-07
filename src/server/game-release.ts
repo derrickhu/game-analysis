@@ -12,6 +12,7 @@ import type mysql from 'mysql2/promise';
 import { type ClientReleaseControl } from '../shared/game-manage';
 import {
   compareSemverStr,
+  normalizeReleasePlatform,
   type GameReleaseControlRecord,
   type GameReleaseDetailPayload,
   type GameReleaseLogRecord,
@@ -19,11 +20,24 @@ import {
   type GameReleaseRecord,
   type ReleaseActionResult,
   type ReleaseActionSource,
+  type ReleasePlatform,
   type ReleaseQaStatus,
   type ReleaseStage,
 } from '../shared/game-release';
 import { ALL_GAMES, getGameDescriptor, resolveCanonicalGameKey } from '../shared/games';
 import { getMysqlPool } from './db';
+import {
+  buildDouyinConsoleUrl,
+  callDouyinReleaseOnline,
+  callDouyinRollbackRelease,
+  callDouyinSubmitAudit,
+  callDouyinUndoAudit,
+  ensureDouyinOpenTables,
+  fetchDouyinLiveVersionSnapshot,
+  getDouyinOpenPlatformStatusSummary,
+  invalidateDouyinLiveCache,
+  resolveDouyinGameCredential,
+} from './douyin-open-platform';
 import {
   callWechatGrayRelease,
   callWechatReleaseOnline,
@@ -111,6 +125,23 @@ export async function ensureGameReleaseTables(): Promise<void> {
     `);
 
     await ensureWechatOpenTables();
+    await ensureDouyinOpenTables();
+    // 幂等补齐抖音测试码 / 测试通道扩展字段（兼容存量 MySQL 库无痛迁移）
+    const extraCols: Array<[string, string]> = [
+      ['qr_data_url', 'MEDIUMTEXT NULL'],
+      ['qr_short_url', "VARCHAR(512) NOT NULL DEFAULT ''"],
+      ['qr_expire_at', 'BIGINT NULL'],
+      ['test_channel', "VARCHAR(32) NOT NULL DEFAULT ''"],
+    ];
+    for (const [col, def] of extraCols) {
+      const [cols] = await pool.query(
+        `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'game_releases' AND COLUMN_NAME = ?`,
+        [col],
+      );
+      if ((cols as unknown[]).length === 0) {
+        await pool.query(`ALTER TABLE game_releases ADD COLUMN ${col} ${def}`);
+      }
+    }
     releaseTablesReady = true;
   })().finally(() => {
     releaseTablesPromise = null;
@@ -173,6 +204,10 @@ function mapReleaseRow(row: Record<string, unknown>): GameReleaseRecord {
     wx_audit_reason: String(row.wx_audit_reason || ''),
     wx_app_version: row.wx_app_version != null ? Number(row.wx_app_version) : null,
     gray_percent: Number(row.gray_percent || 0),
+    qr_data_url: String(row.qr_data_url || ''),
+    qr_short_url: String(row.qr_short_url || ''),
+    qr_expire_at: row.qr_expire_at != null ? Number(row.qr_expire_at) : null,
+    test_channel: String(row.test_channel || ''),
     released_at: row.released_at != null ? Number(row.released_at) : null,
     created_at: Number(row.created_at || 0),
     updated_at: Number(row.updated_at || 0),
@@ -390,8 +425,33 @@ export async function getReleaseById(id: number): Promise<GameReleaseRecord | nu
   return first ? mapReleaseRow(first) : null;
 }
 
+export async function getLatestTrialQrMeta(
+  gameKeyInput: string,
+  platform: ReleasePlatform = 'douyin',
+): Promise<{ qr_data_url: string; qr_short_url: string; qr_expire_at: number | null; test_channel: string; version: string } | null> {
+  await ensureGameReleaseTables();
+  const gameKey = resolveCanonicalGameKey(gameKeyInput);
+  const pool = await getMysqlPool();
+  const [rows] = await pool.query(
+    `SELECT version, qr_data_url, qr_short_url, qr_expire_at, test_channel
+       FROM game_releases
+      WHERE game_key = ? AND platform = ? AND qr_data_url IS NOT NULL AND qr_data_url <> ''
+      ORDER BY updated_at DESC LIMIT 1`,
+    [gameKey, platform],
+  );
+  const first = (rows as Array<Record<string, unknown>>)[0];
+  if (!first) return null;
+  return {
+    version: String(first.version || ''),
+    qr_data_url: String(first.qr_data_url || ''),
+    qr_short_url: String(first.qr_short_url || ''),
+    qr_expire_at: first.qr_expire_at != null ? Number(first.qr_expire_at) : null,
+    test_channel: String(first.test_channel || ''),
+  };
+}
+
 /**
- * 上报/登记一个体验服版本（由 upload_wx.mjs 自动上报，或在 Web / 经分小程序手动登记）。
+ * 上报/登记一个体验服/测试版（由 upload_wx.mjs / upload_minigame.mjs 自动上报，或在 Web / 幸运呱小程序手动登记）。
  */
 export async function reportTrialRelease(input: {
   game_key: string;
@@ -402,6 +462,10 @@ export async function reportTrialRelease(input: {
   cdn_data_url?: string;
   git_commit?: string;
   uploaded_by?: string;
+  qr_data_url?: string;
+  qr_short_url?: string;
+  qr_expire_at?: number | null;
+  test_channel?: string;
   source?: ReleaseActionSource;
 }): Promise<{ record: GameReleaseRecord; created: boolean }> {
   const gameKey = resolveCanonicalGameKey(String(input.game_key || '').trim());
@@ -409,12 +473,18 @@ export async function reportTrialRelease(input: {
   if (!gameKey) throw new Error('缺少 game_key');
   if (!version) throw new Error('缺少版本号（如 1.0.8）');
 
-  const platform = String(input.platform || 'wechat').trim().toLowerCase() || 'wechat';
+  const platform = normalizeReleasePlatform(input.platform);
   const desc = String(input.description || '').trim().slice(0, 500);
   const pkgKb = Math.max(0, Math.round(Number(input.package_size_kb || 0)));
   const cdnUrl = String(input.cdn_data_url || '').trim().slice(0, 500);
   const gitCommit = String(input.git_commit || '').trim().slice(0, 64);
   const uploadedBy = String(input.uploaded_by || 'devtools').trim().slice(0, 64);
+  const qrDataUrl = String(input.qr_data_url || '').trim();
+  const qrShortUrl = String(input.qr_short_url || '').trim().slice(0, 500);
+  const qrExpireAt = input.qr_expire_at != null && Number.isFinite(Number(input.qr_expire_at))
+    ? Number(input.qr_expire_at)
+    : null;
+  const testChannel = String(input.test_channel || '').trim().slice(0, 32);
   const now = Date.now();
 
   await ensureGameReleaseTables();
@@ -439,6 +509,10 @@ export async function reportTrialRelease(input: {
               cdn_data_url = CASE WHEN ? <> '' THEN ? ELSE cdn_data_url END,
               git_commit = CASE WHEN ? <> '' THEN ? ELSE git_commit END,
               uploaded_by = CASE WHEN ? <> '' THEN ? ELSE uploaded_by END,
+              qr_data_url = CASE WHEN ? <> '' THEN ? ELSE qr_data_url END,
+              qr_short_url = CASE WHEN ? <> '' THEN ? ELSE qr_short_url END,
+              qr_expire_at = COALESCE(?, qr_expire_at),
+              test_channel = CASE WHEN ? <> '' THEN ? ELSE test_channel END,
               updated_at = ?
         WHERE id = ?`,
       [
@@ -449,6 +523,10 @@ export async function reportTrialRelease(input: {
         cdnUrl, cdnUrl,
         gitCommit, gitCommit,
         uploadedBy, uploadedBy,
+        qrDataUrl, qrDataUrl,
+        qrShortUrl, qrShortUrl,
+        qrExpireAt,
+        testChannel, testChannel,
         now,
         id,
       ],
@@ -458,24 +536,44 @@ export async function reportTrialRelease(input: {
     const [res] = await pool.query(
       `INSERT INTO game_releases (
          game_key, platform, version, description, stage, qa_status,
-         package_size_kb, cdn_data_url, git_commit, uploaded_by, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, 'trial_uploaded', 'pending', ?, ?, ?, ?, ?, ?)`,
-      [gameKey, platform, version, desc, pkgKb, cdnUrl, gitCommit, uploadedBy, now, now],
+         package_size_kb, cdn_data_url, git_commit, uploaded_by,
+         qr_data_url, qr_short_url, qr_expire_at, test_channel, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, 'trial_uploaded', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        gameKey,
+        platform,
+        version,
+        desc,
+        pkgKb,
+        cdnUrl,
+        gitCommit,
+        uploadedBy,
+        qrDataUrl || null,
+        qrShortUrl,
+        qrExpireAt,
+        testChannel,
+        now,
+        now,
+      ],
     );
     const id = Number((res as mysql.ResultSetHeader).insertId);
     record = (await getReleaseById(id))!;
     created = true;
   }
 
+  if (platform === 'douyin') invalidateDouyinLiveCache(gameKey);
+
   await appendReleaseLog({
     gameKey,
     releaseId: record.id,
     version,
-    action: created ? 'trial_uploaded' : 'trial_reuploaded',
+    action: created ? `${platform}_trial_uploaded` : `${platform}_trial_reuploaded`,
     actor: uploadedBy,
     source: input.source || 'cli',
     result: 'ok',
-    detail: desc || `体验版 v${version} 已上传登记`,
+    detail:
+      `[${platform === 'douyin' ? '抖音' : '微信'}${testChannel ? ` 通道${testChannel}` : ''}] ` +
+      (desc || `测试版 v${version} 已上传登记${qrDataUrl ? '（已自动同步测试二维码）' : ''}`),
   });
   return { record, created };
 }
@@ -561,9 +659,93 @@ export async function submitReleaseForAudit(
 
   const actor = String(input.actor || '管理员').trim().slice(0, 64);
   const desc = String(input.version_desc || rec.description || `v${rec.version} 版本迭代更新`).trim().slice(0, 120);
-  const wxRes = await callWechatSubmitAudit(rec.game_key, desc);
+  const platform = normalizeReleasePlatform(rec.platform);
   const now = Date.now();
   const pool = await getMysqlPool();
+
+  if (platform === 'douyin') {
+    const dyRes = await callDouyinSubmitAudit(rec.game_key, desc, ['douyin']);
+    const dyAppId = resolveDouyinGameCredential(rec.game_key)?.appId || '';
+    const dyConsoleUrl = buildDouyinConsoleUrl(dyAppId);
+    if (dyRes.ok) {
+      await pool.query(
+        `UPDATE game_releases
+            SET stage = 'audit_submitted', wx_audit_id = 'douyin_tp', wx_audit_status = 'submitted', wx_audit_reason = '', updated_at = ?
+          WHERE id = ?`,
+        [now, releaseId],
+      );
+      const updated = (await getReleaseById(releaseId))!;
+      await appendReleaseLog({
+        gameKey: rec.game_key,
+        releaseId,
+        version: rec.version,
+        action: 'douyin_submit_audit',
+        actor,
+        source: input.source || 'web',
+        result: 'ok',
+        detail: '已通过抖音开放平台第三方服务商提交审核（host=douyin）',
+      });
+      return {
+        ok: true,
+        executed_via: 'third_party',
+        release: updated,
+        wx_errcode: 0,
+        message: `v${rec.version} 已自动提交抖音审核（过审后由您手动决定是否发外网）`,
+      };
+    }
+    if (dyRes.executed_via === 'guided_only') {
+      await pool.query(
+        `UPDATE game_releases
+            SET stage = 'audit_submitted', wx_audit_status = 'manual_dy_pending', updated_at = ?
+          WHERE id = ?`,
+        [now, releaseId],
+      );
+      const updated = (await getReleaseById(releaseId))!;
+      await appendReleaseLog({
+        gameKey: rec.game_key,
+        releaseId,
+        version: rec.version,
+        action: 'douyin_submit_audit_guided',
+        actor,
+        source: input.source || 'web',
+        result: 'guided',
+        detail: dyRes.dy_errmsg || '需抖音服务商授权或在抖音开放平台后台点提交审核',
+      });
+      return {
+        ok: true,
+        executed_via: 'guided_only',
+        release: updated,
+        wx_errmsg: dyRes.dy_errmsg,
+        message: `已在版本台账推进抖音 v${rec.version} 为「抖音审核中」。完成抖音第三方服务商授权后此处点一下即可直调抖音 API 提审；当前可直接打开抖音后台点击提交审核。`,
+        copy_text: `【v${rec.version} 更新说明】${desc}`,
+        mp_url: dyConsoleUrl,
+        guide_steps: [
+          '方案 A（永久一键自动）：完成顶部「抖音第三方服务商授权」配置并扫码授权一次，后续提审与发外网全自动直调抖音 OpenAPI。',
+          `方案 B（临时手动）：打开抖音开放平台版本管理页（${dyConsoleUrl}），对测试版 v${rec.version} 点击「提交审核」，粘贴已复制的更新说明。`,
+        ],
+      };
+    }
+    await appendReleaseLog({
+      gameKey: rec.game_key,
+      releaseId,
+      version: rec.version,
+      action: 'douyin_submit_audit',
+      actor,
+      source: input.source || 'web',
+      result: 'failed',
+      detail: `errno=${dyRes.dy_errcode} ${dyRes.dy_errmsg}`,
+    });
+    return {
+      ok: false,
+      executed_via: dyRes.executed_via,
+      release: rec,
+      wx_errcode: dyRes.dy_errcode,
+      wx_errmsg: dyRes.dy_errmsg,
+      message: `抖音提审返回错误 (${dyRes.dy_errcode}): ${dyRes.dy_errmsg}`,
+    };
+  }
+
+  const wxRes = await callWechatSubmitAudit(rec.game_key, desc);
 
   if (wxRes.ok) {
     const auditId = wxRes.data?.auditid || '';
@@ -657,9 +839,48 @@ export async function undoReleaseAudit(
   const rec = await getReleaseById(releaseId);
   if (!rec) throw new Error(`未找到版本记录 #${releaseId}`);
   const actor = String(input.actor || '管理员').trim().slice(0, 64);
-  const wxRes = await callWechatUndoAudit(rec.game_key);
+  const platform = normalizeReleasePlatform(rec.platform);
   const pool = await getMysqlPool();
   const now = Date.now();
+
+  if (platform === 'douyin') {
+    const dyRes = await callDouyinUndoAudit(rec.game_key);
+    if (dyRes.ok || dyRes.executed_via === 'guided_only') {
+      await pool.query(
+        `UPDATE game_releases SET stage = 'trial_verified', wx_audit_status = 'recalled', updated_at = ? WHERE id = ?`,
+        [now, releaseId],
+      );
+      const updated = (await getReleaseById(releaseId))!;
+      await appendReleaseLog({
+        gameKey: rec.game_key,
+        releaseId,
+        version: rec.version,
+        action: 'douyin_undo_audit',
+        actor,
+        source: input.source || 'web',
+        result: dyRes.ok ? 'ok' : 'guided',
+        detail: dyRes.ok ? '已通过抖音 OpenAPI 撤回审核' : '已将台账回退为已验收（抖音侧如已提审请同步撤回）',
+      });
+      return {
+        ok: true,
+        executed_via: dyRes.executed_via,
+        release: updated,
+        message: dyRes.ok
+          ? `v${rec.version} 抖音审核已撤回，退回「体验已验收」状态`
+          : `台账已退回「体验已验收」（若抖音后台已提审，请同步在抖音开放平台撤回）`,
+      };
+    }
+    return {
+      ok: false,
+      executed_via: dyRes.executed_via,
+      release: rec,
+      wx_errcode: dyRes.dy_errcode,
+      wx_errmsg: dyRes.dy_errmsg,
+      message: `抖音撤回审核失败 (${dyRes.dy_errcode}): ${dyRes.dy_errmsg}`,
+    };
+  }
+
+  const wxRes = await callWechatUndoAudit(rec.game_key);
 
   if (wxRes.ok || wxRes.executed_via === 'guided_only') {
     await pool.query(
@@ -720,18 +941,143 @@ export async function publishReleaseToExternal(
   }
 
   const actor = String(input.actor || '管理员').trim().slice(0, 64);
+  const platform = normalizeReleasePlatform(rec.platform);
   const mode = input.mode === 'gray' ? 'gray' : 'full';
   const grayPercent = mode === 'gray' ? Math.max(1, Math.min(99, Math.round(Number(input.gray_percent || 10)))) : 0;
   const now = Date.now();
   const pool = await getMysqlPool();
+  const syncControl = input.sync_runtime_control !== false;
+  let updatedControl: GameReleaseControlRecord | undefined;
+
+  if (platform === 'douyin') {
+    const dyAppId = resolveDouyinGameCredential(rec.game_key)?.appId || '';
+    const dyConsoleUrl = buildDouyinConsoleUrl(dyAppId);
+    // 抖音开放平台第三方 API 支持全量 release（灰度放量走运行时闸门 + 后台）
+    const dyRes = mode === 'gray'
+      ? { ok: false, executed_via: 'guided_only' as const, dy_errmsg: '抖音分阶段灰度通过游戏运行时闸门控制或抖音开放平台后台配置' }
+      : await callDouyinReleaseOnline(rec.game_key);
+
+    if (dyRes.ok) {
+      await pool.query(
+        `UPDATE game_releases
+            SET stage = 'released', gray_percent = 0, released_at = COALESCE(released_at, ?), updated_at = ?
+          WHERE id = ?`,
+        [now, now, releaseId],
+      );
+      if (syncControl) {
+        updatedControl = await updateGameReleaseControl(rec.game_key, {
+          latest_version: rec.version,
+          min_version: input.min_version !== undefined ? input.min_version : undefined,
+          force_update: input.force_update !== undefined ? input.force_update : undefined,
+          notice: input.notice !== undefined ? input.notice : undefined,
+          gray_percent: 0,
+          channel: 'release',
+          actor,
+          source: input.source || 'web',
+        });
+      }
+      const updated = (await getReleaseById(releaseId))!;
+      await appendReleaseLog({
+        gameKey: rec.game_key,
+        releaseId,
+        version: rec.version,
+        action: 'douyin_publish_full',
+        actor,
+        source: input.source || 'web',
+        result: 'ok',
+        detail: `已通过抖音官方 OpenAPI 全量发外网（v${rec.version}）`,
+      });
+      return {
+        ok: true,
+        executed_via: 'third_party',
+        release: updated,
+        control: updatedControl,
+        wx_errcode: 0,
+        message: `🎉 抖音 v${rec.version} 已直调抖音官方接口全量发布到外网！`,
+      };
+    }
+
+    if (dyRes.executed_via === 'guided_only') {
+      const confirmedReleased = input.confirm_wx_released === true;
+      const nextStage: ReleaseStage =
+        mode === 'gray' ? 'gray_releasing' : confirmedReleased ? 'released' : 'audit_approved';
+      await pool.query(
+        `UPDATE game_releases
+            SET stage = ?, gray_percent = ?, released_at = CASE WHEN ? = 1 THEN COALESCE(released_at, ?) ELSE released_at END, updated_at = ?
+          WHERE id = ?`,
+        [nextStage, grayPercent, confirmedReleased ? 1 : 0, now, now, releaseId],
+      );
+      if (syncControl) {
+        updatedControl = await updateGameReleaseControl(rec.game_key, {
+          latest_version: rec.version,
+          min_version: input.min_version !== undefined ? input.min_version : undefined,
+          force_update: input.force_update !== undefined ? input.force_update : undefined,
+          notice: input.notice !== undefined ? input.notice : undefined,
+          gray_percent: mode === 'gray' ? grayPercent : 0,
+          channel: mode === 'gray' ? 'gray' : 'release',
+          actor,
+          source: input.source || 'web',
+        });
+      }
+      const updated = (await getReleaseById(releaseId))!;
+      await appendReleaseLog({
+        gameKey: rec.game_key,
+        releaseId,
+        version: rec.version,
+        action: confirmedReleased ? 'douyin_confirm_external_release' : mode === 'gray' ? 'douyin_publish_gray_guided' : 'douyin_publish_full_guided',
+        actor,
+        source: input.source || 'web',
+        result: confirmedReleased ? 'ok' : 'guided',
+        detail: confirmedReleased
+          ? `已确认抖音外网发布 v${rec.version}，并同步运行时版本闸门`
+          : `抖音端运行时外网配置已同步（latest=${rec.version}, gray=${grayPercent}%）；抖音包发布待服务商授权或开放平台确认`,
+      });
+      return {
+        ok: true,
+        executed_via: confirmedReleased ? 'runtime_control' : 'guided_only',
+        release: updated,
+        control: updatedControl,
+        wx_errmsg: dyRes.dy_errmsg,
+        mp_url: dyConsoleUrl,
+        message: confirmedReleased
+          ? `✅ 已登记抖音 v${rec.version} 正式发布外网，运行时版本闸门已同步生效！`
+          : mode === 'gray'
+            ? `抖音端 ${grayPercent}% 运行时灰度分桶已立即生效；如需代码包分流请在抖音后台同步设置。`
+            : `抖音运行时配置已就绪（latest=v${rec.version}）；因尚未授权抖音第三方服务商，请打开抖音后台点一下「发布」或先完成一次服务商授权即可一键直发外网。`,
+        guide_steps: confirmedReleased
+          ? undefined
+          : [
+              '小游戏运行时版本闸门（latest_version / min_version / 灰度桶）已立即生效。',
+              '完成顶部「抖音第三方服务商」一键授权后，此处点击即可真调 /package/release 零跳转发外网。',
+              `临时手动：打开抖音后台（${dyConsoleUrl}）点击「发布」，随后勾选「确认已发外网」完成闭环。`,
+            ],
+      };
+    }
+
+    await appendReleaseLog({
+      gameKey: rec.game_key,
+      releaseId,
+      version: rec.version,
+      action: 'douyin_publish_full',
+      actor,
+      source: input.source || 'web',
+      result: 'failed',
+      detail: `errno=${dyRes.dy_errcode} ${dyRes.dy_errmsg}`,
+    });
+    return {
+      ok: false,
+      executed_via: dyRes.executed_via,
+      release: rec,
+      wx_errcode: dyRes.dy_errcode,
+      wx_errmsg: dyRes.dy_errmsg,
+      message: `抖音发布外网失败 (${dyRes.dy_errcode}): ${dyRes.dy_errmsg}`,
+    };
+  }
 
   const wxRes =
     mode === 'gray'
       ? await callWechatGrayRelease(rec.game_key, grayPercent)
       : await callWechatReleaseOnline(rec.game_key);
-
-  const syncControl = input.sync_runtime_control !== false;
-  let updatedControl: GameReleaseControlRecord | undefined;
 
   if (wxRes.ok) {
     const nextStage: ReleaseStage = mode === 'gray' ? 'gray_releasing' : 'released';
@@ -873,6 +1219,7 @@ export async function publishReleaseToExternal(
 export async function rollbackGameRelease(
   gameKeyInput: string,
   input: {
+    platform?: string;
     target_version?: string;
     target_app_version?: number | null;
     reason?: string;
@@ -882,11 +1229,62 @@ export async function rollbackGameRelease(
   },
 ): Promise<ReleaseActionResult> {
   const gameKey = resolveCanonicalGameKey(gameKeyInput);
+  const platform = normalizeReleasePlatform(input.platform);
   const actor = String(input.actor || '管理员').trim().slice(0, 64);
   const reason = String(input.reason || '紧急版本回滚').trim().slice(0, 300);
-  const wxRes = await callWechatRevertRelease(gameKey, input.target_app_version);
   const now = Date.now();
   const pool = await getMysqlPool();
+
+  if (platform === 'douyin') {
+    const dyAppId = resolveDouyinGameCredential(gameKey)?.appId || '';
+    const dyRes = await callDouyinRollbackRelease(gameKey);
+    if (dyRes.ok) {
+      await pool.query(
+        `UPDATE game_releases SET stage = 'rolled_back', updated_at = ? WHERE game_key = ? AND platform = 'douyin' AND stage IN ('released', 'gray_releasing')`,
+        [now, gameKey],
+      );
+    }
+    const control = await updateGameReleaseControl(gameKey, {
+      latest_version: input.target_version ? String(input.target_version).trim() : undefined,
+      maintenance_mode: input.enable_maintenance !== undefined ? input.enable_maintenance : undefined,
+      gray_percent: 0,
+      notice: input.enable_maintenance ? reason : undefined,
+      actor,
+      source: input.source || 'web',
+    });
+    await appendReleaseLog({
+      gameKey,
+      version: input.target_version || '',
+      action: 'douyin_rollback_release',
+      actor,
+      source: input.source || 'web',
+      result: dyRes.ok ? 'ok' : dyRes.executed_via === 'guided_only' ? 'guided' : 'failed',
+      detail: `${reason}${dyRes.dy_errmsg ? ` | ${dyRes.dy_errmsg}` : ''}`,
+    });
+    if (dyRes.ok) {
+      return {
+        ok: true,
+        executed_via: 'third_party',
+        control,
+        wx_errcode: 0,
+        message: '已通过抖音官方 OpenAPI 回滚上一线上版本（约 3~5 分钟全网生效），灰度已归零',
+      };
+    }
+    return {
+      ok: dyRes.executed_via === 'guided_only',
+      executed_via: dyRes.executed_via,
+      control,
+      wx_errcode: dyRes.dy_errcode,
+      wx_errmsg: dyRes.dy_errmsg,
+      mp_url: buildDouyinConsoleUrl(dyAppId),
+      message:
+        dyRes.executed_via === 'guided_only'
+          ? `已同步抖音端运行时回滚控制（灰度归零${input.enable_maintenance ? '、维护熔断已开启' : ''}）；代码包回滚需抖音服务商授权或在开放平台操作。`
+          : `抖音回滚接口报错 (${dyRes.dy_errcode}): ${dyRes.dy_errmsg}`,
+    };
+  }
+
+  const wxRes = await callWechatRevertRelease(gameKey, input.target_app_version);
 
   if (wxRes.ok) {
     await pool.query(
@@ -992,6 +1390,64 @@ export async function applyWechatAuditCallbackEvent(input: {
     });
   }
   invalidateWechatLiveCache(gameKey);
+}
+
+/**
+ * 接收抖音开放平台第三方审核结果回调事件（PACKAGE_AUDIT），自动推进抖音台账为 audit_approved / rejected。
+ * 严禁自动发外网：过审后只推进到 audit_approved，等待老板手动点击「发外网」。
+ */
+export async function applyDouyinAuditCallbackEvent(input: {
+  gameKey: string;
+  status?: number;
+  reason?: string;
+  version?: string;
+}): Promise<void> {
+  const gameKey = resolveCanonicalGameKey(input.gameKey);
+  if (!gameKey) return;
+  await ensureGameReleaseTables();
+  const pool = await getMysqlPool();
+  const [rows] = await pool.query(
+    `SELECT * FROM game_releases WHERE game_key = ? AND platform = 'douyin' AND stage = 'audit_submitted' ORDER BY updated_at DESC LIMIT 1`,
+    [gameKey],
+  );
+  const rec = (rows as Array<Record<string, unknown>>)[0];
+  if (!rec) return;
+  const id = Number(rec.id);
+  const version = String(rec.version || input.version || '');
+  const now = Date.now();
+
+  if (input.status === 1) {
+    await pool.query(
+      `UPDATE game_releases SET stage = 'audit_approved', wx_audit_status = 'approved', wx_audit_reason = '', updated_at = ? WHERE id = ?`,
+      [now, id],
+    );
+    await appendReleaseLog({
+      gameKey,
+      releaseId: id,
+      version,
+      action: 'douyin_audit_approved',
+      actor: 'douyin',
+      source: 'douyin_callback',
+      result: 'ok',
+      detail: '抖音审核通过！等待管理员手动决定是否发布外网',
+    });
+  } else if (input.status === 2) {
+    await pool.query(
+      `UPDATE game_releases SET stage = 'rejected', wx_audit_status = 'rejected', wx_audit_reason = ?, updated_at = ? WHERE id = ?`,
+      [String(input.reason || '').slice(0, 500), now, id],
+    );
+    await appendReleaseLog({
+      gameKey,
+      releaseId: id,
+      version,
+      action: 'douyin_audit_rejected',
+      actor: 'douyin',
+      source: 'douyin_callback',
+      result: 'failed',
+      detail: String(input.reason || '抖音审核未通过'),
+    });
+  }
+  invalidateDouyinLiveCache(gameKey);
 }
 
 /**
@@ -1112,18 +1568,20 @@ async function mapWithConcurrency<T, R>(
 /**
  * 获取全部 14 款游戏的统一版本管理总览（并发实时拉取微信线上版本 + 灰度 + 体验人数 + 本地验收台账）。
  */
-export async function getReleaseOverview(opts?: { refreshWechat?: boolean }): Promise<{
+export async function getReleaseOverview(opts?: { refreshWechat?: boolean; refreshDouyin?: boolean }): Promise<{
   games: GameReleaseOverviewRow[];
   open_platform: ReturnType<typeof getOpenPlatformStatusSummary> extends Promise<infer U> ? U : never;
+  douyin_open_platform: ReturnType<typeof getDouyinOpenPlatformStatusSummary> extends Promise<infer U> ? U : never;
   synced_at: number;
 }> {
   await ensureGameReleaseTables();
   const pool = await getMysqlPool();
 
-  const [[releaseRows], [controlRows], openPlatform] = await Promise.all([
+  const [[releaseRows], [controlRows], openPlatform, douyinOpenPlatform] = await Promise.all([
     pool.query(`SELECT * FROM game_releases ORDER BY updated_at DESC`),
     pool.query(`SELECT * FROM game_release_controls`),
     getOpenPlatformStatusSummary(),
+    getDouyinOpenPlatformStatusSummary(),
   ]);
 
   const releasesByGame = new Map<string, GameReleaseRecord[]>();
@@ -1141,9 +1599,25 @@ export async function getReleaseOverview(opts?: { refreshWechat?: boolean }): Pr
   }
 
   const games = await mapWithConcurrency(ALL_GAMES, 5, async (g) => {
-    const wechatLive = await fetchWechatLiveVersionSnapshot(g.gameKey, {
-      forceRefresh: opts?.refreshWechat,
+    const allList = releasesByGame.get(g.gameKey) || [];
+    const wxList = allList.filter((x) => normalizeReleasePlatform(x.platform) === 'wechat');
+    const dyList = allList.filter((x) => normalizeReleasePlatform(x.platform) === 'douyin');
+    dyList.sort((a, b) => {
+      const cmp = compareSemverStr(b.version, a.version);
+      return cmp !== 0 ? cmp : b.updated_at - a.updated_at;
     });
+    const latestDy = dyList[0] || null;
+
+    const [wechatLive, douyinLive] = await Promise.all([
+      fetchWechatLiveVersionSnapshot(g.gameKey, {
+        forceRefresh: opts?.refreshWechat,
+      }),
+      fetchDouyinLiveVersionSnapshot(g.gameKey, {
+        forceRefresh: opts?.refreshDouyin || opts?.refreshWechat,
+        latestReported: latestDy,
+      }),
+    ]);
+
     if (wechatLive.online_version) {
       const topHist = wechatLive.history_versions[0];
       await reconcileWechatOnlineWithLedger(
@@ -1151,9 +1625,7 @@ export async function getReleaseOverview(opts?: { refreshWechat?: boolean }): Pr
         wechatLive.online_version,
         wechatLive.online_commit_time,
         topHist?.app_version ?? null,
-      ).catch(() => {
-        // 对账不阻断展示
-      });
+      ).catch(() => {});
     }
     if (wechatLive.exp_version || wechatLive.audit_status) {
       await reconcileWechatExpAndAuditWithLedger(
@@ -1161,13 +1633,10 @@ export async function getReleaseOverview(opts?: { refreshWechat?: boolean }): Pr
         wechatLive.exp_version,
         wechatLive.exp_desc,
         wechatLive.audit_status,
-      ).catch(() => {
-        // ignore
-      });
+      ).catch(() => {});
     }
-    const list = releasesByGame.get(g.gameKey) || [];
-    // 若刚才对账有更新，内存顺手同步一下展示态
-    for (const item of list) {
+
+    for (const item of wxList) {
       if (
         wechatLive.online_version &&
         item.version === wechatLive.online_version &&
@@ -1178,14 +1647,18 @@ export async function getReleaseOverview(opts?: { refreshWechat?: boolean }): Pr
         if (item.qa_status === 'pending') item.qa_status = 'approved';
       }
     }
-    list.sort((a, b) => {
+    wxList.sort((a, b) => {
       const cmp = compareSemverStr(b.version, a.version);
       return cmp !== 0 ? cmp : b.updated_at - a.updated_at;
     });
 
     const control = controlByGame.get(g.gameKey) || defaultControlRecord(g.gameKey);
-    const pendingQaCount = list.filter((x) => x.stage === 'trial_uploaded').length;
-    const readyToReleaseCount = list.filter(
+    const pendingQaCount = wxList.filter((x) => x.stage === 'trial_uploaded').length;
+    const readyToReleaseCount = wxList.filter(
+      (x) => x.stage === 'trial_verified' || x.stage === 'audit_approved' || x.stage === 'gray_releasing',
+    ).length;
+    const dyPendingQaCount = dyList.filter((x) => x.stage === 'trial_uploaded').length;
+    const dyReadyToReleaseCount = dyList.filter(
       (x) => x.stage === 'trial_verified' || x.stage === 'audit_approved' || x.stage === 'gray_releasing',
     ).length;
 
@@ -1193,30 +1666,37 @@ export async function getReleaseOverview(opts?: { refreshWechat?: boolean }): Pr
       game_key: g.gameKey,
       display_name: g.displayName,
       wechat_app_id: g.wechatAppId || wechatLive.app_id || '',
+      douyin_app_id: g.douyinAppId || douyinLive.app_id || '',
       workspace_dir: g.workspaceDir || '',
       wechat_live: wechatLive,
-      latest_release: list[0] || null,
+      douyin_live: douyinLive,
+      latest_release: wxList[0] || null,
+      latest_douyin_release: latestDy,
       control,
       pending_qa_count: pendingQaCount,
       ready_to_release_count: readyToReleaseCount,
+      douyin_pending_qa_count: dyPendingQaCount,
+      douyin_ready_to_release_count: dyReadyToReleaseCount,
     };
   });
 
   return {
     games,
     open_platform: openPlatform,
+    douyin_open_platform: douyinOpenPlatform,
     synced_at: Date.now(),
   };
 }
 
 /**
- * 获取单款游戏的完整版本工作台数据（微信实时版本历史、体验服列表、运行时闸门、审计日志）。
+ * 获取单款游戏的完整版本工作台数据（支持 platform=wechat|douyin，兼容默认微信）。
  */
 export async function getGameReleaseDetail(
   gameKeyInput: string,
-  opts?: { refreshWechat?: boolean },
+  opts?: { platform?: string; refreshWechat?: boolean; refreshDouyin?: boolean },
 ): Promise<GameReleaseDetailPayload> {
   const gameKey = resolveCanonicalGameKey(gameKeyInput);
+  const platform = normalizeReleasePlatform(opts?.platform);
   const desc = getGameDescriptor(gameKey);
   if (!desc) {
     throw new Error(`未找到游戏: ${gameKeyInput}`);
@@ -1224,10 +1704,27 @@ export async function getGameReleaseDetail(
   await ensureGameReleaseTables();
   const pool = await getMysqlPool();
 
-  const [wechatLive, control, openPlatform] = await Promise.all([
-    fetchWechatLiveVersionSnapshot(gameKey, { forceRefresh: opts?.refreshWechat }),
+  const [[relRows], [logRows], control, openPlatform, douyinOpenPlatform] = await Promise.all([
+    pool.query(`SELECT * FROM game_releases WHERE game_key = ? ORDER BY updated_at DESC LIMIT 80`, [gameKey]),
+    pool.query(`SELECT * FROM game_release_logs WHERE game_key = ? ORDER BY created_at DESC LIMIT 60`, [gameKey]),
     getGameReleaseControl(gameKey),
     getOpenPlatformStatusSummary(),
+    getDouyinOpenPlatformStatusSummary(),
+  ]);
+
+  const allReleases = (relRows as Array<Record<string, unknown>>).map(mapReleaseRow);
+  const dyAll = allReleases.filter((x) => normalizeReleasePlatform(x.platform) === 'douyin');
+  dyAll.sort((a, b) => {
+    const cmp = compareSemverStr(b.version, a.version);
+    return cmp !== 0 ? cmp : b.updated_at - a.updated_at;
+  });
+
+  const [wechatLive, douyinLive] = await Promise.all([
+    fetchWechatLiveVersionSnapshot(gameKey, { forceRefresh: opts?.refreshWechat }),
+    fetchDouyinLiveVersionSnapshot(gameKey, {
+      forceRefresh: opts?.refreshDouyin || (platform === 'douyin' && opts?.refreshWechat),
+      latestReported: dyAll[0] || null,
+    }),
   ]);
 
   if (wechatLive.online_version) {
@@ -1236,9 +1733,7 @@ export async function getGameReleaseDetail(
       wechatLive.online_version,
       wechatLive.online_commit_time,
       wechatLive.history_versions[0]?.app_version ?? null,
-    ).catch(() => {
-      // ignore
-    });
+    ).catch(() => {});
   }
   if (wechatLive.exp_version || wechatLive.audit_status) {
     await reconcileWechatExpAndAuditWithLedger(
@@ -1246,18 +1741,11 @@ export async function getGameReleaseDetail(
       wechatLive.exp_version,
       wechatLive.exp_desc,
       wechatLive.audit_status,
-    ).catch(() => {
-      // ignore
-    });
+    ).catch(() => {});
   }
 
-  const [[relRows], [logRows]] = await Promise.all([
-    pool.query(`SELECT * FROM game_releases WHERE game_key = ? ORDER BY updated_at DESC LIMIT 50`, [gameKey]),
-    pool.query(`SELECT * FROM game_release_logs WHERE game_key = ? ORDER BY created_at DESC LIMIT 60`, [gameKey]),
-  ]);
-
-  const releases = (relRows as Array<Record<string, unknown>>)
-    .map(mapReleaseRow)
+  const releases = allReleases
+    .filter((x) => normalizeReleasePlatform(x.platform) === platform)
     .sort((a, b) => {
       const cmp = compareSemverStr(b.version, a.version);
       return cmp !== 0 ? cmp : b.updated_at - a.updated_at;
@@ -1265,16 +1753,20 @@ export async function getGameReleaseDetail(
 
   return {
     ok: true,
+    platform,
     game: {
       game_key: desc.gameKey,
       display_name: desc.displayName,
       wechat_app_id: desc.wechatAppId || wechatLive.app_id || '',
+      douyin_app_id: desc.douyinAppId || douyinLive.app_id || '',
       workspace_dir: desc.workspaceDir || '',
     },
     wechat_live: wechatLive,
+    douyin_live: douyinLive,
     control,
     releases,
     logs: (logRows as Array<Record<string, unknown>>).map(mapLogRow),
     open_platform: openPlatform,
+    douyin_open_platform: douyinOpenPlatform,
   };
 }

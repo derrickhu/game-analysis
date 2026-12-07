@@ -75,6 +75,8 @@ export interface GameDescriptor {
   ingestGameKeys?: string[];
   /** 微信小游戏 AppID（用于自动匹配微信公众平台官方头像或工作区工程配置） */
   wechatAppId?: string;
+  /** 抖音小游戏 AppID（tt*，用于抖音版本管理、正式码拉取与第三方服务商授权） */
+  douyinAppId?: string;
   /** 对应工作区子工程目录名（相对于 dk_proj 根目录，如 code_2 / game2D_duanju），用于本地构建自动提取图标 */
   workspaceDir?: string;
   /** 显式指定的远程正方形图标 URL（最高优先级兜底拉取源） */
@@ -97,6 +99,7 @@ export const ALL_GAMES: GameDescriptor[] = [
     gameKey: 'huahua',
     displayName: '花花妙屋',
     wechatAppId: 'wx67b4d58810df8bba',
+    douyinAppId: 'ttdcecaa51428b884502',
     workspaceDir: 'game2D_huahua',
     hasAnalyticsSdk: true,
     // 2026-05-10 接入 @gp/analytics-sdk 通用层（session/login/ad/share/tutorial/app_error）。
@@ -125,6 +128,7 @@ export const ALL_GAMES: GameDescriptor[] = [
     gameKey: 'petTower',
     displayName: '灵宠消消塔',
     wechatAppId: 'wx53b03390106eff65',
+    douyinAppId: 'tt64d6126bfab7cc5502',
     workspaceDir: 'xiaochu2',
     hasAnalyticsSdk: true,
     hasSnapshotIngest: false,
@@ -137,6 +141,7 @@ export const ALL_GAMES: GameDescriptor[] = [
     gameKey: 'wujin_wenzhang',
     displayName: '无尽纹章',
     wechatAppId: 'wx66bc130bc0543621',
+    douyinAppId: 'tt0dfa7b479384039202',
     workspaceDir: 'srpg-rosa',
     // 抖音包 appid tt0dfa7b479384039202。埋点 gameKey 仍用这一档，端别只看 platform=douyin。
     hasAnalyticsSdk: true,
@@ -158,6 +163,7 @@ export const ALL_GAMES: GameDescriptor[] = [
     gameKey: 'jiancai',
     displayName: '扫荡菜场',
     wechatAppId: 'wx41ac821080ff87f9',
+    douyinAppId: 'tt6fa7191af1dbdcc202',
     workspaceDir: 'jiancai-rosa',
     hasAnalyticsSdk: true,
     hasSnapshotIngest: false,
