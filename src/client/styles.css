@@ -2351,3 +2351,402 @@ code,
     animation: none !important;
   }
 }
+
+
+/* ── 业务分析 · 核心大盘（唯一精简视图 · 发行+运营四大支柱驾驶舱） ── */
+
+.business-toolbar.business-toolbar-single {
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.business-toolbar-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.business-toolbar-left,
+.business-toolbar-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.business-toolbar-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  color: var(--ga-accent);
+  background: var(--ga-accent-soft);
+  border: 1px solid var(--ga-border);
+  white-space: nowrap;
+}
+
+.business-toolbar-ts {
+  font-size: 11.5px;
+  padding-left: 2px;
+}
+
+.cd-pillars-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 1200px) {
+  .cd-pillars-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.cd-pillar {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px 15px;
+  border-radius: var(--ga-radius-lg);
+  border: 1px solid var(--ga-border);
+  background: var(--ga-bg-elevated);
+  box-shadow: var(--ga-card-shadow);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  overflow: hidden;
+}
+
+.cd-pillar::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--cd-pillar-accent, var(--ga-accent));
+  opacity: 0.72;
+}
+
+.cd-pillar-scale {
+  --cd-pillar-accent: #38bdf8;
+}
+
+.cd-pillar-retention {
+  --cd-pillar-accent: #34d399;
+}
+
+.cd-pillar-monetization {
+  --cd-pillar-accent: #f59e0b;
+}
+
+.cd-pillar-publishing {
+  --cd-pillar-accent: #818cf8;
+}
+
+.cd-pillar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 26px;
+}
+
+.cd-pillar-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cd-pillar-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--cd-pillar-accent, var(--ga-accent));
+  box-shadow: 0 0 8px var(--cd-pillar-accent, var(--ga-accent));
+  flex-shrink: 0;
+}
+
+.cd-pillar-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--ga-text);
+  letter-spacing: -0.01em;
+}
+
+.cd-pillar-tag {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ga-text-muted);
+  opacity: 0.85;
+}
+
+.cd-pillar-meta {
+  font-size: 11.5px;
+  color: var(--ga-text-muted);
+  white-space: nowrap;
+}
+
+.cd-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
+}
+
+.cd-metric-cell {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
+  min-height: 88px;
+  padding: 10px 12px;
+  border-radius: var(--ga-radius-md);
+  border: 1px solid var(--ga-border-subtle);
+  background: var(--ga-bg-subtle);
+  cursor: help;
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.cd-metric-cell:hover {
+  border-color: var(--ga-border-strong);
+}
+
+.cd-metric-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.cd-metric-label {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--ga-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cd-metric-value {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.03em;
+  color: var(--ga-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cd-metric-value.is-good {
+  color: var(--ga-success);
+}
+
+.cd-metric-value.is-warn {
+  color: var(--ga-warning);
+}
+
+.cd-metric-value.is-bad {
+  color: var(--ga-danger);
+}
+
+.cd-metric-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-height: 16px;
+}
+
+.cd-delta {
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cd-delta.is-good {
+  color: var(--ga-success);
+}
+
+.cd-delta.is-bad {
+  color: var(--ga-danger);
+}
+
+.cd-delta.is-neutral {
+  color: var(--ga-text-muted);
+}
+
+.cd-metric-sub {
+  font-size: 11px;
+  color: var(--ga-text-muted);
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cd-health-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  height: 17px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cd-health-pill.is-good {
+  color: var(--ga-success);
+  background: rgba(52, 211, 153, 0.14);
+}
+
+.cd-health-pill.is-warn {
+  color: var(--ga-warning);
+  background: rgba(251, 191, 36, 0.14);
+}
+
+.cd-health-pill.is-bad {
+  color: var(--ga-danger);
+  background: rgba(251, 113, 133, 0.16);
+}
+
+.cd-health-pill.is-neutral {
+  color: var(--ga-text-muted);
+  background: var(--ga-bg-muted);
+}
+
+.cd-side-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
+}
+
+.cd-traffic-card {
+  flex: 1;
+}
+
+.cd-traffic-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cd-traffic-bar {
+  display: flex;
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  gap: 2px;
+  background: var(--ga-bg-muted);
+}
+
+.cd-traffic-seg {
+  height: 100%;
+  border-radius: 2px;
+  transition: opacity 0.15s ease;
+}
+
+.cd-traffic-seg:hover {
+  opacity: 0.82;
+}
+
+.cd-traffic-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cd-traffic-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.cd-traffic-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ga-text-secondary);
+  min-width: 0;
+}
+
+.cd-traffic-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.cd-traffic-vals {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--ga-text);
+  font-size: 12px;
+}
+
+.cd-traffic-pct {
+  min-width: 44px;
+  text-align: right;
+  color: var(--ga-text-muted);
+}
+
+.cd-traffic-empty {
+  padding: 16px 4px;
+  text-align: center;
+}
+
+.cd-summary-row td {
+  background: var(--ga-bg-solid) !important;
+  font-weight: 600;
+  border-top: 1px solid var(--ga-border) !important;
+}
+
+/* 玻璃主题下固定列（兼容 AntD v5/v6 left/right/start/end 类名）必须使用不透明底色，杜绝横向滚动时底层文字透底重叠 */
+.app-content .ant-table-wrapper .ant-table-cell-fix-left,
+.app-content .ant-table-wrapper .ant-table-cell-fix-right,
+.app-content .ant-table-wrapper .ant-table-cell-fix-start,
+.app-content .ant-table-wrapper .ant-table-cell-fix-end,
+.app-content .ant-table-wrapper .ant-table-thead > tr > th.ant-table-cell-fix-left,
+.app-content .ant-table-wrapper .ant-table-thead > tr > th.ant-table-cell-fix-right,
+.app-content .ant-table-wrapper .ant-table-thead > tr > th.ant-table-cell-fix-start,
+.app-content .ant-table-wrapper .ant-table-thead > tr > th.ant-table-cell-fix-end,
+.app-content .ant-table-wrapper .ant-table-tbody > tr > td.ant-table-cell-fix-left,
+.app-content .ant-table-wrapper .ant-table-tbody > tr > td.ant-table-cell-fix-right,
+.app-content .ant-table-wrapper .ant-table-tbody > tr > td.ant-table-cell-fix-start,
+.app-content .ant-table-wrapper .ant-table-tbody > tr > td.ant-table-cell-fix-end,
+.app-content .ant-table-wrapper .ant-table-summary td.ant-table-cell-fix-left,
+.app-content .ant-table-wrapper .ant-table-summary td.ant-table-cell-fix-right,
+.app-content .ant-table-wrapper .ant-table-summary td.ant-table-cell-fix-start,
+.app-content .ant-table-wrapper .ant-table-summary td.ant-table-cell-fix-end {
+  background: var(--ga-bg-solid) !important;
+  z-index: 3;
+}
+
+.app-content .ant-table-cell-fix-right-first {
+  border-left: 1px solid var(--ga-border) !important;
+  box-shadow: -8px 0 14px -8px rgba(0, 0, 0, 0.35);
+}
+
+.app-content .ant-table-cell-fix-left-last {
+  border-right: 1px solid var(--ga-border) !important;
+  box-shadow: 8px 0 14px -8px rgba(0, 0, 0, 0.35);
+}

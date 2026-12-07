@@ -420,7 +420,10 @@ function polishAxes(option: Record<string, unknown>): void {
 /**
  * 深度抛光：补齐 grid/tooltip，并把 series 升级为渐变柱 / 平滑曲线 / 淡面积。
  */
-export function polishChartOption(option: EChartsOption | Record<string, unknown>): EChartsOption {
+export function polishChartOption(
+  option: EChartsOption | Record<string, unknown>,
+  isDark = false,
+): EChartsOption {
   const defaults: EChartsOption = {
     color: [...CHART_SERIES_PALETTE],
     animationDuration: 560,
@@ -460,10 +463,11 @@ export function polishChartOption(option: EChartsOption | Record<string, unknown
   }
   if (isPlainObject(merged.legend)) {
     const legend = { ...merged.legend };
+    const defaultLegendColor = isDark ? '#cbd5e1' : tokens.color.textSecondary;
     const textStyle: Record<string, unknown> = isPlainObject(legend.textStyle)
-      ? { color: tokens.color.textSecondary, fontSize: 12, ...legend.textStyle }
-      : { color: tokens.color.textSecondary, fontSize: 12 };
-    if (typeof textStyle.color === 'string') {
+      ? { color: defaultLegendColor, fontSize: 12, ...legend.textStyle }
+      : { color: defaultLegendColor, fontSize: 12 };
+    if (typeof textStyle.color === 'string' && !isDark) {
       textStyle.color = String(remapLegacyColor(textStyle.color));
     }
     legend.textStyle = textStyle;

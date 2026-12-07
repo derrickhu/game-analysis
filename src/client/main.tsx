@@ -10,15 +10,10 @@ import { HomeLayout } from './layouts/HomeLayout';
 import { ManageLayout } from './layouts/ManageLayout';
 import { OpsLayout } from './layouts/OpsLayout';
 import { PublishingLayout } from './layouts/PublishingLayout';
-import { AttributionPage } from './pages/AttributionPage';
-import { CommercialPage } from './pages/CommercialPage';
 import { DashboardPage } from './pages/DashboardPage';
-import { EventsPage } from './pages/EventsPage';
-import { GameplayPage } from './pages/GameplayPage';
 import { HomePage } from './pages/HomePage';
 import { ManagePage } from './pages/ManagePage';
 import { OpsPage } from './pages/OpsPage';
-import { PlayerSnapshotPage } from './pages/PlayerSnapshotPage';
 import { PublishingPage } from './pages/PublishingPage';
 import { getPublicBase, installPublicApiPrefix } from './publicBase';
 import { AppearanceProvider, useAppearance } from './context/AppearanceContext';
@@ -35,19 +30,13 @@ function KeepSearchRedirect({ to }: { to: string }) {
 
 /**
  * 路由结构（v7 createBrowserRouter）：
- *   /                                         总览主页（各游戏今日各平台日活）
- *   /business                  → 重定向 /business/dashboard
- *   /business/dashboard?game=&window=         大盘运营（通用：KPI + 留存回本 + 活跃趋势 + 广告 + 分享）
- *   /business/retention                        旧留存页，并入大盘
- *   /business/commercial?game=&window=        商业化分析（ROI 决策 + LTV 回收 + 真实录入）
- *   /business/attribution?game=                 广告归因（Campaign 质量 + 回传 dry-run）
- *   /business/gameplay?game=&window=          玩法分析（按 gameKey 渲染各自漏斗 panel）
- *   /business/player-snapshot?game=           玩家档案（每日全量 DB 快照，不响应时间窗口）
- *   /business/events?game=&window=            原始事件（EventsExplorer）
- *   /ops                                      系统运维（不依赖游戏 / 时间窗口，URL 永远干净）
- *
- * URL 上的 ?game= / ?window= 由 BusinessLayout 内 mount 的 AnalyticsFilterProvider 读写，
- * /ops 与 / 不 mount Provider，避免业务过滤参数污染。
+ *   /                                         总览主页（全盘 15 游实时日活与趋势）
+ *   /publishing                               发行中心（四轨归因、创意基因与全渠道总账）
+ *   /business                                 → 重定向 /business/dashboard
+ *   /business/dashboard?game=&platform=&window=  业务核心大盘（唯一页：发行 + 运营核心指标）
+ *   /business/*                               旧子页签全部平滑重定向至核心大盘，后端明细 API 全部保留供 AI 直接分析
+ *   /manage                                   游戏管理（发版流水线、GM 与体验成员）
+ *   /ops                                      系统运维（数据质量雷达与采集调度）
  */
 const router = createBrowserRouter([
   {
@@ -64,16 +53,9 @@ const router = createBrowserRouter([
     path: '/business',
     element: <BusinessLayout />,
     children: [
-      { index: true, element: <Navigate to="/business/dashboard" replace /> },
+      { index: true, element: <KeepSearchRedirect to="/business/dashboard" /> },
       { path: 'dashboard', element: <DashboardPage /> },
-      { path: 'retention', element: <KeepSearchRedirect to="/business/dashboard" /> },
-      { path: 'commercial', element: <CommercialPage /> },
-      { path: 'attribution', element: <AttributionPage /> },
-      { path: 'ltv', element: <Navigate to="/business/commercial" replace /> },
-      { path: 'roi', element: <Navigate to="/business/commercial" replace /> },
-      { path: 'gameplay', element: <GameplayPage /> },
-      { path: 'player-snapshot', element: <PlayerSnapshotPage /> },
-      { path: 'events', element: <EventsPage /> },
+      { path: '*', element: <KeepSearchRedirect to="/business/dashboard" /> },
     ],
   },
   {

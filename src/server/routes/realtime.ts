@@ -62,6 +62,7 @@ import { ingestHuahuaSnapshots } from '../jobs/ingest-huahua-snapshot';
 import { getHomeDau, getHomeRevenueRank } from '../metrics/home-dau';
 import { getLivePaybackToday } from '../metrics/live-payback';
 import { getOnlineCurve } from '../metrics/online-curve';
+import { getCoreDashboard } from '../metrics/core-dashboard';
 import { getOverview } from '../metrics/realtime-overview';
 import { getProgressOverview } from '../metrics/realtime-progress';
 import { getShareOverview } from '../metrics/realtime-share';
@@ -770,6 +771,32 @@ export async function registerRealtimeRoutes(app: FastifyInstance): Promise<void
       return {
         ok: false,
         code: 'GET_LEVEL_PASS_RATES_FAILED',
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  });
+
+  // 发行 + 运营核心大盘聚合接口：一次拉齐全行业核心指标（规模粘性 / 留存传播 / 商业化变现 / 买量回本 / 日级趋势与队列总表 / 流量结构 / 实时在线）
+  app.get('/api/realtime/core-dashboard', async (request) => {
+    const query = (request.query || {}) as AdRevenueQuery & { trend_days?: string };
+    const gameKey = query.game || 'hotpot';
+    if (!findAnalyticsGame(gameKey)) {
+      return { ok: false, code: 'UNKNOWN_GAME', error: `unknown game: ${gameKey}` };
+    }
+    const { fromTs, toTs } = parseTimeRange(query);
+    const trendDays = Number(query.trend_days) === 30 ? 30 : 14;
+    try {
+      return await getCoreDashboard({
+        gameKey,
+        fromTs,
+        toTs,
+        platform: query.platform,
+        trendDays,
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'CORE_DASHBOARD_FAILED',
         error: error instanceof Error ? error.message : String(error),
       };
     }

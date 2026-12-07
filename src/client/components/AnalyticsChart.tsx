@@ -33,12 +33,12 @@ export function AnalyticsChart({
 
   const polished = useMemo(() => {
     try {
-      return polishChartOption(option);
+      return polishChartOption(option, palette.isDark);
     } catch (error) {
       console.error('[AnalyticsChart] polishChartOption failed, fallback to raw option', error);
       return option as EChartsOption;
     }
-  }, [option]);
+  }, [option, palette.isDark]);
 
   const chart = (
     <ReactECharts

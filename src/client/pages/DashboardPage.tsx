@@ -1,235 +1,210 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
-  Button,
   Card,
   Col,
   Empty,
   Result,
   Row,
+  Segmented,
+  Skeleton,
   Space,
-  Statistic,
+  Table,
+  Tag,
   Tooltip,
   Typography,
   message,
 } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import ReactECharts from '../components/AnalyticsChart';
 
+import type {
+  CoreDashboardDailyRow,
+  CoreDashboardResponse,
+} from '../../shared/core-dashboard';
 import { getGameDescriptor } from '../../shared/games';
-import { appendPlatformQuery } from '../../shared/platforms';
+import { appendPlatformQuery, PLATFORM_LABEL } from '../../shared/platforms';
 import { useAnalyticsFilter } from '../context/AnalyticsFilterContext';
 import { fetchJson } from '../fetchJson';
-import { RealtimeAdRevenue } from '../RealtimeAdRevenue';
-import { RealtimeShare } from '../RealtimeShare';
-import { PaybackSection } from './PaybackSection';
 import { chartColors } from '../theme/chartPalette';
-import { buildWindowQuery, resolveWindow, tsToUtcBucketStr, type WindowValue } from '../timeWindow';
+import { buildWindowQuery, type WindowValue } from '../timeWindow';
 
 const { Text } = Typography;
 
-interface OverviewKpi {
-  dau: number;
-  active_users_1h: number;
-  new_users_today: number;
-  retention_d1_rate: number | null;
-  /** 分母：D-1 cohort（锚点前 1 日去重数） */
-  retention_d1_cohort: number;
-  /** 分子：cohort 中锚点日仍有 session_start 的去重数 */
-  retention_d1_returned: number;
-  /** D-1 cohort 所在本地日期 YYYY-MM-DD */
-  retention_d1_cohort_date?: string;
-  retention_d7_rate: number | null;
-  retention_d7_cohort: number;
-  retention_d7_returned: number;
-  retention_d7_cohort_date?: string;
-  /** 留存锚点日（= 当前时间窗口结束日所在自然日） */
-  retention_anchor_date?: string;
-  computed_at: number;
-  minutes_per_user?: number;
-  avg_session_ms?: number;
-  median_session_ms?: number;
-  session_cnt?: number;
-  play_users?: number;
+type TrendView = 'scale' | 'monetization' | 'publishing';
+type TrendSpan = 14 | 30;
+type RoasMode = 'cash' | 'incentive';
+
+function fmtInt(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '—';
+  return Math.round(v).toLocaleString('zh-CN');
 }
 
-interface OverviewSeriesPoint {
-  bucket: string;
-  ts: number;
-  active_users: number;
-  new_users: number;
+function fmtNum(v: number | null | undefined, digits = 2): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '—';
+  return v.toLocaleString('zh-CN', {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
 }
 
-interface DurationHistogramBin {
-  label: string;
-  users: number;
+function fmtMoney(v: number | null | undefined, digits = 2): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '—';
+  return `¥${v.toLocaleString('zh-CN', {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  })}`;
 }
 
-interface OnlineCurvePoint {
-  ts: number;
-  label: string;
-  online: number;
+function fmtPctRatio(v: number | null | undefined, digits = 1): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '—';
+  return `${(v * 100).toFixed(digits)}%`;
 }
 
-interface OnlineCurveResponse {
-  ok: boolean;
-  bucket_minutes?: number;
-  live?: boolean;
-  current?: number;
-  peak?: number;
-  peak_label?: string;
-  points?: OnlineCurvePoint[];
-  code?: string;
-  error?: string;
+function fmtPctVal(v: number | null | undefined, digits = 1): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '—';
+  return `${v.toFixed(digits)}%`;
 }
 
-interface OverviewResponse {
-  ok: boolean;
-  query?: { game_key: string; from: string; to: string; window_minutes: number };
-  kpi?: OverviewKpi;
-  series?: OverviewSeriesPoint[];
-  duration_histogram?: DurationHistogramBin[];
-  code?: string;
-  error?: string;
-}
-
-/**
- * KPI 区只用 ad-revenue 接口的 total_revenue_estimated_cny；同窗口下与 RealtimeAdRevenue 子组件
- * 各自 fetch 一次，浏览器/上游 cache 命中率高，重复成本可控
- */
-interface AdSummaryLiteResponse {
-  ok: boolean;
-  summary?: {
-    total_revenue_estimated_cny?: number;
-    ad_penetration_rate?: number;
-    ad_show_per_uu?: number;
-    fill_rate?: number;
-    completion_rate?: number;
-  };
-  code?: string;
-  error?: string;
-}
-
-interface AcquisitionCostResponse {
-  ok: boolean;
-  total_spend_cny?: number;
-  rows?: number;
-  source?: string;
-  error?: string;
-  code?: string;
-}
-
-function formatRetentionRate(value: number | null | undefined): string {
-  if (value === null || value === undefined) return '-';
-  return (value * 100).toFixed(1);
-}
-
-function formatRetentionFraction(
-  cohortDate: string | undefined,
-  anchorDate: string | undefined,
-  returned: number | undefined,
-  cohort: number | undefined,
-): string {
-  // 分母是「新增 cohort」（首次 session_start），不是当日活跃；文案勿写成「活跃」以免和 DAU 对不上
-  const cohortLabel = cohortDate ? `${cohortDate} 新增` : 'cohort';
-  const anchorLabel = anchorDate ? `${anchorDate} 回访` : '锚点日回访';
-  if (cohort === undefined || cohort === 0) return `${cohortLabel} 0 人，暂无样本`;
-  return `${cohortLabel} ${cohort} 人 → ${anchorLabel} ${returned ?? 0} 人`;
-}
-
-function buildShiftedWindowQuery(window: WindowValue, shiftMs: number): string {
-  const { fromTs, toTs } = resolveWindow(window);
-  return `from=${encodeURIComponent(tsToUtcBucketStr(fromTs + shiftMs))}&to=${encodeURIComponent(tsToUtcBucketStr(toTs + shiftMs))}`;
-}
-
-function dateKey(ts: number): string {
-  const date = new Date(ts);
-  const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`);
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-}
-
-function buildDateRangeQuery(window: WindowValue, shiftMs = 0): string {
-  const { fromTs, toTs } = resolveWindow(window);
-  return `from_date=${encodeURIComponent(dateKey(fromTs + shiftMs))}&to_date=${encodeURIComponent(dateKey(toTs + shiftMs))}`;
-}
-
-function deltaText(current: number | null | undefined, previous: number | null | undefined, options: {
-  digits?: number;
-  reverseGood?: boolean;
-  unavailableText?: string;
-} = {}): { text: string; color?: string } {
-  if (current === null || current === undefined || previous === null || previous === undefined) {
-    return { text: options.unavailableText || '较昨日同期 -' };
+function computeDelta(
+  current: number | null | undefined,
+  previous: number | null | undefined,
+  label: string,
+  options: { reverseGood?: boolean; digits?: number } = {},
+): { text: string; tone: 'good' | 'bad' | 'neutral' } {
+  if (
+    current === null ||
+    current === undefined ||
+    previous === null ||
+    previous === undefined ||
+    !Number.isFinite(current) ||
+    !Number.isFinite(previous)
+  ) {
+    return { text: `${label} —`, tone: 'neutral' };
   }
   if (previous === 0) {
-    return { text: current === 0 ? '较昨日 0.0%' : '昨日为 0，无法算涨跌' };
+    return {
+      text: current === 0 ? `${label} 0.0%` : `${label} 新增`,
+      tone: current === 0 ? 'neutral' : options.reverseGood ? 'bad' : 'good',
+    };
   }
-  const diff = ((current - previous) / Math.abs(previous)) * 100;
-  const sign = diff > 0 ? '+' : '';
-  const digits = options.digits ?? 0;
-  const isGood = options.reverseGood ? diff < 0 : diff > 0;
-  const color = diff === 0 ? undefined : isGood ? '#16a34a' : '#dc2626';
+  const diffPct = ((current - previous) / Math.abs(previous)) * 100;
+  const sign = diffPct > 0 ? '+' : '';
+  const digits = options.digits ?? 1;
+  if (Math.abs(diffPct) < 0.05) {
+    return { text: `${label} 0.0%`, tone: 'neutral' };
+  }
+  const isGood = options.reverseGood ? diffPct < 0 : diffPct > 0;
   return {
-    text: `较昨日同期 ${sign}${diff.toFixed(digits)}%`,
-    color,
+    text: `${label} ${sign}${diffPct.toFixed(digits)}%`,
+    tone: isGood ? 'good' : 'bad',
   };
 }
 
-function rateDeltaText(current: number | null | undefined, previous: number | null | undefined): { text: string; color?: string } {
-  if (current === null || current === undefined || previous === null || previous === undefined) {
-    return { text: '较昨日同期 -' };
-  }
-  return deltaText(current, previous, { digits: 1 });
+function healthTone(
+  value: number | null | undefined,
+  goodMin: number,
+  warnMin: number,
+): 'good' | 'warn' | 'bad' | 'neutral' {
+  if (value === null || value === undefined || !Number.isFinite(value)) return 'neutral';
+  if (value >= goodMin) return 'good';
+  if (value >= warnMin) return 'warn';
+  return 'bad';
 }
 
-function KpiDeltaText({ delta }: { delta: { text: string; color?: string } }) {
-  return <Text type={delta.color ? undefined : 'secondary'} style={delta.color ? { color: delta.color } : undefined}>{delta.text}</Text>;
+function retentionBgStyle(rate: number | null, goodMin: number, warnMin: number): React.CSSProperties | undefined {
+  if (rate === null || !Number.isFinite(rate)) return undefined;
+  if (rate >= goodMin) return { color: 'var(--ga-success)', fontWeight: 600 };
+  if (rate >= warnMin) return { color: 'var(--ga-text)', fontWeight: 500 };
+  return { color: 'var(--ga-danger)', fontWeight: 500 };
 }
 
-/** 7 张 KPI 卡片共用容器样式：同高 + 统一 padding，避免"次留多一行副标题"造成的高度抖动 */
-const kpiCardStyle = { width: '100%', height: '100%' } as const;
-const kpiCardStyles = {
-  body: {
-    minHeight: 110,
-    display: 'flex',
-    flexDirection: 'column' as const,
-    justifyContent: 'space-between' as const,
-  },
-};
+function roasStyle(roas: number | null): React.CSSProperties | undefined {
+  if (roas === null || !Number.isFinite(roas)) return undefined;
+  if (roas >= 1) return { color: 'var(--ga-success)', fontWeight: 650 };
+  if (roas >= 0.7) return { color: 'var(--ga-warning)', fontWeight: 600 };
+  return { color: 'var(--ga-danger)', fontWeight: 500 };
+}
 
-/**
- * 5 分钟桶字符串转本地时区标签（与 RealtimeAdRevenue.formatMinuteLabel 同款）。
- * 后端 tsToBucket 给的是 UTC 字符串（"YYYY-MM-DDTHH:mm" + 隐含 Z），直接 slice 显示出来是 UTC，
- * 北京用户会看到偏移 8 小时的奇怪刻度，这里转回本地。
- */
 function clockOf(label: string): string {
-  const time = label.includes(' ') ? label.split(' ').pop() || label : label;
-  return time;
+  return label.includes(' ') ? label.split(' ').pop() || label : label;
 }
 
-/** 5 分钟在线曲线刻度：整点里的偶数小时，再加上首尾。 */
 function onlineAxisInterval(labels: string[]): (index: number) => boolean {
   const last = Math.max(0, labels.length - 1);
   return (index: number) => {
     if (index === 0 || index === last) return true;
     const [hour, minute] = clockOf(labels[index] || '').split(':');
     if (minute !== '00') return false;
-    return Number(hour) % 2 === 0;
+    return Number(hour) % 3 === 0;
   };
 }
 
-function bucketShort(bucket: string): string {
-  if (!bucket) return '';
-  const utcDate = new Date(`${bucket}:00.000Z`);
-  if (isNaN(utcDate.getTime())) return bucket;
-  const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`);
-  return `${pad(utcDate.getMonth() + 1)}-${pad(utcDate.getDate())} ${pad(utcDate.getHours())}:${pad(utcDate.getMinutes())}`;
+function revenueSourceBadge(source: string | undefined): { label: string; color: string } {
+  if (source === 'settled') return { label: '结算真值', color: 'green' };
+  if (source === 'mixed') return { label: '结算+实时', color: 'cyan' };
+  if (source === 'real_ecpm_estimated') return { label: '真eCPM估算', color: 'blue' };
+  return { label: '配置估算', color: 'orange' };
+}
+
+function paybackBadge(row: CoreDashboardDailyRow, mult: number): { label: string; color: string } {
+  if (row.spend_cny <= 0) return { label: '自然量', color: 'default' };
+  const d0 = row.d0_roas !== null ? row.d0_roas * mult : null;
+  const d3 = row.d3_roas !== null ? row.d3_roas * mult : null;
+  const d7 = row.d7_roas !== null ? row.d7_roas * mult : null;
+  const d30 = row.d30_projected_roas !== null ? row.d30_projected_roas * mult : null;
+  if (d0 !== null && d0 >= 1) return { label: '当天回本', color: 'green' };
+  if (d3 !== null && d3 >= 1) return { label: '3日回本', color: 'green' };
+  if (d7 !== null && d7 >= 1) return { label: '7日回本', color: 'cyan' };
+  if (d30 !== null && d30 >= 1) return { label: '30日可回本', color: 'blue' };
+  if (d3 === null && d30 === null) return { label: '观察中', color: 'default' };
+  return { label: '未回本', color: 'red' };
+}
+
+interface CoreMetricCellProps {
+  label: string;
+  value: string;
+  tooltip: string;
+  sub?: string;
+  delta?: { text: string; tone: 'good' | 'bad' | 'neutral' };
+  badge?: { label: string; tone: 'good' | 'warn' | 'bad' | 'neutral' };
+  valueTone?: 'good' | 'warn' | 'bad' | 'neutral';
+}
+
+function CoreMetricCell({ label, value, tooltip, sub, delta, badge, valueTone }: CoreMetricCellProps) {
+  return (
+    <Tooltip title={tooltip} mouseEnterDelay={0.2}>
+      <div className="cd-metric-cell">
+        <div className="cd-metric-head">
+          <span className="cd-metric-label">{label}</span>
+          {badge && (
+            <span className={`cd-health-pill is-${badge.tone}`}>{badge.label}</span>
+          )}
+        </div>
+        <div className={`cd-metric-value mono${valueTone ? ` is-${valueTone}` : ''}`}>
+          {value}
+        </div>
+        <div className="cd-metric-foot">
+          {delta && (
+            <span className={`cd-delta is-${delta.tone}`}>{delta.text}</span>
+          )}
+          {sub && (
+            <span className="cd-metric-sub" title={sub}>{sub}</span>
+          )}
+        </div>
+      </div>
+    </Tooltip>
+  );
 }
 
 /**
- * 大盘运营页面 = 通用 KPI + 留存回本 + 实时在线 + 活跃/新增趋势 + 广告变现 + 分享传播。
+ * 业务分析唯一视图：发行与运营核心大盘。
  *
- * 这里只展示对所有游戏一致的"经营大盘"指标，游戏专属玩法（关卡漏斗/任务漏斗等）
- * 在 /business/gameplay 单独承载。这样所有游戏的大盘视图视觉对齐、产品决策口径一致。
+ * 严格遵循游戏行业（Supercell / Habby / 微信小游戏 IAA & 混变）核心指标体系：
+ * - 四大核心支柱（规模与粘性 / 留存与裂变 / 商业化变现 / 发行与回本）一屏扫清；
+ * - 多视角日级经营趋势 + 实时在线脉搏 + 七大渠道流量结构；
+ * - 每日 Cohort 留存 × LTV × ROAS 回收总表（支持裸现金 / 微信180天激励双口径）。
+ * 其余原始流水、玩法漏斗、玩家快照与明细归因由后端 API 承载，交由外部 AI Agent 深度分析。
  */
 export function DashboardPage() {
   const {
@@ -244,563 +219,1155 @@ export function DashboardPage() {
   const gameDescriptor = getGameDescriptor(gameKey);
   const isIntegrated = gameDescriptor?.hasAnalyticsSdk === true;
 
-  const [overview, setOverview] = useState<OverviewResponse | null>(null);
-  const [adSummary, setAdSummary] = useState<AdSummaryLiteResponse | null>(null);
-  const [acquisitionCost, setAcquisitionCost] = useState<AcquisitionCostResponse | null>(null);
-  const [comparison, setComparison] = useState<{ overview: OverviewResponse | null; ad: AdSummaryLiteResponse | null }>({
-    overview: null,
-    ad: null,
-  });
-  const [comparisonCost, setComparisonCost] = useState<AcquisitionCostResponse | null>(null);
-  const [onlineCurve, setOnlineCurve] = useState<OnlineCurveResponse | null>(null);
-  const [onlineCompare, setOnlineCompare] = useState<OnlineCurveResponse | null>(null);
+  const [data, setData] = useState<CoreDashboardResponse | null>(null);
+  const [fetching, setFetching] = useState(false);
+  const [trendView, setTrendView] = useState<TrendView>('scale');
+  const [trendSpan, setTrendSpan] = useState<TrendSpan>(14);
+  const [roasMode, setRoasMode] = useState<RoasMode>('cash');
   const requestSeqRef = useRef(0);
 
   const loadAll = useCallback(
-    async (nextGameKey: string, nextWindow: WindowValue) => {
+    async (nextGameKey: string, nextWindow: WindowValue, nextSpan: TrendSpan) => {
       const desc = getGameDescriptor(nextGameKey);
       if (!desc?.hasAnalyticsSdk) {
-        setOverview(null);
-        setAdSummary(null);
-        setAcquisitionCost(null);
-        setComparison({ overview: null, ad: null });
-        setComparisonCost(null);
-        setOnlineCurve(null);
-        setOnlineCompare(null);
+        setData(null);
         setLastRefreshedAt(Date.now());
         return;
       }
       const seq = ++requestSeqRef.current;
       setLoading(true);
+      setFetching(true);
       try {
-        const queryStr = appendPlatformQuery(buildWindowQuery(nextWindow), platform);
-        const overviewPromise = fetchJson<OverviewResponse>(
-          `/api/realtime/overview?game=${encodeURIComponent(nextGameKey)}&${queryStr}`,
+        const qs = appendPlatformQuery(buildWindowQuery(nextWindow), platform);
+        const res = await fetchJson<CoreDashboardResponse>(
+          `/api/realtime/core-dashboard?game=${encodeURIComponent(nextGameKey)}&${qs}&trend_days=${nextSpan}`,
         );
-        const adSummaryPromise = fetchJson<AdSummaryLiteResponse>(
-          `/api/realtime/ad-revenue?game=${encodeURIComponent(nextGameKey)}&${queryStr}`,
-        );
-        const costPromise = fetchJson<AcquisitionCostResponse>(
-          `/api/realtime/acquisition-cost?game=${encodeURIComponent(nextGameKey)}&${appendPlatformQuery(buildDateRangeQuery(nextWindow), platform)}`,
-        );
-        const compareQueryStr = appendPlatformQuery(
-          buildShiftedWindowQuery(nextWindow, -86_400_000),
-          platform,
-        );
-        const compareOverviewPromise = fetchJson<OverviewResponse>(
-          `/api/realtime/overview?game=${encodeURIComponent(nextGameKey)}&${compareQueryStr}`,
-        );
-        const compareAdSummaryPromise = fetchJson<AdSummaryLiteResponse>(
-          `/api/realtime/ad-revenue?game=${encodeURIComponent(nextGameKey)}&${compareQueryStr}`,
-        );
-        const compareCostPromise = fetchJson<AcquisitionCostResponse>(
-          `/api/realtime/acquisition-cost?game=${encodeURIComponent(nextGameKey)}&${appendPlatformQuery(buildDateRangeQuery(nextWindow, -86_400_000), platform)}`,
-        );
-        const onlinePromise = fetchJson<OnlineCurveResponse>(
-          `/api/realtime/online-curve?game=${encodeURIComponent(nextGameKey)}&${queryStr}`,
-        );
-        const onlineComparePromise = fetchJson<OnlineCurveResponse>(
-          `/api/realtime/online-curve?game=${encodeURIComponent(nextGameKey)}&${compareQueryStr}`,
-        );
-        const [
-          ovRes,
-          adRes,
-          costRes,
-          compareOvRes,
-          compareAdRes,
-          compareCostRes,
-          onlineRes,
-          onlineCompareRes,
-        ] = await Promise.all([
-          overviewPromise,
-          adSummaryPromise,
-          costPromise,
-          compareOverviewPromise,
-          compareAdSummaryPromise,
-          compareCostPromise,
-          onlinePromise,
-          onlineComparePromise,
-        ]);
-        // 防止竞态：仅最新一次请求结果生效
         if (seq !== requestSeqRef.current) return;
-        if (!ovRes.ok) {
-          message.error(`获取 overview 失败: ${ovRes.error || ovRes.code}`);
+        if (!res.ok) {
+          message.error(`加载核心大盘失败: ${res.error || res.code}`);
         }
-        setOverview(ovRes);
-        setAdSummary(adRes);
-        setAcquisitionCost(costRes);
-        setComparison({
-          overview: compareOvRes.ok ? compareOvRes : null,
-          ad: compareAdRes.ok ? compareAdRes : null,
-        });
-        setComparisonCost(compareCostRes);
-        setOnlineCurve(onlineRes);
-        setOnlineCompare(onlineCompareRes.ok ? onlineCompareRes : null);
+        setData(res);
         setLastRefreshedAt(Date.now());
-      } catch (error) {
+      } catch (err) {
         if (seq !== requestSeqRef.current) return;
-        message.error(`加载大盘失败: ${String(error)}`);
+        message.error(`加载核心大盘异常: ${String(err)}`);
       } finally {
-        if (seq === requestSeqRef.current) setLoading(false);
+        if (seq === requestSeqRef.current) {
+          setLoading(false);
+          setFetching(false);
+        }
       }
     },
     [platform, setLoading, setLastRefreshedAt],
   );
 
   useEffect(() => {
-    void loadAll(gameKey, windowSel);
-  }, [gameKey, platform, windowSel, refreshToken, loadAll]);
+    void loadAll(gameKey, windowSel, trendSpan);
+  }, [gameKey, platform, windowSel, trendSpan, refreshToken, loadAll]);
 
-  // 活跃 / 新增双线（5 分钟桶）
-  // 默认展示当前时间窗口全量（选「今天」= 自然日 00:00 ~ now），不截最近几小时。
-  const activeChartOption = useMemo(() => {
-    const series = overview?.series || [];
-    const xAxis = series.map((p) => bucketShort(p.bucket));
+  // 微信支持 180 天长线激励（+35%）对比视角，非微信渠道自动锁定现金口径
+  const canUseIncentive = (data?.publishing?.wechat_incentive_multiplier ?? 1) > 1;
+  const roasMult = canUseIncentive && roasMode === 'incentive'
+    ? (data?.publishing?.wechat_incentive_multiplier ?? 1.35)
+    : 1;
+
+  const dailyRows = data?.daily_rows || [];
+  const orderedDaily = useMemo(
+    () => [...dailyRows].sort((a, b) => a.date_key.localeCompare(b.date_key)),
+    [dailyRows],
+  );
+
+  // 核心经营趋势图（3 视角单卡切换）
+  const trendChartOption = useMemo(() => {
+    const labels = orderedDaily.map((r) => (r.is_today ? `${r.date_key.slice(5)} 今` : r.date_key.slice(5)));
+    if (trendView === 'scale') {
+      return {
+        tooltip: { trigger: 'axis' as const },
+        legend: { top: 4, data: ['DAU 活跃', 'DNU 新增', 'D1 次留(%)'] },
+        grid: { left: 16, right: 20, top: 44, bottom: 24, containLabel: true },
+        xAxis: { type: 'category' as const, data: labels },
+        yAxis: [
+          { type: 'value' as const, name: '人数', minInterval: 1 },
+          {
+            type: 'value' as const,
+            name: '留存 %',
+            min: 0,
+            max: (val: { max: number }) => Math.max(40, Math.ceil((val.max || 0) / 10) * 10 + 10),
+            splitLine: { show: false },
+          },
+        ],
+        series: [
+          {
+            name: 'DAU 活跃',
+            type: 'bar' as const,
+            barMaxWidth: 24,
+            itemStyle: { color: chartColors.secondary, borderRadius: [5, 5, 1, 1] },
+            data: orderedDaily.map((r) => r.dau),
+          },
+          {
+            name: 'DNU 新增',
+            type: 'bar' as const,
+            barMaxWidth: 18,
+            itemStyle: { color: chartColors.primary, borderRadius: [5, 5, 1, 1] },
+            data: orderedDaily.map((r) => r.new_users),
+          },
+          {
+            name: 'D1 次留(%)',
+            type: 'line' as const,
+            yAxisIndex: 1,
+            smooth: 0.35,
+            symbolSize: 6,
+            connectNulls: true,
+            itemStyle: { color: '#10b981' },
+            lineStyle: { width: 2.5, color: '#10b981' },
+            data: orderedDaily.map((r) =>
+              r.d1_retention === null ? null : Math.round(r.d1_retention * 1000) / 10,
+            ),
+          },
+        ],
+      };
+    }
+
+    if (trendView === 'monetization') {
+      return {
+        tooltip: { trigger: 'axis' as const },
+        legend: { top: 4, data: ['日收入(元)', 'ARPDAU(元)', 'eCPM(元)'] },
+        grid: { left: 16, right: 64, top: 44, bottom: 24, containLabel: true },
+        xAxis: { type: 'category' as const, data: labels },
+        yAxis: [
+          { type: 'value' as const, name: '收入(元)', min: 0 },
+          {
+            type: 'value' as const,
+            name: 'ARPDAU',
+            position: 'right' as const,
+            min: 0,
+            splitLine: { show: false },
+            axisLabel: { formatter: (v: number) => `¥${v.toFixed(2)}` },
+          },
+          {
+            type: 'value' as const,
+            name: 'eCPM',
+            position: 'right' as const,
+            offset: 56,
+            min: 0,
+            splitLine: { show: false },
+          },
+        ],
+        series: [
+          {
+            name: '日收入(元)',
+            type: 'bar' as const,
+            barMaxWidth: 24,
+            itemStyle: { color: '#f59e0b', borderRadius: [5, 5, 1, 1] },
+            data: orderedDaily.map((r) => r.revenue_cny),
+          },
+          {
+            name: 'ARPDAU(元)',
+            type: 'line' as const,
+            yAxisIndex: 1,
+            smooth: 0.35,
+            symbolSize: 6,
+            connectNulls: true,
+            itemStyle: { color: '#10b981' },
+            lineStyle: { width: 2.5, color: '#10b981' },
+            data: orderedDaily.map((r) => (r.arpdau_cny === null ? null : Math.round(r.arpdau_cny * 1000) / 1000)),
+          },
+          {
+            name: 'eCPM(元)',
+            type: 'line' as const,
+            yAxisIndex: 2,
+            smooth: 0.35,
+            symbolSize: 5,
+            connectNulls: true,
+            itemStyle: { color: chartColors.primary },
+            lineStyle: { width: 2, type: 'dashed' as const, color: chartColors.primary },
+            data: orderedDaily.map((r) => r.ecpm_cny),
+          },
+        ],
+      };
+    }
+
+    // publishing: 消耗 / 收入 / D0 ROAS / D7 ROAS
     return {
-      tooltip: { trigger: 'axis' },
-      legend: {
-        data: ['活跃用户', '新增用户'],
-        textStyle: { fontSize: 13, fontWeight: 560 },
-      },
-      grid: { left: 16, right: 20, top: 52, bottom: 56, containLabel: true },
-      xAxis: {
-        type: 'category',
-        data: xAxis,
-        axisLabel: { hideOverlap: true },
-      },
-      yAxis: {
-        type: 'value',
-        name: '人数',
-        minInterval: 1,
-      },
-      dataZoom: [
-        { type: 'inside', start: 0, end: 100 },
-        { type: 'slider', height: 20, bottom: 8, start: 0, end: 100 },
+      tooltip: { trigger: 'axis' as const },
+      legend: { top: 4, data: ['投放消耗(元)', '总收入(元)', 'D0 ROAS(%)', 'D7 ROAS(%)'] },
+      grid: { left: 16, right: 20, top: 44, bottom: 24, containLabel: true },
+      xAxis: { type: 'category' as const, data: labels },
+      yAxis: [
+        { type: 'value' as const, name: '金额(元)', min: 0 },
+        {
+          type: 'value' as const,
+          name: 'ROAS %',
+          min: 0,
+          splitLine: { show: false },
+          axisLabel: { formatter: (v: number) => `${v}%` },
+        },
       ],
       series: [
         {
-          name: '活跃用户',
-          type: 'bar',
-          barMaxWidth: 22,
-          itemStyle: { color: chartColors.secondary, borderRadius: [6, 6, 2, 2] },
-          data: series.map((p) => p.active_users),
+          name: '投放消耗(元)',
+          type: 'bar' as const,
+          barMaxWidth: 20,
+          itemStyle: { color: '#fb7185', borderRadius: [5, 5, 1, 1] },
+          data: orderedDaily.map((r) => r.spend_cny),
         },
         {
-          name: '新增用户',
-          type: 'line',
+          name: '总收入(元)',
+          type: 'bar' as const,
+          barMaxWidth: 20,
+          itemStyle: { color: '#34d399', borderRadius: [5, 5, 1, 1] },
+          data: orderedDaily.map((r) => r.revenue_cny),
+        },
+        {
+          name: 'D0 ROAS(%)',
+          type: 'line' as const,
+          yAxisIndex: 1,
           smooth: 0.35,
-          symbolSize: 7,
-          itemStyle: { color: chartColors.quaternary },
-          lineStyle: { width: 2.75, color: chartColors.quaternary },
-          areaStyle: { opacity: 0.22 },
-          data: series.map((p) => p.new_users),
+          symbolSize: 6,
+          connectNulls: true,
+          itemStyle: { color: '#38bdf8' },
+          lineStyle: { width: 2.2, color: '#38bdf8' },
+          data: orderedDaily.map((r) =>
+            r.d0_roas === null ? null : Math.round(r.d0_roas * roasMult * 1000) / 10,
+          ),
+        },
+        {
+          name: 'D7 ROAS(%)',
+          type: 'line' as const,
+          yAxisIndex: 1,
+          smooth: 0.35,
+          symbolSize: 6,
+          connectNulls: true,
+          itemStyle: { color: '#a78bfa' },
+          lineStyle: { width: 2.5, color: '#a78bfa' },
+          markLine: {
+            silent: true,
+            symbol: 'none',
+            lineStyle: { type: 'dashed' as const, color: '#94a3b8', opacity: 0.7 },
+            label: { formatter: '100% 回本线', position: 'insideEndTop' as const, fontSize: 11 },
+            data: [{ yAxis: 100 }],
+          },
+          data: orderedDaily.map((r) =>
+            r.d7_roas === null ? null : Math.round(r.d7_roas * roasMult * 1000) / 10,
+          ),
         },
       ],
     };
-  }, [overview?.series]);
+  }, [orderedDaily, trendView, roasMult]);
 
+  // 实时在线脉搏图
   const onlineChartOption = useMemo(() => {
-    const points = onlineCurve?.points || [];
-    const clocks = points.map((point) => clockOf(point.label));
-    const clocksUnique = new Set(clocks).size === clocks.length;
-    const fine = onlineCurve?.bucket_minutes === 5 && clocksUnique;
-    const yesterday = fine ? onlineCompare?.points || [] : [];
-    const yesterdayByClock = new Map(yesterday.map((point) => [clockOf(point.label), point.online]));
-    const labels = points.map((point) => point.label);
+    const curve = data?.online_curve;
+    const points = curve?.points || [];
+    const labels = points.map((p) => p.label);
+    const hasPrev = points.some((p) => p.prev_online !== null);
+    const fine = curve?.bucket_minutes === 5;
     return {
       tooltip: { trigger: 'axis' as const },
       legend: {
-        data: yesterday.length ? ['在线', '昨日同期'] : ['在线'],
-        textStyle: { fontSize: 13, fontWeight: 560 },
+        top: 0,
+        right: 4,
+        itemWidth: 14,
+        itemHeight: 8,
+        textStyle: { fontSize: 11 },
+        data: hasPrev ? ['在线', '昨日同期'] : ['在线'],
       },
-      grid: { left: 16, right: 20, top: 48, bottom: 16, containLabel: true },
+      grid: { left: 10, right: 12, top: 28, bottom: 10, containLabel: true },
       xAxis: {
         type: 'category' as const,
         data: labels,
         boundaryGap: false,
         axisLabel: {
+          fontSize: 10,
           hideOverlap: true,
-          interval: fine ? onlineAxisInterval(labels) : 0,
+          interval: fine ? onlineAxisInterval(labels) : 'auto',
         },
       },
       yAxis: {
         type: 'value' as const,
-        name: '人数',
         min: 0,
         minInterval: 1,
+        axisLabel: { fontSize: 10 },
       },
       series: [
         {
           name: '在线',
           type: 'line' as const,
           smooth: 0.3,
-          showSymbol: points.length <= 48,
-          symbolSize: 6,
-          z: 3,
+          showSymbol: points.length <= 36,
+          symbolSize: 4,
           itemStyle: { color: chartColors.primary },
-          lineStyle: { width: 2.5, color: chartColors.primary },
-          areaStyle: { opacity: 0.14 },
-          data: points.map((point) => point.online),
+          lineStyle: { width: 2.2, color: chartColors.primary },
+          areaStyle: { opacity: 0.16 },
+          data: points.map((p) => p.online),
         },
-        ...(yesterday.length
-          ? [{
-              name: '昨日同期',
-              type: 'line' as const,
-              smooth: 0.3,
-              showSymbol: false,
-              z: 2,
-              itemStyle: { color: chartColors.muted },
-              lineStyle: { width: 1.5, type: 'dashed' as const, color: chartColors.muted },
-              data: points.map((point) => yesterdayByClock.get(clockOf(point.label)) ?? null),
-            }]
+        ...(hasPrev
+          ? [
+              {
+                name: '昨日同期',
+                type: 'line' as const,
+                smooth: 0.3,
+                showSymbol: false,
+                itemStyle: { color: chartColors.muted },
+                lineStyle: { width: 1.4, type: 'dashed' as const, color: chartColors.muted },
+                data: points.map((p) => p.prev_online),
+              },
+            ]
           : []),
       ],
     };
-  }, [onlineCompare?.points, onlineCurve?.bucket_minutes, onlineCurve?.points]);
+  }, [data?.online_curve]);
 
-  const durationHistogram = overview?.duration_histogram || [];
-  const durationHistogramOption = useMemo(() => {
-    const bins = durationHistogram;
-    const crowded = bins.length > 24;
-    return {
-      tooltip: {
-        trigger: 'axis' as const,
-        axisPointer: { type: 'shadow' as const },
-        formatter: (params: unknown) => {
-          const row = (Array.isArray(params) ? params[0] : params) as { name?: string; value?: number } | undefined;
-          const label = String(row?.name ?? '');
-          const users = Number(row?.value ?? 0);
-          const minuteText = label === '<1' ? '不足 1 分钟' : `${label} 分钟`;
-          return `${minuteText}<br/>${users.toLocaleString('zh-CN')} 人`;
-        },
-      },
-      grid: { left: 12, right: 28, top: 36, bottom: crowded ? 52 : 24, containLabel: true },
-      dataZoom: crowded
-        ? [
-            { type: 'inside' as const, start: 0, end: 100 },
-            { type: 'slider' as const, height: 18, bottom: 8, start: 0, end: 100 },
-          ]
-        : [],
-      xAxis: {
-        type: 'category' as const,
-        name: '分钟',
-        nameTextStyle: { fontSize: 12, color: '#64748b' },
-        data: bins.map((bin) => bin.label),
-        axisLabel: { fontSize: 11 },
-        axisTick: { alignWithLabel: true },
-      },
-      yAxis: {
-        type: 'value' as const,
-        name: '人数',
-        minInterval: 1,
-        nameTextStyle: { fontSize: 12, color: chartColors.tertiary },
-        axisLabel: { fontSize: 11, color: chartColors.tertiary },
-        splitLine: { lineStyle: { type: 'dashed' as const, opacity: 0.5 } },
-      },
-      series: [
-        {
-          name: '人数',
-          type: 'bar' as const,
-          barMaxWidth: 28,
-          itemStyle: { color: chartColors.tertiary, borderRadius: [6, 6, 2, 2] },
-          data: bins.map((bin) => bin.users),
-        },
-      ],
+  // 汇总行统计（基于 dailyRows）
+  const ledgerSummary = useMemo(() => {
+    const count = dailyRows.length || 1;
+    const avgDau = dailyRows.reduce((s, r) => s + r.dau, 0) / count;
+    const sumNew = dailyRows.reduce((s, r) => s + r.new_users, 0);
+    const sumSpend = dailyRows.reduce((s, r) => s + r.spend_cny, 0);
+    const sumRev = dailyRows.reduce((s, r) => s + r.revenue_cny, 0);
+    const sumActiveDays = dailyRows.reduce((s, r) => s + r.dau, 0);
+    const sumAdShows = dailyRows.reduce((s, r) => s + r.ad_show_cnt, 0);
+
+    const wAvg = (sel: (r: CoreDashboardDailyRow) => number | null, weightSel: (r: CoreDashboardDailyRow) => number) => {
+      let num = 0;
+      let den = 0;
+      for (const r of dailyRows) {
+        const v = sel(r);
+        const w = weightSel(r);
+        if (v === null || w <= 0) continue;
+        num += v * w;
+        den += w;
+      }
+      return den > 0 ? num / den : null;
     };
-  }, [durationHistogram]);
 
-  // 未接入 SDK 的游戏：拦截整页（不要让用户看到一堆 0 误以为"线上没人玩"）
+    return {
+      avgDau,
+      sumNew,
+      sumSpend,
+      sumRev,
+      cpi: sumSpend > 0 && sumNew > 0 ? sumSpend / sumNew : null,
+      arpdau: sumActiveDays > 0 ? sumRev / sumActiveDays : null,
+      ecpm: sumAdShows > 0 ? (sumRev / sumAdShows) * 1000 : null,
+      d1: wAvg((r) => (r.d1_ready ? r.d1_retention : null), (r) => r.new_users),
+      d3: wAvg((r) => (r.d3_ready ? r.d3_retention : null), (r) => r.new_users),
+      d7: wAvg((r) => (r.d7_ready ? r.d7_retention : null), (r) => r.new_users),
+      d0Ltv: wAvg((r) => r.d0_ltv_cny, (r) => r.new_users),
+      d7Ltv: wAvg((r) => r.d7_ltv_cny, (r) => r.new_users),
+      d30Ltv: wAvg((r) => r.d30_projected_ltv_cny, (r) => r.new_users),
+      d0Roas: sumSpend > 0 ? sumRev / sumSpend : null,
+      d3Roas: wAvg((r) => r.d3_roas, (r) => r.spend_cny),
+      d7Roas: wAvg((r) => r.d7_roas, (r) => r.spend_cny),
+      d30Roas: wAvg((r) => r.d30_projected_roas, (r) => r.spend_cny),
+    };
+  }, [dailyRows]);
+
+  const ledgerColumns: ColumnsType<CoreDashboardDailyRow> = useMemo(
+    () => [
+      {
+        title: '日期',
+        dataIndex: 'date_key',
+        fixed: 'left',
+        width: 102,
+        render: (v: string, row) => (
+          <Space size={4}>
+            <span className="mono">{v.slice(5)}</span>
+            {row.is_today && <Tag color="blue" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>今</Tag>}
+          </Space>
+        ),
+      },
+      { title: 'DAU', dataIndex: 'dau', align: 'right', width: 68, render: (v: number) => fmtInt(v) },
+      { title: '新增', dataIndex: 'new_users', align: 'right', width: 68, render: (v: number) => fmtInt(v) },
+      {
+        title: '消耗',
+        dataIndex: 'spend_cny',
+        align: 'right',
+        width: 82,
+        render: (v: number) => (v > 0 ? fmtMoney(v) : <Text type="secondary">—</Text>),
+      },
+      {
+        title: '收入',
+        dataIndex: 'revenue_cny',
+        align: 'right',
+        width: 88,
+        render: (v: number, row) => (
+          <Tooltip title={row.revenue_source === 'settled' ? '流量主结算真实收入' : '按近期真实 eCPM × 曝光实时估算'}>
+            <span style={{ opacity: row.revenue_source === 'settled' ? 1 : 0.85 }}>
+              {fmtMoney(v)}
+            </span>
+          </Tooltip>
+        ),
+      },
+      {
+        title: 'CPI',
+        align: 'right',
+        width: 74,
+        render: (_, r) => (r.cpi_cny !== null ? fmtMoney(r.cpi_cny, 2) : <Text type="secondary">—</Text>),
+      },
+      {
+        title: 'ARPDAU',
+        align: 'right',
+        width: 82,
+        render: (_, r) => (r.arpdau_cny !== null ? fmtMoney(r.arpdau_cny, 3) : <Text type="secondary">—</Text>),
+      },
+      {
+        title: 'eCPM',
+        align: 'right',
+        width: 72,
+        render: (_, r) => (r.ecpm_cny !== null ? fmtNum(r.ecpm_cny, 1) : <Text type="secondary">—</Text>),
+      },
+      {
+        title: 'D1 留存',
+        align: 'right',
+        width: 82,
+        render: (_, r) => {
+          if (r.d1_retention === null) return <Text type="secondary">{r.is_today ? '—' : '未成熟'}</Text>;
+          return (
+            <span style={retentionBgStyle(r.d1_retention, 0.22, 0.14)}>
+              {fmtPctRatio(r.d1_retention)}
+              {r.d1_live && <Text type="secondary" style={{ fontSize: 10, marginLeft: 2 }}>实</Text>}
+            </span>
+          );
+        },
+      },
+      {
+        title: 'D3 留存',
+        align: 'right',
+        width: 78,
+        render: (_, r) => {
+          if (r.d3_retention === null) return <Text type="secondary">未成熟</Text>;
+          return (
+            <span style={retentionBgStyle(r.d3_retention, 0.12, 0.06)}>
+              {fmtPctRatio(r.d3_retention)}
+              {r.d3_live && <Text type="secondary" style={{ fontSize: 10, marginLeft: 2 }}>实</Text>}
+            </span>
+          );
+        },
+      },
+      {
+        title: 'D7 留存',
+        align: 'right',
+        width: 78,
+        render: (_, r) => {
+          if (r.d7_retention === null) return <Text type="secondary">未成熟</Text>;
+          return (
+            <span style={retentionBgStyle(r.d7_retention, 0.08, 0.04)}>
+              {fmtPctRatio(r.d7_retention)}
+              {r.d7_live && <Text type="secondary" style={{ fontSize: 10, marginLeft: 2 }}>实</Text>}
+            </span>
+          );
+        },
+      },
+      {
+        title: 'D0 LTV',
+        align: 'right',
+        width: 76,
+        render: (_, r) => (r.d0_ltv_cny !== null ? fmtMoney(r.d0_ltv_cny, 3) : <Text type="secondary">—</Text>),
+      },
+      {
+        title: 'D7 LTV',
+        align: 'right',
+        width: 76,
+        render: (_, r) => (r.d7_ltv_cny !== null ? fmtMoney(r.d7_ltv_cny, 3) : <Text type="secondary">—</Text>),
+      },
+      {
+        title: 'D30预估LTV',
+        align: 'right',
+        width: 92,
+        render: (_, r) =>
+          r.d30_projected_ltv_cny !== null ? fmtMoney(r.d30_projected_ltv_cny, 3) : <Text type="secondary">—</Text>,
+      },
+      {
+        title: 'D0 ROAS',
+        align: 'right',
+        width: 82,
+        render: (_, r) => {
+          const val = r.d0_roas !== null ? r.d0_roas * roasMult : null;
+          return val !== null ? <span style={roasStyle(val)}>{fmtPctRatio(val)}</span> : <Text type="secondary">—</Text>;
+        },
+      },
+      {
+        title: 'D3 ROAS',
+        align: 'right',
+        width: 82,
+        render: (_, r) => {
+          const val = r.d3_roas !== null ? r.d3_roas * roasMult : null;
+          return val !== null ? <span style={roasStyle(val)}>{fmtPctRatio(val)}</span> : <Text type="secondary">—</Text>;
+        },
+      },
+      {
+        title: 'D7 ROAS',
+        align: 'right',
+        width: 82,
+        render: (_, r) => {
+          const val = r.d7_roas !== null ? r.d7_roas * roasMult : null;
+          return val !== null ? <span style={roasStyle(val)}>{fmtPctRatio(val)}</span> : <Text type="secondary">—</Text>;
+        },
+      },
+      {
+        title: 'D30预估ROAS',
+        align: 'right',
+        width: 102,
+        render: (_, r) => {
+          const val = r.d30_projected_roas !== null ? r.d30_projected_roas * roasMult : null;
+          return val !== null ? <span style={roasStyle(val)}>{fmtPctRatio(val)}</span> : <Text type="secondary">—</Text>;
+        },
+      },
+      {
+        title: '回本状态',
+        width: 96,
+        render: (_, r) => {
+          const b = paybackBadge(r, roasMult);
+          return <Tag color={b.color} style={{ margin: 0 }}>{b.label}</Tag>;
+        },
+      },
+    ],
+    [roasMult],
+  );
+
+  // 未接入 SDK 拦截
   if (!isIntegrated) {
     return (
       <Result
         status="info"
         title={`${gameDescriptor?.displayName ?? gameKey} 暂未接入打点 SDK`}
-        subTitle="该游戏还没有标准化的打点流水，dashboard 暂时无数据可展示。请先在游戏端接入 @gp/analytics-sdk。"
-        extra={
-          <Space orientation="vertical" size="small" align="start">
-            <Text>
-              接入步骤详见 <Text code>game-analysis/packages/analytics-sdk/README.md</Text>，约 30 分钟可完成。
-            </Text>
-            <Text type="secondary">
-              关键步骤：① 项目内 import @gp/analytics-sdk → ② 注入 Platform Adapter（参考 hot-pot 写法） → ③
-              启动尽早调用 <Text code>initAnalytics()</Text> → ④ 业务打点用 <Text code>analytics.track(...)</Text>。
-            </Text>
-            <Text type="secondary">
-              接入完成后，把 <Text code>shared/games.ts</Text> 中本游戏的{' '}
-              <Text code>hasAnalyticsSdk</Text> 翻 true，并把{' '}
-              <Text code>server/config/analytics-games.ts</Text> 中的 <Text code>enabled</Text> 也翻
-              true，cron 会自动开始拉取。
-            </Text>
-          </Space>
-        }
+        subTitle="该游戏尚未接入标准化打点流水，核心大盘暂无可展示数据。"
       />
     );
   }
 
-  const overviewKpi = overview?.kpi;
-  const previousKpi = comparison.overview?.kpi;
-  const currentAd = adSummary?.summary;
-  const previousAd = comparison.ad?.summary;
-  const currentSpend = acquisitionCost?.ok ? acquisitionCost.total_spend_cny : undefined;
-  const previousSpend = comparisonCost?.ok ? comparisonCost.total_spend_cny : undefined;
-  const acquisitionSource = acquisitionCost?.ok ? '腾讯广告实时' : `腾讯广告拉取失败：${acquisitionCost?.error || acquisitionCost?.code || '接口未返回'}`;
-  const currentCpi =
-    currentSpend !== undefined && overviewKpi?.new_users_today
-      ? currentSpend / overviewKpi.new_users_today
-      : null;
-  const previousCpi =
-    previousSpend !== undefined && previousKpi?.new_users_today
-      ? previousSpend / previousKpi.new_users_today
-      : null;
+  if (!data && fetching) {
+    return (
+      <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+        <Card><Skeleton active paragraph={{ rows: 5 }} /></Card>
+        <Card><Skeleton active paragraph={{ rows: 6 }} /></Card>
+      </Space>
+    );
+  }
 
-  const hasLoadedOverview = overview?.ok === true;
-  const isEmptyKpi =
-    hasLoadedOverview &&
-    (overviewKpi?.dau ?? 0) === 0 &&
-    (overviewKpi?.new_users_today ?? 0) === 0 &&
-    (overviewKpi?.active_users_1h ?? 0) === 0;
+  const scale = data?.scale;
+  const retention = data?.retention;
+  const mon = data?.monetization;
+  const pub = data?.publishing;
+  const traffic = data?.traffic_mix;
+  const compareLabel = data?.query?.compare_label || '较昨日同期';
+  const revBadge = revenueSourceBadge(mon?.revenue_source);
+
+  const isEmpty =
+    data?.ok === true &&
+    (scale?.dau ?? 0) === 0 &&
+    (scale?.new_users ?? 0) === 0 &&
+    (mon?.revenue_cny ?? 0) === 0;
+
+  // D1 留存优先用成熟加权均值，不足时兜底最新锚点日
+  const primaryD1 = retention?.d1_weighted ?? retention?.d1_latest ?? null;
+  const d1Sub =
+    retention?.d1_weighted !== null && retention?.d1_weighted !== undefined
+      ? `加权 N=${fmtInt(retention.d1_cohort_size)}${retention.d1_latest !== null ? ` · 锚点 ${fmtPctRatio(retention.d1_latest)}` : ''}`
+      : retention?.d1_latest_cohort
+        ? `${retention.d1_latest_cohort_date.slice(5)} 新增 ${retention.d1_latest_cohort} → 回访 ${retention.d1_latest_returned}`
+        : '暂无成熟样本';
+
+  const zeroAdPct = mon ? Math.max(0, Math.round((100 - mon.ad_penetration_rate) * 10) / 10) : null;
+  const pubExpRate = mon?.publisher_exposure_rate;
+  const hasUaFunnel = (pub?.ad_impressions ?? 0) > 0 || (pub?.ad_clicks ?? 0) > 0;
+  const d0RoasVal = pub?.d0_roas !== null && pub?.d0_roas !== undefined ? pub.d0_roas * roasMult : null;
+  const prevD0RoasVal = pub?.prev_d0_roas !== null && pub?.prev_d0_roas !== undefined ? pub.prev_d0_roas * roasMult : null;
+  const d3RoasVal = pub?.d3_roas !== null && pub?.d3_roas !== undefined ? pub.d3_roas * roasMult : null;
+  const d7RoasVal = pub?.d7_roas !== null && pub?.d7_roas !== undefined ? pub.d7_roas * roasMult : null;
+  const d30RoasVal =
+    pub?.d30_projected_roas !== null && pub?.d30_projected_roas !== undefined
+      ? pub.d30_projected_roas * roasMult
+      : null;
 
   return (
     <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
-      {isEmptyKpi && (
+      {isEmpty && (
         <Alert
           type="warning"
           showIcon
-          title={`当前筛选暂无活跃（${gameDescriptor?.displayName ?? gameKey} · ${platform}），可换游戏/渠道或点「立即拉取并刷新」`}
+          title={`当前筛选暂无活跃与收入（${gameDescriptor?.displayName ?? gameKey} · ${PLATFORM_LABEL[platform]}），可切换游戏/渠道或点击右上角「拉取最新」`}
         />
       )}
 
-      <Row gutter={[16, 16]} align="stretch">
-        <Col xs={12} md={6} xl={3} style={{ display: 'flex' }}>
-          <Card className="kpi-card" style={kpiCardStyle} styles={kpiCardStyles}>
-            <Tooltip title="窗口内有 session_start 的去重用户数。选「今天」= 今日 DAU；多日窗口 = 窗口内活跃合计。身份优先 user_id，未登录用 anonymous_id。">
-              <Statistic title="窗口活跃" value={overviewKpi?.dau ?? 0} suffix="人" />
-            </Tooltip>
-            <KpiDeltaText delta={deltaText(overviewKpi?.dau, previousKpi?.dau, { digits: 1 })} />
-          </Card>
-        </Col>
-        <Col xs={12} md={6} xl={3} style={{ display: 'flex' }}>
-          <Card className="kpi-card" style={kpiCardStyle} styles={kpiCardStyles}>
-            <Tooltip title="窗口内拼出有效会话的人，人均在线分钟。全游戏同一口径：相邻事件间隔 ≤5 分钟算一次会话，短于 15 秒不计。不是 session_end.duration_ms。">
-              <Statistic
-                title="人均时长"
-                value={overviewKpi?.minutes_per_user ?? 0}
-                suffix="分钟"
-                precision={1}
-              />
-            </Tooltip>
-            <Text type="secondary">
-              中位 {(overviewKpi?.median_session_ms ?? 0) > 0
-                ? `${((overviewKpi?.median_session_ms ?? 0) / 60_000).toFixed(1)} 分钟`
-                : '-'}
-            </Text>
-            <KpiDeltaText delta={deltaText(overviewKpi?.minutes_per_user, previousKpi?.minutes_per_user, { digits: 1 })} />
-          </Card>
-        </Col>
-        <Col xs={12} md={6} xl={3} style={{ display: 'flex' }}>
-          <Card className="kpi-card" style={kpiCardStyle} styles={kpiCardStyles}>
-            <Tooltip title="窗口结束时刻往前 1 小时内、任意事件的去重用户。选「今天」时约等于当前近 1 小时在线。">
-              <Statistic
-                title="近 1 小时活跃"
-                value={overviewKpi?.active_users_1h ?? 0}
-                suffix="人"
-              />
-            </Tooltip>
-            <KpiDeltaText delta={deltaText(overviewKpi?.active_users_1h, previousKpi?.active_users_1h, { digits: 1 })} />
-          </Card>
-        </Col>
-        <Col xs={12} md={6} xl={3} style={{ display: 'flex' }}>
-          <Card className="kpi-card" style={kpiCardStyle} styles={kpiCardStyles}>
-            <Tooltip title="全库首次 session_start 落在当前窗口内的去重用户数（窗口内新增）。">
-              <Statistic title="窗口内新增" value={overviewKpi?.new_users_today ?? 0} suffix="人" />
-            </Tooltip>
-            <KpiDeltaText delta={deltaText(overviewKpi?.new_users_today, previousKpi?.new_users_today, { digits: 1 })} />
-          </Card>
-        </Col>
-        <Col xs={12} md={6} xl={3} style={{ display: 'flex' }}>
-          <Card className="kpi-card" style={kpiCardStyle} styles={kpiCardStyles}>
-            <Tooltip title="新增次留：锚点日前 1 日首次进入的新用户中，锚点日再次 session_start 的比例。≠ 活跃次留。">
-              <Statistic
-                title="D1 新增次留"
-                value={formatRetentionRate(overviewKpi?.retention_d1_rate)}
-                suffix={overviewKpi?.retention_d1_rate ? '%' : ''}
-              />
-            </Tooltip>
-            <Text type="secondary">
-              {formatRetentionFraction(
-                overviewKpi?.retention_d1_cohort_date,
-                overviewKpi?.retention_anchor_date,
-                overviewKpi?.retention_d1_returned,
-                overviewKpi?.retention_d1_cohort,
+      {/* ================================================================
+          第一层：四大行业核心支柱（2×2 驾驶舱矩阵，一屏扫清全部发行与运营核心 KPI）
+         ================================================================ */}
+      <div className="cd-pillars-grid">
+        {/* Pillar 1: 运营 · 规模与参与 */}
+        <section className="cd-pillar cd-pillar-scale">
+          <div className="cd-pillar-head">
+            <div className="cd-pillar-title-wrap">
+              <span className="cd-pillar-dot" />
+              <span className="cd-pillar-title">运营 · 规模与参与</span>
+              <span className="cd-pillar-tag">Scale &amp; Engagement</span>
+            </div>
+            <span className="cd-pillar-meta mono">
+              {data?.query ? `${data.query.from_date} ~ ${data.query.to_date}` : ''}
+            </span>
+          </div>
+          <div className="cd-metrics-grid">
+            <CoreMetricCell
+              label="活跃用户 DAU"
+              value={fmtInt(scale?.dau)}
+              delta={computeDelta(scale?.dau, scale?.prev_dau, compareLabel)}
+              sub={`老客回流 ${fmtInt(scale?.returning_users)} 人`}
+              tooltip="窗口内有 session_start 的去重活跃用户数（单日即 DAU，多日为窗口去重活跃）。"
+            />
+            <CoreMetricCell
+              label="新增用户 DNU"
+              value={fmtInt(scale?.new_users)}
+              delta={computeDelta(scale?.new_users, scale?.prev_new_users, compareLabel)}
+              sub={`新客占比 ${fmtPctRatio(scale?.new_user_ratio)}`}
+              tooltip="全库首次进入游戏落在当前窗口内的去重用户数；新客占比=DNU÷DAU，衡量获客驱动度。"
+            />
+            <CoreMetricCell
+              label="粘性 DAU/MAU"
+              value={fmtPctRatio(scale?.stickiness_dau_mau)}
+              badge={
+                scale?.stickiness_dau_mau !== null && scale?.stickiness_dau_mau !== undefined
+                  ? {
+                      label:
+                        scale.stickiness_dau_mau >= 0.2
+                          ? '强粘性'
+                          : scale.stickiness_dau_mau >= 0.12
+                            ? '健康'
+                            : '偏弱',
+                      tone: healthTone(scale.stickiness_dau_mau, 0.2, 0.12),
+                    }
+                  : undefined
+              }
+              sub={`WAU ${fmtInt(scale?.wau)} · MAU ${fmtInt(scale?.mau)}`}
+              tooltip="行业核心活跃粘性：近 7 个完整日日均 DAU ÷ 近 30 日去重 MAU（避免凌晨自然日虚低）。休闲/小游戏健康线 12%–20%，头部 ≥20%。"
+            />
+            <CoreMetricCell
+              label="人均在线时长"
+              value={scale ? `${fmtNum(scale.minutes_per_user, 1)} 分` : '—'}
+              delta={computeDelta(scale?.minutes_per_user, scale?.prev_minutes_per_user, compareLabel)}
+              sub={`中位 ${scale && scale.median_session_minutes > 0 ? `${fmtNum(scale.median_session_minutes, 1)} 分` : '—'}`}
+              tooltip="全游戏统一会话拼接口径（相邻事件间隔 ≤5 分钟，短于 15 秒不计）。微信 180 天长线激励核心门槛为累计时长 >3 分钟。"
+            />
+            <CoreMetricCell
+              label="人均启动次数"
+              value={scale?.sessions_per_dau != null ? `${fmtNum(scale.sessions_per_dau, 2)} 次` : '—'}
+              delta={computeDelta(scale?.sessions_per_dau, scale?.prev_sessions_per_dau, compareLabel)}
+              sub={`DAU/WAU ${fmtPctRatio(scale?.stickiness_dau_wau)}`}
+              tooltip="窗口内 session_start 总次数 ÷ 活跃人日，反映玩家单日回访频次与体力/离线机制拉力。"
+            />
+            <CoreMetricCell
+              label="实时在线 CCU"
+              value={fmtInt(scale?.online_current)}
+              sub={`峰值 ${fmtInt(scale?.online_peak)}${scale?.online_peak_label ? ` (${clockOf(scale.online_peak_label)})` : ''} · 1h活跃 ${fmtInt(scale?.active_users_1h)}`}
+              tooltip="当前 5 分钟内活跃在线人数（CCU）与窗口峰值（PCU），以及窗口末 1 小时去重活跃。"
+            />
+          </div>
+        </section>
+
+        {/* Pillar 2: 运营 · 留存与裂变 */}
+        <section className="cd-pillar cd-pillar-retention">
+          <div className="cd-pillar-head">
+            <div className="cd-pillar-title-wrap">
+              <span className="cd-pillar-dot" />
+              <span className="cd-pillar-title">运营 · 留存与裂变</span>
+              <span className="cd-pillar-tag">Retention &amp; Viral</span>
+            </div>
+            <span className="cd-pillar-meta mono">
+              {retention?.cohort_from_date
+                ? `队列 ${retention.cohort_from_date.slice(5)} ~ ${retention.cohort_to_date.slice(5)}`
+                : ''}
+            </span>
+          </div>
+          <div className="cd-metrics-grid">
+            <CoreMetricCell
+              label="D1 次日留存"
+              value={fmtPctRatio(primaryD1)}
+              badge={
+                primaryD1 !== null
+                  ? {
+                      label: primaryD1 >= 0.25 ? '优秀' : primaryD1 >= 0.17 ? '达标' : '预警',
+                      tone: healthTone(primaryD1, 0.25, 0.17),
+                    }
+                  : undefined
+              }
+              delta={
+                retention?.d1_latest !== null && retention?.prev_d1_latest !== null
+                  ? computeDelta(retention?.d1_latest, retention?.prev_d1_latest, '锚点较前日')
+                  : undefined
+              }
+              sub={d1Sub}
+              tooltip="新增用户次日留存（按队列人数加权）。行业基准：小游戏 IAA 达标 ≥17%–22%，头部 ≥25%–30%。"
+            />
+            <CoreMetricCell
+              label="D3 三日留存"
+              value={fmtPctRatio(retention?.d3_weighted)}
+              badge={
+                retention?.d3_weighted !== null && retention?.d3_weighted !== undefined
+                  ? {
+                      label:
+                        retention.d3_weighted >= 0.12
+                          ? '优秀'
+                          : retention.d3_weighted >= 0.08
+                            ? '达标'
+                            : '偏低',
+                      tone: healthTone(retention.d3_weighted, 0.12, 0.08),
+                    }
+                  : undefined
+              }
+              sub={retention?.d3_cohort_size ? `成熟样本 N=${fmtInt(retention.d3_cohort_size)}` : '等待样本满 3 天'}
+              tooltip="新增队列第 3 日回访比例（加权均值），检验黄金 72 小时核心玩法钩子与前期养成深度。行业达标 ≥8%–10%，头部 ≥12%。"
+            />
+            <CoreMetricCell
+              label="D7 七日留存"
+              value={fmtPctRatio(retention?.d7_weighted)}
+              badge={
+                retention?.d7_weighted !== null && retention?.d7_weighted !== undefined
+                  ? {
+                      label:
+                        retention.d7_weighted >= 0.08
+                          ? '优秀'
+                          : retention.d7_weighted >= 0.05
+                            ? '达标'
+                            : '偏低',
+                      tone: healthTone(retention.d7_weighted, 0.08, 0.05),
+                    }
+                  : undefined
+              }
+              sub={retention?.d7_cohort_size ? `成熟样本 N=${fmtInt(retention.d7_cohort_size)}` : '等待样本满 7 天'}
+              tooltip="新增队列第 7 日回访比例（加权均值），决定能否进入长线扩量与 30 日 LTV 爬坡。行业达标 ≥5%–7%，头部 ≥8%–12%。"
+            />
+            <CoreMetricCell
+              label="D14 十四日留存"
+              value={fmtPctRatio(retention?.d14_weighted)}
+              sub={retention?.d14_cohort_size ? `成熟样本 N=${fmtInt(retention.d14_cohort_size)}` : '等待样本满 14 天'}
+              tooltip="中长期内容厚度与活服循环留存指标（近成熟队列按新增人数加权）。"
+            />
+            <CoreMetricCell
+              label="D30 三十日留存"
+              value={fmtPctRatio(retention?.d30_weighted)}
+              sub={retention?.d30_cohort_size ? `成熟样本 N=${fmtInt(retention.d30_cohort_size)}` : '等待样本满 30 天'}
+              tooltip="月留存指标，衡量终局玩法深度与长周期滚服/赛季生态粘性。"
+            />
+            <CoreMetricCell
+              label="分享渗透率"
+              value={fmtPctVal(retention?.share_penetration_rate)}
+              sub={`分享 ${fmtInt(retention?.share_users)} 人 · ${fmtInt(retention?.share_count)} 次`}
+              tooltip="窗口内发起分享（share_app_message）的去重用户 ÷ DAU，反映社交裂变意愿与免费流量潜力。"
+            />
+          </div>
+        </section>
+
+        {/* Pillar 3: 商业化 · 变现效率 */}
+        <section className="cd-pillar cd-pillar-monetization">
+          <div className="cd-pillar-head">
+            <div className="cd-pillar-title-wrap">
+              <span className="cd-pillar-dot" />
+              <span className="cd-pillar-title">商业化 · 变现效率</span>
+              <span className="cd-pillar-tag">Monetization</span>
+            </div>
+            <Space size={6}>
+              <Tag color={revBadge.color} style={{ margin: 0, fontSize: 11 }}>{revBadge.label}</Tag>
+              {(mon?.iap_revenue_cny ?? 0) > 0 && (
+                <Tag color="magenta" style={{ margin: 0, fontSize: 11 }}>
+                  IAP {fmtMoney(mon?.iap_revenue_cny)} · 付费率 {fmtPctRatio(mon?.pay_rate)}
+                </Tag>
               )}
-            </Text>
-            <KpiDeltaText delta={rateDeltaText(overviewKpi?.retention_d1_rate, previousKpi?.retention_d1_rate)} />
-          </Card>
-        </Col>
-        <Col xs={12} md={6} xl={3} style={{ display: 'flex' }}>
-          <Card className="kpi-card" style={kpiCardStyle} styles={kpiCardStyles}>
-            <Tooltip title="锚点日前 7 日新增 cohort 中，锚点日仍有 session_start 的比例。打点不足 7 天时为 0。">
-              <Statistic
-                title="7 留 D7"
-                value={formatRetentionRate(overviewKpi?.retention_d7_rate)}
-                suffix={overviewKpi?.retention_d7_rate ? '%' : ''}
+            </Space>
+          </div>
+          <div className="cd-metrics-grid">
+            <CoreMetricCell
+              label="窗口总收入"
+              value={fmtMoney(mon?.revenue_cny)}
+              delta={computeDelta(mon?.revenue_cny, mon?.prev_revenue_cny, compareLabel)}
+              sub={
+                (mon?.iap_revenue_cny ?? 0) > 0
+                  ? `含内购 ${fmtMoney(mon?.iap_revenue_cny)} · ARPPU ${fmtMoney(mon?.arppu_cny)}`
+                  : `总曝光 ${fmtInt(mon?.ad_show_cnt)} 次`
+              }
+              tooltip="窗口总变现收入（元）：已结算自然日取流量主真实收入，当日未结算采用近期真实 eCPM × 当前曝光估算，并计入 IAP 内购。"
+            />
+            <CoreMetricCell
+              label="ARPDAU（人均日收）"
+              value={fmtMoney(mon?.arpdau_cny, 3)}
+              delta={computeDelta(mon?.arpdau_cny, mon?.prev_arpdau_cny, compareLabel)}
+              sub={`ARPU ${fmtMoney(mon?.arpu_cny, 3)}`}
+              tooltip="核心变现北极星：窗口收入 ÷ 活跃人日。IAA 黄金拆解：ARPDAU = 广告渗透率 × 看广人均展示 × eCPM ÷ 1000。"
+            />
+            <CoreMetricCell
+              label="真实 eCPM"
+              value={fmtMoney(mon?.ecpm_cny)}
+              delta={computeDelta(mon?.ecpm_cny, mon?.prev_ecpm_cny, compareLabel)}
+              sub={
+                mon?.ecpm_source === 'publisher_settled'
+                  ? '流量主结算真值'
+                  : mon?.ecpm_source === 'recent_real_ecpm'
+                    ? '近 14 日真值校准'
+                    : '配置 eCPM 估算'
+              }
+              tooltip="千次广告曝光收益（元/千曝）。优先采用微信/抖音流量主结算收入 ÷ 曝光 × 1000，单日重度刷广告过高会导致边际 eCPM 衰减。"
+            />
+            <CoreMetricCell
+              label="广告渗透率"
+              value={fmtPctVal(mon?.ad_penetration_rate)}
+              badge={
+                mon
+                  ? {
+                      label:
+                        mon.ad_penetration_rate >= 65
+                          ? '优秀'
+                          : mon.ad_penetration_rate >= 45
+                            ? '达标'
+                            : '零广偏多',
+                      tone: healthTone(mon.ad_penetration_rate, 65, 45),
+                    }
+                  : undefined
+              }
+              delta={computeDelta(mon?.ad_penetration_rate, mon?.prev_ad_penetration_rate, compareLabel)}
+              sub={zeroAdPct !== null ? `零广告占比 ${zeroAdPct.toFixed(1)}%` : undefined}
+              tooltip="看过 ≥1 次广告的日活人数 ÷ DAU。行业达标 ≥55%–65%，头部 ≥70%；若零广告占比 >50%，优先补充低门槛激励点位（倍速/里程碑/离线翻倍）。"
+            />
+            <CoreMetricCell
+              label="DAU 人均展示"
+              value={mon ? `${fmtNum(mon.imps_per_dau, 2)} 次` : '—'}
+              delta={computeDelta(mon?.imps_per_dau, mon?.prev_imps_per_dau, compareLabel)}
+              sub={`看广人均 ${fmtNum(mon?.imps_per_ad_user, 2)} 次`}
+              tooltip="广告总曝光 ÷ 活跃人日（与看广人均展示并看，直接乘以 eCPM/1000 即得 ARPDAU）。"
+            />
+            <CoreMetricCell
+              label="完播率 / 曝光率"
+              value={mon ? `${fmtPctVal(mon.completion_rate)} / ${fmtPctVal(pubExpRate ?? mon.client_fill_rate)}` : '—'}
+              badge={
+                pubExpRate !== null && pubExpRate !== undefined && pubExpRate < 65
+                  ? { label: '双加载预警', tone: 'bad' }
+                  : mon && mon.completion_rate > 0 && mon.completion_rate < 85
+                    ? { label: '完播偏低', tone: 'warn' }
+                    : undefined
+              }
+              sub={
+                pubExpRate !== null && pubExpRate !== undefined
+                  ? `流量主 ${pubExpRate.toFixed(1)}% · 端填充 ${fmtPctVal(mon?.client_fill_rate)}`
+                  : `端填充 ${fmtPctVal(mon?.client_fill_rate)} (${fmtInt(mon?.ad_request_cnt)} 请求)`
+              }
+              tooltip="激励视频完播率（健康线 ≥85%–90%）与流量主曝光率（健康线 ≥80%–85%，<65% 通常为 SDK 重复请求浪费）。"
+            />
+          </div>
+        </section>
+
+        {/* Pillar 4: 发行 · 买量与回收 */}
+        <section className="cd-pillar cd-pillar-publishing">
+          <div className="cd-pillar-head">
+            <div className="cd-pillar-title-wrap">
+              <span className="cd-pillar-dot" />
+              <span className="cd-pillar-title">发行 · 买量与回收</span>
+              <span className="cd-pillar-tag">Publishing &amp; ROAS</span>
+            </div>
+            {canUseIncentive ? (
+              <Segmented
+                size="small"
+                value={roasMode}
+                onChange={(v) => setRoasMode(v as RoasMode)}
+                options={[
+                  { label: '裸现金', value: 'cash' },
+                  { label: '含180天激励', value: 'incentive' },
+                ]}
               />
-            </Tooltip>
-            <Text type="secondary">
-              {formatRetentionFraction(
-                overviewKpi?.retention_d7_cohort_date,
-                overviewKpi?.retention_anchor_date,
-                overviewKpi?.retention_d7_returned,
-                overviewKpi?.retention_d7_cohort,
-              )}
-            </Text>
-            <KpiDeltaText delta={rateDeltaText(overviewKpi?.retention_d7_rate, previousKpi?.retention_d7_rate)} />
-          </Card>
-        </Col>
-        <Col xs={12} md={6} xl={3} style={{ display: 'flex' }}>
-          <Card className="kpi-card" style={kpiCardStyle} styles={kpiCardStyles}>
-            <Tooltip title="本页 overview 指标最近一次服务端计算完成时间；下方为查询窗口起始日。数据约每 5 分钟增量聚合。">
-              <Statistic
-                title="计算时刻"
-                value={
-                  overviewKpi?.computed_at
-                    ? new Date(overviewKpi.computed_at).toLocaleTimeString('zh-CN')
-                    : '-'
-                }
+            ) : (
+              <span className="cd-pillar-meta">现金净口径</span>
+            )}
+          </div>
+          <div className="cd-metrics-grid">
+            <CoreMetricCell
+              label="投放总消耗"
+              value={fmtMoney(pub?.spend_cny)}
+              delta={computeDelta(pub?.spend_cny, pub?.prev_spend_cny, compareLabel)}
+              sub={`净毛利 ${(pub?.net_margin_cny ?? 0) >= 0 ? '+' : ''}${fmtMoney(pub?.net_margin_cny)}`}
+              tooltip="窗口内腾讯广告消耗 + 渠道成本总账（视频号加热/达人/CPS 等）；净毛利 = 窗口总收入 - 投放总消耗。"
+            />
+            <CoreMetricCell
+              label="综合 CPI"
+              value={pub?.blended_cpi_cny != null ? fmtMoney(pub.blended_cpi_cny, 2) : '—'}
+              delta={computeDelta(pub?.blended_cpi_cny, pub?.prev_blended_cpi_cny, compareLabel, {
+                reverseGood: true,
+              })}
+              sub={
+                pub?.break_even_cpi_cny != null
+                  ? `盈亏平衡 CPI ${fmtMoney(pub.break_even_cpi_cny * roasMult, 2)}`
+                  : pub?.paid_cpi_cny != null
+                    ? `买量 CPI ${fmtMoney(pub.paid_cpi_cny, 2)}`
+                    : '暂无投放消耗'
+              }
+              tooltip="综合获客成本 = 总消耗 ÷ 窗口总新增（越低越好）。盈亏平衡 CPI = 预测 D30 LTV，CPI 低于此线即 30 天可回本。"
+            />
+            <CoreMetricCell
+              label="D0 当日 ROAS"
+              value={fmtPctRatio(d0RoasVal)}
+              delta={computeDelta(d0RoasVal, prevD0RoasVal, compareLabel)}
+              sub={`D0 LTV ${fmtMoney(pub?.ltv_d0, 3)}`}
+              valueTone={d0RoasVal !== null ? healthTone(d0RoasVal, 1.0, 0.35) : undefined}
+              tooltip="窗口收入 ÷ 窗口消耗。纯 IAA 小游戏行业参考：D0/D1 ROAS ≥30%–40% 为健康起量线。"
+            />
+            <CoreMetricCell
+              label="D7 累计 ROAS"
+              value={fmtPctRatio(d7RoasVal)}
+              sub={`D7 LTV ${fmtMoney(pub?.ltv_d7, 3)}${d3RoasVal !== null ? ` · D3 ${fmtPctRatio(d3RoasVal)}` : ''}`}
+              valueTone={d7RoasVal !== null ? healthTone(d7RoasVal, 0.85, 0.5) : undefined}
+              tooltip="成熟满 7 天队列按消耗加权的 D7 LTV ÷ CPI。纯 IAA 放量参考：D7 ROAS ≥75%–90%。"
+            />
+            <CoreMetricCell
+              label="D30 预测 ROAS"
+              value={fmtPctRatio(d30RoasVal)}
+              badge={
+                d30RoasVal !== null
+                  ? {
+                      label: d30RoasVal >= 1 ? '可回本' : d30RoasVal >= 0.75 ? '临界' : '亏损',
+                      tone: healthTone(d30RoasVal, 1.0, 0.75),
+                    }
+                  : undefined
+              }
+              sub={`D30 预估 LTV ${fmtMoney(pub?.ltv_d30_projected, 3)}`}
+              valueTone={d30RoasVal !== null ? healthTone(d30RoasVal, 1.0, 0.75) : undefined}
+              tooltip="成熟队列外推 D30 LTV ÷ CPI（优先实测 D30，其次 D7×1.9 或 D3×3.2）；开启「含180天激励」自动按微信 ×1.35 折算。"
+            />
+            {hasUaFunnel ? (
+              <CoreMetricCell
+                label="前端买量 CTR / CPC"
+                value={`${fmtPctRatio(pub?.ua_ctr)} / ${pub?.ua_cpc_cny != null ? fmtMoney(pub.ua_cpc_cny, 2) : '—'}`}
+                sub={`CPM ${fmtMoney(pub?.ua_cpm_cny)} · 点转新 ${fmtPctRatio(pub?.click_to_new_rate)}`}
+                tooltip="广告平台投放前端漏斗：CTR=点击÷曝光，CPC=买量消耗÷点击，CPM=千次展示成本，点击转新增=游戏新增÷广告点击。"
               />
-            </Tooltip>
-            <Text type="secondary">{overview?.query?.from?.slice(0, 10) || '-'}</Text>
-          </Card>
-        </Col>
-        <Col span={24}>
+            ) : (
+              <CoreMetricCell
+                label="全周期 LTV 阶梯"
+                value={pub?.ltv_d7 != null ? `D7 ${fmtMoney(pub.ltv_d7, 2)}` : pub?.ltv_d3 != null ? `D3 ${fmtMoney(pub.ltv_d3, 2)}` : fmtMoney(pub?.ltv_d0, 2)}
+                sub={`D0 ${fmtMoney(pub?.ltv_d0, 2)} · D3 ${fmtMoney(pub?.ltv_d3, 2)} · D14 ${fmtMoney(pub?.ltv_d14, 2)}`}
+                tooltip="新增队列累计人均贡献（LTV 爬坡）：按队列新增人数加权，优先使用流量主分广告位真实 eCPM 校准。"
+              />
+            )}
+          </div>
+        </section>
+      </div>
+
+      {/* ================================================================
+          第二层：多视角日级经营趋势（左 16） + 实时在线脉搏 & 流量结构（右 8）
+         ================================================================ */}
+      <Row gutter={[14, 14]} align="stretch">
+        <Col xs={24} xl={16} style={{ display: 'flex' }}>
           <Card
-            title={
-              <Tooltip title="同比昨日同一时间段。投放消耗优先腾讯广告实时接口，失败时回退已补录经营数据。">
-                <span>投放与商业化波动（同时间段 vs 昨日）</span>
-              </Tooltip>
-            }
-          >
-            <Row gutter={[16, 16]}>
-              <Col xs={12} md={6} xl={3}>
-                <Tooltip title="窗口内投放消耗（元）。优先腾讯广告实时；接口失败见下方对比文案。">
-                  <Statistic title="投放消耗" value={currentSpend ?? '-'} suffix={currentSpend === undefined ? undefined : '元'} precision={2} />
-                </Tooltip>
-                <KpiDeltaText delta={deltaText(currentSpend, previousSpend, { digits: 1, unavailableText: acquisitionSource })} />
-              </Col>
-              <Col xs={12} md={6} xl={3}>
-                <Tooltip title="投放消耗 ÷ 窗口内新增用户。越低获客越便宜（对比箭头反向解读）。">
-                  <Statistic title="投放 CPI" value={currentCpi ?? '-'} suffix={currentCpi === null ? undefined : '元'} precision={4} />
-                </Tooltip>
-                <KpiDeltaText delta={deltaText(currentCpi, previousCpi, { digits: 1, reverseGood: true, unavailableText: acquisitionSource })} />
-              </Col>
-              <Col xs={12} md={6} xl={3}>
-                <Tooltip title="日活里看过广告的人数 ÷ 日活。日活是 session_start 去重，和本页日活同一批人。">
-                  <Statistic title="广告渗透" value={currentAd?.ad_penetration_rate ?? 0} suffix="%" precision={1} />
-                </Tooltip>
-                <KpiDeltaText delta={deltaText(currentAd?.ad_penetration_rate, previousAd?.ad_penetration_rate, { digits: 1 })} />
-              </Col>
-              <Col xs={12} md={6} xl={3}>
-                <Tooltip title="窗口内广告展示次数 ÷ 活跃用户。">
-                  <Statistic title="人均广告展示" value={currentAd?.ad_show_per_uu ?? 0} suffix="次" precision={2} />
-                </Tooltip>
-                <KpiDeltaText delta={deltaText(currentAd?.ad_show_per_uu, previousAd?.ad_show_per_uu, { digits: 1 })} />
-              </Col>
-              <Col xs={12} md={6} xl={3}>
-                <Tooltip title="广告填充成功次数 ÷ 请求次数。">
-                  <Statistic title="填充率" value={currentAd?.fill_rate ?? 0} suffix="%" precision={1} />
-                </Tooltip>
-                <KpiDeltaText delta={deltaText(currentAd?.fill_rate, previousAd?.fill_rate, { digits: 1 })} />
-              </Col>
-              <Col xs={12} md={6} xl={3}>
-                <Tooltip title="完播次数 ÷ 曝光次数。激励视频看完的比例，和下面广告变现里的完播率同一口径。">
-                  <Statistic title="完播率" value={currentAd?.completion_rate ?? 0} suffix="%" precision={1} />
-                </Tooltip>
-                <KpiDeltaText delta={deltaText(currentAd?.completion_rate, previousAd?.completion_rate, { digits: 1 })} />
-              </Col>
-              <Col xs={12} md={6} xl={3}>
-                <Tooltip title="窗口内广告预估收益（元）。优先流量主真实 eCPM，缺失时用配置 eCPM。">
-                  <Statistic title="广告收益" value={currentAd?.total_revenue_estimated_cny ?? 0} suffix="元" precision={2} />
-                </Tooltip>
-                <KpiDeltaText
-                  delta={deltaText(currentAd?.total_revenue_estimated_cny, previousAd?.total_revenue_estimated_cny, {
-                    digits: 1,
-                  })}
-                />
-              </Col>
-            </Row>
-          </Card>
-        </Col>
-        <Col span={24}>
-          <Card
-            title={
-              <Tooltip
-                title={
-                  onlineCurve?.bucket_minutes === 60
-                    ? '窗口超过 2 天，改成每小时一个点：这一小时里出现过任意事件的人数。比 5 分钟在线更宽，数字会更高。'
-                    : '每个点是这一小段 5 分钟里出现过任意事件的人数。超过 5 分钟没有操作算出线，和总览「当前在线」同一口径。虚线是昨日同一时刻。'
-                }
-              >
-                <span>实时在线</span>
-              </Tooltip>
-            }
+            style={{ width: '100%' }}
+            title="核心经营走势"
             extra={
-              onlineCurve?.ok ? (
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  {onlineCurve.live ? '当前' : onlineCurve.bucket_minutes === 60 ? '最后一小时' : '结束时'}{' '}
-                  <Text strong>{onlineCurve.current ?? 0}</Text> 人
-                  {' · '}
-                  峰值 <Text strong>{onlineCurve.peak ?? 0}</Text> 人
-                  {onlineCurve.peak_label ? `（${onlineCurve.peak_label}）` : ''}
+              <Space size={8} wrap>
+                <Segmented
+                  size="small"
+                  value={trendView}
+                  onChange={(v) => setTrendView(v as TrendView)}
+                  options={[
+                    { label: '规模与留存', value: 'scale' },
+                    { label: '商业化效率', value: 'monetization' },
+                    { label: '发行与回收', value: 'publishing' },
+                  ]}
+                />
+                <Segmented
+                  size="small"
+                  value={trendSpan}
+                  onChange={(v) => setTrendSpan(v as TrendSpan)}
+                  options={[
+                    { label: '14天', value: 14 },
+                    { label: '30天', value: 30 },
+                  ]}
+                />
+              </Space>
+            }
+          >
+            {orderedDaily.length > 0 ? (
+              <ReactECharts option={trendChartOption} style={{ height: 354 }} notMerge lazyUpdate />
+            ) : (
+              <Empty description="暂无日级经营数据" />
+            )}
+          </Card>
+        </Col>
+
+        <Col xs={24} xl={8} style={{ display: 'flex' }}>
+          <div className="cd-side-stack">
+            <Card
+              size="small"
+              title="实时在线脉搏"
+              extra={
+                data?.online_curve ? (
+                  <Text type="secondary" className="mono" style={{ fontSize: 12 }}>
+                    当前 <Text strong>{fmtInt(data.online_curve.current)}</Text> · 峰值{' '}
+                    <Text strong>{fmtInt(data.online_curve.peak)}</Text>
+                  </Text>
+                ) : null
+              }
+            >
+              {(data?.online_curve?.points?.length || 0) > 0 ? (
+                <ReactECharts option={onlineChartOption} style={{ height: 158 }} notMerge lazyUpdate />
+              ) : (
+                <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无在线记录" />
+              )}
+            </Card>
+
+            <Card
+              size="small"
+              className="cd-traffic-card"
+              title="新增流量结构"
+              extra={
+                <Text type="secondary" className="mono" style={{ fontSize: 11 }}>
+                  {traffic?.from_date ? `${traffic.from_date.slice(5)}~${traffic.to_date.slice(5)}` : ''}
+                  {traffic?.total_users ? ` · ${fmtInt(traffic.total_users)}人` : ''}
                 </Text>
-              ) : null
-            }
-          >
-            {onlineCurve?.ok === false ? (
-              <Empty description={`在线曲线没有读到：${onlineCurve.error || onlineCurve.code || '接口失败'}`} />
-            ) : (onlineCurve?.points?.length || 0) > 0 ? (
-              <ReactECharts option={onlineChartOption} style={{ height: 280 }} notMerge lazyUpdate />
-            ) : (
-              <Empty description="这段时间没有在线记录" />
-            )}
-          </Card>
-        </Col>
-        <Col span={24}>
-          <Card
-            title={
-              <Tooltip title="按 5 分钟桶聚合的活跃 / 新增趋势。这里是每个桶里有 session_start 的人，不是此刻还在线的人。">
-                <span>活跃 / 新增趋势</span>
-              </Tooltip>
-            }
-          >
-            {(overview?.series?.length || 0) > 0 ? (
-              <ReactECharts option={activeChartOption} style={{ height: 320 }} />
-            ) : (
-              <Empty description="暂无打点数据，请确认游戏端已上报 session_start 事件" />
-            )}
-          </Card>
-        </Col>
-        <Col span={24}>
-          <Card
-            title="在线时长分布"
-            extra={(
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                只统计拼出有效会话的人。横轴是分钟，纵轴是人数
-                {overviewKpi?.minutes_per_user != null ? `；人均 ${overviewKpi.minutes_per_user.toFixed(1)} 分钟` : ''}
-              </Text>
-            )}
-          >
-            {durationHistogram.some((bin) => bin.users > 0) ? (
-              <ReactECharts option={durationHistogramOption} style={{ height: 320 }} notMerge lazyUpdate />
-            ) : (
-              <Empty description="这段时间拼不出有效会话" />
-            )}
-          </Card>
+              }
+            >
+              {traffic && traffic.items.length > 0 ? (
+                <div className="cd-traffic-body">
+                  <div className="cd-traffic-bar" aria-label="渠道流量分布条">
+                    {traffic.items.map((item) => (
+                      <Tooltip
+                        key={item.channel_group}
+                        title={`${item.label}：${fmtInt(item.users)} 人（${fmtPctRatio(item.share)}）`}
+                      >
+                        <div
+                          className="cd-traffic-seg"
+                          style={{
+                            width: `${Math.max(2, item.share * 100)}%`,
+                            backgroundColor: item.color,
+                          }}
+                        />
+                      </Tooltip>
+                    ))}
+                  </div>
+                  <div className="cd-traffic-list">
+                    {traffic.items.slice(0, 5).map((item) => (
+                      <div key={item.channel_group} className="cd-traffic-row">
+                        <span className="cd-traffic-name">
+                          <span className="cd-traffic-dot" style={{ backgroundColor: item.color }} />
+                          <span>{item.label}</span>
+                        </span>
+                        <span className="cd-traffic-vals mono">
+                          <span>{fmtInt(item.users)}</span>
+                          <span className="cd-traffic-pct">{fmtPctRatio(item.share)}</span>
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="cd-traffic-empty">
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    近窗暂无四轨归因样本（需先在发行中心或定时任务回算归因，当前以自然量口径统计）
+                  </Text>
+                </div>
+              )}
+            </Card>
+          </div>
         </Col>
       </Row>
 
-      <PaybackSection gameKey={gameKey} platform={platform} refreshToken={refreshToken} />
-      <RealtimeAdRevenue fixedGameKey={gameKey} platform={platform} windowSel={windowSel} refreshToken={refreshToken} />
-      <RealtimeShare fixedGameKey={gameKey} platform={platform} windowSel={windowSel} refreshToken={refreshToken} />
+      {/* ================================================================
+          第三层：每日经营 × Cohort 留存与回本核心总表
+         ================================================================ */}
+      <Card
+        title="每日经营与 Cohort 留存回本总表"
+        extra={
+          <Space size={8} wrap>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              近 {dailyRows.length} 天（含今日实时）· ROAS 口径：
+              {roasMult > 1 ? `含微信 180 天激励 ×${roasMult}` : '裸现金'}
+            </Text>
+          </Space>
+        }
+      >
+        <Table<CoreDashboardDailyRow>
+          rowKey="date_key"
+          size="small"
+          loading={fetching}
+          dataSource={dailyRows}
+          columns={ledgerColumns}
+          pagination={false}
+          scroll={{ x: 1520 }}
+          summary={() =>
+            dailyRows.length > 0 ? (
+              <Table.Summary fixed>
+                <Table.Summary.Row className="cd-summary-row">
+                  <Table.Summary.Cell index={0}>
+                    <Text strong>区间汇总</Text>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={1} align="right">
+                    <Tooltip title="日均 DAU">
+                      <span className="mono">{fmtInt(ledgerSummary.avgDau)}</span>
+                    </Tooltip>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={2} align="right">
+                    <span className="mono">{fmtInt(ledgerSummary.sumNew)}</span>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={3} align="right">
+                    <span className="mono">{ledgerSummary.sumSpend > 0 ? fmtMoney(ledgerSummary.sumSpend) : '—'}</span>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={4} align="right">
+                    <span className="mono">{fmtMoney(ledgerSummary.sumRev)}</span>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={5} align="right">
+                    <span className="mono">{ledgerSummary.cpi !== null ? fmtMoney(ledgerSummary.cpi) : '—'}</span>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={6} align="right">
+                    <span className="mono">{ledgerSummary.arpdau !== null ? fmtMoney(ledgerSummary.arpdau, 3) : '—'}</span>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={7} align="right">
+                    <span className="mono">{ledgerSummary.ecpm !== null ? fmtNum(ledgerSummary.ecpm, 1) : '—'}</span>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={8} align="right">
+                    <span className="mono" style={retentionBgStyle(ledgerSummary.d1, 0.22, 0.14)}>
+                      {fmtPctRatio(ledgerSummary.d1)}
+                    </span>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={9} align="right">
+                    <span className="mono" style={retentionBgStyle(ledgerSummary.d3, 0.12, 0.06)}>
+                      {fmtPctRatio(ledgerSummary.d3)}
+                    </span>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={10} align="right">
+                    <span className="mono" style={retentionBgStyle(ledgerSummary.d7, 0.08, 0.04)}>
+                      {fmtPctRatio(ledgerSummary.d7)}
+                    </span>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={11} align="right">
+                    <span className="mono">{ledgerSummary.d0Ltv !== null ? fmtMoney(ledgerSummary.d0Ltv, 3) : '—'}</span>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={12} align="right">
+                    <span className="mono">{ledgerSummary.d7Ltv !== null ? fmtMoney(ledgerSummary.d7Ltv, 3) : '—'}</span>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={13} align="right">
+                    <span className="mono">{ledgerSummary.d30Ltv !== null ? fmtMoney(ledgerSummary.d30Ltv, 3) : '—'}</span>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={14} align="right">
+                    <span className="mono" style={roasStyle(ledgerSummary.d0Roas !== null ? ledgerSummary.d0Roas * roasMult : null)}>
+                      {fmtPctRatio(ledgerSummary.d0Roas !== null ? ledgerSummary.d0Roas * roasMult : null)}
+                    </span>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={15} align="right">
+                    <span className="mono" style={roasStyle(ledgerSummary.d3Roas !== null ? ledgerSummary.d3Roas * roasMult : null)}>
+                      {fmtPctRatio(ledgerSummary.d3Roas !== null ? ledgerSummary.d3Roas * roasMult : null)}
+                    </span>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={16} align="right">
+                    <span className="mono" style={roasStyle(ledgerSummary.d7Roas !== null ? ledgerSummary.d7Roas * roasMult : null)}>
+                      {fmtPctRatio(ledgerSummary.d7Roas !== null ? ledgerSummary.d7Roas * roasMult : null)}
+                    </span>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={17} align="right">
+                    <span className="mono" style={roasStyle(ledgerSummary.d30Roas !== null ? ledgerSummary.d30Roas * roasMult : null)}>
+                      {fmtPctRatio(ledgerSummary.d30Roas !== null ? ledgerSummary.d30Roas * roasMult : null)}
+                    </span>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={18}>
+                    <Text type="secondary" style={{ fontSize: 11 }}>加权汇总</Text>
+                  </Table.Summary.Cell>
+                </Table.Summary.Row>
+              </Table.Summary>
+            ) : null
+          }
+        />
+      </Card>
     </Space>
   );
 }

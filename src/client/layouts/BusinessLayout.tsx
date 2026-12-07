@@ -1,9 +1,11 @@
-import { Button, DatePicker, Select, Space, Tabs, Tag, Tooltip, Typography, message } from 'antd';
+import { ReloadOutlined, SyncOutlined } from '@ant-design/icons';
+import { Button, DatePicker, Select, Space, Tag, Tooltip, Typography, message } from 'antd';
 import dayjs, { type Dayjs } from 'dayjs';
-import { Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { Outlet } from 'react-router-dom';
 
 import { ALL_GAMES, getGameDescriptor } from '../../shared/games';
 import { PLATFORM_OPTIONS, type PlatformFilter } from '../../shared/platforms';
+import { GameIcon } from '../components/GameIcon';
 import { AnalyticsFilterProvider, useAnalyticsFilter } from '../context/AnalyticsFilterContext';
 import {
   WINDOW_OPTIONS,
@@ -17,54 +19,10 @@ const { RangePicker } = DatePicker;
 const { Text } = Typography;
 
 /**
- * 业务分析子 Tab（大盘 / 玩法 / 玩家档案 / 原始事件）的导航。
- * 单独抽出来因为它需要在 location 变化时跟随高亮，且和 URL pathname 一一对应。
- *
- * 「玩家档案」与其它 tab 的差异：每日全量 DB 快照，不响应时间窗口；
- * 仍然共用业务 layout 的游戏选择器（用 gameKey 切换不同游戏的快照）。
- */
-function BusinessSubTabs() {
-  const navigate = useNavigate();
-  const location = useLocation();
-  const subKey = (() => {
-    if (location.pathname.startsWith('/business/attribution')) return 'attribution';
-    if (
-      location.pathname.startsWith('/business/commercial') ||
-      location.pathname.startsWith('/business/ltv') ||
-      location.pathname.startsWith('/business/roi')
-    ) return 'commercial';
-    if (location.pathname.startsWith('/business/gameplay')) return 'gameplay';
-    if (location.pathname.startsWith('/business/player-snapshot')) return 'player-snapshot';
-    if (location.pathname.startsWith('/business/events')) return 'events';
-    return 'dashboard';
-  })();
-  return (
-    <Tabs
-      className="app-nav-secondary"
-      activeKey={subKey}
-      onChange={(key) => {
-        // 切子 Tab 时保留 URL 上的 ?game=&platform=&window= 查询参数（由 Provider 主动写回的真值），
-        // 避免"切到原始事件再切回大盘，时间窗口/游戏/平台被重置成默认值"
-        navigate({ pathname: `/business/${key}`, search: location.search });
-      }}
-      items={[
-        { key: 'dashboard', label: '大盘运营' },
-        { key: 'commercial', label: '商业化分析' },
-        { key: 'attribution', label: '广告归因' },
-        { key: 'gameplay', label: '玩法分析' },
-        { key: 'player-snapshot', label: '玩家档案' },
-        { key: 'events', label: '原始事件' },
-      ]}
-    />
-  );
-}
-
-/**
- * 顶部 Header 上的业务过滤器（游戏选择器 / 时间窗口 / 刷新 / 立即拉取）。
- * 抽出来是因为它要消费 AnalyticsFilterContext，必须在 Provider 内部。
+ * 核心大盘顶部统一过滤条（游戏 / 渠道平台 / 时间窗口 / 刷新 / 立即拉取）。
+ * 业务分析域仅保留唯一「核心大盘」页，不再区分多子页签，全部核心发行与运营指标共用此筛选器。
  */
 function BusinessHeaderControls() {
-  const location = useLocation();
   const {
     gameKey,
     setGameKey,
@@ -82,144 +40,138 @@ function BusinessHeaderControls() {
   const gameDescriptor = getGameDescriptor(gameKey);
   const isIntegrated = gameDescriptor?.hasAnalyticsSdk === true;
   const resolved = resolveWindow(windowSel);
-  const usesPageTimeWindow =
-    location.pathname.startsWith('/business/commercial') ||
-    location.pathname.startsWith('/business/ltv') ||
-    location.pathname.startsWith('/business/roi') ||
-    location.pathname.startsWith('/business/attribution');
 
   return (
-    <Space wrap>
-      <Select
-        value={gameKey}
-        onChange={(value) => setGameKey(value)}
-        className="game-input"
-        style={{ minWidth: 200 }}
-        options={ALL_GAMES.map((item) => ({
-          value: item.gameKey,
-          label: (
-            <Space>
-              <span>{item.displayName}</span>
-              {!item.hasAnalyticsSdk && (
-                <Tag color="default" style={{ marginInlineEnd: 0 }}>
-                  未接入
-                </Tag>
-              )}
-            </Space>
-          ),
-        }))}
-      />
-      <Select
-        value={platform}
-        onChange={(value) => setPlatform(value as PlatformFilter)}
-        style={{ minWidth: 120 }}
-        options={PLATFORM_OPTIONS}
-        disabled={!isIntegrated}
-      />
-      {usesPageTimeWindow ? (
-        <Tag color="blue">本页使用页内时间窗口</Tag>
-      ) : (
-        <>
-          {/*
-            时间窗口快捷下拉：仅承载预设档位，自定义时间范围由右侧 RangePicker 接管。
-            当前是自定义状态时，下拉清空显示，提示用户区间已由 RangePicker 决定。
-          */}
-          <Select
-            value={isCustomRange(windowSel) ? undefined : windowSel}
-            placeholder="自定义时间窗口"
-            onChange={(v) => setWindowSel(v as WindowValue)}
-            options={WINDOW_OPTIONS}
-            style={{ width: 160 }}
-            disabled={!isIntegrated}
-            allowClear={false}
-          />
-          <RangePicker
-            format="YYYY-MM-DD"
-            allowClear={false}
-            disabled={!isIntegrated}
-            value={[dayjs(resolved.fromTs), dayjs(resolved.toTs)] as [Dayjs, Dayjs]}
-            onChange={(range) => {
-              if (!range || !range[0] || !range[1]) return;
-              // 落地为 首日 00:00 ~ 末日 23:59:59.999；真正发 API 时再由 timeWindow 做 min(..., now)
-              const fromTs = range[0].startOf('day').valueOf();
-              const toTs = range[1].endOf('day').valueOf();
-              if (toTs <= fromTs) {
-                message.warning('结束时间必须晚于开始时间');
-                return;
-              }
-              setWindowSel({ kind: 'range', fromTs, toTs });
-            }}
-            presets={[
-              {
-                label: '今天',
-                value: [dayjs().startOf('day'), dayjs().endOf('day')] as [Dayjs, Dayjs],
-              },
-              {
-                label: '昨天',
-                value: [
-                  dayjs().subtract(1, 'day').startOf('day'),
-                  dayjs().subtract(1, 'day').endOf('day'),
-                ] as [Dayjs, Dayjs],
-              },
-              {
-                label: '近 7 天',
-                value: [
-                  dayjs().subtract(6, 'day').startOf('day'),
-                  dayjs().endOf('day'),
-                ] as [Dayjs, Dayjs],
-              },
-              {
-                label: '近 30 天',
-                value: [
-                  dayjs().subtract(29, 'day').startOf('day'),
-                  dayjs().endOf('day'),
-                ] as [Dayjs, Dayjs],
-              },
-            ]}
-          />
-        </>
-      )}
-      <Button onClick={() => triggerRefresh()} loading={loading} disabled={!isIntegrated}>
-        刷新
-      </Button>
-      <Tooltip title="手动从 CloudBase 增量拉取一次事件到本地（绕过 5 分钟 cron），完成后自动刷新所有面板">
+    <div className="business-toolbar-row">
+      <div className="business-toolbar-left">
+        <span className="business-toolbar-badge">核心大盘</span>
+        <Select
+          value={gameKey}
+          onChange={(value) => setGameKey(value)}
+          className="game-input"
+          style={{ minWidth: 210 }}
+          showSearch
+          optionFilterProp="searchText"
+          options={ALL_GAMES.map((item) => ({
+            value: item.gameKey,
+            searchText: `${item.displayName} ${item.gameKey}`,
+            label: (
+              <Space size={8}>
+                <GameIcon gameKey={item.gameKey} name={item.displayName} className="pub-game-icon" />
+                <span>{item.displayName}</span>
+                {!item.hasAnalyticsSdk && (
+                  <Tag color="default" style={{ marginInlineEnd: 0 }}>
+                    未接入
+                  </Tag>
+                )}
+              </Space>
+            ),
+          }))}
+        />
+        <Select
+          value={platform}
+          onChange={(value) => setPlatform(value as PlatformFilter)}
+          style={{ width: 112 }}
+          options={PLATFORM_OPTIONS}
+          disabled={!isIntegrated}
+        />
+        <Select
+          value={isCustomRange(windowSel) ? undefined : windowSel}
+          placeholder="自定义时间窗口"
+          onChange={(v) => setWindowSel(v as WindowValue)}
+          options={WINDOW_OPTIONS}
+          style={{ width: 152 }}
+          disabled={!isIntegrated}
+          allowClear={false}
+        />
+        <RangePicker
+          format="YYYY-MM-DD"
+          allowClear={false}
+          disabled={!isIntegrated}
+          value={[dayjs(resolved.fromTs), dayjs(resolved.toTs)] as [Dayjs, Dayjs]}
+          onChange={(range) => {
+            if (!range || !range[0] || !range[1]) return;
+            const fromTs = range[0].startOf('day').valueOf();
+            const toTs = range[1].endOf('day').valueOf();
+            if (toTs <= fromTs) {
+              message.warning('结束时间必须晚于开始时间');
+              return;
+            }
+            setWindowSel({ kind: 'range', fromTs, toTs });
+          }}
+          presets={[
+            {
+              label: '今天',
+              value: [dayjs().startOf('day'), dayjs().endOf('day')] as [Dayjs, Dayjs],
+            },
+            {
+              label: '昨天',
+              value: [
+                dayjs().subtract(1, 'day').startOf('day'),
+                dayjs().subtract(1, 'day').endOf('day'),
+              ] as [Dayjs, Dayjs],
+            },
+            {
+              label: '近 7 天',
+              value: [
+                dayjs().subtract(6, 'day').startOf('day'),
+                dayjs().endOf('day'),
+              ] as [Dayjs, Dayjs],
+            },
+            {
+              label: '近 14 天',
+              value: [
+                dayjs().subtract(13, 'day').startOf('day'),
+                dayjs().endOf('day'),
+              ] as [Dayjs, Dayjs],
+            },
+            {
+              label: '近 30 天',
+              value: [
+                dayjs().subtract(29, 'day').startOf('day'),
+                dayjs().endOf('day'),
+              ] as [Dayjs, Dayjs],
+            },
+          ]}
+        />
+      </div>
+      <div className="business-toolbar-right">
         <Button
-          type="primary"
-          onClick={() => void triggerIngestNow()}
-          loading={ingestingNow}
+          icon={<ReloadOutlined />}
+          onClick={() => triggerRefresh()}
+          loading={loading}
           disabled={!isIntegrated}
         >
-          立即拉取并刷新
+          刷新
         </Button>
-      </Tooltip>
-      <Text type="secondary">
-        自动 5 分钟 · {lastRefreshedAt ? new Date(lastRefreshedAt).toLocaleString('zh-CN') : '-'}
-      </Text>
-    </Space>
+        <Tooltip title="手动从 CloudBase 增量拉取一次最新事件到本地（绕过 5 分钟定时任务），完成后自动刷新大盘">
+          <Button
+            type="primary"
+            icon={<SyncOutlined />}
+            onClick={() => void triggerIngestNow()}
+            loading={ingestingNow}
+            disabled={!isIntegrated}
+          >
+            拉取最新
+          </Button>
+        </Tooltip>
+        <Text type="secondary" className="business-toolbar-ts mono">
+          {lastRefreshedAt ? new Date(lastRefreshedAt).toLocaleTimeString('zh-CN') : '--:--:--'}
+        </Text>
+      </div>
+    </div>
   );
 }
 
 /**
- * 业务分析 Layout。
- *
- * 结构：
- *   Header（Title + 业务过滤器）
- *   ├─ TopLevelTabs（业务/运维）
- *   ├─ BusinessSubTabs（大盘/玩法/原始事件）
- *   └─ Outlet（具体子 Page）
- *
- * AnalyticsFilterProvider 只在这里 mount，OpsLayout 完全不依赖此 Context，
- * 也避免 OpsLayout 被无关的 ?game=&window= 查询参数污染 URL。
+ * 业务分析 Layout（极简唯一大盘入口）。
  */
 export function BusinessLayout() {
   return (
     <AnalyticsFilterProvider>
-      <AppShell>
-        <div className="business-toolbar">
-          <BusinessSubTabs />
-          <div className="business-toolbar-controls">
-            <BusinessHeaderControls />
-          </div>
+      <AppShell dense>
+        <div className="business-toolbar business-toolbar-single">
+          <BusinessHeaderControls />
         </div>
         <Outlet />
       </AppShell>
