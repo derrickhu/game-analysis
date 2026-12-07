@@ -228,10 +228,8 @@ export function startScheduler(): void {
       try {
         const userDaily = await recomputeUserDaily(game.gameKey);
         const cohort = await recomputeCohortLtv(game.gameKey);
-        const retention = await recomputeRetentionCohorts(game.gameKey, {
-          fromDate: userDaily.from_date,
-          toDate: userDaily.to_date,
-        });
+        // 留存回算不传 userDaily 的 7 天截断窗，默认回溯最近 45 天队列，确保 D7 / D14 / D30 每日自动成熟
+        const retention = await recomputeRetentionCohorts(game.gameKey);
         const attribution = await recomputeAttribution(game.gameKey, {
           fromDate: userDaily.from_date,
           toDate: userDaily.to_date,

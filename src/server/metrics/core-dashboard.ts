@@ -401,6 +401,83 @@ async function queryWindowEventStats(
   };
 }
 
+async function querySettledThroughDate(
+  platform: string,
+  today: string,
+): Promise<string | null> {
+  if (!isMysqlMode()) return null;
+  // 只有微信与抖音已接入官方流量主 T+1 账单接口；TapTap/华为/快手无官方接口
+  if (platform && platform !== 'wechat' && platform !== 'douyin') return null;
+
+  const pool = await getMysqlPool();
+  const candidates: string[] = [];
+
+  if (!platform || platform === 'wechat') {
+    try {
+      const [rows] = await pool.query(
+        `SELECT MAX(date_key) AS max_date
+           FROM wechat_publisher_ad_daily
+          WHERE date_key < ?
+            AND (income_cny > 0 OR exposure_count > 0)`,
+        [today],
+      );
+      const d = String((rows as Array<Record<string, unknown>>)[0]?.max_date || '');
+      if (d) candidates.push(d);
+    } catch {
+      // ignore optional table
+    }
+    if (candidates.length === 0) {
+      try {
+        const [rows] = await pool.query(
+          `SELECT MAX(date_key) AS max_date
+             FROM business_daily_inputs
+            WHERE date_key < ?
+              AND (wechat_ad_revenue_cny > 0 OR wechat_ad_impressions > 0)`,
+          [today],
+        );
+        const d = String((rows as Array<Record<string, unknown>>)[0]?.max_date || '');
+        if (d) candidates.push(d);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  if (!platform || platform === 'douyin') {
+    try {
+      const [rows] = await pool.query(
+        `SELECT MAX(date_key) AS max_date
+           FROM douyin_publisher_ad_daily
+          WHERE date_key < ?
+            AND income_cny > 0`,
+        [today],
+      );
+      const d = String((rows as Array<Record<string, unknown>>)[0]?.max_date || '');
+      if (d) candidates.push(d);
+    } catch {
+      // ignore optional table
+    }
+    if (platform === 'douyin' && candidates.length === 0) {
+      try {
+        const [rows] = await pool.query(
+          `SELECT MAX(date_key) AS max_date
+             FROM business_daily_inputs
+            WHERE date_key < ?
+              AND douyin_ad_revenue_cny > 0`,
+          [today],
+        );
+        const d = String((rows as Array<Record<string, unknown>>)[0]?.max_date || '');
+        if (d) candidates.push(d);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const valid = candidates.filter((d) => d && d < today).sort();
+  return valid.length > 0 ? valid[valid.length - 1] : null;
+}
+
 async function queryPublisherExposure(
   gameKey: string,
   fromDate: string,
@@ -672,6 +749,8 @@ export async function getCoreDashboard(options: {
   const ledgerFromDate = addDays(ledgerToDate, -(ledgerSpan - 1));
   const cohortToDate = ledgerToDate >= today ? yesterday : ledgerToDate;
   const cohortFromDate = addDays(cohortToDate, -(Math.max(requestedTrendDays, 14) - 1));
+  // 为 D14 / D30 成熟队列留足回溯窗（近 45 天），否则 14 天窗口永远看不到已成熟的 D14/D30
+  const cohortLookbackFromDate = addDays(cohortToDate, -44);
   const earliestNeededDate = [
     ledgerFromDate,
     cohortFromDate,
@@ -703,6 +782,7 @@ export async function getCoreDashboard(options: {
     windowDailySummary,
     prevDailySummary,
     liveTencentToday,
+    settledThroughDate,
   ] = await Promise.all([
     getOverview(gameKey, fromTs, toTs, platformKey).catch(() => null),
     getOverview(gameKey, prevFromTs, prevToTs, platformKey).catch(() => null),
@@ -713,11 +793,11 @@ export async function getCoreDashboard(options: {
     listBusinessDailyInputs(gameKey, earliestNeededDate, today),
     queryPublisherExposure(gameKey, earliestNeededDate, today, platformKey),
     queryChannelCostsByDate(gameKey, earliestNeededDate, today),
-    getRetentionCohortRangeOverview(gameKey, cohortFromDate, cohortToDate, {
+    getRetentionCohortRangeOverview(gameKey, cohortLookbackFromDate, cohortToDate, {
       maxAge: 30,
       platform: platformKey,
     }).catch(() => null),
-    getLtvOverview(gameKey, cohortFromDate, cohortToDate, platformKey).catch(() => null),
+    getLtvOverview(gameKey, cohortLookbackFromDate, cohortToDate, platformKey).catch(() => null),
     includesTodayInLedger
       ? getLivePaybackToday(gameKey, platformKey, now).catch(() => null)
       : Promise.resolve(null),
@@ -738,9 +818,11 @@ export async function getCoreDashboard(options: {
     includesTodayInWindow || includesTodayInLedger
       ? fetchLiveTencentSpendSafe(gameKey, today, today)
       : Promise.resolve({ ok: false, spend_cny: 0 }),
+    querySettledThroughDate(platformKey, today),
   ]);
 
   // 构造按天索引
+  const hasPublisherSettlementApi = !platformKey || platformKey === 'wechat' || platformKey === 'douyin';
   const bizByDate = new Map<string, BusinessDailyInputRow>();
   const settledEcpmByDate = new Map<string, number>();
   for (const row of bizInputs) {
@@ -750,6 +832,30 @@ export async function getCoreDashboard(options: {
     }
   }
   const recentRealEcpm = buildRecentRealEcpm(bizInputs, platformKey, today);
+
+  function isDaySettled(dk: string): boolean {
+    if (dk >= today) return false;
+    if (settledRevenueForPlatform(bizByDate.get(dk), platformKey) > 0) return true;
+    return hasPublisherSettlementApi && settledThroughDate !== null && dk <= settledThroughDate;
+  }
+
+  // 本游戏最近一个有真实结算收入的自然日（供今日未出账时参考）
+  let latestSettledDate: string | null = null;
+  let latestSettledRevenue: number | null = null;
+  const sortedBizDesc = [...bizInputs].sort((a, b) => b.date_key.localeCompare(a.date_key));
+  for (const row of sortedBizDesc) {
+    if (row.date_key >= today) continue;
+    const rev = settledRevenueForPlatform(row, platformKey);
+    if (rev > 0) {
+      latestSettledDate = row.date_key;
+      latestSettledRevenue = round2(rev);
+      break;
+    }
+  }
+  if (!latestSettledDate && hasPublisherSettlementApi && settledThroughDate) {
+    latestSettledDate = settledThroughDate;
+    latestSettledRevenue = 0;
+  }
 
   // Phase 2: 窗口广告明细（实时窗口走 analytics_ad_minute，长区间走 analytics_user_daily）
   const [adStatsNow, adStatsPrev] = await Promise.all([
@@ -882,21 +988,26 @@ export async function getCoreDashboard(options: {
   };
 
   // =========================================================================
-  // 2. Monetization（商业化变现）
+  // 2. Monetization（商业化变现 — 严格区分官方 T+1 结算真值与未出账日，绝不造假钱）
   // =========================================================================
   function resolveWindowRevenue(
     winFrom: string,
     winTo: string,
     isSubOrSingle: boolean,
-    adStats: WindowAdStats | null,
+    windowDau: number,
+    windowActiveUserDays: number,
     dailySummary: WindowUserDailySummary,
     eventStats: WindowEventStats | null,
   ): {
-    revenue: number;
+    revenue: number | null;
     source: CoreDashboardMonetization['revenue_source'];
+    settledDays: number;
+    unsettledDays: number;
+    settledActiveUserDays: number;
+    settledSpend: number;
     iapRev: number;
     payingUsers: number;
-    ecpm: number;
+    ecpm: number | null;
     ecpmSource: CoreDashboardMonetization['ecpm_source'];
     pubReq: number;
     pubExp: number;
@@ -904,11 +1015,14 @@ export async function getCoreDashboard(options: {
     const iapRev = isSubOrSingle && eventStats ? eventStats.iap_rev : round2(dailySummary.iap_rev);
     const payingUsers = isSubOrSingle && eventStats ? eventStats.paying_users : dailySummary.paying_users;
 
-    // 统计窗口内流量主真实曝光率与结算收入
-    let settledRev = 0;
+    // 严格只汇总官方已结算自然日（dk <= settledThroughDate 且 < today）
+    let settledAdRev = 0;
     let settledDays = 0;
     let unsettledDays = 0;
     let settledImps = 0;
+    let settledClientShows = 0;
+    let settledActiveUserDays = 0;
+    let settledSpend = 0;
     let pubReq = 0;
     let pubExp = 0;
     const span = Math.max(1, diffDays(winFrom, winTo) + 1);
@@ -916,102 +1030,89 @@ export async function getCoreDashboard(options: {
       const dk = addDays(winFrom, i);
       const biz = bizByDate.get(dk);
       const pub = pubExposureMap.get(dk);
+      const agg = dailyAggMap.get(dk);
       if (pub) {
         pubReq += pub.req_succ_count;
         pubExp += pub.exposure_count;
       }
-      const daySettled = settledRevenueForPlatform(biz, platformKey);
-      if (daySettled > 0 && dk < today) {
-        settledRev += daySettled;
+      if (isDaySettled(dk)) {
         settledDays += 1;
+        const daySettled = settledRevenueForPlatform(biz, platformKey);
+        settledAdRev += daySettled;
         if (platformKey === 'wechat' || !platformKey) {
           settledImps += Number(biz?.wechat_ad_impressions || 0);
         }
+        settledClientShows += Number(agg?.ad_show_cnt || 0);
+        settledActiveUserDays += Number(agg?.dau || 0);
+        settledSpend += Number(biz?.spend_cny || 0) + (channelCostMap.get(dk) || 0);
       } else {
         unsettledDays += 1;
       }
     }
 
-    // 单日且为历史已结算完整日（如「昨天」）：直接以流量主结算为准
-    if (isSubOrSingle && winFrom === winTo && winFrom < today && settledRev > 0) {
-      const total = round2(settledRev + iapRev);
-      const ecpm =
-        settledImps > 0
-          ? round2((settledRev / settledImps) * 1000)
-          : adStats && adStats.total_show > 0
-            ? round2((settledRev / adStats.total_show) * 1000)
-            : (recentRealEcpm ?? 0);
+    if (isSubOrSingle && settledDays === 1) {
+      settledActiveUserDays = Math.max(settledActiveUserDays, windowDau);
+    }
+
+    // 1) 无官方流量主账单接口的渠道（TapTap / 华为 / 快手）
+    if (!hasPublisherSettlementApi) {
       return {
-        revenue: total,
-        source: 'settled',
+        revenue: iapRev > 0 ? round2(iapRev) : null,
+        source: iapRev > 0 ? 'iap_only' : 'unsupported',
+        settledDays: 0,
+        unsettledDays: span,
+        settledActiveUserDays: iapRev > 0 ? windowActiveUserDays : 0,
+        settledSpend: 0,
         iapRev,
         payingUsers,
-        ecpm,
-        ecpmSource: 'publisher_settled',
+        ecpm: null,
+        ecpmSource: 'unsupported',
         pubReq,
         pubExp,
       };
     }
 
-    // 单日（今天或子窗口如近1h）：走 adStats 实时曝光 × 近期真实eCPM
-    if (isSubOrSingle) {
-      const adRev = adStats ? adStats.estimated_rev_cny : round2(dailySummary.est_ad_rev);
+    // 2) 微信 / 抖音窗口内全部尚未出账（如今天，或凌晨尚未出账的昨天）
+    if (settledDays === 0) {
       return {
-        revenue: round2(adRev + iapRev),
-        source:
-          adStats?.ecpm_source === 'config_ecpm'
-            ? 'config_ecpm_estimated'
-            : 'real_ecpm_estimated',
+        revenue: iapRev > 0 ? round2(iapRev) : null,
+        source: iapRev > 0 ? 'iap_only' : 'pending',
+        settledDays: 0,
+        unsettledDays,
+        settledActiveUserDays: iapRev > 0 ? windowActiveUserDays : 0,
+        settledSpend: 0,
         iapRev,
         payingUsers,
-        ecpm: adStats?.ecpm_used ?? recentRealEcpm ?? 0,
-        ecpmSource: adStats?.ecpm_source ?? (recentRealEcpm ? 'recent_real_ecpm' : 'config_ecpm'),
+        ecpm: null,
+        ecpmSource: 'pending',
         pubReq,
         pubExp,
       };
     }
 
-    // 多日窗口：已结算自然日取真实结算，未结算日（如今天）加校准估算
-    let estExtra = 0;
-    for (let i = 0; i < span; i += 1) {
-      const dk = addDays(winFrom, i);
-      const biz = bizByDate.get(dk);
-      const daySettled = settledRevenueForPlatform(biz, platformKey);
-      if (daySettled > 0 && dk < today) continue;
-      if (dk === today && todayAdLive) {
-        estExtra += todayAdLive.estimated_rev_cny;
-      } else {
-        const agg = dailyAggMap.get(dk);
-        if (agg) estExtra += agg.est_ad_rev;
-      }
+    // 3) 存在已结算自然日（单日已结算或多年/多日窗口）
+    const total = round2(settledAdRev + iapRev);
+    let ecpm: number | null = null;
+    let ecpmSource: CoreDashboardMonetization['ecpm_source'] = 'no_impressions';
+    if (settledImps > 0) {
+      ecpm = round2((settledAdRev / settledImps) * 1000);
+      ecpmSource = 'publisher_settled';
+    } else if (settledAdRev > 0 && settledClientShows > 0) {
+      ecpm = round2((settledAdRev / settledClientShows) * 1000);
+      ecpmSource = 'publisher_settled';
     }
-    const total = round2(settledRev + estExtra + iapRev);
-    const todayAggShows = winTo >= today ? (dailyAggMap.get(today)?.ad_show_cnt || 0) : 0;
-    const totalShows =
-      winTo >= today && todayAdLive
-        ? dailySummary.ad_show_cnt - todayAggShows + Math.max(todayAggShows, todayAdLive.total_show)
-        : dailySummary.ad_show_cnt;
-    const ecpm =
-      settledImps > 0
-        ? round2((settledRev / settledImps) * 1000)
-        : totalShows > 0
-          ? round2(((settledRev + estExtra) / totalShows) * 1000)
-          : (recentRealEcpm ?? 0);
-    const source: CoreDashboardMonetization['revenue_source'] =
-      settledDays > 0 && unsettledDays === 0
-        ? 'settled'
-        : settledDays > 0
-          ? 'mixed'
-          : recentRealEcpm !== null
-            ? 'real_ecpm_estimated'
-            : 'config_ecpm_estimated';
+
     return {
       revenue: total,
-      source,
+      source: unsettledDays === 0 ? 'settled' : 'partial_settled',
+      settledDays,
+      unsettledDays,
+      settledActiveUserDays,
+      settledSpend: round2(settledSpend),
       iapRev,
       payingUsers,
       ecpm,
-      ecpmSource: settledImps > 0 ? 'publisher_settled' : recentRealEcpm ? 'recent_real_ecpm' : 'config_ecpm',
+      ecpmSource,
       pubReq,
       pubExp,
     };
@@ -1021,7 +1122,8 @@ export async function getCoreDashboard(options: {
     fromDate,
     toDate,
     isSingleDayOrSubDay,
-    adStatsNow,
+    dau,
+    activeUserDaysNow,
     windowDailySummary,
     eventStatsNow,
   );
@@ -1029,7 +1131,8 @@ export async function getCoreDashboard(options: {
     prevFromDate,
     prevToDate,
     isSingleDayOrSubDay,
-    adStatsPrev,
+    prevDau ?? 0,
+    activeUserDaysPrev,
     prevDailySummary,
     eventStatsPrev,
   );
@@ -1067,9 +1170,22 @@ export async function getCoreDashboard(options: {
       : null)
     : (adStatsPrev ? adStatsPrev.ad_penetration_rate : null);
 
-  const arpdauNow = activeUserDaysNow > 0 ? round4(revNow.revenue / activeUserDaysNow) : 0;
-  const arpdauPrev = activeUserDaysPrev > 0 ? round4(revPrev.revenue / activeUserDaysPrev) : null;
-  const arpuNow = dau > 0 ? round4(revNow.revenue / dau) : 0;
+  const arpdauNow =
+    revNow.revenue !== null && revNow.settledActiveUserDays > 0
+      ? round4(revNow.revenue / revNow.settledActiveUserDays)
+      : null;
+  const arpdauPrev =
+    revPrev.revenue !== null && revPrev.settledActiveUserDays > 0
+      ? round4(revPrev.revenue / revPrev.settledActiveUserDays)
+      : null;
+  const arpuNow =
+    revNow.revenue === null
+      ? null
+      : revNow.source === 'settled' || revNow.source === 'iap_only'
+        ? (dau > 0 ? round4(revNow.revenue / dau) : null)
+        : (revNow.settledActiveUserDays > 0
+          ? round4(revNow.revenue / Math.min(Math.max(1, dau), revNow.settledActiveUserDays))
+          : null);
   const impsPerDauNow = activeUserDaysNow > 0 ? round2(adShowNow / activeUserDaysNow) : 0;
   const impsPerDauPrev = activeUserDaysPrev > 0 ? round2(adShowPrev / activeUserDaysPrev) : null;
   const impsPerAdUserNow = useUserDailyForWindow
@@ -1097,8 +1213,14 @@ export async function getCoreDashboard(options: {
 
   const monetization: CoreDashboardMonetization = {
     revenue_cny: revNow.revenue,
-    prev_revenue_cny: revPrev.revenue > 0 || prevDau !== null ? revPrev.revenue : null,
+    prev_revenue_cny: revPrev.revenue,
     revenue_source: revNow.source,
+    settled_through_date: settledThroughDate,
+    settled_days: revNow.settledDays,
+    unsettled_days: revNow.unsettledDays,
+    latest_settled_date: latestSettledDate,
+    latest_settled_revenue_cny: latestSettledRevenue,
+    recent_real_ecpm_cny: recentRealEcpm,
     iap_revenue_cny: revNow.iapRev,
     paying_users: revNow.payingUsers,
     pay_rate: revNow.payingUsers > 0 ? safeDiv(revNow.payingUsers, dau, 4) : null,
@@ -1107,7 +1229,7 @@ export async function getCoreDashboard(options: {
     prev_arpdau_cny: arpdauPrev,
     arpu_cny: arpuNow,
     ecpm_cny: revNow.ecpm,
-    prev_ecpm_cny: revPrev.ecpm > 0 ? revPrev.ecpm : null,
+    prev_ecpm_cny: revPrev.ecpm,
     ecpm_source: revNow.ecpmSource,
     ad_uau: adUauNow,
     ad_penetration_rate: adPenNow,
@@ -1161,20 +1283,22 @@ export async function getCoreDashboard(options: {
       : Number(biz?.spend_cny || 0);
     const rowSpend = round2(paidSpend + otherCost);
 
-    const settledRev = settledRevenueForPlatform(biz, platformKey);
-    const iapRev = Number(agg?.iap_rev || 0);
-    let rowRev = 0;
-    let rowRevSource: 'settled' | 'estimated' = 'estimated';
-    if (!isTodayRow && settledRev > 0) {
+    const daySettled = isDaySettled(dk);
+    const settledRev = daySettled ? settledRevenueForPlatform(biz, platformKey) : 0;
+    const iapRev =
+      isTodayRow && isSingleDayOrSubDay && eventStatsNow
+        ? eventStatsNow.iap_rev
+        : Number(agg?.iap_rev || 0);
+    let rowRev: number | null = null;
+    let rowRevSource: CoreDashboardDailyRow['revenue_source'] = hasPublisherSettlementApi
+      ? 'pending'
+      : 'unsupported';
+    if (daySettled) {
       rowRev = round2(settledRev + iapRev);
       rowRevSource = 'settled';
-    } else if (isTodayRow) {
-      // 与顶部今日收入严格对齐：统一用 todayAdLive（近 14 日真实 eCPM × 今日曝光）优先，再回退 liveToday
-      rowRev = round2((todayAdLive?.estimated_rev_cny ?? liveToday?.revenue_cny ?? agg?.est_ad_rev ?? 0) + iapRev);
-      rowRevSource = liveToday?.revenue_source === 'publisher' ? 'settled' : 'estimated';
-    } else {
-      rowRev = round2((agg?.est_ad_rev || 0) + iapRev);
-      rowRevSource = 'estimated';
+    } else if (iapRev > 0) {
+      rowRev = round2(iapRev);
+      rowRevSource = 'iap_only';
     }
 
     const rowAdShows = isTodayRow
@@ -1184,14 +1308,15 @@ export async function getCoreDashboard(options: {
       ? (todayAdLive ? todayAdLive.ad_penetration_rate : safeDiv((agg?.ad_users || 0) * 100, rowDau, 2))
       : safeDiv((agg?.ad_users || 0) * 100, rowDau, 2);
 
-    const rowEcpm =
-      settledEcpmByDate.get(dk) !== undefined
+    const rowEcpm = daySettled
+      ? (settledEcpmByDate.get(dk) !== undefined
         ? round2(settledEcpmByDate.get(dk)!)
-        : rowAdShows > 0 && rowRev > 0
-          ? round2(((rowRev - iapRev) / rowAdShows) * 1000)
-          : (recentRealEcpm ?? null);
+        : settledRev > 0 && rowAdShows > 0
+          ? round2((settledRev / rowAdShows) * 1000)
+          : null)
+      : null;
 
-    const rowArpdau = safeDiv(rowRev, rowDau, 4);
+    const rowArpdau = rowRev !== null ? safeDiv(rowRev, rowDau, 4) : null;
     const rowCpi = rowSpend > 0 ? safeDiv(rowSpend, rowNew, 4) : null;
 
     const pt = (age: number) => retCohort?.overall.points.find((p) => p.age_day === age);
@@ -1210,12 +1335,12 @@ export async function getCoreDashboard(options: {
     const d14Val = d14Pt?.is_complete_day ? d14Pt.retention_rate : null;
 
     // D0 LTV 严格取该队列新客自身首日人均收入，绝不拿「当日全量老客+新客收入 ÷ 新增人数」虚增
-    const d0Ltv = ltvCohort?.ltv.d0 ?? null;
+    const d0Ltv = daySettled ? (ltvCohort?.ltv.d0 ?? null) : null;
     const d3Ltv = ltvCohort?.ltv.d3 ?? null;
     const d7Ltv = ltvCohort?.ltv.d7 ?? null;
     const d30ProjLtv = ltvCohort?.ltv.d30_projected ?? null;
 
-    const d0Roas = rowSpend > 0 ? safeDiv(rowRev, rowSpend, 4) : null;
+    const d0Roas = rowRev !== null && rowSpend > 0 ? safeDiv(rowRev, rowSpend, 4) : null;
     const d3Roas = rowCpi && d3Ltv !== null ? safeDiv(d3Ltv, rowCpi, 4) : null;
     const d7Roas = rowCpi && d7Ltv !== null ? safeDiv(d7Ltv, rowCpi, 4) : null;
     const d30ProjRoas = rowCpi && d30ProjLtv !== null ? safeDiv(d30ProjLtv, rowCpi, 4) : null;
@@ -1259,9 +1384,10 @@ export async function getCoreDashboard(options: {
   // =========================================================================
   // 4. Retention & Viral（留存与分享传播）
   // =========================================================================
-  function weightedRetentionAt(age: number): { value: number | null; totalWeight: number } {
+  function weightedRetentionAt(age: number, minCohortDate: string): { value: number | null; totalWeight: number } {
     const pairs: Array<{ value: number; weight: number }> = [];
     for (const c of retentionRange?.cohorts || []) {
+      if (c.cohort_date < minCohortDate) continue;
       const pt = c.overall.points.find((p) => p.age_day === age);
       if (pt?.is_complete_day && pt.retention_rate !== null && c.overall.cohort_size > 0) {
         pairs.push({ value: pt.retention_rate, weight: c.overall.cohort_size });
@@ -1270,11 +1396,11 @@ export async function getCoreDashboard(options: {
     return weightedAvg(pairs);
   }
 
-  const d1W = weightedRetentionAt(1);
-  const d3W = weightedRetentionAt(3);
-  const d7W = weightedRetentionAt(7);
-  const d14W = weightedRetentionAt(14);
-  const d30W = weightedRetentionAt(30);
+  const d1W = weightedRetentionAt(1, cohortFromDate);
+  const d3W = weightedRetentionAt(3, cohortFromDate);
+  const d7W = weightedRetentionAt(7, addDays(cohortToDate, -(Math.max(requestedTrendDays, 21) - 1)));
+  const d14W = weightedRetentionAt(14, addDays(cohortToDate, -(Math.max(requestedTrendDays, 30) - 1)));
+  const d30W = weightedRetentionAt(30, cohortLookbackFromDate);
 
   const shareCount = useUserDailyForWindow
     ? windowDailySummary.share_cnt
@@ -1283,17 +1409,45 @@ export async function getCoreDashboard(options: {
     ? windowDailySummary.share_users
     : (eventStatsNow?.share_users ?? windowDailySummary.share_users);
 
+  // 锚点次留优先取最近两个「完整自然日」队列对比，避免凌晨 00:xx 把当日未结束回访误判成 0% (-100% 暴跌)
+  const completeD1Cohorts = (retentionRange?.cohorts || [])
+    .map((c) => {
+      const pt1 = c.overall.points.find((p) => p.age_day === 1);
+      if (!pt1?.is_complete_day || pt1.retention_rate === null || c.overall.cohort_size <= 0) return null;
+      return {
+        cohort_date: c.cohort_date,
+        anchor_date: addDays(c.cohort_date, 1),
+        cohort_size: c.overall.cohort_size,
+        returned: pt1.retained_users ?? 0,
+        rate: pt1.retention_rate,
+      };
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null)
+    .sort((a, b) => b.cohort_date.localeCompare(a.cohort_date));
+  const latestCompleteD1 = completeD1Cohorts[0] ?? null;
+  const prevCompleteD1 = completeD1Cohorts[1] ?? null;
+
   const retention: CoreDashboardRetention = {
     cohort_from_date: cohortFromDate,
     cohort_to_date: cohortToDate,
     d1_weighted: d1W.value,
     d1_cohort_size: d1W.totalWeight,
-    d1_latest: overviewNow?.kpi.retention_d1_rate ?? null,
-    prev_d1_latest: overviewPrev?.kpi.retention_d1_rate ?? null,
-    d1_latest_cohort_date: overviewNow?.kpi.retention_d1_cohort_date ?? '',
-    d1_latest_anchor_date: overviewNow?.kpi.retention_anchor_date ?? toDate,
-    d1_latest_cohort: overviewNow?.kpi.retention_d1_cohort ?? 0,
-    d1_latest_returned: overviewNow?.kpi.retention_d1_returned ?? 0,
+    d1_latest: latestCompleteD1 ? latestCompleteD1.rate : (overviewNow?.kpi.retention_d1_rate ?? null),
+    prev_d1_latest: latestCompleteD1
+      ? (prevCompleteD1?.rate ?? null)
+      : (overviewPrev?.kpi.retention_d1_rate ?? null),
+    d1_latest_cohort_date: latestCompleteD1
+      ? latestCompleteD1.cohort_date
+      : (overviewNow?.kpi.retention_d1_cohort_date ?? ''),
+    d1_latest_anchor_date: latestCompleteD1
+      ? latestCompleteD1.anchor_date
+      : (overviewNow?.kpi.retention_anchor_date ?? toDate),
+    d1_latest_cohort: latestCompleteD1
+      ? latestCompleteD1.cohort_size
+      : (overviewNow?.kpi.retention_d1_cohort ?? 0),
+    d1_latest_returned: latestCompleteD1
+      ? latestCompleteD1.returned
+      : (overviewNow?.kpi.retention_d1_returned ?? 0),
     d3_weighted: d3W.value,
     d3_cohort_size: d3W.totalWeight,
     d7_weighted: d7W.value,
@@ -1364,8 +1518,11 @@ export async function getCoreDashboard(options: {
       ? safeDiv(spendNow.paid, trafficMix.paid_users, 4)
       : null;
 
-  const d0Roas = spendNow.total > 0 ? safeDiv(revNow.revenue, spendNow.total, 4) : null;
-  const prevD0Roas = spendPrev.total > 0 ? safeDiv(revPrev.revenue, spendPrev.total, 4) : null;
+  const alignedSpendNow = revNow.source === 'partial_settled' ? revNow.settledSpend : spendNow.total;
+  const alignedSpendPrev = revPrev.source === 'partial_settled' ? revPrev.settledSpend : spendPrev.total;
+  const d0Roas = revNow.revenue !== null && alignedSpendNow > 0 ? safeDiv(revNow.revenue, alignedSpendNow, 4) : null;
+  const prevD0Roas =
+    revPrev.revenue !== null && alignedSpendPrev > 0 ? safeDiv(revPrev.revenue, alignedSpendPrev, 4) : null;
   const d3RoasW = weightedAvg(
     dailyRows
       .filter((r) => r.d3_roas !== null && r.spend_cny > 0)
@@ -1394,11 +1551,8 @@ export async function getCoreDashboard(options: {
     paid_cpi_cny: paidCpi,
     paid_attributed_new_users: trafficMix.paid_users,
     break_even_cpi_cny: ltvSummary?.projected_ltv_d30 ?? null,
-    net_margin_cny: round2(revNow.revenue - spendNow.total),
-    prev_net_margin_cny:
-      spendPrev.source !== 'unavailable' || revPrev.revenue > 0
-        ? round2(revPrev.revenue - spendPrev.total)
-        : null,
+    net_margin_cny: revNow.revenue !== null ? round2(revNow.revenue - alignedSpendNow) : null,
+    prev_net_margin_cny: revPrev.revenue !== null ? round2(revPrev.revenue - alignedSpendPrev) : null,
     d0_roas: d0Roas,
     prev_d0_roas: prevD0Roas,
     d3_roas: d3RoasW.value,

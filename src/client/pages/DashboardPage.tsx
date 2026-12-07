@@ -140,11 +140,19 @@ function onlineAxisInterval(labels: string[]): (index: number) => boolean {
   };
 }
 
-function revenueSourceBadge(source: string | undefined): { label: string; color: string } {
-  if (source === 'settled') return { label: '结算真值', color: 'green' };
-  if (source === 'mixed') return { label: '结算+实时', color: 'cyan' };
-  if (source === 'real_ecpm_estimated') return { label: '真eCPM估算', color: 'blue' };
-  return { label: '配置估算', color: 'orange' };
+function revenueSourceBadge(
+  source: string | undefined,
+  settledDays?: number,
+  unsettledDays?: number,
+): { label: string; color: string } {
+  if (source === 'settled') return { label: '官方结算真值', color: 'green' };
+  if (source === 'partial_settled') {
+    const total = (settledDays || 0) + (unsettledDays || 0);
+    return { label: total > 0 ? `已结 ${settledDays}/${total} 天真值` : '部分已结算', color: 'cyan' };
+  }
+  if (source === 'iap_only') return { label: '仅含内购(广告未出账)', color: 'magenta' };
+  if (source === 'pending') return { label: 'T+1 未出账', color: 'default' };
+  return { label: '暂无官方账单', color: 'default' };
 }
 
 function paybackBadge(row: CoreDashboardDailyRow, mult: number): { label: string; color: string } {
@@ -331,7 +339,7 @@ export function DashboardPage() {
     if (trendView === 'monetization') {
       return {
         tooltip: { trigger: 'axis' as const },
-        legend: { top: 4, data: ['日收入(元)', 'ARPDAU(元)', 'eCPM(元)'] },
+        legend: { top: 4, data: ['结算日收入(元)', 'ARPDAU(元)', '真实eCPM(元)'] },
         grid: { left: 16, right: 64, top: 44, bottom: 24, containLabel: true },
         xAxis: { type: 'category' as const, data: labels },
         yAxis: [
@@ -355,7 +363,7 @@ export function DashboardPage() {
         ],
         series: [
           {
-            name: '日收入(元)',
+            name: '结算日收入(元)',
             type: 'bar' as const,
             barMaxWidth: 24,
             itemStyle: { color: '#f59e0b', borderRadius: [5, 5, 1, 1] },
@@ -367,13 +375,13 @@ export function DashboardPage() {
             yAxisIndex: 1,
             smooth: 0.35,
             symbolSize: 6,
-            connectNulls: true,
+            connectNulls: false,
             itemStyle: { color: '#10b981' },
             lineStyle: { width: 2.5, color: '#10b981' },
             data: orderedDaily.map((r) => (r.arpdau_cny === null ? null : Math.round(r.arpdau_cny * 1000) / 1000)),
           },
           {
-            name: 'eCPM(元)',
+            name: '真实eCPM(元)',
             type: 'line' as const,
             yAxisIndex: 2,
             smooth: 0.35,
@@ -387,10 +395,10 @@ export function DashboardPage() {
       };
     }
 
-    // publishing: 消耗 / 收入 / D0 ROAS / D7 ROAS
+    // publishing: 消耗 / 结算收入 / D0 ROAS / D7 ROAS
     return {
       tooltip: { trigger: 'axis' as const },
-      legend: { top: 4, data: ['投放消耗(元)', '总收入(元)', 'D0 ROAS(%)', 'D7 ROAS(%)'] },
+      legend: { top: 4, data: ['投放消耗(元)', '结算收入(元)', 'D0 ROAS(%)', 'D7 ROAS(%)'] },
       grid: { left: 16, right: 20, top: 44, bottom: 24, containLabel: true },
       xAxis: { type: 'category' as const, data: labels },
       yAxis: [
@@ -412,7 +420,7 @@ export function DashboardPage() {
           data: orderedDaily.map((r) => r.spend_cny),
         },
         {
-          name: '总收入(元)',
+          name: '结算收入(元)',
           type: 'bar' as const,
           barMaxWidth: 20,
           itemStyle: { color: '#34d399', borderRadius: [5, 5, 1, 1] },
@@ -518,15 +526,20 @@ export function DashboardPage() {
     };
   }, [data?.online_curve]);
 
-  // 汇总行统计（基于 dailyRows）
+  // 汇总行统计（收入/ARPDAU/eCPM/D0 ROAS 严格仅汇总已出账自然日，不与未出账日混算）
   const ledgerSummary = useMemo(() => {
     const count = dailyRows.length || 1;
     const avgDau = dailyRows.reduce((s, r) => s + r.dau, 0) / count;
     const sumNew = dailyRows.reduce((s, r) => s + r.new_users, 0);
     const sumSpend = dailyRows.reduce((s, r) => s + r.spend_cny, 0);
-    const sumRev = dailyRows.reduce((s, r) => s + r.revenue_cny, 0);
-    const sumActiveDays = dailyRows.reduce((s, r) => s + r.dau, 0);
-    const sumAdShows = dailyRows.reduce((s, r) => s + r.ad_show_cnt, 0);
+    const settledRows = dailyRows.filter((r) => r.revenue_cny !== null);
+    const sumRev =
+      settledRows.length > 0
+        ? settledRows.reduce((s, r) => s + (r.revenue_cny || 0), 0)
+        : null;
+    const settledActiveDays = settledRows.reduce((s, r) => s + r.dau, 0);
+    const settledAdShows = settledRows.reduce((s, r) => s + r.ad_show_cnt, 0);
+    const settledSpend = settledRows.reduce((s, r) => s + r.spend_cny, 0);
 
     const wAvg = (sel: (r: CoreDashboardDailyRow) => number | null, weightSel: (r: CoreDashboardDailyRow) => number) => {
       let num = 0;
@@ -546,16 +559,17 @@ export function DashboardPage() {
       sumNew,
       sumSpend,
       sumRev,
+      settledCount: settledRows.length,
       cpi: sumSpend > 0 && sumNew > 0 ? sumSpend / sumNew : null,
-      arpdau: sumActiveDays > 0 ? sumRev / sumActiveDays : null,
-      ecpm: sumAdShows > 0 ? (sumRev / sumAdShows) * 1000 : null,
+      arpdau: sumRev !== null && settledActiveDays > 0 ? sumRev / settledActiveDays : null,
+      ecpm: sumRev !== null && settledAdShows > 0 ? (sumRev / settledAdShows) * 1000 : null,
       d1: wAvg((r) => (r.d1_ready ? r.d1_retention : null), (r) => r.new_users),
       d3: wAvg((r) => (r.d3_ready ? r.d3_retention : null), (r) => r.new_users),
       d7: wAvg((r) => (r.d7_ready ? r.d7_retention : null), (r) => r.new_users),
       d0Ltv: wAvg((r) => r.d0_ltv_cny, (r) => r.new_users),
       d7Ltv: wAvg((r) => r.d7_ltv_cny, (r) => r.new_users),
       d30Ltv: wAvg((r) => r.d30_projected_ltv_cny, (r) => r.new_users),
-      d0Roas: sumSpend > 0 ? sumRev / sumSpend : null,
+      d0Roas: sumRev !== null && settledSpend > 0 ? sumRev / settledSpend : null,
       d3Roas: wAvg((r) => r.d3_roas, (r) => r.spend_cny),
       d7Roas: wAvg((r) => r.d7_roas, (r) => r.spend_cny),
       d30Roas: wAvg((r) => r.d30_projected_roas, (r) => r.spend_cny),
@@ -586,17 +600,36 @@ export function DashboardPage() {
         render: (v: number) => (v > 0 ? fmtMoney(v) : <Text type="secondary">—</Text>),
       },
       {
-        title: '收入',
+        title: '结算收入',
         dataIndex: 'revenue_cny',
         align: 'right',
-        width: 88,
-        render: (v: number, row) => (
-          <Tooltip title={row.revenue_source === 'settled' ? '流量主结算真实收入' : '按近期真实 eCPM × 曝光实时估算'}>
-            <span style={{ opacity: row.revenue_source === 'settled' ? 1 : 0.85 }}>
-              {fmtMoney(v)}
-            </span>
-          </Tooltip>
-        ),
+        width: 92,
+        render: (v: number | null, row) => {
+          if (row.revenue_source === 'pending' || v === null) {
+            return (
+              <Tooltip title={row.revenue_source === 'unsupported' ? '该渠道暂无官方流量主账单接口' : '微信/抖音流量主 T+1 出账，当日尚未结算'}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  {row.revenue_source === 'unsupported' ? '—' : '未出账'}
+                </Text>
+              </Tooltip>
+            );
+          }
+          if (row.revenue_source === 'iap_only') {
+            return (
+              <Tooltip title="广告尚未出账，当前仅计入真实 IAP 内购收入">
+                <span>
+                  {fmtMoney(v)}
+                  <Text type="secondary" style={{ fontSize: 10, marginLeft: 3 }}>内购</Text>
+                </span>
+              </Tooltip>
+            );
+          }
+          return (
+            <Tooltip title="官方流量主 T+1 结算真实收入（含真实内购）">
+              <span>{fmtMoney(v)}</span>
+            </Tooltip>
+          );
+        },
       },
       {
         title: 'CPI',
@@ -751,7 +784,55 @@ export function DashboardPage() {
   const pub = data?.publishing;
   const traffic = data?.traffic_mix;
   const compareLabel = data?.query?.compare_label || '较昨日同期';
-  const revBadge = revenueSourceBadge(mon?.revenue_source);
+  const revBadge = revenueSourceBadge(mon?.revenue_source, mon?.settled_days, mon?.unsettled_days);
+  const revPending = mon?.revenue_source === 'pending';
+  const revUnsupported = mon?.revenue_source === 'unsupported';
+  const revValueText =
+    mon?.revenue_cny !== null && mon?.revenue_cny !== undefined
+      ? fmtMoney(mon.revenue_cny)
+      : revPending
+        ? '未出账'
+        : revUnsupported
+          ? '无账单'
+          : '—';
+  const revSubText = (() => {
+    if (!mon) return undefined;
+    if (mon.revenue_source === 'pending') {
+      return mon.latest_settled_date
+        ? `最新已结 ${mon.latest_settled_date.slice(5)} ${fmtMoney(mon.latest_settled_revenue_cny)} · 今日曝光 ${fmtInt(mon.ad_show_cnt)}`
+        : `流量主 T+1 出账 · 曝光 ${fmtInt(mon.ad_show_cnt)} 次`;
+    }
+    if (mon.revenue_source === 'unsupported') {
+      return `渠道暂无官方账单 · 曝光 ${fmtInt(mon.ad_show_cnt)} 次`;
+    }
+    if (mon.revenue_source === 'partial_settled') {
+      return `截至 ${mon.settled_through_date?.slice(5) || '—'} 真值 · 曝光 ${fmtInt(mon.ad_show_cnt)} 次`;
+    }
+    if (mon.iap_revenue_cny > 0) {
+      return `含内购 ${fmtMoney(mon.iap_revenue_cny)} · ARPPU ${fmtMoney(mon.arppu_cny)}`;
+    }
+    return `官方结算真值 · 曝光 ${fmtInt(mon.ad_show_cnt)} 次`;
+  })();
+  const arpdauSubText = (() => {
+    if (!mon) return undefined;
+    if (mon.revenue_source === 'pending') return '等待流量主 T+1 出账';
+    if (mon.revenue_source === 'unsupported') return '该渠道无流量主账单';
+    if (mon.revenue_source === 'partial_settled') {
+      return `已结 ${mon.settled_days} 天真值 · ARPU ${fmtMoney(mon.arpu_cny, 3)}`;
+    }
+    return `ARPU ${fmtMoney(mon.arpu_cny, 3)}`;
+  })();
+  const ecpmSubText = (() => {
+    if (!mon) return undefined;
+    if (mon.ecpm_source === 'publisher_settled') return '流量主结算真值';
+    if (mon.ecpm_source === 'pending') {
+      return mon.recent_real_ecpm_cny != null
+        ? `近14日真值均 ${fmtMoney(mon.recent_real_ecpm_cny)}`
+        : '等待流量主 T+1 出账';
+    }
+    if (mon.ecpm_source === 'no_impressions') return '当期无结算曝光';
+    return '该渠道无流量主账单';
+  })();
 
   const isEmpty =
     data?.ok === true &&
@@ -975,35 +1056,38 @@ export function DashboardPage() {
           </div>
           <div className="cd-metrics-grid">
             <CoreMetricCell
-              label="窗口总收入"
-              value={fmtMoney(mon?.revenue_cny)}
-              delta={computeDelta(mon?.revenue_cny, mon?.prev_revenue_cny, compareLabel)}
-              sub={
-                (mon?.iap_revenue_cny ?? 0) > 0
-                  ? `含内购 ${fmtMoney(mon?.iap_revenue_cny)} · ARPPU ${fmtMoney(mon?.arppu_cny)}`
-                  : `总曝光 ${fmtInt(mon?.ad_show_cnt)} 次`
+              label="结算总收入"
+              value={revValueText}
+              valueTone={mon?.revenue_cny === null ? 'neutral' : undefined}
+              delta={
+                mon?.revenue_cny !== null && mon?.revenue_cny !== undefined
+                  ? computeDelta(mon.revenue_cny, mon.prev_revenue_cny, compareLabel)
+                  : undefined
               }
-              tooltip="窗口总变现收入（元）：已结算自然日取流量主真实收入，当日未结算采用近期真实 eCPM × 当前曝光估算，并计入 IAP 内购。"
+              sub={revSubText}
+              tooltip="严格只统计官方流量主 T+1 已结算真实收入 + 真实 IAP 内购；今日及尚未出账自然日老实显示「未出账」，绝不拿曝光估算冒充真实收入。"
             />
             <CoreMetricCell
               label="ARPDAU（人均日收）"
-              value={fmtMoney(mon?.arpdau_cny, 3)}
-              delta={computeDelta(mon?.arpdau_cny, mon?.prev_arpdau_cny, compareLabel)}
-              sub={`ARPU ${fmtMoney(mon?.arpu_cny, 3)}`}
-              tooltip="核心变现北极星：窗口收入 ÷ 活跃人日。IAA 黄金拆解：ARPDAU = 广告渗透率 × 看广人均展示 × eCPM ÷ 1000。"
+              value={mon?.arpdau_cny != null ? fmtMoney(mon.arpdau_cny, 3) : '—'}
+              delta={
+                mon?.arpdau_cny != null
+                  ? computeDelta(mon.arpdau_cny, mon.prev_arpdau_cny, compareLabel)
+                  : undefined
+              }
+              sub={arpdauSubText}
+              tooltip="核心变现北极星：已结算真实收入 ÷ 已结算日活跃人日（未出账自然日不参与混算）。"
             />
             <CoreMetricCell
               label="真实 eCPM"
-              value={fmtMoney(mon?.ecpm_cny)}
-              delta={computeDelta(mon?.ecpm_cny, mon?.prev_ecpm_cny, compareLabel)}
-              sub={
-                mon?.ecpm_source === 'publisher_settled'
-                  ? '流量主结算真值'
-                  : mon?.ecpm_source === 'recent_real_ecpm'
-                    ? '近 14 日真值校准'
-                    : '配置 eCPM 估算'
+              value={mon?.ecpm_cny != null ? fmtMoney(mon.ecpm_cny) : '—'}
+              delta={
+                mon?.ecpm_cny != null
+                  ? computeDelta(mon.ecpm_cny, mon.prev_ecpm_cny, compareLabel)
+                  : undefined
               }
-              tooltip="千次广告曝光收益（元/千曝）。优先采用微信/抖音流量主结算收入 ÷ 曝光 × 1000，单日重度刷广告过高会导致边际 eCPM 衰减。"
+              sub={ecpmSubText}
+              tooltip="千次广告曝光真实结算收益（流量主结算收入 ÷ 流量主结算曝光 × 1000）；未出账或无曝光日显示「—」，副标题展示近 14 日真值均值参考。"
             />
             <CoreMetricCell
               label="广告渗透率"
@@ -1079,8 +1163,14 @@ export function DashboardPage() {
               label="投放总消耗"
               value={fmtMoney(pub?.spend_cny)}
               delta={computeDelta(pub?.spend_cny, pub?.prev_spend_cny, compareLabel)}
-              sub={`净毛利 ${(pub?.net_margin_cny ?? 0) >= 0 ? '+' : ''}${fmtMoney(pub?.net_margin_cny)}`}
-              tooltip="窗口内腾讯广告消耗 + 渠道成本总账（视频号加热/达人/CPS 等）；净毛利 = 窗口总收入 - 投放总消耗。"
+              sub={
+                pub?.net_margin_cny != null
+                  ? `净毛利 ${pub.net_margin_cny >= 0 ? '+' : ''}${fmtMoney(pub.net_margin_cny)}`
+                  : revPending
+                    ? '净毛利 待 T+1 出账'
+                    : '净毛利 —'
+              }
+              tooltip="窗口内腾讯广告消耗 + 渠道成本总账（视频号加热/达人/CPS 等）；净毛利 = 已结算真实收入 - 对应日投放消耗。"
             />
             <CoreMetricCell
               label="综合 CPI"
@@ -1100,10 +1190,10 @@ export function DashboardPage() {
             <CoreMetricCell
               label="D0 当日 ROAS"
               value={fmtPctRatio(d0RoasVal)}
-              delta={computeDelta(d0RoasVal, prevD0RoasVal, compareLabel)}
+              delta={d0RoasVal !== null ? computeDelta(d0RoasVal, prevD0RoasVal, compareLabel) : undefined}
               sub={`D0 LTV ${fmtMoney(pub?.ltv_d0, 3)}`}
               valueTone={d0RoasVal !== null ? healthTone(d0RoasVal, 1.0, 0.35) : undefined}
-              tooltip="窗口收入 ÷ 窗口消耗。纯 IAA 小游戏行业参考：D0/D1 ROAS ≥30%–40% 为健康起量线。"
+              tooltip="已结算真实收入 ÷ 对应日消耗（收入未出账时显示 —）。纯 IAA 小游戏行业参考：D0/D1 ROAS ≥30%–40% 为健康起量线。"
             />
             <CoreMetricCell
               label="D7 累计 ROAS"
@@ -1271,7 +1361,8 @@ export function DashboardPage() {
         extra={
           <Space size={8} wrap>
             <Text type="secondary" style={{ fontSize: 12 }}>
-              近 {dailyRows.length} 天（含今日实时）· ROAS 口径：
+              近 {dailyRows.length} 天
+              {mon?.settled_through_date ? ` · 结算截至 ${mon.settled_through_date.slice(5)}` : ''} · ROAS 口径：
               {roasMult > 1 ? `含微信 180 天激励 ×${roasMult}` : '裸现金'}
             </Text>
           </Space>
@@ -1304,7 +1395,9 @@ export function DashboardPage() {
                     <span className="mono">{ledgerSummary.sumSpend > 0 ? fmtMoney(ledgerSummary.sumSpend) : '—'}</span>
                   </Table.Summary.Cell>
                   <Table.Summary.Cell index={4} align="right">
-                    <span className="mono">{fmtMoney(ledgerSummary.sumRev)}</span>
+                    <Tooltip title={ledgerSummary.settledCount > 0 ? `仅汇总已出账 ${ledgerSummary.settledCount} 天真实收入` : '区间内暂无已出账收入'}>
+                      <span className="mono">{ledgerSummary.sumRev !== null ? fmtMoney(ledgerSummary.sumRev) : '未出账'}</span>
+                    </Tooltip>
                   </Table.Summary.Cell>
                   <Table.Summary.Cell index={5} align="right">
                     <span className="mono">{ledgerSummary.cpi !== null ? fmtMoney(ledgerSummary.cpi) : '—'}</span>

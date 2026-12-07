@@ -59,19 +59,41 @@ export interface CoreDashboardRetention {
 }
 
 export interface CoreDashboardMonetization {
-  revenue_cny: number;
+  /** 窗口内官方已结算收入（流量主 T+1 真实收入 + 真实 IAP）；未出账或无官方账单渠道且无 IAP 时为 null，绝不拿估算假钱充数 */
+  revenue_cny: number | null;
   prev_revenue_cny: number | null;
-  revenue_source: 'settled' | 'mixed' | 'real_ecpm_estimated' | 'config_ecpm_estimated';
+  /**
+   * - settled：窗口内所有自然日均已出账（官方真值）
+   * - partial_settled：多日窗口包含已出账日与未出账日（如近 7 天含今天），revenue_cny 仅汇总已出账真值
+   * - iap_only：广告尚未出账或渠道无官方账单，但窗口内存在真实 IAP 内购收入
+   * - pending：微信/抖音流量主 T+1 尚未出账（如今天或凌晨尚未出账的昨天），且无 IAP
+   * - unsupported：TapTap/华为/快手等暂无官方流量主账单接口，且无 IAP
+   */
+  revenue_source: 'settled' | 'partial_settled' | 'iap_only' | 'pending' | 'unsupported';
+  /** 官方流量主最新已出账自然日水位（YYYY-MM-DD，严格 < 今天）；无官方接口渠道为 null */
+  settled_through_date: string | null;
+  /** 窗口内已出账自然日数 */
+  settled_days: number;
+  /** 窗口内未出账自然日数 */
+  unsettled_days: number;
+  /** 本游戏最近一个有真实结算收入的自然日（供今日未出账时副标题参考） */
+  latest_settled_date: string | null;
+  /** 本游戏最近一个已出账日的真实结算收入（元） */
+  latest_settled_revenue_cny: number | null;
+  /** 近 14 个已结算自然日加权真实 eCPM（元/千曝，仅作副标题参考，不冒充当日真实 eCPM） */
+  recent_real_ecpm_cny: number | null;
   iap_revenue_cny: number;
   paying_users: number;
   pay_rate: number | null;
   arppu_cny: number | null;
-  arpdau_cny: number;
+  /** 仅按已结算自然日真值计算（已结收入 ÷ 已结活跃人日）；未出账日为 null */
+  arpdau_cny: number | null;
   prev_arpdau_cny: number | null;
-  arpu_cny: number;
-  ecpm_cny: number;
+  arpu_cny: number | null;
+  /** 仅当窗口内存在流量主结算真实曝光时返回真值 eCPM；未出账或 0 曝光返回 null */
+  ecpm_cny: number | null;
   prev_ecpm_cny: number | null;
-  ecpm_source: 'publisher_settled' | 'recent_real_ecpm' | 'config_ecpm';
+  ecpm_source: 'publisher_settled' | 'pending' | 'no_impressions' | 'unsupported';
   ad_uau: number;
   ad_penetration_rate: number;
   prev_ad_penetration_rate: number | null;
@@ -101,7 +123,8 @@ export interface CoreDashboardPublishing {
   paid_cpi_cny: number | null;
   paid_attributed_new_users: number;
   break_even_cpi_cny: number | null;
-  net_margin_cny: number;
+  /** 净毛利 = 已出账真实收入 - 对应已出账日投放消耗；收入未出账时为 null */
+  net_margin_cny: number | null;
   prev_net_margin_cny: number | null;
   d0_roas: number | null;
   prev_d0_roas: number | null;
@@ -132,8 +155,9 @@ export interface CoreDashboardDailyRow {
   new_users: number;
   returning_users: number;
   spend_cny: number;
-  revenue_cny: number;
-  revenue_source: 'settled' | 'estimated';
+  /** 官方已出账真实收入（流量主 T+1 + 真实 IAP）；未出账或无官方账单且无 IAP 时为 null */
+  revenue_cny: number | null;
+  revenue_source: 'settled' | 'iap_only' | 'pending' | 'unsupported';
   arpdau_cny: number | null;
   ecpm_cny: number | null;
   cpi_cny: number | null;

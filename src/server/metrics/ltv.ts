@@ -268,9 +268,15 @@ export async function buildSlotEcpmCalibration(
  * 手动传入 from/to 时不受这个上限约束，用来补指定的历史区间。
  */
 const SCHEDULED_RECOMPUTE_DAYS = 7;
+/** Cohort LTV 基于持久化的 analytics_user_daily 计算，必须回溯 45 天才能让 D7 / D14 / D30 持续成熟 */
+const SCHEDULED_COHORT_LTV_RECOMPUTE_DAYS = 45;
 
 function scheduledRecomputeFrom(today: string): string {
   return addDays(today, -(SCHEDULED_RECOMPUTE_DAYS - 1));
+}
+
+function scheduledCohortLtvRecomputeFrom(today: string): string {
+  return addDays(today, -(SCHEDULED_COHORT_LTV_RECOMPUTE_DAYS - 1));
 }
 
 function resolveUserDailyRange(
@@ -621,7 +627,7 @@ export async function recomputeCohortLtv(
   let inserted = 0;
   for (const platform of PRECOMPUTE_PLATFORMS) {
     const userRows = await listUserDailyRows(gameKey, platform);
-    const platformFrom = options.fromCohortDate || scheduledRecomputeFrom(today);
+    const platformFrom = options.fromCohortDate || scheduledCohortLtvRecomputeFrom(today);
     const platformTo = options.toCohortDate || today;
     if (!fromCohortDate || platformFrom < fromCohortDate) fromCohortDate = platformFrom;
     if (!toCohortDate || platformTo > toCohortDate) toCohortDate = platformTo;
@@ -668,11 +674,19 @@ export async function getLtvOverview(
   let notice =
     'LTV 收入优先使用已录入的微信真实 eCPM 计价；缺少真实收入/曝光的日期回退到预估 eCPM，因此仍是按广告展示分摊后的 cohort 收入口径。';
   let rows = await listCohortLtvRows(gameKey, fromCohortDate, toCohortDate, platformKey);
-  // 冷启动兜底：该平台预聚合尚未回算完时，临时用按平台的 user_daily 内存重算一次。
-  if (rows.length === 0 && platformKey) {
-    const userRows = await listUserDailyRows(gameKey, platformKey);
-    rows = buildCohortLtvRows(gameKey, userRows, fromCohortDate, toCohortDate, platformKey);
-    notice += '（预聚合暂无该平台数据，已实时重算兜底）';
+  // 冷启动或全渠道（platform=''）兜底：表里没有对应平台行时，从持久化的 analytics_user_daily 实时汇总一次
+  if (rows.length === 0) {
+    const rawUserRows = await listUserDailyRows(gameKey, platformKey);
+    const userRows = !platformKey
+      ? (() => {
+          const hasTyped = rawUserRows.some((r) => Boolean(r.platform));
+          return hasTyped ? rawUserRows.filter((r) => Boolean(r.platform)) : rawUserRows;
+        })()
+      : rawUserRows;
+    if (userRows.length > 0) {
+      rows = buildCohortLtvRows(gameKey, userRows, fromCohortDate, toCohortDate, platformKey);
+      notice += platformKey ? '（预聚合暂无该平台数据，已实时重算兜底）' : '（全渠道按持久化日表实时汇总）';
+    }
   } else if (platformKey) {
     notice += '（数据来自定时预聚合，按平台）';
   }

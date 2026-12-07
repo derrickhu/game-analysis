@@ -290,6 +290,34 @@ async function listFirstDeviceEvents(
   );
 }
 
+interface ActiveDailyRow {
+  user_key: string;
+  date_key: string;
+}
+
+async function listActiveUserDailyDates(
+  gameKey: string,
+  cohortDate: string,
+  maxAge: number,
+  userKeys: string[],
+  platform?: string,
+): Promise<ActiveDailyRow[]> {
+  const toDate = addDays(cohortDate, maxAge);
+  const platformParams = platformSqlParams(platform);
+  return queryByUserBatches<ActiveDailyRow>(
+    gameKey,
+    userKeys,
+    (placeholders) =>
+      `SELECT user_key, date_key
+         FROM analytics_user_daily
+        WHERE game_key = ?
+          AND user_key IN (${placeholders})
+          AND is_active = 1
+          AND date_key BETWEEN ? AND ?${PLATFORM_SQL}`,
+    (batch) => [...batch, cohortDate, toDate, ...platformParams],
+  );
+}
+
 async function listActiveEvents(
   gameKey: string,
   cohortDate: string,
@@ -336,8 +364,10 @@ export async function getRetentionCohortOverview(
     };
   }
 
-  const [deviceEvents, activeEvents] = await Promise.all([
+  // 合并持久化的 analytics_user_daily（无 7 天清理限制）与近 7 天实时 analytics_events，确保 D7/D14/D30 永不丢活跃记录
+  const [deviceEvents, activeDailyRows, activeEvents] = await Promise.all([
     listFirstDeviceEvents(gameKey, cohortDate, userKeys, platform),
+    listActiveUserDailyDates(gameKey, cohortDate, maxAge, userKeys, platform).catch(() => []),
     listActiveEvents(gameKey, cohortDate, maxAge, userKeys, platform),
   ]);
 
@@ -356,6 +386,13 @@ export async function getRetentionCohortOverview(
   }
 
   const retainedByUserAge = new Map<string, Set<number>>();
+  for (const row of activeDailyRows) {
+    const ageDay = diffDays(cohortDate, String(row.date_key));
+    if (ageDay < 0 || ageDay > maxAge) continue;
+    const set = retainedByUserAge.get(row.user_key) || new Set<number>();
+    set.add(ageDay);
+    retainedByUserAge.set(row.user_key, set);
+  }
   for (const row of activeEvents) {
     const ageDay = diffDays(cohortDate, toLocalDateKey(Number(row.event_ts)));
     if (ageDay < 0 || ageDay > maxAge) continue;
@@ -572,6 +609,39 @@ async function computeRetentionCohortRangeRealtime(
   );
 }
 
+async function listAggregatedAllPlatformRetentionRows(
+  gameKey: string,
+  fromDate: string,
+  toDate: string,
+  maxAge: number,
+): Promise<RetentionAggregateRow[]> {
+  await ensureRetentionTable();
+  const pool = await getMysqlPool();
+  const [rows] = await pool.query(
+    `SELECT game_key,
+            cohort_date,
+            '' AS platform,
+            segment_type,
+            age_day,
+            SUM(cohort_size) AS cohort_size,
+            CASE WHEN MIN(is_complete_day) = 1 THEN SUM(COALESCE(retained_users, 0)) ELSE NULL END AS retained_users,
+            CASE WHEN MIN(is_complete_day) = 1 AND SUM(cohort_size) > 0
+                 THEN ROUND(SUM(COALESCE(retained_users, 0)) / SUM(cohort_size), 4)
+                 ELSE NULL END AS retention_rate,
+            MIN(is_complete_day) AS is_complete_day,
+            MAX(updated_at) AS updated_at
+       FROM analytics_cohort_retention_daily
+      WHERE game_key = ?
+        AND platform != ''
+        AND cohort_date BETWEEN ? AND ?
+        AND age_day <= ?
+      GROUP BY game_key, cohort_date, segment_type, age_day
+      ORDER BY cohort_date ASC, segment_type ASC, age_day ASC`,
+    [gameKey, fromDate, toDate, maxAge],
+  );
+  return rows as RetentionAggregateRow[];
+}
+
 export async function getRetentionCohortRangeOverview(
   gameKey: string,
   fromDate: string,
@@ -609,7 +679,11 @@ export async function getRetentionCohortRangeOverview(
     };
   }
 
-  const rows = await listRetentionRows(gameKey, fromDate, toDate, maxAge, '');
+  // 未指定平台（全渠道/外部 AI 查询）：优先合并各渠道预聚合行，兼容历史无 platform 行
+  let rows = await listAggregatedAllPlatformRetentionRows(gameKey, fromDate, toDate, maxAge);
+  if (rows.length === 0) {
+    rows = await listRetentionRows(gameKey, fromDate, toDate, maxAge, '');
+  }
   const cohorts = buildCohortsFromRows(gameKey, rows, maxAge);
   return {
     game_key: gameKey,
@@ -650,7 +724,8 @@ export async function recomputeRetentionCohorts(
   const maxAge = Math.max(1, Math.min(30, Number(options.maxAge) || 30));
   const today = toLocalDateKey(Date.now());
   const toDate = options.toDate || addDays(today, -1);
-  const fromDate = options.fromDate || addDays(toDate, -30);
+  // 默认回溯最近 45 天队列，确保 D7 / D14 / D30 成熟留存每日持续推进，不再在 D6 被截断
+  const fromDate = options.fromDate || addDays(toDate, -44);
   let inserted = 0;
   for (const platform of PRECOMPUTE_PLATFORMS) {
     const cohortDates = await listCohortDatesInRange(gameKey, fromDate, toDate, platform);
