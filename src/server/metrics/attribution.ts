@@ -3,6 +3,7 @@ import { ensureUserFirstSeenTable } from '../user-first-seen';
 import {
   classifyChannelGroup,
   resolveWechatSceneSemantic,
+  type ChannelGroup,
 } from '../../shared/publishing';
 import { runGiftCodeBackfillForGame } from '../publishing-db';
 import {
@@ -220,17 +221,62 @@ function ageDay(firstSeenDate: string, dateKey: string): number {
   return Math.floor((dateStartTs(dateKey) - dateStartTs(firstSeenDate)) / 86_400_000);
 }
 
-function attributionType(params: Record<string, unknown>, provider: string): string {
+function isGenericPlaceholder(value: string): boolean {
+  if (!value) return true;
+  const lower = value.toLowerCase();
+  return (
+    lower === 'unknown' ||
+    lower === 'none' ||
+    lower === 'organic' ||
+    /^scene_\d+$/i.test(lower)
+  );
+}
+
+function providerFromSceneGroup(group: ChannelGroup): string {
+  switch (group) {
+    case 'paid_ua':
+      return 'tencent_ads';
+    case 'social_viral':
+      return 'share';
+    case 'organic_other':
+      return 'organic';
+    default:
+      return group;
+  }
+}
+
+function attributionType(params: Record<string, unknown>, provider: string, channelGroup?: string): string {
   if (str(params.click_id) || str(params.gdt_vid)) return 'click';
-  if (provider === 'share') return 'share';
+  if (provider === 'share' || channelGroup === 'social_viral') return 'share';
+  if (channelGroup === 'paid_ua') return 'click';
+  if (
+    channelGroup === 'official_pool' ||
+    channelGroup === 'creator_content' ||
+    channelGroup === 'cps_partner' ||
+    channelGroup === 'studio_matrix'
+  ) {
+    return str(params.campaign_id) || str(params.from_game) || str(params.cps_id) || str(params.creator_id)
+      ? 'parameter'
+      : 'scene';
+  }
   if (provider && provider !== 'unknown' && provider !== 'organic') return 'click';
   return provider === 'organic' ? 'organic' : 'unknown';
 }
 
-function matchType(params: Record<string, unknown>, provider: string): string {
+function matchType(params: Record<string, unknown>, provider: string, hasSceneSemantic = false): string {
   const match = str(params.match_source || params.attr_match_source);
   if (match === 'gdt_vid' || match === 'click_id' || match === 'cb') return 'deterministic';
-  if (match === 'campaign_params' || match === 'utm') return 'parameter';
+  if (
+    match === 'campaign_params' ||
+    match === 'utm' ||
+    str(params.from_game) ||
+    str(params.cps_id) ||
+    str(params.creator_id || params.kol_id) ||
+    str(params.inviter_id || params.from_uid || params.share_uid)
+  ) {
+    return 'parameter';
+  }
+  if (match === 'wechat_scene' || hasSceneSemantic) return 'scene';
   if (provider === 'organic') return 'organic';
   return 'fallback';
 }
@@ -239,6 +285,7 @@ function confidenceFor(match: string, type: string): number {
   if (match === 'deterministic') return 1;
   if (match === 'parameter') return 0.75;
   if (type === 'share') return 0.7;
+  if (match === 'scene') return type === 'organic' ? 0.5 : 0.65;
   if (type === 'organic') return 0.5;
   return 0.2;
 }
@@ -276,23 +323,28 @@ function touchpointFromEvent(row: RawEventRow): AttributionTouchpointRow | null 
   const touchId = str(params.touch_id) || `${row.event_id}:${source}`;
   const sceneSemantic = resolveWechatSceneSemantic(launchScene);
   const rawChannel = str(params.channel || params.attr_channel || params.utm_source);
+  const isOfficialPoolSystemReferrer =
+    provider === 'referrer_app' && sceneSemantic?.channel_group === 'official_pool';
   const normalizedChannel =
-    rawChannel && !/^scene_\d+$/i.test(rawChannel)
+    !isGenericPlaceholder(rawChannel) && !isOfficialPoolSystemReferrer
       ? rawChannel
-      : sceneSemantic?.channel || rawChannel || (clickId || gdtVid ? 'tencent_ads' : 'unknown');
+      : sceneSemantic?.channel || (clickId || gdtVid ? 'tencent_ads' : rawChannel || 'unknown');
   const normalizedProvider =
-    provider ||
-    (clickId || gdtVid
-      ? 'tencent_ads'
-      : fromGame
-        ? 'studio_matrix'
-        : cpsId
-          ? 'cps'
-          : creatorId
-            ? 'creator_content'
-            : inviterId
-              ? 'share'
-              : sceneSemantic?.channel_group || 'unknown');
+    !isGenericPlaceholder(provider) && !isOfficialPoolSystemReferrer
+      ? provider
+      : clickId || gdtVid
+        ? 'tencent_ads'
+        : fromGame
+          ? 'studio_matrix'
+          : cpsId
+            ? 'cps_partner'
+            : creatorId
+              ? 'creator_content'
+              : inviterId
+                ? 'share'
+                : sceneSemantic
+                  ? providerFromSceneGroup(sceneSemantic.channel_group)
+                  : provider || 'unknown';
   const channelGroup = classifyChannelGroup({
     channelGroup: str(params.channel_group || params.attr_channel_group),
     provider: normalizedProvider,
@@ -305,6 +357,13 @@ function touchpointFromEvent(row: RawEventRow): AttributionTouchpointRow | null 
     creatorId,
     inviterId,
   });
+  const rawMatchSource = str(params.match_source || params.attr_match_source);
+  const resolvedMatchSource =
+    rawMatchSource && rawMatchSource !== 'none' && !(rawMatchSource === 'organic' && sceneSemantic)
+      ? rawMatchSource
+      : sceneSemantic
+        ? 'wechat_scene'
+        : 'none';
   return {
     game_key: '',
     touch_id: touchId,
@@ -323,7 +382,7 @@ function touchpointFromEvent(row: RawEventRow): AttributionTouchpointRow | null 
     click_id: clickId,
     gdt_vid: gdtVid,
     launch_scene: launchScene,
-    match_source: str(params.match_source || params.attr_match_source) || (sceneSemantic ? 'wechat_scene' : 'none'),
+    match_source: resolvedMatchSource,
     is_first_touch: bool(params.is_first_touch) ? 1 : 0,
     raw_json: JSON.stringify(params),
     created_at: Date.now(),
@@ -415,7 +474,16 @@ async function listTouchpointsByUser(gameKey: string): Promise<Map<string, Attri
   return out;
 }
 
-/** 首触只认「注册当天」的启动触点，避免老用户投流后回流污染历史 cohort */
+function touchSignalScore(t: AttributionTouchpointRow): number {
+  if (t.click_id || t.gdt_vid) return 50;
+  if (t.campaign_id || t.creative_id) return 40;
+  if (t.is_first_touch === 1) return 30;
+  if (t.match_source && t.match_source !== 'none') return 20;
+  if (t.launch_scene) return 10;
+  return 0;
+}
+
+/** 首触只认「注册当天」的启动触点，避免老用户投流后回流污染历史 cohort；同一天优先选高信息量触点（如 attribution_touchpoint > 裸 session_start） */
 function selectRegistrationDayFirstTouch(
   firstSeenTs: number,
   touches: AttributionTouchpointRow[] | undefined,
@@ -426,7 +494,11 @@ function selectRegistrationDayFirstTouch(
   const dayEnd = dateEndTs(firstSeenDate);
   const onRegistrationDay = touches.filter((t) => t.event_ts >= dayStart && t.event_ts <= dayEnd);
   if (onRegistrationDay.length === 0) return undefined;
-  return onRegistrationDay.reduce((min, t) => (t.event_ts < min.event_ts ? t : min));
+  return onRegistrationDay.reduce((best, t) => {
+    const scoreDiff = touchSignalScore(t) - touchSignalScore(best);
+    if (scoreDiff !== 0) return scoreDiff > 0 ? t : best;
+    return t.event_ts < best.event_ts ? t : best;
+  });
 }
 
 export async function resolveUserAttribution(gameKey: string): Promise<number> {
@@ -442,14 +514,25 @@ export async function resolveUserAttribution(gameKey: string): Promise<number> {
       touchpointsByUser.get(user.user_key),
     );
     const raw = touch ? parseJsonObject(touch.raw_json) : {};
-    const provider = touch?.provider || 'organic';
-    const type = touch ? attributionType(raw, provider) : 'organic';
-    const match = touch ? matchType(raw, provider) : 'organic';
     const sceneSem = resolveWechatSceneSemantic(touch?.launch_scene);
+    const rawProvider = str(touch?.provider);
+    const rawChannel = str(touch?.channel);
+    const isOfficialPoolSystemReferrer =
+      rawProvider === 'referrer_app' && sceneSem?.channel_group === 'official_pool';
+    const provider =
+      touch
+        ? !isGenericPlaceholder(rawProvider) && !isOfficialPoolSystemReferrer
+          ? rawProvider
+          : sceneSem
+            ? providerFromSceneGroup(sceneSem.channel_group)
+            : rawProvider || 'organic'
+        : 'organic';
     const channel =
-      touch?.channel && !/^scene_\d+$/i.test(touch.channel)
-        ? touch.channel
-        : sceneSem?.channel || touch?.channel || provider;
+      touch
+        ? !isGenericPlaceholder(rawChannel) && !isOfficialPoolSystemReferrer
+          ? rawChannel
+          : sceneSem?.channel || rawChannel || provider
+        : 'organic';
     const channelGroup = classifyChannelGroup({
       channelGroup: str(touch?.channel_group || raw.channel_group),
       provider,
@@ -460,9 +543,11 @@ export async function resolveUserAttribution(gameKey: string): Promise<number> {
       fromGame: str(raw.from_game),
       cpsId: str(raw.cps_id),
       creatorId: str(raw.creator_id || raw.kol_id),
-      inviterId: str(raw.inviter_id),
-      attributionType: type,
+      inviterId: str(raw.inviter_id || raw.from_uid || raw.share_uid),
+      attributionType: provider === 'share' ? 'share' : undefined,
     });
+    const type = touch ? attributionType(raw, provider, channelGroup) : 'organic';
+    const match = touch ? matchType(raw, provider, !!sceneSem) : 'organic';
     return {
       game_key: gameKey,
       user_key: user.user_key,
@@ -594,7 +679,12 @@ export async function generatePostbackDryRun(
        FROM attributed_user_daily d
        LEFT JOIN user_attribution ua ON d.game_key = ua.game_key AND d.user_key = ua.user_key
       WHERE d.game_key = ? AND d.date_key BETWEEN ? AND ?
-        AND d.provider NOT IN ('organic', 'unknown')`,
+        AND (
+          d.channel_group = 'paid_ua'
+          OR d.provider IN ('tencent_ads', 'gdt', 'ocean', 'qianchuan', 'tiktok_ads', 'meta')
+          OR COALESCE(ua.click_id, '') <> ''
+          OR COALESCE(ua.gdt_vid, '') <> ''
+        )`,
     [gameKey, from, to],
   );
   const now = Date.now();

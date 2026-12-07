@@ -80,7 +80,7 @@ export interface WechatSceneSemantic {
   label: string;
 }
 
-/** 微信小游戏 launch_scene → 语义渠道字典（与 wechat_scene_map.json 1:1 同步） */
+/** 微信/抖音小游戏 launch_scene → 语义渠道字典（与 wechat_scene_map.json 1:1 同步） */
 export const WECHAT_SCENE_MAP: Record<string, WechatSceneSemantic> = {
   '1001': { channel_group: 'organic_other', channel: 'wx_discover_recent', label: '发现栏小程序主入口' },
   '1005': { channel_group: 'official_pool', channel: 'wx_search', label: '微信顶部搜索结果' },
@@ -92,6 +92,7 @@ export const WECHAT_SCENE_MAP: Record<string, WechatSceneSemantic> = {
   '1013': { channel_group: 'organic_other', channel: 'wx_qrcode', label: '相册选取二维码' },
   '1023': { channel_group: 'organic_other', channel: 'wx_desktop_revisit', label: '安卓桌面图标复访' },
   '1027': { channel_group: 'official_pool', channel: 'wx_search_recent', label: '顶部搜索使用过的小程序' },
+  '1030': { channel_group: 'organic_other', channel: 'wx_test_entry', label: '自动化测试/体验入口' },
   '1035': { channel_group: 'creator_content', channel: 'wx_official_account', label: '公众号自定义菜单' },
   '1037': { channel_group: 'cps_partner', channel: 'wx_miniprogram_jump', label: '其他小程序/小游戏跳转' },
   '1038': { channel_group: 'cps_partner', channel: 'wx_miniprogram_jump', label: '从其他小程序返回' },
@@ -103,7 +104,9 @@ export const WECHAT_SCENE_MAP: Record<string, WechatSceneSemantic> = {
   '1048': { channel_group: 'organic_other', channel: 'wx_wxacode', label: '长按识别小程序码' },
   '1049': { channel_group: 'organic_other', channel: 'wx_wxacode', label: '相册识别小程序码' },
   '1053': { channel_group: 'official_pool', channel: 'wx_search', label: '搜一搜结果页' },
+  '1055': { channel_group: 'official_pool', channel: 'wx_game_center', label: '微信官方网页/游戏中心入口' },
   '1058': { channel_group: 'creator_content', channel: 'wx_official_account', label: '公众号文章' },
+  '1067': { channel_group: 'paid_ua', channel: 'wx_oa_ad', label: '公众号文章广告' },
   '1069': { channel_group: 'cps_partner', channel: 'wx_app_jump', label: '外部App跳转' },
   '1074': { channel_group: 'creator_content', channel: 'wx_official_account', label: '公众号会话下发' },
   '1079': { channel_group: 'official_pool', channel: 'wx_game_center', label: '微信游戏中心' },
@@ -113,8 +116,10 @@ export const WECHAT_SCENE_MAP: Record<string, WechatSceneSemantic> = {
   '1095': { channel_group: 'paid_ua', channel: 'wx_ad_component', label: '小程序广告组件' },
   '1103': { channel_group: 'organic_other', channel: 'wx_revisit_bar', label: '发现栏我的小程序' },
   '1104': { channel_group: 'organic_other', channel: 'wx_revisit_bar', label: '聊天主界面下拉我的小程序' },
+  '1106': { channel_group: 'official_pool', channel: 'wx_search', label: '聊天主界面下拉顶部搜索打开' },
   '1117': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '微信小游戏推荐流' },
   '1131': { channel_group: 'organic_other', channel: 'wx_revisit_float', label: '浮窗打开' },
+  '1145': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '发现页推荐/服务入口' },
   '1154': { channel_group: 'social_viral', channel: 'wx_moments_share', label: '朋友圈单页模式' },
   '1155': { channel_group: 'social_viral', channel: 'wx_moments_share', label: '朋友圈单页打开小游戏' },
   '1157': { channel_group: 'creator_content', channel: 'wx_official_account', label: '服务号跳转' },
@@ -134,8 +139,19 @@ export const WECHAT_SCENE_MAP: Record<string, WechatSceneSemantic> = {
   '1228': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '微信小游戏推广池入口' },
   '1230': { channel_group: 'official_pool', channel: 'wx_game_circle', label: '微信游戏圈内容直达' },
   '1231': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '微信游戏推荐卡片' },
+  '1232': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '微信小游戏官方推广推荐组件' },
   '1256': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '小游戏PC端/发现推荐' },
   '1257': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '小游戏官方任务/活动池' },
+  '1271': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '微信小游戏发现流推荐' },
+  '1273': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '微信小游戏推荐入口' },
+  '1274': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '微信小游戏官方推广池入口' },
+  '1278': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '微信小游戏发现页卡片' },
+  '1281': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '微信小游戏推广池/官方发现页' },
+  '1295': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '微信小游戏推广位入口' },
+  '1297': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '微信小游戏官方推荐位' },
+  '1428': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '微信小游戏官方推荐卡片' },
+  '021043': { channel_group: 'official_pool', channel: 'dy_search', label: '抖音搜索入口' },
+  '022001': { channel_group: 'organic_other', channel: 'dy_sidebar_revisit', label: '抖音首页侧边栏复访' },
 };
 
 const VALID_CHANNEL_GROUPS = new Set<string>(CHANNEL_GROUP_ORDER);
@@ -169,7 +185,8 @@ export function classifyChannelGroup(input: {
   attributionType?: string;
 }): ChannelGroup {
   const explicit = normalizeChannelGroup(input.channelGroup);
-  if (explicit) return explicit;
+  // 若已显式归入具体渠道组则直接尊重；若仅为兜底 organic_other，允许按最新 scene 字典与确定性参数自动升级
+  if (explicit && explicit !== 'organic_other') return explicit;
 
   if (input.clickId || input.gdtVid) return 'paid_ua';
   if (input.fromGame) return 'studio_matrix';
@@ -183,6 +200,7 @@ export function classifyChannelGroup(input: {
     combined.includes('ocean') ||
     combined.includes('qianchuan') ||
     combined.includes('gdt') ||
+    combined.includes('wx_oa_ad') ||
     combined.includes('moments_ad') ||
     combined.includes('ad_component') ||
     combined.includes('paid') ||
@@ -211,6 +229,7 @@ export function classifyChannelGroup(input: {
   }
   if (
     combined.includes('wx_search') ||
+    combined.includes('dy_search') ||
     combined.includes('game_pool') ||
     combined.includes('game_circle') ||
     combined.includes('game_center') ||
