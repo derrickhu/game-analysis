@@ -268,6 +268,22 @@ export interface ClientReleaseControl {
   updated_at: number;
 }
 
+export interface ClientCrossPromoItem {
+  rule_id: number;
+  target_game_key: string;
+  target_app_id: string;
+  slot: string;
+  title: string;
+  subtitle: string;
+  badge_text: string;
+  gift_code: string;
+  creative_id: string;
+  campaign_id: string;
+  utm_query: string;
+  weight: number;
+  min_cleared_stage: number;
+}
+
 export interface ClientGameConfigResponse {
   ok: true;
   schema_version: number;
@@ -279,6 +295,8 @@ export interface ClientGameConfigResponse {
   gm: ClientGmConfig;
   /** 自主可控运行时版本闸门与灰度开关（向后兼容增量字段） */
   release_control?: ClientReleaseControl;
+  /** 工作室 15 游矩阵远程热配互推入口（向后兼容增量字段，无规则时为空数组） */
+  cross_promo?: ClientCrossPromoItem[];
   /** 预留：后续通用功能开关统一挂载在此，客户端无需改接口。 */
   features: Record<string, boolean | number | string>;
 }

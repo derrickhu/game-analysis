@@ -1,11 +1,14 @@
 import type mysql from 'mysql2/promise';
 
-import { resolveCanonicalGameKey } from '../shared/games';
+import { ALL_GAMES, getGameDescriptor, resolveCanonicalGameKey } from '../shared/games';
+import { type ClientCrossPromoItem } from '../shared/game-manage';
 import {
   CHANNEL_GROUP_META,
   CHANNEL_GROUP_ORDER,
+  STUDIO_GALAXIES,
   classifyChannelGroup,
   normalizeChannelGroup,
+  resolveGameGalaxy,
   resolveWechatSceneSemantic,
   type ChannelCostRecord,
   type ChannelCostType,
@@ -13,13 +16,19 @@ import {
   type CreativeFormat,
   type CreativeStatus,
   type GiftCodeAttributionRecord,
+  type MatrixCrossPromoRuleRecord,
+  type MatrixFunnelRuleRow,
+  type MatrixGamePoolRow,
   type OcpxGateCheckItem,
   type OcpxGateReport,
   type PromoCreativeRecord,
   type PublishingChannelGroupRow,
   type PublishingCodeBackfillRow,
   type PublishingCreativeRankRow,
+  type PublishingDecisionAction,
+  type PublishingDecisionCardRecord,
   type PublishingDigestResponse,
+  type StudioMatrixOverviewResponse,
 } from '../shared/publishing';
 import { initAttributionStorage } from './attribution-db';
 import { getMysqlPool, isMysqlMode } from './db';
@@ -147,6 +156,54 @@ export async function ensurePublishingTables(): Promise<void> {
       updated_at BIGINT NOT NULL,
       PRIMARY KEY (game_key, gift_code),
       INDEX idx_gcam_game_status (game_key, status)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS matrix_cross_promo_rules (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      source_game_key VARCHAR(32) NOT NULL,
+      target_game_key VARCHAR(32) NOT NULL,
+      target_app_id VARCHAR(64) NOT NULL DEFAULT '',
+      slot VARCHAR(48) NOT NULL DEFAULT 'lobby_float',
+      title VARCHAR(128) NOT NULL DEFAULT '',
+      subtitle VARCHAR(255) NOT NULL DEFAULT '',
+      badge_text VARCHAR(32) NOT NULL DEFAULT '同厂新作',
+      gift_code VARCHAR(32) NOT NULL DEFAULT '',
+      creative_id VARCHAR(128) NOT NULL DEFAULT '',
+      campaign_id VARCHAR(128) NOT NULL DEFAULT '',
+      utm_query VARCHAR(512) NOT NULL DEFAULT '',
+      weight INT NOT NULL DEFAULT 100,
+      min_cleared_stage INT NOT NULL DEFAULT 1,
+      enabled TINYINT(1) NOT NULL DEFAULT 0,
+      created_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL,
+      UNIQUE KEY uq_matrix_src_tgt_slot (source_game_key, target_game_key, slot),
+      KEY idx_matrix_src_enabled (source_game_key, enabled),
+      KEY idx_matrix_tgt (target_game_key)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS publishing_decision_cards (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      game_key VARCHAR(32) NOT NULL,
+      date_key VARCHAR(10) NOT NULL,
+      window_days INT NOT NULL DEFAULT 7,
+      verdict_level VARCHAR(24) NOT NULL DEFAULT 'cold_start',
+      headline VARCHAR(255) NOT NULL DEFAULT '',
+      summary_json LONGTEXT NOT NULL,
+      actions_json LONGTEXT NOT NULL,
+      gene_verdicts_json LONGTEXT NOT NULL,
+      markdown LONGTEXT NOT NULL,
+      approval_status VARCHAR(24) NOT NULL DEFAULT 'pending',
+      approved_by VARCHAR(64) NOT NULL DEFAULT '',
+      approved_note VARCHAR(255) NOT NULL DEFAULT '',
+      approved_at BIGINT NULL,
+      created_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL,
+      UNIQUE KEY uq_pdc_game_date (game_key, date_key),
+      KEY idx_pdc_game_updated (game_key, updated_at)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
 
@@ -1266,4 +1323,552 @@ export async function getPublishingDigest(options: {
     code_backfills: codeBackfills,
     ocpx_gate: ocpxGate,
   };
+}
+
+// ============================================================================
+// 6. 工作室 15 游矩阵跨游互推中控台（matrix_cross_promo_rules）
+// ============================================================================
+
+export interface UpsertMatrixRuleInput {
+  id?: number;
+  source_game_key: string;
+  target_game_key: string;
+  target_app_id?: string;
+  slot?: string;
+  title?: string;
+  subtitle?: string;
+  badge_text?: string;
+  gift_code?: string;
+  creative_id?: string;
+  campaign_id?: string;
+  utm_query?: string;
+  weight?: number;
+  min_cleared_stage?: number;
+  enabled?: boolean;
+}
+
+function buildMatrixUtmQuery(params: {
+  source: string;
+  slot: string;
+  campaign: string;
+  creative: string;
+}): string {
+  const qs = new URLSearchParams();
+  qs.set('utm_source', 'studio_matrix');
+  qs.set('utm_medium', params.slot || 'lobby_float');
+  if (params.campaign) qs.set('utm_campaign', params.campaign);
+  if (params.creative) qs.set('utm_content', params.creative);
+  qs.set('from_game', params.source);
+  return qs.toString();
+}
+
+function mapMatrixRuleRow(r: Record<string, unknown>): MatrixCrossPromoRuleRecord {
+  return {
+    id: Number(r.id),
+    source_game_key: String(r.source_game_key || ''),
+    target_game_key: String(r.target_game_key || ''),
+    target_app_id: String(r.target_app_id || ''),
+    slot: String(r.slot || 'lobby_float'),
+    title: String(r.title || ''),
+    subtitle: String(r.subtitle || ''),
+    badge_text: String(r.badge_text || '同厂新作'),
+    gift_code: String(r.gift_code || ''),
+    creative_id: String(r.creative_id || ''),
+    campaign_id: String(r.campaign_id || ''),
+    utm_query: String(r.utm_query || ''),
+    weight: Number(r.weight || 100),
+    min_cleared_stage: Number(r.min_cleared_stage ?? 1),
+    enabled: Number(r.enabled) === 1,
+    created_at: Number(r.created_at || 0),
+    updated_at: Number(r.updated_at || 0),
+  };
+}
+
+export async function listMatrixCrossPromoRules(filters?: {
+  sourceGameKey?: string;
+  targetGameKey?: string;
+  enabledOnly?: boolean;
+}): Promise<MatrixCrossPromoRuleRecord[]> {
+  await ensurePublishingTables();
+  const pool = await getMysqlPool();
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (filters?.sourceGameKey) {
+    where.push('source_game_key = ?');
+    params.push(resolveCanonicalGameKey(filters.sourceGameKey));
+  }
+  if (filters?.targetGameKey) {
+    where.push('target_game_key = ?');
+    params.push(resolveCanonicalGameKey(filters.targetGameKey));
+  }
+  if (filters?.enabledOnly) {
+    where.push('enabled = 1');
+  }
+  const sql = `SELECT * FROM matrix_cross_promo_rules ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY enabled DESC, weight DESC, updated_at DESC`;
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(sql, params);
+  return rows.map((r) => mapMatrixRuleRow(r as Record<string, unknown>));
+}
+
+export async function upsertMatrixCrossPromoRule(input: UpsertMatrixRuleInput): Promise<MatrixCrossPromoRuleRecord> {
+  await ensurePublishingTables();
+  const pool = await getMysqlPool();
+  const source = resolveCanonicalGameKey(cleanStr(input.source_game_key, 32));
+  const target = resolveCanonicalGameKey(cleanStr(input.target_game_key, 32));
+  if (!source || !target) throw new Error('source_game_key 与 target_game_key 不能为空');
+  if (source === target) throw new Error('源游戏与目标游戏不能相同');
+
+  const targetDesc = getGameDescriptor(target);
+  const slot = cleanStr(input.slot || 'lobby_float', 48) || 'lobby_float';
+  const targetAppId = cleanStr(input.target_app_id || targetDesc?.wechatAppId || '', 64);
+  const title = cleanStr(input.title || (targetDesc ? `《${targetDesc.displayName}》同厂新作` : target), 128);
+  const subtitle = cleanStr(input.subtitle || '点击复制专属福利口令并试玩兄弟新作', 255);
+  const badgeText = cleanStr(input.badge_text || '同厂新作', 32) || '同厂新作';
+  const giftCode = cleanStr(input.gift_code || '', 32).toUpperCase();
+  const campaignId = cleanStr(input.campaign_id || `${target}_matrix_p1`, 128);
+  const creativeId = cleanStr(input.creative_id || `${target}_mat_${source}_01`, 128);
+  const utmQuery = cleanStr(
+    input.utm_query || buildMatrixUtmQuery({ source, slot, campaign: campaignId, creative: creativeId }),
+    512,
+  );
+  const weight = Math.max(1, Math.min(1000, Math.round(Number(input.weight ?? 100) || 100)));
+  const minClearedStage = Math.max(0, Math.min(100, Math.round(Number(input.min_cleared_stage ?? 1))));
+  const enabled = input.enabled ? 1 : 0;
+  const now = Date.now();
+
+  if (input.id && Number.isFinite(Number(input.id))) {
+    await pool.query(
+      `UPDATE matrix_cross_promo_rules
+          SET source_game_key = ?, target_game_key = ?, target_app_id = ?, slot = ?, title = ?, subtitle = ?,
+              badge_text = ?, gift_code = ?, creative_id = ?, campaign_id = ?, utm_query = ?, weight = ?,
+              min_cleared_stage = ?, enabled = ?, updated_at = ?
+        WHERE id = ?`,
+      [
+        source,
+        target,
+        targetAppId,
+        slot,
+        title,
+        subtitle,
+        badgeText,
+        giftCode,
+        creativeId,
+        campaignId,
+        utmQuery,
+        weight,
+        minClearedStage,
+        enabled,
+        now,
+        Number(input.id),
+      ],
+    );
+    const [rows] = await pool.query<mysql.RowDataPacket[]>(
+      'SELECT * FROM matrix_cross_promo_rules WHERE id = ? LIMIT 1',
+      [Number(input.id)],
+    );
+    if (rows.length > 0) return mapMatrixRuleRow(rows[0] as Record<string, unknown>);
+  }
+
+  await pool.query(
+    `INSERT INTO matrix_cross_promo_rules
+      (source_game_key, target_game_key, target_app_id, slot, title, subtitle, badge_text, gift_code,
+       creative_id, campaign_id, utm_query, weight, min_cleared_stage, enabled, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE
+       target_app_id = VALUES(target_app_id),
+       title = VALUES(title),
+       subtitle = VALUES(subtitle),
+       badge_text = VALUES(badge_text),
+       gift_code = VALUES(gift_code),
+       creative_id = VALUES(creative_id),
+       campaign_id = VALUES(campaign_id),
+       utm_query = VALUES(utm_query),
+       weight = VALUES(weight),
+       min_cleared_stage = VALUES(min_cleared_stage),
+       enabled = VALUES(enabled),
+       updated_at = VALUES(updated_at)`,
+    [
+      source,
+      target,
+      targetAppId,
+      slot,
+      title,
+      subtitle,
+      badgeText,
+      giftCode,
+      creativeId,
+      campaignId,
+      utmQuery,
+      weight,
+      minClearedStage,
+      enabled,
+      now,
+      now,
+    ],
+  );
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    'SELECT * FROM matrix_cross_promo_rules WHERE source_game_key = ? AND target_game_key = ? AND slot = ? LIMIT 1',
+    [source, target, slot],
+  );
+  return mapMatrixRuleRow(rows[0] as Record<string, unknown>);
+}
+
+export async function deleteMatrixCrossPromoRule(id: number): Promise<boolean> {
+  await ensurePublishingTables();
+  const pool = await getMysqlPool();
+  const [res] = await pool.query<mysql.ResultSetHeader>('DELETE FROM matrix_cross_promo_rules WHERE id = ?', [id]);
+  return res.affectedRows > 0;
+}
+
+/** 供 `/api/client/v1/game-config` 非阻塞下发该源游当前生效的远程互推列表。 */
+export async function getActiveClientCrossPromo(sourceGameKey: string): Promise<ClientCrossPromoItem[]> {
+  if (!isMysqlMode()) return [];
+  await ensurePublishingTables();
+  const rules = await listMatrixCrossPromoRules({ sourceGameKey, enabledOnly: true });
+  return rules
+    .filter((r) => Boolean(r.target_app_id))
+    .map((r) => ({
+      rule_id: r.id,
+      target_game_key: r.target_game_key,
+      target_app_id: r.target_app_id,
+      slot: r.slot,
+      title: r.title,
+      subtitle: r.subtitle,
+      badge_text: r.badge_text,
+      gift_code: r.gift_code,
+      creative_id: r.creative_id,
+      campaign_id: r.campaign_id,
+      utm_query: r.utm_query,
+      weight: r.weight,
+      min_cleared_stage: r.min_cleared_stage,
+    }));
+}
+
+/** 一键为指定目标游戏初始化 Top-5 高活兄弟游戏互推规则（默认仅开启已验证的 songjiang，其余就绪待负责人一键开启）。 */
+export async function seedPilotMatrixRules(targetGameKey: string): Promise<{ seeded: number; rules: MatrixCrossPromoRuleRecord[] }> {
+  const target = resolveCanonicalGameKey(targetGameKey || 'biehuang');
+  const targetDesc = getGameDescriptor(target);
+  const targetName = targetDesc?.displayName || target;
+  const seeds: Array<{ source: string; slot: string; code: string; enabled: boolean; weight: number; badge: string }> = [
+    { source: 'songjiang', slot: 'lobby_float', code: 'MAT01', enabled: true, weight: 120, badge: '梁山新作' },
+    { source: 'blackrosa', slot: 'settle_card', code: 'MAT02', enabled: false, weight: 110, badge: '同厂新作' },
+    { source: 'jiancai', slot: 'lobby_float', code: 'MAT03', enabled: false, weight: 100, badge: '同厂新作' },
+    { source: 'hotpot', slot: 'welfare_wall', code: 'MAT04', enabled: false, weight: 90, badge: '试玩领礼' },
+    { source: 'huahua', slot: 'welfare_wall', code: 'MAT05', enabled: false, weight: 80, badge: '试玩领礼' },
+  ];
+  const created: MatrixCrossPromoRuleRecord[] = [];
+  for (const s of seeds) {
+    if (s.source === target) continue;
+    const r = await upsertMatrixCrossPromoRule({
+      source_game_key: s.source,
+      target_game_key: target,
+      slot: s.slot,
+      title: `《${targetName}》· 水泊割草新作`,
+      subtitle: `输入专属口令 ${s.code} 立领招募令与元宝礼`,
+      badge_text: s.badge,
+      gift_code: s.code,
+      creative_id: `${target}_mat_${s.source}_01`,
+      campaign_id: `${target}_matrix_p1`,
+      weight: s.weight,
+      min_cleared_stage: 1,
+      enabled: s.enabled,
+    });
+    created.push(r);
+  }
+  return { seeded: created.length, rules: created };
+}
+
+export async function getStudioMatrixOverview(params?: {
+  days?: number;
+  targetGameKey?: string;
+}): Promise<StudioMatrixOverviewResponse> {
+  await ensurePublishingTables();
+  await initAttributionStorage();
+  const pool = await getMysqlPool();
+  const days = Math.max(1, Math.min(90, Number(params?.days || 7)));
+  const targetKey = params?.targetGameKey ? resolveCanonicalGameKey(params.targetGameKey) : '';
+  const toDate = toShanghaiDateKey(Date.now());
+  const fromDate = addDays(toDate, -(days - 1));
+  const fromTs = dateStartTs(fromDate);
+  const toTs = dateEndTs(toDate);
+
+  // 1) 15 游近 N 天真实 WAU
+  const [wauRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT game_key, COUNT(DISTINCT user_id) AS wau
+       FROM attributed_user_daily
+      WHERE date_key >= ? AND date_key <= ?
+      GROUP BY game_key`,
+    [fromDate, toDate],
+  );
+  const wauMap = new Map<string, number>();
+  for (const r of wauRows) {
+    const gk = resolveCanonicalGameKey(String(r.game_key || ''));
+    wauMap.set(gk, (wauMap.get(gk) || 0) + Number(r.wau || 0));
+  }
+
+  // 2) 全部规则
+  const allRules = await listMatrixCrossPromoRules();
+
+  // 3) 源游出站点击数（cross_promo_click 事件）
+  const clickMap = new Map<string, number>();
+  try {
+    const [clickRows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT game_key,
+              COALESCE(JSON_UNQUOTE(JSON_EXTRACT(payload_json, '$.target_game')), '') AS target_game,
+              COUNT(1) AS clicks
+         FROM analytics_events
+        WHERE event_name = 'cross_promo_click'
+          AND event_ts >= ? AND event_ts <= ?
+        GROUP BY game_key, target_game`,
+      [fromTs, toTs],
+    );
+    for (const r of clickRows) {
+      const src = resolveCanonicalGameKey(String(r.game_key || ''));
+      const tgt = resolveCanonicalGameKey(String(r.target_game || ''));
+      const k = `${src}::${tgt}`;
+      clickMap.set(k, (clickMap.get(k) || 0) + Number(r.clicks || 0));
+    }
+  } catch {
+    // 若历史环境无该事件则保持 0
+  }
+
+  // 4) 目标游矩阵归因激活、D1 与估算 LTV
+  const installMap = new Map<string, { installs: number; d1: number; rev: number }>();
+  try {
+    const [instRows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT ua.game_key AS target_game,
+              COALESCE(JSON_UNQUOTE(JSON_EXTRACT(ua.raw_json, '$.from_game')), ua.channel, '') AS src_hint,
+              COUNT(DISTINCT ua.user_id) AS installs,
+              SUM(CASE WHEN EXISTS (
+                SELECT 1 FROM attributed_user_daily d2
+                 WHERE d2.game_key = ua.game_key
+                   AND d2.user_id = ua.user_id
+                   AND d2.date_key = DATE_FORMAT(DATE_ADD(STR_TO_DATE(ua.first_date, '%Y-%m-%d'), INTERVAL 1 DAY), '%Y-%m-%d')
+              ) THEN 1 ELSE 0 END) AS d1_users
+         FROM user_attribution ua
+        WHERE ua.channel_group = 'studio_matrix'
+          AND ua.first_date >= ? AND ua.first_date <= ?
+        GROUP BY ua.game_key, src_hint`,
+      [fromDate, toDate],
+    );
+    for (const r of instRows) {
+      const tgt = resolveCanonicalGameKey(String(r.target_game || ''));
+      const src = resolveCanonicalGameKey(String(r.src_hint || '').replace(/^matrix_/, ''));
+      const k = `${src}::${tgt}`;
+      const cur = installMap.get(k) || { installs: 0, d1: 0, rev: 0 };
+      cur.installs += Number(r.installs || 0);
+      cur.d1 += Number(r.d1_users || 0);
+      installMap.set(k, cur);
+    }
+  } catch {
+    // 兼容空归因表
+  }
+
+  const outboundActiveCount = new Map<string, number>();
+  const inboundActiveCount = new Map<string, number>();
+  for (const r of allRules) {
+    if (!r.enabled) continue;
+    outboundActiveCount.set(r.source_game_key, (outboundActiveCount.get(r.source_game_key) || 0) + 1);
+    inboundActiveCount.set(r.target_game_key, (inboundActiveCount.get(r.target_game_key) || 0) + 1);
+  }
+
+  const poolRows: MatrixGamePoolRow[] = ALL_GAMES.map((g) => ({
+    game_key: g.gameKey,
+    display_name: g.displayName,
+    galaxy: resolveGameGalaxy(g.gameKey),
+    wechat_app_id: g.wechatAppId || '',
+    wau: wauMap.get(g.gameKey) || 0,
+    active_outbound_rules: outboundActiveCount.get(g.gameKey) || 0,
+    active_inbound_rules: inboundActiveCount.get(g.gameKey) || 0,
+  }));
+
+  const galaxies = STUDIO_GALAXIES.map((gal) => {
+    const games = poolRows
+      .filter((p) => p.galaxy === gal.id)
+      .sort((a, b) => b.wau - a.wau);
+    const total_wau = games.reduce((sum, x) => sum + x.wau, 0);
+    return { ...gal, total_wau, games };
+  });
+
+  const filteredRules = targetKey ? allRules.filter((r) => r.target_game_key === targetKey || r.source_game_key === targetKey) : allRules;
+  const rules: MatrixFunnelRuleRow[] = filteredRules.map((r) => {
+    const pairKey = `${r.source_game_key}::${r.target_game_key}`;
+    const clicks = clickMap.get(pairKey) || 0;
+    const inst = installMap.get(pairKey) || { installs: 0, d1: 0, rev: 0 };
+    return {
+      ...r,
+      source_display_name: getGameDescriptor(r.source_game_key)?.displayName || r.source_game_key,
+      target_display_name: getGameDescriptor(r.target_game_key)?.displayName || r.target_game_key,
+      source_galaxy: resolveGameGalaxy(r.source_game_key),
+      target_galaxy: resolveGameGalaxy(r.target_game_key),
+      source_wau: wauMap.get(r.source_game_key) || 0,
+      clicks,
+      attributed_installs: inst.installs,
+      click_to_install_rate: clicks > 0 ? round4(inst.installs / clicks) : null,
+      d1_retention_rate: inst.installs > 0 ? round4(inst.d1 / inst.installs) : null,
+      avg_ltv_estimated_cny: inst.installs > 0 && inst.rev > 0 ? round2(inst.rev / inst.installs) : null,
+    };
+  });
+
+  const activeSourcesToTarget = new Set(
+    allRules.filter((r) => r.enabled && (!targetKey || r.target_game_key === targetKey)).map((r) => r.source_game_key),
+  );
+  const opportunities = poolRows
+    .filter((p) => p.game_key !== targetKey && p.wau > 0 && !activeSourcesToTarget.has(p.game_key))
+    .sort((a, b) => b.wau - a.wau);
+
+  const totalStudioWau = poolRows.reduce((s, x) => s + x.wau, 0);
+  const nonTargetWau = poolRows.filter((x) => x.game_key !== targetKey).reduce((s, x) => s + x.wau, 0);
+
+  return {
+    ok: true,
+    window_days: days,
+    target_game_key: targetKey,
+    total_studio_wau: totalStudioWau,
+    non_target_wau: nonTargetWau,
+    active_rule_count: allRules.filter((r) => r.enabled).length,
+    galaxies,
+    rules,
+    opportunities,
+  };
+}
+
+// ============================================================================
+// 7. AI 48h 作战决策卡（publishing_decision_cards，老板一键拍板）
+// ============================================================================
+
+export interface UpsertDecisionCardInput {
+  game_key: string;
+  date_key?: string;
+  window_days?: number;
+  verdict_level?: string;
+  headline: string;
+  summary?: Record<string, unknown>;
+  actions?: PublishingDecisionAction[];
+  gene_verdicts?: Array<Record<string, unknown>>;
+  markdown?: string;
+}
+
+function mapDecisionCardRow(r: Record<string, unknown>): PublishingDecisionCardRecord {
+  const parseArr = (raw: unknown): unknown[] => {
+    if (Array.isArray(raw)) return raw;
+    if (typeof raw === 'string' && raw.trim()) {
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  };
+  const statusRaw = String(r.approval_status || 'pending');
+  const approvalStatus: 'pending' | 'approved' | 'rejected' =
+    statusRaw === 'approved' || statusRaw === 'rejected' ? statusRaw : 'pending';
+  const levelRaw = String(r.verdict_level || 'cold_start');
+  const verdictLevel: 'cold_start' | 'growing' | 'scale_ready' =
+    levelRaw === 'growing' || levelRaw === 'scale_ready' ? levelRaw : 'cold_start';
+  return {
+    id: Number(r.id),
+    game_key: String(r.game_key || ''),
+    date_key: String(r.date_key || ''),
+    window_days: Number(r.window_days || 7),
+    verdict_level: verdictLevel,
+    headline: String(r.headline || ''),
+    summary: parseJsonObject(r.summary_json),
+    actions: parseArr(r.actions_json) as PublishingDecisionAction[],
+    gene_verdicts: parseArr(r.gene_verdicts_json) as Array<Record<string, unknown>>,
+    markdown: String(r.markdown || ''),
+    approval_status: approvalStatus,
+    approved_by: String(r.approved_by || ''),
+    approved_note: String(r.approved_note || ''),
+    approved_at: r.approved_at != null ? Number(r.approved_at) : null,
+    created_at: Number(r.created_at || 0),
+    updated_at: Number(r.updated_at || 0),
+  };
+}
+
+export async function listPublishingDecisionCards(gameKey?: string, limit = 15): Promise<PublishingDecisionCardRecord[]> {
+  await ensurePublishingTables();
+  const pool = await getMysqlPool();
+  const safeLimit = Math.max(1, Math.min(50, Math.round(limit)));
+  if (gameKey) {
+    const [rows] = await pool.query<mysql.RowDataPacket[]>(
+      'SELECT * FROM publishing_decision_cards WHERE game_key = ? ORDER BY date_key DESC, updated_at DESC LIMIT ?',
+      [resolveCanonicalGameKey(gameKey), safeLimit],
+    );
+    return rows.map((r) => mapDecisionCardRow(r as Record<string, unknown>));
+  }
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    'SELECT * FROM publishing_decision_cards ORDER BY date_key DESC, updated_at DESC LIMIT ?',
+    [safeLimit],
+  );
+  return rows.map((r) => mapDecisionCardRow(r as Record<string, unknown>));
+}
+
+export async function upsertPublishingDecisionCard(
+  input: UpsertDecisionCardInput,
+): Promise<PublishingDecisionCardRecord> {
+  await ensurePublishingTables();
+  const pool = await getMysqlPool();
+  const gk = resolveCanonicalGameKey(cleanStr(input.game_key, 32));
+  if (!gk) throw new Error('game_key 不能为空');
+  const dateKey = cleanStr(input.date_key || toShanghaiDateKey(Date.now()), 10);
+  const windowDays = Math.max(1, Math.min(90, Number(input.window_days || 7)));
+  const verdictLevel = ['cold_start', 'growing', 'scale_ready'].includes(String(input.verdict_level || ''))
+    ? String(input.verdict_level)
+    : 'cold_start';
+  const headline = cleanStr(input.headline || '', 255);
+  const summaryJson = JSON.stringify(input.summary || {});
+  const actionsJson = JSON.stringify(input.actions || []);
+  const geneJson = JSON.stringify(input.gene_verdicts || []);
+  const markdown = String(input.markdown || '');
+  const now = Date.now();
+
+  await pool.query(
+    `INSERT INTO publishing_decision_cards
+      (game_key, date_key, window_days, verdict_level, headline, summary_json, actions_json,
+       gene_verdicts_json, markdown, approval_status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+     ON DUPLICATE KEY UPDATE
+       window_days = VALUES(window_days),
+       verdict_level = VALUES(verdict_level),
+       headline = VALUES(headline),
+       summary_json = VALUES(summary_json),
+       actions_json = VALUES(actions_json),
+       gene_verdicts_json = VALUES(gene_verdicts_json),
+       markdown = VALUES(markdown),
+       updated_at = VALUES(updated_at)`,
+    [gk, dateKey, windowDays, verdictLevel, headline, summaryJson, actionsJson, geneJson, markdown, now, now],
+  );
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    'SELECT * FROM publishing_decision_cards WHERE game_key = ? AND date_key = ? LIMIT 1',
+    [gk, dateKey],
+  );
+  return mapDecisionCardRow(rows[0] as Record<string, unknown>);
+}
+
+export async function reviewPublishingDecisionCard(input: {
+  id: number;
+  status: 'approved' | 'rejected' | 'pending';
+  actor?: string;
+  note?: string;
+}): Promise<PublishingDecisionCardRecord | null> {
+  await ensurePublishingTables();
+  const pool = await getMysqlPool();
+  const now = Date.now();
+  const actor = cleanStr(input.actor || 'producer', 64);
+  const note = cleanStr(input.note || '', 255);
+  const approvedAt = input.status === 'pending' ? null : now;
+  const [res] = await pool.query<mysql.ResultSetHeader>(
+    `UPDATE publishing_decision_cards
+        SET approval_status = ?, approved_by = ?, approved_note = ?, approved_at = ?, updated_at = ?
+      WHERE id = ?`,
+    [input.status, actor, note, approvedAt, now, Number(input.id)],
+  );
+  if (res.affectedRows === 0) return null;
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    'SELECT * FROM publishing_decision_cards WHERE id = ? LIMIT 1',
+    [Number(input.id)],
+  );
+  return rows.length ? mapDecisionCardRow(rows[0] as Record<string, unknown>) : null;
 }

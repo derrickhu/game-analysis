@@ -50,6 +50,10 @@ import {
   type PublishingDigestResponse,
 } from '../../shared/publishing';
 import { GameIcon } from '../components/GameIcon';
+import {
+  PublishingDecisionCardsPanel,
+  StudioMatrixConsolePanel,
+} from '../components/PublishingMatrixAndCardsPanel';
 import { fetchJson } from '../fetchJson';
 
 const { Text, Title } = Typography;
@@ -1019,6 +1023,16 @@ export function PublishingPage() {
                   />
                 </Space>
               ),
+            },
+            {
+              key: 'matrix',
+              label: '15 游矩阵中控台',
+              children: <StudioMatrixConsolePanel targetGameKey={gameKey} days={daysPreset} />,
+            },
+            {
+              key: 'decision_cards',
+              label: 'AI 48h 作战决策卡',
+              children: <PublishingDecisionCardsPanel gameKey={gameKey} />,
             },
           ]}
         />

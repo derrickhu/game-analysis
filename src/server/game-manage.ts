@@ -32,6 +32,7 @@ import {
   upsertPlayerIdentity,
 } from './game-identity';
 import { resolveClientReleaseControl } from './game-release';
+import { getActiveClientCrossPromo } from './publishing-db';
 
 const DEFAULT_CLIENT_TTL_SEC = 300;
 
@@ -827,6 +828,10 @@ export async function resolveClientGameConfig(
       }).catch(() => undefined)
     : undefined;
 
+  const crossPromo = gameKey
+    ? await getActiveClientCrossPromo(gameKey).catch(() => undefined)
+    : undefined;
+
   const baseResponse: ClientGameConfigResponse = {
     ok: true,
     schema_version: GAME_MANAGE_SCHEMA_VERSION,
@@ -845,6 +850,7 @@ export async function resolveClientGameConfig(
       expires_at: null,
     },
     release_control: releaseControl,
+    cross_promo: crossPromo,
     features: releaseControl?.feature_flags || {},
   };
 

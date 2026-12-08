@@ -412,3 +412,135 @@ export interface PublishingDigestResponse {
   code_backfills: PublishingCodeBackfillRow[];
   ocpx_gate: OcpxGateReport;
 }
+
+// ============================================================================
+// 工作室 15 游矩阵中控台 & AI 48h 作战决策卡共享协议（AI Publishing OS v1）
+// ============================================================================
+
+export type StudioGalaxyId = 'strategy_td' | 'casual_puzzle' | 'narrative_dress';
+
+export interface StudioGalaxyMeta {
+  id: StudioGalaxyId;
+  label: string;
+  shortLabel: string;
+  color: string;
+  audience: string;
+  gameKeys: string[];
+}
+
+export const STUDIO_GALAXIES: StudioGalaxyMeta[] = [
+  {
+    id: 'strategy_td',
+    label: '星系 A · 策略塔防 / 割草爽游',
+    shortLabel: '塔防割草群',
+    color: '#2563EB',
+    audience: '泛男/策略解压、长局高 eCPM',
+    gameKeys: ['biehuang', 'songjiang', 'blackrosa', 'mohuo', 'wujin_wenzhang', 'cunkou'],
+  },
+  {
+    id: 'casual_puzzle',
+    label: '星系 B · 轻度休闲 / 摸鱼消除',
+    shortLabel: '轻度休闲群',
+    color: '#0D9488',
+    audience: '全年龄泛用户、高自然裂变',
+    gameKeys: ['jiancai', 'hotpot', 'petTower', 'caizhu', 'naiyou'],
+  },
+  {
+    id: 'narrative_dress',
+    label: '星系 C · 治愈装扮 / 剧情经营',
+    shortLabel: '治愈剧情群',
+    color: '#DB2777',
+    audience: '女性向/强情绪/小红书高转化',
+    gameKeys: ['huahua', 'dresssort', 'duanju', 'mori'],
+  },
+];
+
+export function resolveGameGalaxy(gameKey: string): StudioGalaxyId {
+  for (const g of STUDIO_GALAXIES) {
+    if (g.gameKeys.includes(gameKey)) return g.id;
+  }
+  return 'casual_puzzle';
+}
+
+export interface MatrixCrossPromoRuleRecord {
+  id: number;
+  source_game_key: string;
+  target_game_key: string;
+  target_app_id: string;
+  slot: string;
+  title: string;
+  subtitle: string;
+  badge_text: string;
+  gift_code: string;
+  creative_id: string;
+  campaign_id: string;
+  utm_query: string;
+  weight: number;
+  min_cleared_stage: number;
+  enabled: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface MatrixFunnelRuleRow extends MatrixCrossPromoRuleRecord {
+  source_display_name: string;
+  target_display_name: string;
+  source_galaxy: StudioGalaxyId;
+  target_galaxy: StudioGalaxyId;
+  source_wau: number;
+  clicks: number;
+  attributed_installs: number;
+  click_to_install_rate: number | null;
+  d1_retention_rate: number | null;
+  avg_ltv_estimated_cny: number | null;
+}
+
+export interface MatrixGamePoolRow {
+  game_key: string;
+  display_name: string;
+  galaxy: StudioGalaxyId;
+  wechat_app_id: string;
+  wau: number;
+  active_outbound_rules: number;
+  active_inbound_rules: number;
+}
+
+export interface StudioMatrixOverviewResponse {
+  ok: true;
+  window_days: number;
+  target_game_key: string;
+  total_studio_wau: number;
+  non_target_wau: number;
+  active_rule_count: number;
+  galaxies: Array<StudioGalaxyMeta & { total_wau: number; games: MatrixGamePoolRow[] }>;
+  rules: MatrixFunnelRuleRow[];
+  opportunities: MatrixGamePoolRow[];
+}
+
+export interface PublishingDecisionAction {
+  id: string;
+  category: 'channel_dispatch' | 'matrix_scale' | 'product_fix' | 'creative_evolve' | 'paid_gate';
+  priority: 'P0' | 'P1' | 'P2' | 'GUARD';
+  title: string;
+  rationale: string;
+  owner: string;
+}
+
+export interface PublishingDecisionCardRecord {
+  id: number;
+  game_key: string;
+  date_key: string;
+  window_days: number;
+  verdict_level: 'cold_start' | 'growing' | 'scale_ready';
+  headline: string;
+  summary: Record<string, unknown>;
+  actions: PublishingDecisionAction[];
+  gene_verdicts: Array<Record<string, unknown>>;
+  markdown: string;
+  approval_status: 'pending' | 'approved' | 'rejected';
+  approved_by: string;
+  approved_note: string;
+  approved_at: number | null;
+  created_at: number;
+  updated_at: number;
+}

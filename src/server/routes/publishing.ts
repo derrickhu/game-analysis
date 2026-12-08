@@ -5,18 +5,28 @@ import { CHANNEL_GROUP_META, WECHAT_SCENE_MAP } from '../../shared/publishing';
 import {
   deleteChannelCost,
   deleteGiftCodeMap,
+  deleteMatrixCrossPromoRule,
   deletePromoCreative,
   getOcpxGateStatus,
   getPublishingDigest,
+  getStudioMatrixOverview,
   insertChannelCosts,
   listChannelCosts,
   listGiftCodeMaps,
+  listMatrixCrossPromoRules,
   listPromoCreatives,
+  listPublishingDecisionCards,
+  reviewPublishingDecisionCard,
   runGiftCodeBackfillForGame,
+  seedPilotMatrixRules,
   upsertGiftCodeMaps,
+  upsertMatrixCrossPromoRule,
   upsertPromoCreatives,
+  upsertPublishingDecisionCard,
   type UpsertChannelCostInput,
+  type UpsertDecisionCardInput,
   type UpsertGiftCodeInput,
+  type UpsertMatrixRuleInput,
   type UpsertPromoCreativeInput,
 } from '../publishing-db';
 import { recomputeAttribution } from '../metrics/attribution';
@@ -314,5 +324,101 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
     const gameKey = pickGameKey(q);
     const gate = await getOcpxGateStatus(gameKey, q.days ? Number(q.days) : 7);
     return { ok: true, ...gate };
+  });
+
+  // 7) 工作室 15 游矩阵中控台（3 大题材星系 WAU + 跨游互推规则与实时转化漏斗）
+  app.get('/api/publishing/matrix', async (request, reply) => {
+    const q = (request.query || {}) as { game_key?: string; target_game_key?: string; days?: string };
+    try {
+      const target = q.target_game_key || q.game_key || '';
+      return await getStudioMatrixOverview({
+        days: q.days ? Number(q.days) : 7,
+        targetGameKey: target || undefined,
+      });
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get('/api/publishing/matrix/rules', async (request) => {
+    const q = (request.query || {}) as { source_game_key?: string; target_game_key?: string; enabled?: string };
+    const rules = await listMatrixCrossPromoRules({
+      sourceGameKey: q.source_game_key,
+      targetGameKey: q.target_game_key,
+      enabledOnly: q.enabled === '1' || q.enabled === 'true',
+    });
+    return { ok: true, count: rules.length, rules };
+  });
+
+  app.post('/api/publishing/matrix/rules', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as UpsertMatrixRuleInput;
+      const rule = await upsertMatrixCrossPromoRule(body);
+      return { ok: true, rule };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.delete('/api/publishing/matrix/rules/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const deleted = await deleteMatrixCrossPromoRule(Number(id));
+    if (!deleted) return reply.code(404).send({ ok: false, error: '矩阵互推规则不存在' });
+    return { ok: true, deleted: true };
+  });
+
+  app.post('/api/publishing/matrix/seed-pilot', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as { target_game_key?: string; game_key?: string };
+      const target = body.target_game_key || body.game_key || 'biehuang';
+      const res = await seedPilotMatrixRules(target);
+      return { ok: true, ...res };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // 8) AI 48h 作战决策卡（Agent 自动写入 + 负责人一键拍板）
+  app.get('/api/publishing/decision-cards', async (request) => {
+    const q = (request.query || {}) as { game_key?: string; game?: string; limit?: string };
+    const gk = q.game_key || q.game || undefined;
+    const cards = await listPublishingDecisionCards(gk, q.limit ? Number(q.limit) : 15);
+    return { ok: true, count: cards.length, cards };
+  });
+
+  app.post('/api/publishing/decision-cards', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as UpsertDecisionCardInput;
+      const card = await upsertPublishingDecisionCard(body);
+      return { ok: true, card };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/decision-cards/:id/review', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = (request.body || {}) as { status?: string; actor?: string; note?: string };
+    const status = body.status === 'approved' || body.status === 'rejected' ? body.status : 'pending';
+    const card = await reviewPublishingDecisionCard({
+      id: Number(id),
+      status,
+      actor: body.actor,
+      note: body.note,
+    });
+    if (!card) return reply.code(404).send({ ok: false, error: '作战决策卡不存在' });
+    return { ok: true, card };
   });
 }
