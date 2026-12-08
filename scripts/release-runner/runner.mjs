@@ -170,13 +170,10 @@ async function screenshotDataUrl(pageOrLocator, fullPage = false) {
   try {
     const buf =
       typeof pageOrLocator.screenshot === 'function'
-        ? await pageOrLocator.screenshot(
-            fullPage ? { type: 'jpeg', quality: 78, fullPage: true } : { type: 'png' },
-          )
+        ? await pageOrLocator.screenshot({ type: 'jpeg', quality: 76, fullPage })
         : null;
     if (!buf) return '';
-    const mime = fullPage ? 'image/jpeg' : 'image/png';
-    return `data:${mime};base64,${buf.toString('base64')}`;
+    return `data:image/jpeg;base64,${buf.toString('base64')}`;
   } catch {
     return '';
   }
@@ -186,11 +183,32 @@ async function screenshotDataUrl(pageOrLocator, fullPage = false) {
  * 在页面中精准定位官方二维码（登录码或管理员确认码）并截图为 Base64 PNG，供手机小程序直接展示扫码。
  */
 async function captureOfficialQr(page) {
+  // 优先直接抓取抖音 OAuth / 微信弹窗里的高清 base64 二维码图片（零压缩损失，极易识别）
+  try {
+    const directSrc = await page.evaluate(() => {
+      const imgs = [...document.querySelectorAll('img')];
+      for (const img of imgs) {
+        const src = img.getAttribute('src') || '';
+        if (!src.startsWith('data:image/')) continue;
+        const r = img.getBoundingClientRect();
+        const ratio = r.width / Math.max(1, r.height);
+        if (r.width >= 110 && r.width <= 480 && r.height >= 110 && r.height <= 480 && ratio >= 0.75 && ratio <= 1.35) {
+          return src;
+        }
+      }
+      return '';
+    });
+    if (directSrc && directSrc.length > 500) {
+      return directSrc;
+    }
+  } catch {}
+
   const selectors = [
     'img[src*="scanloginqrcode"]',
     'img[src*="qrcode"]',
     'img[src*="qr_code"]',
     'img[alt*="二维码"]',
+    'img.semi-image-img',
     '[class*="qrcode"] canvas',
     '[class*="qrcode"] img',
     '[class*="qr-code"] canvas',
@@ -306,53 +324,177 @@ async function scrapeDouyinSnapshot(page) {
   }
 }
 
+async function isDouyinLoggedOut(page) {
+  const u = page.url();
+  if (/\/login\b|open\.douyin\.com\/platform\/oauth|passport\.|sso\/auth/i.test(u)) {
+    return true;
+  }
+  const body = await page.locator('body').innerText().catch(() => '');
+  if (/欢迎登录抖音开放平台|手机号登录|邮箱登录|其它登录方式|使用抖音账号登录/.test(body)) {
+    return true;
+  }
+  // 抖音开放平台未登录直跳 /microapp/{appid}/version 时不会自动跳 /login，而是渲染空白内容 + 右上角蓝色「登录 | 注册」按钮
+  const hasLoginHeaderBtn = await page
+    .locator('a:has-text("登录"), button:has-text("登录"), text=登录 | 注册, text=登录注册')
+    .first()
+    .isVisible({ timeout: 600 })
+    .catch(() => false);
+  const hasConsoleContent = /版本管理|测试版本|开发版本|审核版本|线上版本|小游戏列表|我的应用|新建小游戏|全部应用/.test(body);
+  if (hasLoginHeaderBtn && !hasConsoleContent) {
+    return true;
+  }
+  return false;
+}
+
+async function openDouyinQrLoginPage(page) {
+  const u = page.url();
+  if (!/open\.douyin\.com\/platform\/oauth/i.test(u)) {
+    if (!/developer\.open-douyin\.com\/login/i.test(u)) {
+      await page.goto('https://developer.open-douyin.com/login?type=2', {
+        waitUntil: 'domcontentloaded',
+        timeout: 30_000,
+      });
+      await page.waitForTimeout(2500);
+    }
+    // 抖音开放平台登录页默认展示手机号登录，点击底部「其它登录方式」下的抖音 🎵 图标进入官方抖音 App 扫码页
+    const clickedIcon = await clickFirstVisible(
+      page,
+      [
+        'xpath=//*[contains(text(),"其它登录方式")]/following::img[1]',
+        'xpath=//*[contains(text(),"其他登录方式")]/following::img[1]',
+        '.semi-dy-open-image img',
+        'img.semi-dy-open-image-img',
+        'text=抖音扫码登录',
+        'text=抖音授权登录',
+        'text=扫码登录',
+      ],
+      2500,
+    );
+    if (clickedIcon) {
+      await page
+        .waitForURL(/open\.douyin\.com\/platform\/oauth|passport|login_success/i, { timeout: 10_000 })
+        .catch(() => {});
+      await page.waitForTimeout(2200);
+    }
+  }
+}
+
+async function navigateToDouyinVersionPage(page, job) {
+  const appId = job.app_id;
+  const directCandidates = [
+    `https://developer.open-douyin.com/microapp/${encodeURIComponent(appId)}/version`,
+    `https://developer.open-douyin.com/microgame/${encodeURIComponent(appId)}/version`,
+  ];
+
+  const hasVersionUi = async (p) => {
+    const t = await p.locator('body').innerText().catch(() => '');
+    return (
+      !/欢迎登录抖音开放平台|使用抖音账号登录/.test(t) &&
+      /(测试版本|开发版本|审核版本|线上版本|提交审核|提审|版本管理)/.test(t) &&
+      (t.includes(job.version || '') || /(测试版本|开发版本|线上版本|提交审核)/.test(t))
+    );
+  };
+
+  for (const url of directCandidates) {
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
+    await page.waitForTimeout(3500);
+    if (await isDouyinLoggedOut(page)) return { page, loggedOut: true };
+    if (await hasVersionUi(page)) return { page, loggedOut: false };
+  }
+
+  // 兜底：从小游戏控制台列表点击对应游戏进入「版本管理」
+  await page.goto('https://developer.open-douyin.com/console?type=2', {
+    waitUntil: 'domcontentloaded',
+    timeout: 30_000,
+  });
+  await page.waitForTimeout(3500);
+  if (await isDouyinLoggedOut(page)) return { page, loggedOut: true };
+
+  const ctx = page.context();
+  let targetPage = page;
+  const clickGameSelectors = [
+    job.display_name ? `text=${job.display_name}` : '',
+    `text=${appId}`,
+  ].filter(Boolean);
+
+  for (const sel of clickGameSelectors) {
+    const loc = page.locator(sel).first();
+    if (await loc.isVisible({ timeout: 3000 }).catch(() => false)) {
+      const [popup] = await Promise.all([
+        ctx.waitForEvent('page', { timeout: 4000 }).catch(() => null),
+        loc.click(),
+      ]);
+      targetPage = popup || page;
+      await targetPage.waitForTimeout(3000);
+      break;
+    }
+  }
+
+  // 点击左侧菜单「开发」/「版本管理」
+  if (!(await hasVersionUi(targetPage))) {
+    await clickFirstVisible(targetPage, ['text=版本管理', 'a:has-text("版本管理")', 'span:has-text("版本管理")'], 2500);
+    await targetPage.waitForTimeout(2500);
+  }
+  if (!(await hasVersionUi(targetPage))) {
+    await clickFirstVisible(targetPage, ['text=开发', 'span:has-text("开发")'], 2000);
+    await targetPage.waitForTimeout(1000);
+    await clickFirstVisible(targetPage, ['text=版本管理', 'a:has-text("版本管理")'], 2500);
+    await targetPage.waitForTimeout(2500);
+  }
+  return { page: targetPage, loggedOut: false };
+}
+
 async function executeDouyinJob(page, job) {
   const appId = job.app_id;
   if (!appId) throw new Error(`游戏 ${job.display_name} 尚未配置抖音 AppID`);
-  const versionUrl = `https://developer.open-douyin.com/microapp/${encodeURIComponent(appId)}/version`;
 
   await reportProgress(job.id, {
     status: 'running',
-    step_text: `正在打开抖音开放平台（${job.display_name} 版本管理）…`,
+    step_text: `正在检查抖音开放平台登录态（${job.display_name}）…`,
   });
 
-  await page.goto(versionUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
-  await page.waitForTimeout(2500);
+  // 先访问控制台检测是否已登录（/console?type=2 未登录时稳定跳转 /login?type=2，避免 /microapp/.../version 假空白页）
+  await page.goto('https://developer.open-douyin.com/console?type=2', {
+    waitUntil: 'domcontentloaded',
+    timeout: 30_000,
+  });
+  await page.waitForTimeout(3000);
 
-  // 检查是否需要扫码登录
-  const needLogin = async () => {
-    const u = page.url();
-    if (/\/login/i.test(u)) return true;
-    const body = await page.locator('body').innerText().catch(() => '');
-    return /请登录|扫码登录|账号密码登录/.test(body) && !/版本管理|测试版本|线上版本/.test(body);
-  };
-
-  if (await needLogin()) {
-    // 自动切换到「扫码登录 / 抖音扫码」Tab，方便老板手机直接扫
-    await clickFirstVisible(
-      page,
-      [
-        'text=扫码登录',
-        'text=抖音扫码登录',
-        'text=抖音授权登录',
-        '[class*="qr-switch"]',
-        '[class*="qrcode-icon"]',
-      ],
-      2000,
-    );
-    await page.waitForTimeout(1200);
+  if (await isDouyinLoggedOut(page)) {
+    await reportProgress(job.id, {
+      status: 'running',
+      step_text: '正在调出抖音官方 App 扫码登录二维码…',
+    });
+    await openDouyinQrLoginPage(page);
     await waitForScanCompletion(page, job.id, {
-      stepText: '需要抖音管理员扫码登录开放平台',
-      scanHint: '点击二维码放大/保存，用抖音 App 扫一扫确认登录，登录后将自动继续执行发版',
-      isDone: async () => !(await needLogin()),
+      stepText: '请使用抖音 App 扫码登录开放平台（登录后自动保存登录态）',
+      scanHint: '点击二维码放大并保存到相册，打开抖音 App 左上角扫一扫确认登录，登录后自动继续发版',
+      isDone: async () => !(await isDouyinLoggedOut(page)),
       refreshQrCheck: async () => {
-        await clickFirstVisible(page, ['text=刷新', 'text=重新获取', 'text=点击刷新'], 800);
+        const expired = await page
+          .locator('text=二维码已过期, text=已失效, text=点击刷新, text=重新获取')
+          .first()
+          .isVisible({ timeout: 500 })
+          .catch(() => false);
+        if (expired) {
+          await clickFirstVisible(page, ['text=点击刷新', 'text=刷新', 'text=重新获取'], 1000);
+          await page.waitForTimeout(1200);
+        }
       },
     });
-    if (!page.url().includes(`/microapp/${appId}/version`)) {
-      await page.goto(versionUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
-    }
     await page.waitForTimeout(2500);
+  }
+
+  await reportProgress(job.id, {
+    status: 'running',
+    step_text: `已登录抖音开放平台，正在进入「${job.display_name}」版本管理页…`,
+    qr_image_data_url: null,
+  });
+
+  const nav = await navigateToDouyinVersionPage(page, job);
+  page = nav.page;
+  if (nav.loggedOut) {
+    throw new Error('进入版本管理页时登录态已失效，请重新点击发起并扫码登录');
   }
 
   await reportProgress(job.id, {
@@ -381,11 +523,11 @@ async function executeDouyinJob(page, job) {
       step_text: `正在定位测试版 v${job.version || ''} 并点击「提交审核」…`,
     });
 
-    // 优先在匹配版本号所在卡片里点击提交审核，否则点页面第一个可见「提交审核」
+    // 优先在匹配版本号所在卡片里点击提交审核/提审，否则点页面第一个可见按钮
     let clicked = false;
     if (job.version) {
       const cardBtn = page
-        .locator(`xpath=//*[contains(text(), "${job.version}")]/ancestor::*[.//button[contains(., "提交审核")]][1]//button[contains(., "提交审核")]`)
+        .locator(`xpath=//*[contains(text(), "${job.version}")]/ancestor::*[.//button[contains(., "提交审核") or contains(., "提审")]][1]//button[contains(., "提交审核") or contains(., "提审")]`)
         .first();
       if (await cardBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
         await cardBtn.click();
@@ -395,14 +537,28 @@ async function executeDouyinJob(page, job) {
     if (!clicked) {
       clicked = await clickFirstVisible(page, [
         'button:has-text("提交审核")',
+        'button:has-text("提审")',
+        'a:has-text("提交审核")',
+        '[role="button"]:has-text("提交审核")',
         'text=提交审核',
       ]);
     }
     if (!clicked) {
       const shot = await screenshotDataUrl(page, false);
-      throw Object.assign(new Error('在抖音版本管理页未找到「提交审核」按钮（可能当前已有审核中版本或测试包尚未上传）'), {
-        screenshot: shot,
-      });
+      const visibleBtns = await page
+        .evaluate(() =>
+          [...document.querySelectorAll('button, a, [role="button"]')]
+            .map((el) => (el.innerText || '').trim())
+            .filter((t) => t && t.length <= 16)
+            .slice(0, 14),
+        )
+        .catch(() => []);
+      throw Object.assign(
+        new Error(
+          `在抖音页面 (${page.url().slice(0, 90)}) 未找到「提交审核」按钮。当前可见按钮: ${visibleBtns.join(' / ') || '无'}（请查看下方实时截图确认原因）`,
+        ),
+        { screenshot: shot },
+      );
     }
 
     await page.waitForTimeout(1800);
