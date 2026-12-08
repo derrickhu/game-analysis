@@ -12,6 +12,7 @@ import {
   reviewTrialRelease,
   rollbackGameRelease,
   submitReleaseForAudit,
+  syncReleaseStageManually,
   undoReleaseAudit,
   updateGameReleaseControl,
 } from '../game-release';
@@ -371,9 +372,44 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
     if (!Number.isInteger(releaseId) || releaseId <= 0) {
       return reply.code(400).send({ ok: false, error: '无效的版本记录 ID' });
     }
-    const b = (request.body || {}) as { actor?: string; source?: string };
+    const b = (request.body || {}) as { actor?: string; source?: string; confirm_wx_recalled?: boolean };
     try {
       return await undoReleaseAudit(releaseId, {
+        actor: b.actor,
+        source: parseSource(b.source),
+        confirm_wx_recalled: Boolean(b.confirm_wx_recalled),
+      });
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/manage/releases/:id/sync-stage', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const releaseId = Number(id);
+    if (!Number.isInteger(releaseId) || releaseId <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的版本记录 ID' });
+    }
+    const b = (request.body || {}) as {
+      stage?: string;
+      note?: string;
+      actor?: string;
+      source?: string;
+    };
+    const allowed = new Set(['trial_verified', 'audit_submitted', 'audit_approved', 'released']);
+    if (!b.stage || !allowed.has(b.stage)) {
+      return reply.code(400).send({
+        ok: false,
+        error: 'stage 必须为 trial_verified | audit_submitted | audit_approved | released',
+      });
+    }
+    try {
+      return await syncReleaseStageManually(releaseId, {
+        stage: b.stage as 'trial_verified' | 'audit_submitted' | 'audit_approved' | 'released',
+        note: b.note,
         actor: b.actor,
         source: parseSource(b.source),
       });

@@ -504,10 +504,26 @@ export async function submitWechatAuditViaHelper(job) {
     );
 
     if (!subRes.ok || !subRes.data?.success) {
+      const errText = String(subRes.data?.message || subRes.error || '未知错误');
+      // 幂等兜底：若该版本已在微信后台处于审核中，不再报错把小程序卡死在「待提审」，直接同步为「微信审核中」
+      if (/已有.*审核|审核中|正在审核|85009|重复提[审交]/i.test(errText)) {
+        const ver = String(matched.user_version || targetVer);
+        return {
+          available: true,
+          ok: true,
+          actual_user_version: ver,
+          step_text: `✅ 微信后台已处于审核中（v${ver}），已自动同步台账为「微信审核中」`,
+          live_snapshot: {
+            exp_version: matched.user_version || ver,
+            audit_version: ver,
+            audit_status_label: '微信审核中',
+          },
+        };
+      }
       return {
         available: true,
         ok: false,
-        error: `腾讯官方代理提审返回失败：${subRes.data?.message || subRes.error || '未知错误'}`,
+        error: `腾讯官方代理提审返回失败：${errText}`,
       };
     }
 

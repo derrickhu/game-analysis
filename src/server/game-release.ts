@@ -888,11 +888,11 @@ export async function submitReleaseForAudit(
 }
 
 /**
- * 撤回微信审核中的版本。
+ * 撤回微信审核中的版本（支持单手机在微信「小程序助手」撤回后直接传 confirm_wx_recalled=true 退回待提审，不再弹单手机扫不了的网页码）。
  */
 export async function undoReleaseAudit(
   releaseId: number,
-  input: { actor?: string; source?: ReleaseActionSource },
+  input: { actor?: string; source?: ReleaseActionSource; confirm_wx_recalled?: boolean },
 ): Promise<ReleaseActionResult> {
   const rec = await getReleaseById(releaseId);
   if (!rec) throw new Error(`未找到版本记录 #${releaseId}`);
@@ -903,7 +903,7 @@ export async function undoReleaseAudit(
 
   if (platform === 'douyin') {
     const dyRes = await callDouyinUndoAudit(rec.game_key);
-    if (dyRes.executed_via === 'guided_only' && (await isRunnerOnlineForPlatform('douyin'))) {
+    if (dyRes.executed_via === 'guided_only' && !input.confirm_wx_recalled && (await isRunnerOnlineForPlatform('douyin'))) {
       const dyAppId = resolveDouyinGameCredential(rec.game_key)?.appId || '';
       const job = await enqueueReleaseAutomationJob({
         release_id: releaseId,
@@ -937,15 +937,15 @@ export async function undoReleaseAudit(
         actor,
         source: input.source || 'web',
         result: dyRes.ok ? 'ok' : 'guided',
-        detail: dyRes.ok ? '已通过抖音 OpenAPI 撤回审核' : '已将台账回退为已验收（抖音侧如已提审请同步撤回）',
+        detail: dyRes.ok ? '已通过抖音 OpenAPI 撤回审核' : '已将台账回退为待提审（抖音侧如已提审请同步撤回）',
       });
       return {
         ok: true,
         executed_via: dyRes.executed_via,
         release: updated,
         message: dyRes.ok
-          ? `v${rec.version} 抖音审核已撤回，退回「体验已验收」状态`
-          : `台账已退回「体验已验收」（若抖音后台已提审，请同步在抖音开放平台撤回）`,
+          ? `v${rec.version} 抖音审核已撤回，退回「待提审」状态`
+          : `台账已退回「待提审」（可立即重新提审）`,
       };
     }
     return {
@@ -955,6 +955,31 @@ export async function undoReleaseAudit(
       wx_errcode: dyRes.dy_errcode,
       wx_errmsg: dyRes.dy_errmsg,
       message: `抖音撤回审核失败 (${dyRes.dy_errcode}): ${dyRes.dy_errmsg}`,
+    };
+  }
+
+  // 单手机在腾讯官方「小程序助手」完成撤回后，直接校准台账退回「待提审」，避免电脑端弹窗推送微信相册不可识别的二维码
+  if (input.confirm_wx_recalled === true) {
+    await pool.query(
+      `UPDATE game_releases SET stage = 'trial_verified', wx_audit_status = 'recalled', wx_audit_reason = '', updated_at = ? WHERE id = ?`,
+      [now, releaseId],
+    );
+    const updated = (await getReleaseById(releaseId))!;
+    await appendReleaseLog({
+      gameKey: rec.game_key,
+      releaseId,
+      version: rec.version,
+      action: 'undo_audit',
+      actor,
+      source: input.source || 'web',
+      result: 'ok',
+      detail: '已在微信撤回审核，台账已退回「待提审」，可直接重新免扫码提交审核',
+    });
+    return {
+      ok: true,
+      executed_via: 'runtime_control',
+      release: updated,
+      message: `v${rec.version} 已退回「待提审」状态，随时可重新免扫码提交审核`,
     };
   }
 
@@ -1013,6 +1038,83 @@ export async function undoReleaseAudit(
     wx_errcode: wxRes.wx_errcode,
     wx_errmsg: wxRes.wx_errmsg,
     message: `撤回审核失败 (${wxRes.wx_errcode}): ${wxRes.wx_errmsg}`,
+  };
+}
+
+/**
+ * 校准外部已执行的版本状态（例如通过微信官方「小程序助手」过审/发布/撤回，或通过官方 CLI 提审后立即与台账对齐）。
+ */
+export async function syncReleaseStageManually(
+  releaseId: number,
+  input: {
+    stage: 'trial_verified' | 'audit_submitted' | 'audit_approved' | 'released';
+    note?: string;
+    actor?: string;
+    source?: ReleaseActionSource;
+  },
+): Promise<ReleaseActionResult> {
+  const rec = await getReleaseById(releaseId);
+  if (!rec) throw new Error(`未找到版本记录 #${releaseId}`);
+  const actor = String(input.actor || '管理员').trim().slice(0, 64);
+  const now = Date.now();
+  const pool = await getMysqlPool();
+  const stage = input.stage;
+
+  const wxAuditStatusMap: Record<typeof stage, string> = {
+    trial_verified: 'recalled',
+    audit_submitted: 'submitted',
+    audit_approved: 'approved',
+    released: 'released',
+  };
+  const labelMap: Record<typeof stage, string> = {
+    trial_verified: '待提审',
+    audit_submitted: '微信审核中',
+    audit_approved: '已过审 · 待发布',
+    released: '已发外网',
+  };
+
+  await pool.query(
+    `UPDATE game_releases
+        SET stage = ?,
+            qa_status = CASE WHEN qa_status = 'pending' THEN 'approved' ELSE qa_status END,
+            wx_audit_status = ?,
+            wx_audit_reason = '',
+            released_at = CASE WHEN ? = 'released' THEN COALESCE(released_at, ?) ELSE released_at END,
+            updated_at = ?
+      WHERE id = ?`,
+    [stage, wxAuditStatusMap[stage], stage, now, now, releaseId],
+  );
+
+  let updatedControl: GameReleaseControlRecord | undefined;
+  if (stage === 'released') {
+    updatedControl = await updateGameReleaseControl(rec.game_key, {
+      latest_version: rec.version,
+      gray_percent: 0,
+      channel: 'release',
+      actor,
+      source: input.source || 'web',
+    });
+  }
+
+  const updated = (await getReleaseById(releaseId))!;
+  const detail = String(input.note || '').trim() || `已同步校准台账状态为「${labelMap[stage]}」`;
+  await appendReleaseLog({
+    gameKey: rec.game_key,
+    releaseId,
+    version: rec.version,
+    action: `sync_stage_${stage}`,
+    actor,
+    source: input.source || 'web',
+    result: 'ok',
+    detail,
+  });
+
+  return {
+    ok: true,
+    executed_via: 'runtime_control',
+    release: updated,
+    control: updatedControl,
+    message: `已将 v${rec.version} 状态同步为「${labelMap[stage]}」`,
   };
 }
 

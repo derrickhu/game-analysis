@@ -568,6 +568,28 @@ async function syncLedgerOnRunnerSuccess(
           ORDER BY updated_at DESC LIMIT 1`,
         [now, job.game_key, job.platform],
       );
+    } else if (snapshot.audit_status_label && snapshot.audit_status_label.includes('审核中')) {
+      const targetAuditVer = String(snapshot.audit_version || snapshot.exp_version || '').trim();
+      if (targetAuditVer) {
+        await pool.query(
+          `UPDATE game_releases
+              SET stage = 'audit_submitted',
+                  qa_status = CASE WHEN qa_status = 'pending' THEN 'approved' ELSE qa_status END,
+                  wx_audit_status = 'submitted',
+                  updated_at = ?
+            WHERE game_key = ? AND platform = ? AND version = ?
+              AND stage IN ('trial_uploaded', 'trial_verified')`,
+          [now, job.game_key, job.platform, targetAuditVer],
+        );
+      }
+    } else if (snapshot.audit_status_label && snapshot.audit_status_label.includes('驳回')) {
+      await pool.query(
+        `UPDATE game_releases
+            SET stage = 'rejected', wx_audit_status = 'rejected', updated_at = ?
+          WHERE game_key = ? AND platform = ? AND stage = 'audit_submitted'
+          ORDER BY updated_at DESC LIMIT 1`,
+        [now, job.game_key, job.platform],
+      );
     }
   }
 
