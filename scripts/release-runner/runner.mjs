@@ -1002,7 +1002,7 @@ async function executeWechatJob(ensurePage, job) {
   if (job.action === 'sync_status') {
     await reportProgress(job.id, {
       status: 'running',
-      step_text: `正在通过腾讯官方小游戏助手同步「${job.display_name}」状态…`,
+      step_text: `正在刷新「${job.display_name}」状态…`,
     });
     const helperRes = await syncWechatStatusViaHelper(job).catch((err) => ({
       available: false,
@@ -1022,7 +1022,7 @@ async function executeWechatJob(ensurePage, job) {
   if (job.action === 'submit_audit') {
     await reportProgress(job.id, {
       status: 'running',
-      step_text: `正在通过腾讯官方小游戏助手免扫码提审「${job.display_name}」v${job.version}…`,
+      step_text: `正在提交「${job.display_name}」v${job.version} 审核…`,
     });
     const helperRes = await submitWechatAuditViaHelper(job).catch((err) => ({
       available: false,

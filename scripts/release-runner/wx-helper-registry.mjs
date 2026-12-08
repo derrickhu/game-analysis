@@ -411,9 +411,7 @@ export async function syncWechatStatusViaHelper(job) {
     return {
       available: true,
       ok: true,
-      step_text: latestDev
-        ? `✅ 微信最新开发版：v${latestDev.user_version}（审核进度与发外网请看微信「小程序助手」）`
-        : '✅ 已连接微信官方助手（当前暂无已上传开发版）',
+      step_text: latestDev ? `最新开发版 v${latestDev.user_version}` : '暂无开发版',
       live_snapshot: {
         exp_version: latestDev?.user_version || undefined,
       },
@@ -491,8 +489,8 @@ export async function submitWechatAuditViaHelper(job) {
     if (!subRes.ok || !subRes.data?.success) {
       const errText = String(subRes.data?.message || subRes.error || '未知错误');
       const hint = /已有.*审核|审核中|正在审核|85009|重复提[审交]/i.test(errText)
-        ? `微信反馈当前已有版本在审核中（${errText}），请先在微信「小程序助手」查看或撤回后再提审`
-        : `微信提审未成功：${errText}`;
+        ? `微信当前已有审核中版本，请在小程序助手查看或撤回后再重试`
+        : `提交审核未成功：${errText}`;
       return {
         available: true,
         ok: false,
@@ -505,7 +503,7 @@ export async function submitWechatAuditViaHelper(job) {
       available: true,
       ok: true,
       actual_user_version: actualVer,
-      step_text: `🎉 微信 v${actualVer} 已免扫码提交审核！过审后请在微信「小程序助手」直接点发布`,
+      step_text: `v${actualVer} 已提交审核`,
       live_snapshot: {
         exp_version: matched.user_version || actualVer,
         audit_version: actualVer,
