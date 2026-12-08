@@ -205,8 +205,12 @@ async function captureOfficialQr(page) {
 
   const selectors = [
     'img[src*="scanloginqrcode"]',
+    'img[src*="qrcheck"]',
+    'img[src*="getqrcode"]',
     'img[src*="qrcode"]',
     'img[src*="qr_code"]',
+    '.login__type__container__scan__qrcode',
+    '.weui-desktop-dialog__bd img',
     'img[alt*="二维码"]',
     'img.semi-image-img',
     '[class*="qrcode"] canvas',
@@ -888,6 +892,15 @@ async function executeDouyinJob(page, job) {
 // 二、微信公众平台执行器（mp.weixin.qq.com）
 // ============================================================================
 
+async function clearWechatCookies(context) {
+  try {
+    const cookies = await context.cookies();
+    const keep = cookies.filter((c) => !/(weixin\.qq\.com|wechat\.com)/i.test(c.domain || ''));
+    await context.clearCookies();
+    if (keep.length > 0) await context.addCookies(keep);
+  } catch {}
+}
+
 function extractMpToken(url) {
   const m = String(url || '').match(/[?&]token=(\d+)/);
   return m ? m[1] : '';
@@ -919,41 +932,73 @@ async function scrapeWechatSnapshot(page) {
   }
 }
 
+async function ensureWechatLoginForGame(page, job) {
+  const ensureQrMode = async () => {
+    const hasScanQr = await page
+      .locator('img[src*="scanloginqrcode"], .login__type__container__scan__qrcode')
+      .first()
+      .isVisible({ timeout: 1200 })
+      .catch(() => false);
+    if (!hasScanQr) {
+      await clickFirstVisible(page, ['text=扫码登录', 'text=使用微信扫码登录', '.login__type__container__scan'], 1500);
+      await page.waitForTimeout(1200);
+    }
+  };
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await page.goto('https://mp.weixin.qq.com/', { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    await page.waitForTimeout(2000);
+
+    let token = extractMpToken(page.url());
+    if (token && job.display_name) {
+      const bodyText = await page.locator('body').innerText().catch(() => '');
+      if (!bodyText.includes(job.display_name)) {
+        console.log(`[runner] 微信公众平台当前登录的不是「${job.display_name}」，自动清理 MP Cookie 切换账号…`);
+        await clearWechatCookies(page.context());
+        await page.goto('https://mp.weixin.qq.com/', { waitUntil: 'domcontentloaded', timeout: 30_000 });
+        await page.waitForTimeout(1800);
+        token = extractMpToken(page.url());
+      }
+    }
+
+    if (!token) {
+      await ensureQrMode();
+      await waitForScanCompletion(page, job.id, {
+        stepText: `请微信扫码登录「${job.display_name}」公众平台`,
+        scanHint: `长按识别二维码或在微信扫一扫，选择「${job.display_name}」确认登录（不要选错游戏），登录后自动继续`,
+        isDone: async () => Boolean(extractMpToken(page.url())),
+        refreshQrCheck: async () => {
+          await clickFirstVisible(page, ['text=刷新', 'text=重新加载', 'text=点击刷新'], 800);
+        },
+      });
+      token = extractMpToken(page.url());
+      await page.waitForTimeout(1800);
+    }
+
+    if (!token) {
+      throw new Error('微信公众平台登录失败，未获取到有效 token');
+    }
+
+    // 登录完成后严格复核目标游戏名，防止误选其它小游戏后误提审/误发外网
+    const loggedBody = await page.locator('body').innerText().catch(() => '');
+    if (!job.display_name || loggedBody.includes(job.display_name)) {
+      return token;
+    }
+
+    console.warn(`[runner] 扫码后进入的账号不匹配目标游戏「${job.display_name}」，准备重试扫码…`);
+    await clearWechatCookies(page.context());
+  }
+
+  throw new Error(`扫码登录的微信小游戏账号与目标「${job.display_name}」不一致，请重新点击并在微信里选择「${job.display_name}」`);
+}
+
 async function executeWechatJob(page, job) {
   await reportProgress(job.id, {
     status: 'running',
     step_text: `正在打开微信公众平台（${job.display_name} 版本管理）…`,
   });
 
-  await page.goto('https://mp.weixin.qq.com/', { waitUntil: 'domcontentloaded', timeout: 30_000 });
-  await page.waitForTimeout(2000);
-
-  let token = extractMpToken(page.url());
-  // 若已登录但不是目标游戏账号，检查右上角账号名是否匹配
-  if (token && job.display_name) {
-    const headerText = await page.locator('body').innerText().catch(() => '');
-    if (!headerText.includes(job.display_name)) {
-      // 点击切换账号/退出，弹出目标游戏的管理员登录二维码
-      await clickFirstVisible(page, ['text=退出', 'text=切换账号', '.weui-desktop-account__logout'], 1500);
-      await page.waitForTimeout(1500);
-      token = extractMpToken(page.url());
-    }
-  }
-
-  if (!token) {
-    // 切换微信扫码登录（MP 首页如是账号密码态则切换到扫码）
-    await clickFirstVisible(page, ['text=扫码登录', 'text=使用微信扫码登录', '.login__type__container__scan'], 1500);
-    await page.waitForTimeout(1200);
-    await waitForScanCompletion(page, job.id, {
-      stepText: `请微信扫码登录「${job.display_name}」公众平台`,
-      scanHint: `微信内长按识别二维码，选择「${job.display_name}」确认登录，登录后将自动进入版本管理继续执行`,
-      isDone: async () => Boolean(extractMpToken(page.url())),
-      refreshQrCheck: async () => {
-        await clickFirstVisible(page, ['text=刷新', 'text=重新加载'], 800);
-      },
-    });
-    token = extractMpToken(page.url());
-  }
+  const token = await ensureWechatLoginForGame(page, job);
 
   // 直接进入微信版本管理页
   const versionPageUrl = `https://mp.weixin.qq.com/wxamp/wacodepage/getcodepage?token=${token}&lang=zh_CN`;
@@ -983,13 +1028,24 @@ async function executeWechatJob(page, job) {
     await page.waitForTimeout(1500);
     const hasQr = async () => {
       const t = await page.locator('body').innerText().catch(() => '');
-      return /请使用管理员微信扫码|扫码确认|扫描二维码|身份验证/.test(t);
+      if (/请使用.*微信扫|扫码确认|扫码验证|扫描二维码|身份验证|安全验证|用微信扫一扫|请扫码/.test(t)) {
+        return true;
+      }
+      const qrImg = await page
+        .locator('.weui-desktop-dialog img[src*="qr"], img[src*="qrcheck"], img[src*="scanloginqrcode"]')
+        .first()
+        .isVisible({ timeout: 500 })
+        .catch(() => false);
+      return qrImg;
     };
     if (await hasQr()) {
       await waitForScanCompletion(page, job.id, {
         stepText: stepTitle,
         scanHint: hint,
         isDone: async () => !(await hasQr()),
+        refreshQrCheck: async () => {
+          await clickFirstVisible(page, ['.weui-desktop-dialog text=刷新', 'text=点击刷新', 'text=重新加载'], 600);
+        },
       });
       await page.waitForTimeout(2000);
     }
@@ -1009,15 +1065,21 @@ async function executeWechatJob(page, job) {
     if (!clicked) {
       clicked = await clickFirstVisible(page, ['button:has-text("提交审核")', 'text=提交审核']);
     }
-    if (!clicked) throw new Error('微信版本管理页未找到「提交审核」按钮');
+    if (!clicked) throw new Error('微信版本管理页未找到「提交审核」按钮（请确认是否已有开发版本或已有版本在审核中）');
 
     await page.waitForTimeout(1500);
-    // 勾选平台提审提示确认框并下一步
-    await clickFirstVisible(page, ['label:has-text("我已阅读")', 'input[type="checkbox"]'], 1200);
-    await clickFirstVisible(page, ['button:has-text("下一步")', 'button:has-text("继续提交")', 'button:has-text("确定")'], 2000);
+    // 1. 若弹出提审须知/确认框，勾选并点击继续提交/下一步
+    await clickFirstVisible(page, ['label:has-text("我已阅读")', '.weui-desktop-dialog input[type="checkbox"]', 'input[type="checkbox"]'], 1200);
+    await clickFirstVisible(page, ['.weui-desktop-dialog button:has-text("继续提交")', '.weui-desktop-dialog button:has-text("下一步")', 'button:has-text("下一步")', 'button:has-text("继续提交")', 'button:has-text("确定")'], 2000);
     await page.waitForTimeout(1800);
 
-    // 填版本描述（如页面有文本框）
+    // 2. 部分小游戏在进入提审表单前会先弹一次管理员安全扫码
+    await waitForWechatConfirmQr(
+      `微信提审 v${job.version} 需管理员扫码验证`,
+      '请用该小游戏管理员微信扫描二维码，验证通过后自动填写并提交审核',
+    );
+
+    // 3. 填版本描述（如页面有文本框）
     if (job.description) {
       try {
         const ta = page.locator('textarea').first();
@@ -1027,16 +1089,29 @@ async function executeWechatJob(page, job) {
       } catch {}
     }
 
-    await clickFirstVisible(page, ['button:has-text("提交审核")', 'button:has-text("确认提交")'], 2500);
+    await clickFirstVisible(page, ['button:has-text("提交审核")', 'button:has-text("确认提交")', 'button:has-text("提交")'], 2500);
     await waitForWechatConfirmQr(
       `微信提审 v${job.version} 需管理员扫码确认`,
-      '微信内长按识别二维码，确认提交审核',
+      '请用该小游戏管理员微信扫描确认二维码，扫码后立即提交审核',
     );
+
+    // 4. 严格验真：回到版本管理页确认「审核版本」已进入审核中
+    await page.goto(versionPageUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
+    await page.waitForTimeout(2500);
+    const snapAfter = await scrapeWechatSnapshot(page);
+    const bodyAfter = await page.locator('body').innerText().catch(() => '');
     const shot = await screenshotDataUrl(page, false);
+    const verified = Boolean(snapAfter?.audit_version || /审核中|审核通过/.test(bodyAfter));
+    if (!verified) {
+      throw Object.assign(
+        new Error('已执行提审操作，但刷新微信版本管理页未检测到「审核中」版本，请查看现场截图确认是否有必填项未填写'),
+        { screenshot: shot },
+      );
+    }
     await reportProgress(job.id, {
       status: 'succeeded',
-      step_text: `微信 v${job.version} 已提交审核`,
-      live_snapshot: await scrapeWechatSnapshot(page),
+      step_text: `微信 v${job.version} 已真实提交审核`,
+      live_snapshot: snapAfter,
       result_screenshot_data_url: shot,
     });
     return;
@@ -1046,8 +1121,10 @@ async function executeWechatJob(page, job) {
     const clicked = await clickFirstVisible(page, ['button:has-text("撤回审核")', 'text=撤回审核']);
     if (!clicked) throw new Error('微信后台未找到「撤回审核」按钮');
     await page.waitForTimeout(1000);
-    await clickFirstVisible(page, ['button:has-text("确定")', 'button:has-text("确认撤回")'], 2000);
-    await waitForWechatConfirmQr('撤回审核需管理员扫码确认', '微信内长按识别二维码完成撤回');
+    await clickFirstVisible(page, ['.weui-desktop-dialog button:has-text("确定")', 'button:has-text("确定")', 'button:has-text("确认撤回")'], 2000);
+    await waitForWechatConfirmQr('撤回审核需管理员扫码确认', '请用管理员微信扫码确认撤回审核');
+    await page.goto(versionPageUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
+    await page.waitForTimeout(2000);
     const shot = await screenshotDataUrl(page, false);
     await reportProgress(job.id, {
       status: 'succeeded',
@@ -1076,11 +1153,13 @@ async function executeWechatJob(page, job) {
         }
       } catch {}
     }
-    await clickFirstVisible(page, ['button:has-text("确定")', 'button:has-text("提交发布")', 'button:has-text("确认发布")'], 2000);
+    await clickFirstVisible(page, ['.weui-desktop-dialog button:has-text("确定")', 'button:has-text("确定")', 'button:has-text("提交发布")', 'button:has-text("确认发布")'], 2000);
     await waitForWechatConfirmQr(
       `微信${isGray ? '灰度' : '全量'}发外网 v${job.version} 需管理员扫码`,
-      '微信内长按识别官方发布二维码，扫码后立即全网生效！',
+      '请用管理员微信扫描官方发布二维码，扫码确认后立即外网生效！',
     );
+    await page.goto(versionPageUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
+    await page.waitForTimeout(2200);
     const shot = await screenshotDataUrl(page, false);
     await reportProgress(job.id, {
       status: 'succeeded',
@@ -1097,8 +1176,10 @@ async function executeWechatJob(page, job) {
     const clicked = await clickFirstVisible(page, ['button:has-text("版本回退")', 'text=版本回退']);
     if (!clicked) throw new Error('微信后台未找到「版本回退」按钮');
     await page.waitForTimeout(1000);
-    await clickFirstVisible(page, ['button:has-text("确定")', 'button:has-text("确认回退")'], 2000);
-    await waitForWechatConfirmQr('微信版本回退需管理员扫码确认', '微信内长按识别二维码完成回退');
+    await clickFirstVisible(page, ['.weui-desktop-dialog button:has-text("确定")', 'button:has-text("确定")', 'button:has-text("确认回退")'], 2000);
+    await waitForWechatConfirmQr('微信版本回退需管理员扫码确认', '请用管理员微信扫码完成回退');
+    await page.goto(versionPageUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
+    await page.waitForTimeout(2000);
     const shot = await screenshotDataUrl(page, false);
     await reportProgress(job.id, {
       status: 'succeeded',
