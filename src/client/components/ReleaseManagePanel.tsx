@@ -178,6 +178,18 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
   const [openModalOpen, setOpenModalOpen] = useState<boolean>(false);
   const [authUrlLoading, setAuthUrlLoading] = useState<boolean>(false);
   const [authUrls, setAuthUrls] = useState<{ pc_auth_url: string; mobile_auth_url: string } | null>(null);
+  const [ticketTriggering, setTicketTriggering] = useState<boolean>(false);
+  const [ticketResult, setTicketResult] = useState<{
+    ok: boolean;
+    message: string;
+    request_ip?: string;
+  } | null>(null);
+  const [openCfgEditing, setOpenCfgEditing] = useState<boolean>(false);
+  const [openCfgSaving, setOpenCfgSaving] = useState<boolean>(false);
+  const [openCfgAppId, setOpenCfgAppId] = useState<string>('');
+  const [openCfgSecret, setOpenCfgSecret] = useState<string>('');
+  const [openCfgToken, setOpenCfgToken] = useState<string>('');
+  const [openCfgAesKey, setOpenCfgAesKey] = useState<string>('');
 
   // 抖音第三方服务商接入与授权弹窗
   const [douyinOpenModalOpen, setDouyinOpenModalOpen] = useState<boolean>(false);
@@ -225,6 +237,11 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
       if (!data.ok) throw new Error(data.error || '加载版本总览失败');
       setRows(data.games || []);
       setOpenPlatform(data.open_platform || null);
+      if (data.open_platform) {
+        setOpenCfgAppId(data.open_platform.component_app_id || '');
+        setOpenCfgToken(data.open_platform.token || '');
+        setOpenCfgAesKey(data.open_platform.encoding_aes_key || '');
+      }
       setDouyinOpenPlatform(data.douyin_open_platform || null);
       setRunnerStatus(data.runner_status || null);
       setSyncedAt(data.synced_at || Date.now());
@@ -452,14 +469,19 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
     }
   };
 
-  const handleSubmitAudit = async (rel: GameReleaseRecord) => {
+  const handleSubmitAudit = async (rel: GameReleaseRecord, autoApproveQa = false) => {
     try {
       const res = await fetchJson<ReleaseActionResult>(
         `/api/manage/releases/${rel.id}/submit-audit`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ actor: '胡毅', version_desc: rel.description, source: 'web' }),
+          body: JSON.stringify({
+            actor: '胡毅',
+            version_desc: rel.description,
+            auto_approve_qa: autoApproveQa,
+            source: 'web',
+          }),
         },
       );
       if (res.executed_via === 'runner_queued' && res.job) {
@@ -694,6 +716,62 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
       message.error(err instanceof Error ? err.message : String(err));
     } finally {
       setAuthUrlLoading(false);
+    }
+  };
+
+  const handleTriggerPushTicket = async () => {
+    setTicketTriggering(true);
+    setTicketResult(null);
+    try {
+      const res = await fetchJson<{
+        ok: boolean;
+        message: string;
+        request_ip?: string;
+        wx_errcode?: number;
+      }>('/api/manage/releases/open-platform/trigger-ticket', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      setTicketResult({ ok: res.ok, message: res.message, request_ip: res.request_ip });
+      if (res.ok) {
+        message.success('已触发微信推送 Ticket，3 秒后自动刷新状态');
+        setTimeout(() => void loadOverview(false), 3500);
+      }
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTicketTriggering(false);
+    }
+  };
+
+  const handleSaveOpenConfig = async () => {
+    setOpenCfgSaving(true);
+    try {
+      const res = await fetchJson<{
+        ok: boolean;
+        open_platform?: OpenPlatformStatusSummary;
+        error?: string;
+      }>('/api/manage/releases/open-platform/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          component_app_id: openCfgAppId,
+          component_secret: openCfgSecret || undefined,
+          token: openCfgToken,
+          encoding_aes_key: openCfgAesKey,
+        }),
+      });
+      if (!res.ok) throw new Error(res.error || '保存第三方平台配置失败');
+      if (res.open_platform) setOpenPlatform(res.open_platform);
+      setOpenCfgSecret('');
+      setOpenCfgEditing(false);
+      message.success('微信第三方平台配置已实时生效（无需重启云托管）');
+      void loadOverview(false);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setOpenCfgSaving(false);
     }
   };
 
@@ -1225,6 +1303,14 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
               >
                 验收通过
               </Button>
+              <Popconfirm
+                title={`确认 v${rec.version} 验收通过并直接提交审核？`}
+                onConfirm={() => void handleSubmitAudit(rec, true)}
+              >
+                <Button size="small" icon={<SendOutlined />}>
+                  验收并提审
+                </Button>
+              </Popconfirm>
               <Button
                 danger
                 size="small"
@@ -2596,7 +2682,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
         open={openModalOpen}
         title="微信开放平台 · 第三方平台一键直发配置"
         footer={null}
-        width={680}
+        width={720}
         onCancel={() => setOpenModalOpen(false)}
       >
         <Space direction="vertical" size={14} style={{ width: '100%' }}>
@@ -2606,14 +2692,129 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
             message={
               openPlatform?.configured
                 ? openPlatform.has_verify_ticket
-                  ? `第三方平台已就绪（已授权 ${openPlatform.authorized_count} / ${openPlatform.total_wechat_games} 款小游戏）`
-                  : '环境变量已配置，正在等待微信推送 component_verify_ticket（最多 10 分钟）'
-                : '只需在开放平台建 1 个自用「第三方平台」，即可解锁全部 14 款游戏零跳转提审 & 发外网'
+                  ? `第三方平台已就绪（${openPlatform.component_app_id} · 已授权 ${openPlatform.authorized_count} / ${openPlatform.total_wechat_games} 款小游戏）`
+                  : `凭证已接入（${openPlatform.component_app_id}），等待微信推送 component_verify_ticket`
+                : `配置公司自用「第三方平台」后，即可在经分 Web & 经分小程序一键提审、撤审、灰度与发外网（覆盖全部 ${openPlatform?.total_wechat_games ?? 15} 款游戏）`
             }
-            description="微信官方规定 /wxa/submit_audit、/wxa/release、/wxa/grayrelease、/wxa/revertcoderelease 必须携带第三方平台 authorizer_access_token。服务端加解密、Ticket 托管、审核事件自动回调与授权链接均已在经分后端内置就绪。"
+            description={
+              <div style={{ fontSize: 12 }}>
+                <div>
+                  微信官方规定 <code>/wxa/submit_audit</code>、<code>/wxa/release</code>、<code>/wxa/grayrelease</code>、<code>/wxa/revertcoderelease</code> 必须携带第三方平台 <code>authorizer_access_token</code>。
+                </div>
+                {openPlatform?.ticket_updated_at && (
+                  <div style={{ marginTop: 4 }}>
+                    最近收到 Ticket：{formatTs(openPlatform.ticket_updated_at)}
+                  </div>
+                )}
+                {openPlatform?.last_callback_at && (
+                  <div style={{ marginTop: 4 }}>
+                    最近回调：{formatTs(openPlatform.last_callback_at)} · 类型{' '}
+                    <code>{openPlatform.last_callback_info_type || '-'}</code>
+                    {openPlatform.last_callback_error && (
+                      <Text type="danger" style={{ marginLeft: 8 }}>
+                        报错：{openPlatform.last_callback_error}
+                      </Text>
+                    )}
+                  </div>
+                )}
+              </div>
+            }
           />
 
+          <Space wrap>
+            <Button
+              type="primary"
+              loading={ticketTriggering}
+              onClick={() => void handleTriggerPushTicket()}
+            >
+              立即触发微信推 Ticket / 测 IP 白名单
+            </Button>
+            <Button
+              icon={<ReloadOutlined />}
+              onClick={() => void loadOverview(false)}
+            >
+              刷新状态
+            </Button>
+            <Button
+              icon={<SettingOutlined />}
+              onClick={() => setOpenCfgEditing((v) => !v)}
+            >
+              {openCfgEditing ? '收起参数编辑' : '在线修改 Token / 加解密 Key'}
+            </Button>
+          </Space>
+
+          {ticketResult && (
+            <Alert
+              type={ticketResult.ok ? 'success' : 'warning'}
+              showIcon
+              message={ticketResult.message}
+              action={
+                ticketResult.request_ip ? (
+                  <Button
+                    size="small"
+                    type="primary"
+                    icon={<CopyOutlined />}
+                    onClick={() =>
+                      copyText(ticketResult.request_ip!, `已复制出口 IP ${ticketResult.request_ip}`)
+                    }
+                  >
+                    复制 IP
+                  </Button>
+                ) : undefined
+              }
+            />
+          )}
+
+          {openCfgEditing && (
+            <Card size="small" title="在线更新微信第三方平台参数（保存即实时生效，免重启）">
+              <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                <Input
+                  size="small"
+                  addonBefore="Component AppID"
+                  value={openCfgAppId}
+                  onChange={(e) => setOpenCfgAppId(e.target.value)}
+                  placeholder="wxd7c703d3484f4004"
+                />
+                <Input.Password
+                  size="small"
+                  addonBefore="Component Secret"
+                  value={openCfgSecret}
+                  onChange={(e) => setOpenCfgSecret(e.target.value)}
+                  placeholder="留空则保持当前已配置 Secret 不变"
+                />
+                <Input
+                  size="small"
+                  addonBefore="消息校验 Token"
+                  value={openCfgToken}
+                  onChange={(e) => setOpenCfgToken(e.target.value)}
+                  placeholder="须与 open.weixin.qq.com 开发资料中的消息校验 Token 完全一致"
+                />
+                <Input
+                  size="small"
+                  addonBefore="43位加解密 Key"
+                  value={openCfgAesKey}
+                  onChange={(e) => setOpenCfgAesKey(e.target.value)}
+                  placeholder="须与 open.weixin.qq.com 的 43 位 EncodingAESKey 完全一致"
+                />
+                <Button
+                  type="primary"
+                  size="small"
+                  loading={openCfgSaving}
+                  onClick={() => void handleSaveOpenConfig()}
+                >
+                  保存并立即生效
+                </Button>
+              </Space>
+            </Card>
+          )}
+
           <Descriptions size="small" bordered column={1}>
+            <Descriptions.Item label="第三方平台 AppID">
+              <Space>
+                <Text code>{openPlatform?.component_app_id || '未配置'}</Text>
+                {openPlatform?.has_secret && <Tag color="green">AppSecret 已配置</Tag>}
+              </Space>
+            </Descriptions.Item>
             <Descriptions.Item label="授权事件接收 URL">
               <Space>
                 <Text code>{openPlatform?.callback_url}</Text>
@@ -2636,15 +2837,35 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
                 />
               </Space>
             </Descriptions.Item>
-            <Descriptions.Item label="需注入的 4 个云托管环境变量">
-              <Paragraph code style={{ margin: 0, fontSize: 12 }}>
-                WECHAT_OPEN_COMPONENT_APPID{'\n'}
-                WECHAT_OPEN_COMPONENT_SECRET{'\n'}
-                WECHAT_OPEN_TOKEN{'\n'}
-                WECHAT_OPEN_AES_KEY
-              </Paragraph>
+            <Descriptions.Item label="当前生效 Token（填入开放平台）">
+              <Space>
+                <Text code>{openPlatform?.token || '未配置'}</Text>
+                {openPlatform?.token && (
+                  <Button
+                    type="text"
+                    size="small"
+                    icon={<CopyOutlined />}
+                    onClick={() => copyText(openPlatform.token || '', '已复制消息校验 Token')}
+                  />
+                )}
+              </Space>
             </Descriptions.Item>
-            <Descriptions.Item label="免全网发布 · 14 款小游戏测试授权 AppID（上限 20 个，直接复制粘贴）">
+            <Descriptions.Item label="当前生效 43 位加解密 Key">
+              <Space>
+                <Text code style={{ fontSize: 11 }}>{openPlatform?.encoding_aes_key || '未配置'}</Text>
+                {openPlatform?.encoding_aes_key && (
+                  <Button
+                    type="text"
+                    size="small"
+                    icon={<CopyOutlined />}
+                    onClick={() => copyText(openPlatform.encoding_aes_key || '', '已复制 43 位加解密 Key')}
+                  />
+                )}
+              </Space>
+            </Descriptions.Item>
+            <Descriptions.Item
+              label={`免全网发布 · ${openPlatform?.total_wechat_games ?? 15} 款小游戏测试授权 AppID（上限 20 个，直接复制粘贴）`}
+            >
               <Space direction="vertical" size={4} style={{ width: '100%' }}>
                 <Text code style={{ fontSize: 11, wordBreak: 'break-all' }}>
                   {allWechatAppIdsText}
@@ -2652,13 +2873,30 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
                 <Button
                   size="small"
                   icon={<CopyOutlined />}
-                  onClick={() => copyText(allWechatAppIdsText, '已复制全部 14 款小游戏 AppID')}
+                  onClick={() =>
+                    copyText(
+                      allWechatAppIdsText,
+                      `已复制全部 ${openPlatform?.total_wechat_games ?? 15} 款小游戏 AppID`,
+                    )
+                  }
                 >
-                  一键复制 14 款小游戏 AppID
+                  一键复制 {openPlatform?.total_wechat_games ?? 15} 款小游戏 AppID
                 </Button>
               </Space>
             </Descriptions.Item>
           </Descriptions>
+
+          {openPlatform?.authorized_games && openPlatform.authorized_games.length > 0 && (
+            <Card size="small" title={`已授权小游戏（${openPlatform.authorized_games.length} 款）`}>
+              <Space wrap size={6}>
+                {openPlatform.authorized_games.map((g) => (
+                  <Tag key={g.authorizer_appid} color="green">
+                    ✓ {g.display_name} ({g.authorizer_appid})
+                  </Tag>
+                ))}
+              </Space>
+            </Card>
+          )}
 
           {openPlatform?.configured && openPlatform.has_verify_ticket && (
             <Space direction="vertical" size={8} style={{ width: '100%' }}>
@@ -2667,12 +2905,12 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
                 loading={authUrlLoading}
                 onClick={() => void handleGenerateAuthUrl()}
               >
-                生成小游戏一键扫码授权链接
+                生成小游戏一键扫码 / 微信内授权链接
               </Button>
               {authUrls && (
                 <Alert
                   type="success"
-                  message="授权链接已生成（有效期 10 分钟），用小游戏管理员微信扫码授权"
+                  message="授权链接已生成（有效期 10 分钟），用小游戏管理员微信扫码或手机直接点开即可授权"
                   description={
                     <Space wrap>
                       <Button

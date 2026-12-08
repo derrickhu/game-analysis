@@ -233,13 +233,28 @@ export interface WechatLiveVersionSnapshot {
   sync_error: string;
 }
 
+export interface OpenPlatformAuthorizedGameItem {
+  authorizer_appid: string;
+  game_key: string;
+  display_name: string;
+  nick_name: string;
+  authorized_at: number;
+}
+
 export interface OpenPlatformStatusSummary {
   configured: boolean;
   component_app_id: string;
+  has_secret?: boolean;
+  token?: string;
+  encoding_aes_key?: string;
   has_verify_ticket: boolean;
   ticket_updated_at: number | null;
+  last_callback_at?: number | null;
+  last_callback_info_type?: string;
+  last_callback_error?: string;
   authorized_count: number;
   total_wechat_games: number;
+  authorized_games?: OpenPlatformAuthorizedGameItem[];
   callback_url: string;
   event_url_template: string;
   auth_redirect_url: string;

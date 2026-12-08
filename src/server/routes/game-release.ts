@@ -39,6 +39,9 @@ import {
   handleOpenPlatformCallbackXml,
   parseOpenPlatformAppEventXml,
   resolveGameKeyByWechatAppId,
+  saveOpenPlatformRuntimeConfig,
+  triggerWechatStartPushTicket,
+  verifyWechatOpenGetSignature,
 } from '../wechat-open-platform';
 import {
   cancelAutomationJob,
@@ -112,6 +115,34 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
       });
     }
   });
+
+  app.post('/api/manage/releases/open-platform/trigger-ticket', async () => {
+    return triggerWechatStartPushTicket();
+  });
+
+  const handleSaveOpenConfig = async (
+    request: { body: unknown },
+    reply: { code: (n: number) => { send: (payload: unknown) => unknown } },
+  ) => {
+    const b = (request.body || {}) as {
+      component_app_id?: string;
+      component_secret?: string;
+      token?: string;
+      encoding_aes_key?: string;
+    };
+    try {
+      await saveOpenPlatformRuntimeConfig(b);
+      const status = await getOpenPlatformStatusSummary();
+      return { ok: true, open_platform: status };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+  app.post('/api/manage/releases/open-platform/config', handleSaveOpenConfig);
+  app.patch('/api/manage/releases/open-platform/config', handleSaveOpenConfig);
 
   app.get('/api/manage/releases/:gameKey', async (request, reply) => {
     const { gameKey } = request.params as { gameKey: string };
@@ -301,7 +332,9 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
       actor?: string;
       version_desc?: string;
       auto_publish?: boolean;
+      feedback_info?: string;
       skip_qa_check?: boolean;
+      auto_approve_qa?: boolean;
       source?: string;
     };
     try {
@@ -309,7 +342,9 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
         actor: b.actor,
         version_desc: b.version_desc,
         auto_publish: b.auto_publish,
+        feedback_info: b.feedback_info,
         skip_qa_check: b.skip_qa_check,
+        auto_approve_qa: b.auto_approve_qa,
         source: parseSource(b.source),
       });
     } catch (error) {
@@ -694,6 +729,27 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
   // 二、微信开放平台第三方平台回调路由（由微信签名保护，免 Basic Auth）
   // =========================================================================
 
+  app.get('/api/wechat/open/callback', async (request, reply) => {
+    const q = (request.query || {}) as {
+      signature?: string;
+      timestamp?: string;
+      nonce?: string;
+      echostr?: string;
+    };
+    if (!q.echostr) {
+      return reply.type('text/plain').send('ok');
+    }
+    const ok = await verifyWechatOpenGetSignature({
+      signature: String(q.signature || ''),
+      timestamp: String(q.timestamp || ''),
+      nonce: String(q.nonce || ''),
+    });
+    if (!ok) {
+      return reply.code(403).type('text/plain').send('invalid signature');
+    }
+    return reply.type('text/plain').send(String(q.echostr));
+  });
+
   app.post('/api/wechat/open/callback', async (request, reply) => {
     const q = (request.query || {}) as {
       msg_signature?: string;
@@ -712,6 +768,27 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
       request.log.warn(error, '微信第三方平台回调验签/处理失败');
       return reply.code(400).type('text/plain').send('fail');
     }
+  });
+
+  app.get('/api/wechat/open/events/:appId', async (request, reply) => {
+    const q = (request.query || {}) as {
+      signature?: string;
+      timestamp?: string;
+      nonce?: string;
+      echostr?: string;
+    };
+    if (!q.echostr) {
+      return reply.type('text/plain').send('ok');
+    }
+    const ok = await verifyWechatOpenGetSignature({
+      signature: String(q.signature || ''),
+      timestamp: String(q.timestamp || ''),
+      nonce: String(q.nonce || ''),
+    });
+    if (!ok) {
+      return reply.code(403).type('text/plain').send('invalid signature');
+    }
+    return reply.type('text/plain').send(String(q.echostr));
   });
 
   app.post('/api/wechat/open/events/:appId', async (request, reply) => {

@@ -656,21 +656,43 @@ export async function submitReleaseForAudit(
     actor?: string;
     version_desc?: string;
     auto_publish?: boolean;
+    feedback_info?: string;
     source?: ReleaseActionSource;
     skip_qa_check?: boolean;
+    auto_approve_qa?: boolean;
   },
 ): Promise<ReleaseActionResult> {
   const rec = await getReleaseById(releaseId);
   if (!rec) throw new Error(`未找到版本记录 #${releaseId}`);
-  if (rec.qa_status !== 'approved' && !input.skip_qa_check) {
-    throw new Error(`v${rec.version} 尚未通过「体验验收」，请先在体验服实机验证并点击「验收通过」`);
-  }
-
   const actor = String(input.actor || '管理员').trim().slice(0, 64);
-  const desc = String(input.version_desc || rec.description || `v${rec.version} 版本迭代更新`).trim().slice(0, 120);
-  const platform = normalizeReleasePlatform(rec.platform);
   const now = Date.now();
   const pool = await getMysqlPool();
+
+  if (rec.qa_status !== 'approved' && !input.skip_qa_check) {
+    if (input.auto_approve_qa) {
+      await pool.query(
+        `UPDATE game_releases
+            SET stage = 'trial_verified', qa_status = 'approved', qa_reviewer = ?, qa_notes = IF(qa_notes = '', '提审时已确认验收通过', qa_notes), qa_checked_at = ?, updated_at = ?
+          WHERE id = ?`,
+        [actor, now, now, releaseId],
+      );
+      await appendReleaseLog({
+        gameKey: rec.game_key,
+        releaseId,
+        version: rec.version,
+        action: 'trial_verified',
+        actor,
+        source: input.source || 'web',
+        result: 'ok',
+        detail: '确认体验验收通过并直接提交审核',
+      });
+    } else {
+      throw new Error(`v${rec.version} 尚未通过「体验验收」，请先在体验服实机验证并点击「验收通过」`);
+    }
+  }
+
+  const desc = String(input.version_desc || rec.description || `v${rec.version} 版本迭代更新`).trim().slice(0, 120);
+  const platform = normalizeReleasePlatform(rec.platform);
 
   if (platform === 'douyin') {
     const dyRes = await callDouyinSubmitAudit(rec.game_key, desc, ['douyin']);
@@ -780,7 +802,7 @@ export async function submitReleaseForAudit(
     };
   }
 
-  const wxRes = await callWechatSubmitAudit(rec.game_key, desc);
+  const wxRes = await callWechatSubmitAudit(rec.game_key, desc, input.feedback_info);
 
   if (wxRes.ok) {
     const auditId = wxRes.data?.auditid || '';
@@ -1685,7 +1707,7 @@ async function reconcileWechatExpAndAuditWithLedger(
     };
     const nextStage = stageByAudit[auditStatus.status];
     if (nextStage) {
-      await pool.query(
+      const [updRes] = await pool.query(
         `UPDATE game_releases
             SET stage = CASE WHEN stage = 'released' THEN stage ELSE ? END,
                 wx_audit_id = ?,
@@ -1706,6 +1728,49 @@ async function reconcileWechatExpAndAuditWithLedger(
           expVersion || '',
         ],
       );
+      const affected = Number((updRes as { affectedRows?: number })?.affectedRows || 0);
+      if (affected === 0 && (auditStatus.status === 0 || auditStatus.status === 2 || auditStatus.status === 4)) {
+        const [latestNonRel] = await pool.query(
+          `SELECT id FROM game_releases
+            WHERE game_key = ? AND platform = 'wechat' AND stage <> 'released'
+            ORDER BY updated_at DESC LIMIT 1`,
+          [gameKey],
+        );
+        const target = (latestNonRel as Array<Record<string, unknown>>)[0];
+        if (target) {
+          await pool.query(
+            `UPDATE game_releases
+                SET stage = ?, wx_audit_id = ?, wx_audit_status = ?, wx_audit_reason = ?, updated_at = ?
+              WHERE id = ?`,
+            [
+              nextStage,
+              auditStatus.audit_id,
+              String(auditStatus.status),
+              String(auditStatus.reason || '').slice(0, 500),
+              now,
+              Number(target.id),
+            ],
+          );
+        } else {
+          await pool.query(
+            `INSERT INTO game_releases (
+               game_key, platform, version, description, stage, qa_status,
+               uploaded_by, wx_audit_id, wx_audit_status, wx_audit_reason, created_at, updated_at
+             ) VALUES (?, 'wechat', ?, ?, ?, 'approved', 'wechat_live', ?, ?, ?, ?, ?)`,
+            [
+              gameKey,
+              expVersion || `audit-${auditStatus.audit_id.slice(-6)}`,
+              expDesc || '微信线上审核单自动同步',
+              nextStage,
+              auditStatus.audit_id,
+              String(auditStatus.status),
+              String(auditStatus.reason || '').slice(0, 500),
+              now,
+              now,
+            ],
+          );
+        }
+      }
     }
   }
 }
@@ -1923,6 +1988,7 @@ export async function getGameReleaseDetail(
     }),
   ]);
 
+  let ledgerMutated = false;
   if (wechatLive.online_version) {
     await reconcileWechatOnlineWithLedger(
       gameKey,
@@ -1930,6 +1996,7 @@ export async function getGameReleaseDetail(
       wechatLive.online_commit_time,
       wechatLive.history_versions[0]?.app_version ?? null,
     ).catch(() => {});
+    ledgerMutated = true;
   }
   if (wechatLive.exp_version || wechatLive.audit_status) {
     await reconcileWechatExpAndAuditWithLedger(
@@ -1938,9 +2005,19 @@ export async function getGameReleaseDetail(
       wechatLive.exp_desc,
       wechatLive.audit_status,
     ).catch(() => {});
+    ledgerMutated = true;
   }
 
-  const releases = allReleases
+  let finalAllReleases = allReleases;
+  if (ledgerMutated && platform === 'wechat') {
+    const [freshRows] = await pool.query(
+      `SELECT * FROM game_releases WHERE game_key = ? ORDER BY updated_at DESC LIMIT 80`,
+      [gameKey],
+    );
+    finalAllReleases = (freshRows as Array<Record<string, unknown>>).map(mapReleaseRow);
+  }
+
+  const releases = finalAllReleases
     .filter((x) => normalizeReleasePlatform(x.platform) === platform)
     .sort((a, b) => {
       const cmp = compareSemverStr(b.version, a.version);

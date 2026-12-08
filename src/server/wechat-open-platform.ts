@@ -19,6 +19,7 @@
 import crypto from 'node:crypto';
 
 import {
+  type OpenPlatformAuthorizedGameItem,
   type OpenPlatformStatusSummary,
   type WechatAuditStatusInfo,
   type WechatGrayPlanInfo,
@@ -64,8 +65,10 @@ const liveSnapshotCache = new Map<string, { snapshot: WechatLiveVersionSnapshot;
 
 let openTablesReady = false;
 let openTablesPromise: Promise<void> | null = null;
+let runtimeOpenConfigOverride: Partial<OpenPlatformConfig> | null = null;
+let runtimeOpenConfigLoadedAt = 0;
 
-export function getOpenPlatformConfig(): OpenPlatformConfig {
+function readEnvOpenPlatformConfig(): OpenPlatformConfig {
   return {
     componentAppId: String(process.env.WECHAT_OPEN_COMPONENT_APPID || '').trim(),
     componentSecret: String(process.env.WECHAT_OPEN_COMPONENT_SECRET || '').trim(),
@@ -74,9 +77,111 @@ export function getOpenPlatformConfig(): OpenPlatformConfig {
   };
 }
 
+export function getOpenPlatformConfig(): OpenPlatformConfig {
+  const envCfg = readEnvOpenPlatformConfig();
+  const ov = runtimeOpenConfigOverride;
+  return {
+    componentAppId: String(ov?.componentAppId || envCfg.componentAppId || '').trim(),
+    componentSecret: String(ov?.componentSecret || envCfg.componentSecret || '').trim(),
+    token: String(ov?.token || envCfg.token || '').trim(),
+    encodingAesKey: String(ov?.encodingAesKey || envCfg.encodingAesKey || '').trim(),
+  };
+}
+
 export function isOpenPlatformConfigured(): boolean {
   const cfg = getOpenPlatformConfig();
   return Boolean(cfg.componentAppId && cfg.componentSecret && cfg.token && cfg.encodingAesKey);
+}
+
+export async function refreshOpenPlatformRuntimeConfig(force = false): Promise<OpenPlatformConfig> {
+  if (!force && runtimeOpenConfigLoadedAt && Date.now() - runtimeOpenConfigLoadedAt < 30_000) {
+    return getOpenPlatformConfig();
+  }
+  try {
+    await ensureWechatOpenTables();
+    const pool = await getMysqlPool();
+    const [rows] = await pool.query(
+      `SELECT component_appid, component_secret, token, encoding_aes_key
+         FROM wx_open_component_config
+        WHERE id = 1 LIMIT 1`,
+    );
+    const row = (rows as Array<Record<string, unknown>>)[0];
+    if (row) {
+      runtimeOpenConfigOverride = {
+        componentAppId: String(row.component_appid || '').trim() || undefined,
+        componentSecret: String(row.component_secret || '').trim() || undefined,
+        token: String(row.token || '').trim() || undefined,
+        encodingAesKey: String(row.encoding_aes_key || '').trim() || undefined,
+      };
+    } else {
+      runtimeOpenConfigOverride = null;
+    }
+    runtimeOpenConfigLoadedAt = Date.now();
+  } catch {
+    // fallback to env vars
+  }
+  return getOpenPlatformConfig();
+}
+
+export async function saveOpenPlatformRuntimeConfig(input: {
+  component_app_id?: string;
+  component_secret?: string;
+  token?: string;
+  encoding_aes_key?: string;
+}): Promise<OpenPlatformConfig> {
+  await ensureWechatOpenTables();
+  const current = await refreshOpenPlatformRuntimeConfig(true);
+  const nextAppId =
+    input.component_app_id !== undefined ? String(input.component_app_id).trim() : current.componentAppId;
+  const nextSecret =
+    input.component_secret !== undefined && String(input.component_secret).trim()
+      ? String(input.component_secret).trim()
+      : current.componentSecret;
+  const nextToken = input.token !== undefined ? String(input.token).trim() : current.token;
+  const nextAesKey =
+    input.encoding_aes_key !== undefined ? String(input.encoding_aes_key).trim() : current.encodingAesKey;
+
+  if (nextAesKey && Buffer.from(`${nextAesKey}=`, 'base64').length !== 32) {
+    throw new Error('WECHAT_OPEN_AES_KEY 长度无效，必须是微信开放平台生成的 43 位字母数字字符串');
+  }
+  const pool = await getMysqlPool();
+  const now = Date.now();
+  await pool.query(
+    `INSERT INTO wx_open_component_config (
+       id, component_appid, component_secret, token, encoding_aes_key, updated_at
+     ) VALUES (1, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE
+       component_appid = VALUES(component_appid),
+       component_secret = VALUES(component_secret),
+       token = VALUES(token),
+       encoding_aes_key = VALUES(encoding_aes_key),
+       updated_at = VALUES(updated_at)`,
+    [nextAppId, nextSecret, nextToken, nextAesKey, now],
+  );
+  runtimeOpenConfigOverride = {
+    componentAppId: nextAppId || undefined,
+    componentSecret: nextSecret || undefined,
+    token: nextToken || undefined,
+    encodingAesKey: nextAesKey || undefined,
+  };
+  runtimeOpenConfigLoadedAt = now;
+  return getOpenPlatformConfig();
+}
+
+async function ensureColumnIfMissing(
+  table: string,
+  column: string,
+  definition: string,
+): Promise<void> {
+  const pool = await getMysqlPool();
+  const [cols] = await pool.query(
+    `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ? LIMIT 1`,
+    [table, column],
+  );
+  if ((cols as Array<unknown>).length === 0) {
+    await pool.query(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
 }
 
 export async function ensureWechatOpenTables(): Promise<void> {
@@ -85,15 +190,35 @@ export async function ensureWechatOpenTables(): Promise<void> {
   openTablesPromise = (async () => {
     const pool = await getMysqlPool();
     await pool.query(`
+      CREATE TABLE IF NOT EXISTS wx_open_component_config (
+        id TINYINT NOT NULL PRIMARY KEY,
+        component_appid VARCHAR(64) NOT NULL DEFAULT '',
+        component_secret VARCHAR(128) NOT NULL DEFAULT '',
+        token VARCHAR(128) NOT NULL DEFAULT '',
+        encoding_aes_key VARCHAR(128) NOT NULL DEFAULT '',
+        updated_at BIGINT NOT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+    await pool.query(`
       CREATE TABLE IF NOT EXISTS wx_open_component_state (
         component_appid VARCHAR(64) NOT NULL PRIMARY KEY,
         verify_ticket VARCHAR(512) NOT NULL DEFAULT '',
         ticket_updated_at BIGINT NULL,
         component_access_token VARCHAR(512) NOT NULL DEFAULT '',
         token_expires_at BIGINT NULL,
+        last_callback_at BIGINT NULL,
+        last_callback_info_type VARCHAR(64) NOT NULL DEFAULT '',
+        last_callback_error TEXT NULL,
         updated_at BIGINT NOT NULL
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
+    await ensureColumnIfMissing('wx_open_component_state', 'last_callback_at', 'BIGINT NULL');
+    await ensureColumnIfMissing(
+      'wx_open_component_state',
+      'last_callback_info_type',
+      "VARCHAR(64) NOT NULL DEFAULT ''",
+    );
+    await ensureColumnIfMissing('wx_open_component_state', 'last_callback_error', 'TEXT NULL');
     await pool.query(`
       CREATE TABLE IF NOT EXISTS wx_open_authorizers (
         authorizer_appid VARCHAR(64) NOT NULL PRIMARY KEY,
@@ -253,6 +378,49 @@ export function verifyAndDecryptWechatOpenXml(params: {
   return { decryptedXml, encrypt };
 }
 
+export async function verifyWechatOpenGetSignature(params: {
+  signature: string;
+  timestamp: string;
+  nonce: string;
+}): Promise<boolean> {
+  const cfg = await refreshOpenPlatformRuntimeConfig();
+  if (!cfg.token) return false;
+  const expected = sha1Hex([cfg.token, params.timestamp, params.nonce]);
+  return expected === params.signature;
+}
+
+async function recordCallbackDiagnostic(input: {
+  componentAppId: string;
+  infoType?: string;
+  error?: string;
+}): Promise<void> {
+  if (!input.componentAppId) return;
+  try {
+    await ensureWechatOpenTables();
+    const pool = await getMysqlPool();
+    const now = Date.now();
+    await pool.query(
+      `INSERT INTO wx_open_component_state (
+         component_appid, last_callback_at, last_callback_info_type, last_callback_error, updated_at
+       ) VALUES (?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         last_callback_at = VALUES(last_callback_at),
+         last_callback_info_type = IF(VALUES(last_callback_info_type) <> '', VALUES(last_callback_info_type), last_callback_info_type),
+         last_callback_error = VALUES(last_callback_error),
+         updated_at = VALUES(updated_at)`,
+      [
+        input.componentAppId,
+        now,
+        String(input.infoType || '').slice(0, 64),
+        input.error ? String(input.error).slice(0, 500) : '',
+        now,
+      ],
+    );
+  } catch {
+    // 诊断落库失败不影响回调主流程
+  }
+}
+
 export async function handleOpenPlatformCallbackXml(params: {
   xml: string;
   msgSignature: string;
@@ -260,9 +428,21 @@ export async function handleOpenPlatformCallbackXml(params: {
   nonce: string;
 }): Promise<{ infoType: string; appId?: string }> {
   await ensureWechatOpenTables();
-  const { decryptedXml } = verifyAndDecryptWechatOpenXml(params);
+  const cfg = await refreshOpenPlatformRuntimeConfig();
+  let decryptedXml = '';
+  try {
+    decryptedXml = verifyAndDecryptWechatOpenXml(params).decryptedXml;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await recordCallbackDiagnostic({
+      componentAppId: cfg.componentAppId || 'default',
+      infoType: 'decrypt_failed',
+      error: msg,
+    });
+    throw err;
+  }
+
   const infoType = extractXmlTag(decryptedXml, 'InfoType');
-  const cfg = getOpenPlatformConfig();
   const pool = await getMysqlPool();
   const now = Date.now();
 
@@ -270,14 +450,28 @@ export async function handleOpenPlatformCallbackXml(params: {
     const ticket = extractXmlTag(decryptedXml, 'ComponentVerifyTicket');
     if (ticket) {
       await pool.query(
-        `INSERT INTO wx_open_component_state (component_appid, verify_ticket, ticket_updated_at, updated_at)
-         VALUES (?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE verify_ticket = VALUES(verify_ticket), ticket_updated_at = VALUES(ticket_updated_at), updated_at = VALUES(updated_at)`,
-        [cfg.componentAppId, ticket, now, now],
+        `INSERT INTO wx_open_component_state (
+           component_appid, verify_ticket, ticket_updated_at,
+           last_callback_at, last_callback_info_type, last_callback_error, updated_at
+         ) VALUES (?, ?, ?, ?, ?, '', ?)
+         ON DUPLICATE KEY UPDATE
+           verify_ticket = VALUES(verify_ticket),
+           ticket_updated_at = VALUES(ticket_updated_at),
+           last_callback_at = VALUES(last_callback_at),
+           last_callback_info_type = VALUES(last_callback_info_type),
+           last_callback_error = '',
+           updated_at = VALUES(updated_at)`,
+        [cfg.componentAppId, ticket, now, now, infoType, now],
       );
     }
     return { infoType };
   }
+
+  await recordCallbackDiagnostic({
+    componentAppId: cfg.componentAppId,
+    infoType: infoType || 'unknown',
+    error: '',
+  });
 
   if (infoType === 'unauthorized') {
     const authAppId = extractXmlTag(decryptedXml, 'AuthorizerAppid');
@@ -317,6 +511,7 @@ export async function parseOpenPlatformAppEventXml(params: {
   failTime?: number;
   screenShot?: string;
 }> {
+  await refreshOpenPlatformRuntimeConfig();
   const { decryptedXml } = verifyAndDecryptWechatOpenXml(params);
   return {
     event: extractXmlTag(decryptedXml, 'Event'),
@@ -327,8 +522,63 @@ export async function parseOpenPlatformAppEventXml(params: {
   };
 }
 
+export async function triggerWechatStartPushTicket(): Promise<{
+  ok: boolean;
+  wx_errcode?: number;
+  wx_errmsg?: string;
+  request_ip?: string;
+  message: string;
+}> {
+  const cfg = await refreshOpenPlatformRuntimeConfig(true);
+  if (!cfg.componentAppId || !cfg.componentSecret) {
+    return {
+      ok: false,
+      message: '尚未配置第三方平台 Component AppID / AppSecret',
+    };
+  }
+  const data = await fetchJson(`${WX_API}/cgi-bin/component/api_start_push_ticket`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      component_appid: cfg.componentAppId,
+      component_secret: cfg.componentSecret,
+    }),
+  });
+  const errcode = Number(data.errcode ?? -1);
+  const errmsg = String(data.errmsg || '');
+  const ipMatch = errmsg.match(/(\d{1,3}(?:\.\d{1,3}){3})/);
+  const requestIp = ipMatch ? ipMatch[1] : '';
+
+  if (errcode === 0) {
+    return {
+      ok: true,
+      wx_errcode: 0,
+      wx_errmsg: errmsg,
+      message: '✅ 已通知微信服务器立即推送 component_verify_ticket！请等待 3~5 秒后点击「刷新状态」即可开始一键授权。',
+    };
+  }
+  if (errcode === 61004 || errcode === 40164) {
+    return {
+      ok: false,
+      wx_errcode: errcode,
+      wx_errmsg: errmsg,
+      request_ip: requestIp,
+      message: requestIp
+        ? `当前云托管出口 IP（${requestIp}）尚未加入微信开放平台「白名单 IP 地址列表」，请将其加入 open.weixin.qq.com 第三方平台开发资料后重试！`
+        : `微信拦截 IP 白名单 (${errcode}): ${errmsg}`,
+    };
+  }
+  return {
+    ok: false,
+    wx_errcode: errcode,
+    wx_errmsg: errmsg,
+    request_ip: requestIp,
+    message: `微信 api_start_push_ticket 返回 (${errcode}): ${errmsg}`,
+  };
+}
+
 export async function getComponentAccessToken(): Promise<string> {
-  const cfg = getOpenPlatformConfig();
+  const cfg = await refreshOpenPlatformRuntimeConfig();
   if (!isOpenPlatformConfigured()) {
     throw new Error('尚未配置微信第三方平台环境变量（WECHAT_OPEN_COMPONENT_*）');
   }
@@ -492,6 +742,7 @@ export async function completeOpenPlatformAuthCode(authCode: string): Promise<{
 }
 
 export async function getAuthorizerAccessToken(appId: string): Promise<string | null> {
+  await refreshOpenPlatformRuntimeConfig();
   if (!appId || !isOpenPlatformConfigured()) return null;
   await ensureWechatOpenTables();
   const pool = await getMysqlPool();
@@ -539,28 +790,57 @@ export async function getAuthorizerAccessToken(appId: string): Promise<string | 
 }
 
 export async function getOpenPlatformStatusSummary(): Promise<OpenPlatformStatusSummary> {
-  const cfg = getOpenPlatformConfig();
+  const cfg = await refreshOpenPlatformRuntimeConfig();
   const configured = isOpenPlatformConfigured();
   let hasTicket = false;
   let ticketUpdatedAt: number | null = null;
+  let lastCallbackAt: number | null = null;
+  let lastCallbackInfoType = '';
+  let lastCallbackError = '';
   let authorizedCount = 0;
+  let authorizedGames: OpenPlatformAuthorizedGameItem[] = [];
 
   try {
     await ensureWechatOpenTables();
     const pool = await getMysqlPool();
     if (cfg.componentAppId) {
       const [cRows] = await pool.query(
-        `SELECT verify_ticket, ticket_updated_at FROM wx_open_component_state WHERE component_appid = ? LIMIT 1`,
+        `SELECT verify_ticket, ticket_updated_at, last_callback_at, last_callback_info_type, last_callback_error
+           FROM wx_open_component_state
+          WHERE component_appid = ? LIMIT 1`,
         [cfg.componentAppId],
       );
       const first = (cRows as Array<Record<string, unknown>>)[0];
-      if (first && String(first.verify_ticket || '').trim()) {
-        hasTicket = true;
-        ticketUpdatedAt = first.ticket_updated_at != null ? Number(first.ticket_updated_at) : null;
+      if (first) {
+        if (String(first.verify_ticket || '').trim()) {
+          hasTicket = true;
+          ticketUpdatedAt = first.ticket_updated_at != null ? Number(first.ticket_updated_at) : null;
+        }
+        lastCallbackAt = first.last_callback_at != null ? Number(first.last_callback_at) : null;
+        lastCallbackInfoType = String(first.last_callback_info_type || '');
+        lastCallbackError = String(first.last_callback_error || '');
       }
     }
-    const [aRows] = await pool.query(`SELECT COUNT(*) AS cnt FROM wx_open_authorizers WHERE authorized = 1`);
-    authorizedCount = Number((aRows as Array<Record<string, unknown>>)[0]?.cnt || 0);
+    const [aRows] = await pool.query(
+      `SELECT authorizer_appid, game_key, nick_name, authorized_at
+         FROM wx_open_authorizers
+        WHERE authorized = 1
+        ORDER BY updated_at DESC`,
+    );
+    const list = aRows as Array<Record<string, unknown>>;
+    authorizedCount = list.length;
+    authorizedGames = list.map((row) => {
+      const appId = String(row.authorizer_appid || '');
+      const gk = String(row.game_key || '') || resolveGameKeyByWechatAppId(appId);
+      const desc = gk ? getGameDescriptor(gk) : undefined;
+      return {
+        authorizer_appid: appId,
+        game_key: gk,
+        display_name: desc?.displayName || String(row.nick_name || '') || appId,
+        nick_name: String(row.nick_name || ''),
+        authorized_at: Number(row.authorized_at || 0),
+      };
+    });
   } catch {
     // 读状态失败时优雅降级
   }
@@ -568,10 +848,17 @@ export async function getOpenPlatformStatusSummary(): Promise<OpenPlatformStatus
   return {
     configured,
     component_app_id: cfg.componentAppId,
+    has_secret: Boolean(cfg.componentSecret),
+    token: cfg.token,
+    encoding_aes_key: cfg.encodingAesKey,
     has_verify_ticket: hasTicket,
     ticket_updated_at: ticketUpdatedAt,
+    last_callback_at: lastCallbackAt,
+    last_callback_info_type: lastCallbackInfoType,
+    last_callback_error: lastCallbackError,
     authorized_count: authorizedCount,
     total_wechat_games: ALL_GAMES.filter((g) => Boolean(g.wechatAppId)).length,
+    authorized_games: authorizedGames,
     callback_url: `${PUBLIC_BASE}/api/wechat/open/callback`,
     event_url_template: `${PUBLIC_BASE}/api/wechat/open/events/$APPID$`,
     auth_redirect_url: `${PUBLIC_BASE}/api/wechat/open/auth-callback`,
@@ -835,12 +1122,36 @@ export async function fetchMiniGameQrCodeBuffer(
   }
 }
 
+function describeWechatAuditError(errcode: number, fallback: string): string {
+  switch (errcode) {
+    case 85009:
+      return '已有正在审核的版本，请先在下方点击「撤回审核」或等待当前审核完成';
+    case 85008:
+      return '小游戏服务类目尚未配置或审核未通过，请先在微信 MP 后台补齐类目';
+    case 85012:
+      return '无效的审核版本号，请确认已上传最新体验/开发版本';
+    case 85085:
+      return '当前微信提审排队限流，请 1 分钟后重试';
+    case 86002:
+      return '小游戏尚未设置昵称/头像/简介或未完成前置代码提交';
+    case 48001:
+      return '第三方平台缺少「开发管理与数据分析(权限集 18)」授权，请在 open.weixin.qq.com 勾选后重新扫码授权';
+    case 61004:
+      return `服务器出口 IP 未加入开放平台白名单：${fallback}`;
+    case 61007:
+      return '当前接口权限未授权给该第三方平台，请重新扫码勾选「开发管理」权限集';
+    default:
+      return fallback || `微信错误 ${errcode}`;
+  }
+}
+
 /**
  * 提交微信代码审核（需第三方平台授权；未授权时如实返回 guided_only，不伪造成功）。
  */
 export async function callWechatSubmitAudit(
   gameKeyInput: string,
   versionDesc: string,
+  feedbackInfo?: string,
 ): Promise<WxApiCallOutcome<{ auditid?: string }>> {
   const gameKey = resolveCanonicalGameKey(gameKeyInput);
   const auth = await resolveBestTokenForGame(gameKey);
@@ -855,10 +1166,14 @@ export async function callWechatSubmitAudit(
       wx_errmsg: '微信 /wxa/submit_audit 接口仅允许微信开放平台「第三方平台」授权令牌调用，当前为普通 AppSecret 直连模式',
     };
   }
+  const payload: Record<string, unknown> = { version_desc: versionDesc.slice(0, 120) };
+  if (feedbackInfo && feedbackInfo.trim()) {
+    payload.feedback_info = feedbackInfo.trim().slice(0, 200);
+  }
   const data = await fetchJson(`${WX_API}/wxa/submit_audit?access_token=${encodeURIComponent(auth.token)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ version_desc: versionDesc.slice(0, 120) }),
+    body: JSON.stringify(payload),
   });
   const errcode = Number(data.errcode ?? -1);
   if (errcode === 0) {
@@ -874,7 +1189,7 @@ export async function callWechatSubmitAudit(
     ok: false,
     executed_via: 'third_party',
     wx_errcode: errcode,
-    wx_errmsg: String(data.errmsg || '提审失败'),
+    wx_errmsg: describeWechatAuditError(errcode, String(data.errmsg || '提审失败')),
   };
 }
 
