@@ -669,10 +669,10 @@ export async function submitReleaseForAudit(
   const pool = await getMysqlPool();
 
   if (rec.qa_status !== 'approved' && !input.skip_qa_check) {
-    if (input.auto_approve_qa) {
+    if (input.auto_approve_qa !== false) {
       await pool.query(
         `UPDATE game_releases
-            SET stage = 'trial_verified', qa_status = 'approved', qa_reviewer = ?, qa_notes = IF(qa_notes = '', '提审时已确认验收通过', qa_notes), qa_checked_at = ?, updated_at = ?
+            SET stage = 'trial_verified', qa_status = 'approved', qa_reviewer = ?, qa_notes = IF(qa_notes = '', '提审时自动确认验收', qa_notes), qa_checked_at = ?, updated_at = ?
           WHERE id = ?`,
         [actor, now, now, releaseId],
       );
@@ -684,10 +684,10 @@ export async function submitReleaseForAudit(
         actor,
         source: input.source || 'web',
         result: 'ok',
-        detail: '确认体验验收通过并直接提交审核',
+        detail: '提审自动确认通过并进入提交流程',
       });
     } else {
-      throw new Error(`v${rec.version} 尚未通过「体验验收」，请先在体验服实机验证并点击「验收通过」`);
+      throw new Error(`v${rec.version} 尚未通过「体验验收」，请先确认验收后再提审`);
     }
   }
 
@@ -726,7 +726,7 @@ export async function submitReleaseForAudit(
     }
     if (dyRes.executed_via === 'guided_only') {
       if (await isRunnerOnlineForPlatform('douyin')) {
-        const autoPub = Boolean(input.auto_publish);
+        const autoPub = input.auto_publish !== false;
         const job = await enqueueReleaseAutomationJob({
           release_id: releaseId,
           game_key: rec.game_key,
@@ -747,39 +747,28 @@ export async function submitReleaseForAudit(
           job,
           mp_url: dyConsoleUrl,
           message: autoPub
-            ? `已派发抖音 v${rec.version} 提审指令（勾选过审自动发外网），如需扫码验证将在小程序自动亮码`
-            : `已派发抖音 v${rec.version} 提审指令，请在小程序实时查看进度（如需扫码将自动亮码）`,
+            ? `已派发抖音 v${rec.version} 提审（过审自动发外网），执行中…`
+            : `已派发抖音 v${rec.version} 提审，执行中…`,
         };
       }
-      await pool.query(
-        `UPDATE game_releases
-            SET stage = 'audit_submitted', wx_audit_status = 'manual_dy_pending', updated_at = ?
-          WHERE id = ?`,
-        [now, releaseId],
-      );
-      const updated = (await getReleaseById(releaseId))!;
+      // 严禁假推进状态：未真实提交到抖音开放平台时绝不改 game_releases.stage 为 audit_submitted！
       await appendReleaseLog({
         gameKey: rec.game_key,
         releaseId,
         version: rec.version,
-        action: 'douyin_submit_audit_guided',
+        action: 'douyin_submit_audit_blocked',
         actor,
         source: input.source || 'web',
-        result: 'guided',
-        detail: dyRes.dy_errmsg || '需抖音服务商授权或在抖音开放平台后台点提交审核',
+        result: 'failed',
+        detail: '本机双端发版执行器离线且未配置抖音服务商直发，未向抖音提交审核（状态保持不变）',
       });
       return {
-        ok: true,
+        ok: false,
         executed_via: 'guided_only',
-        release: updated,
-        wx_errmsg: dyRes.dy_errmsg,
-        message: `已在版本台账推进抖音 v${rec.version} 为「抖音审核中」。完成抖音第三方服务商授权后此处点一下即可直调抖音 API 提审；当前可直接打开抖音后台点击提交审核。`,
-        copy_text: `【v${rec.version} 更新说明】${desc}`,
+        release: rec,
+        wx_errmsg: 'runner_offline',
         mp_url: dyConsoleUrl,
-        guide_steps: [
-          '方案 A（永久一键自动）：完成顶部「抖音第三方服务商授权」配置并扫码授权一次，后续提审与发外网全自动直调抖音 OpenAPI。',
-          `方案 B（临时手动）：打开抖音开放平台版本管理页（${dyConsoleUrl}），对测试版 v${rec.version} 点击「提交审核」，粘贴已复制的更新说明。`,
-        ],
+        message: `未提交抖音审核：本机发版执行器当前离线，并未真正提交到抖音后台（状态未修改）。请先在电脑端启动 npm run runner:start 后再点提交审核。`,
       };
     }
     await appendReleaseLog({
@@ -856,36 +845,25 @@ export async function submitReleaseForAudit(
         message: `已派发微信 v${rec.version} 提审指令，请在小程序实时查看进度（如需管理员扫码将自动亮码）`,
       };
     }
-    await pool.query(
-      `UPDATE game_releases
-          SET stage = 'audit_submitted', wx_audit_status = 'manual_mp_pending', updated_at = ?
-        WHERE id = ?`,
-      [now, releaseId],
-    );
-    const updated = (await getReleaseById(releaseId))!;
+    // 严禁假推进状态：既未授权微信第三方平台，执行器又离线时，绝不假改 stage 为 audit_submitted！
     await appendReleaseLog({
       gameKey: rec.game_key,
       releaseId,
       version: rec.version,
-      action: 'submit_audit_guided',
+      action: 'submit_audit_blocked',
       actor,
       source: input.source || 'web',
-      result: 'guided',
-      detail: wxRes.wx_errmsg || '需第三方平台授权或 MP 后台提交审核',
+      result: 'failed',
+      detail: '未授权微信第三方直发且本机执行器离线，未向微信提交审核（状态保持不变）',
     });
     return {
-      ok: true,
+      ok: false,
       executed_via: 'guided_only',
-      release: updated,
+      release: rec,
       wx_errcode: wxRes.wx_errcode,
-      wx_errmsg: wxRes.wx_errmsg,
-      message: `已在版本台账推进 v${rec.version} 为「审核中」。因尚未完成开放平台第三方授权，微信侧需在 MP 后台点一下提交审核（授权第三方平台后可全自动零跳转）。`,
-      copy_text: `【v${rec.version} 更新说明】${desc}`,
+      wx_errmsg: wxRes.wx_errmsg || 'runner_offline',
       mp_url: 'https://mp.weixin.qq.com/',
-      guide_steps: [
-        '方案 A（永久一键自动）：在顶部「微信第三方平台授权」卡片完成配置并扫码授权一次，后续提审与发外网全自动直调微信 API。',
-        `方案 B（临时手动）：打开微信公众平台 MP 后台 → 管理 → 版本管理 → 对体验版 v${rec.version} 点击「提交审核」，粘贴已复制的更新说明。`,
-      ],
+      message: `未提交微信审核：该小游戏尚未完成微信第三方授权，且本机发版执行器离线，未真正提交到微信后台。请点「一键授权」或在电脑启动 runner 后重试。`,
     };
   }
 
@@ -1146,13 +1124,32 @@ export async function publishReleaseToExternal(
               : `已派发抖音 v${rec.version} 全量发外网指令，请在小程序实时查看进度（如需扫码将自动亮码）`,
         };
       }
-      const nextStage: ReleaseStage =
-        mode === 'gray' ? 'gray_releasing' : confirmedReleased ? 'released' : 'audit_approved';
+      if (!confirmedReleased) {
+        // 严禁假推进到 audit_approved / gray_releasing！
+        await appendReleaseLog({
+          gameKey: rec.game_key,
+          releaseId,
+          version: rec.version,
+          action: 'douyin_publish_blocked',
+          actor,
+          source: input.source || 'web',
+          result: 'failed',
+          detail: '本机执行器离线且未授权抖音服务商，未执行抖音发布（状态未变更）',
+        });
+        return {
+          ok: false,
+          executed_via: 'guided_only',
+          release: rec,
+          wx_errmsg: 'runner_offline',
+          mp_url: dyConsoleUrl,
+          message: `未执行抖音发布：本机发版执行器离线，并未向抖音后台发起发布（状态未修改）。请启动电脑端 runner 后再操作。`,
+        };
+      }
       await pool.query(
         `UPDATE game_releases
-            SET stage = ?, gray_percent = ?, released_at = CASE WHEN ? = 1 THEN COALESCE(released_at, ?) ELSE released_at END, updated_at = ?
+            SET stage = 'released', gray_percent = 0, released_at = COALESCE(released_at, ?), updated_at = ?
           WHERE id = ?`,
-        [nextStage, grayPercent, confirmedReleased ? 1 : 0, now, now, releaseId],
+        [now, now, releaseId],
       );
       if (syncControl) {
         updatedControl = await updateGameReleaseControl(rec.game_key, {
@@ -1160,8 +1157,8 @@ export async function publishReleaseToExternal(
           min_version: input.min_version !== undefined ? input.min_version : undefined,
           force_update: input.force_update !== undefined ? input.force_update : undefined,
           notice: input.notice !== undefined ? input.notice : undefined,
-          gray_percent: mode === 'gray' ? grayPercent : 0,
-          channel: mode === 'gray' ? 'gray' : 'release',
+          gray_percent: 0,
+          channel: 'release',
           actor,
           source: input.source || 'web',
         });
@@ -1171,33 +1168,19 @@ export async function publishReleaseToExternal(
         gameKey: rec.game_key,
         releaseId,
         version: rec.version,
-        action: confirmedReleased ? 'douyin_confirm_external_release' : mode === 'gray' ? 'douyin_publish_gray_guided' : 'douyin_publish_full_guided',
+        action: 'douyin_confirm_external_release',
         actor,
         source: input.source || 'web',
-        result: confirmedReleased ? 'ok' : 'guided',
-        detail: confirmedReleased
-          ? `已确认抖音外网发布 v${rec.version}，并同步运行时版本闸门`
-          : `抖音端运行时外网配置已同步（latest=${rec.version}, gray=${grayPercent}%）；抖音包发布待服务商授权或开放平台确认`,
+        result: 'ok',
+        detail: `已确认抖音外网发布 v${rec.version}，并同步运行时版本闸门`,
       });
       return {
         ok: true,
-        executed_via: confirmedReleased ? 'runtime_control' : 'guided_only',
+        executed_via: 'runtime_control',
         release: updated,
         control: updatedControl,
-        wx_errmsg: dyRes.dy_errmsg,
         mp_url: dyConsoleUrl,
-        message: confirmedReleased
-          ? `✅ 已登记抖音 v${rec.version} 正式发布外网，运行时版本闸门已同步生效！`
-          : mode === 'gray'
-            ? `抖音端 ${grayPercent}% 运行时灰度分桶已立即生效；如需代码包分流请在抖音后台同步设置。`
-            : `抖音运行时配置已就绪（latest=v${rec.version}）；因尚未授权抖音第三方服务商，请打开抖音后台点一下「发布」或先完成一次服务商授权即可一键直发外网。`,
-        guide_steps: confirmedReleased
-          ? undefined
-          : [
-              '小游戏运行时版本闸门（latest_version / min_version / 灰度桶）已立即生效。',
-              '完成顶部「抖音第三方服务商」一键授权后，此处点击即可真调 /package/release 零跳转发外网。',
-              `临时手动：打开抖音后台（${dyConsoleUrl}）点击「发布」，随后勾选「确认已发外网」完成闭环。`,
-            ],
+        message: `✅ 已登记抖音 v${rec.version} 正式发布外网！`,
       };
     }
 
@@ -1302,14 +1285,34 @@ export async function publishReleaseToExternal(
             : `已派发微信 v${rec.version} 全量发外网指令，请在小程序内扫码确认发布`,
       };
     }
-    const nextStage: ReleaseStage =
-      mode === 'gray' ? 'gray_releasing' : confirmedReleased ? 'released' : 'audit_approved';
+    if (!confirmedReleased) {
+      // 严禁假推进到 audit_approved / gray_releasing！
+      await appendReleaseLog({
+        gameKey: rec.game_key,
+        releaseId,
+        version: rec.version,
+        action: 'publish_blocked',
+        actor,
+        source: input.source || 'web',
+        result: 'failed',
+        detail: '未授权微信第三方直发且本机执行器离线，未执行微信发外网（状态未变更）',
+      });
+      return {
+        ok: false,
+        executed_via: 'guided_only',
+        release: rec,
+        wx_errcode: wxRes.wx_errcode,
+        wx_errmsg: wxRes.wx_errmsg || 'runner_offline',
+        mp_url: 'https://mp.weixin.qq.com/',
+        message: `未执行微信发外网：尚未完成微信第三方授权且本机执行器离线（状态未修改）。请授权或启动电脑端 runner 后重试。`,
+      };
+    }
 
     await pool.query(
       `UPDATE game_releases
-          SET stage = ?, gray_percent = ?, released_at = CASE WHEN ? = 1 THEN COALESCE(released_at, ?) ELSE released_at END, updated_at = ?
+          SET stage = 'released', gray_percent = 0, released_at = COALESCE(released_at, ?), updated_at = ?
         WHERE id = ?`,
-      [nextStage, grayPercent, confirmedReleased ? 1 : 0, now, now, releaseId],
+      [now, now, releaseId],
     );
 
     if (syncControl) {
@@ -1318,8 +1321,8 @@ export async function publishReleaseToExternal(
         min_version: input.min_version !== undefined ? input.min_version : undefined,
         force_update: input.force_update !== undefined ? input.force_update : undefined,
         notice: input.notice !== undefined ? input.notice : undefined,
-        gray_percent: mode === 'gray' ? grayPercent : 0,
-        channel: mode === 'gray' ? 'gray' : 'release',
+        gray_percent: 0,
+        channel: 'release',
         actor,
         source: input.source || 'web',
       });
@@ -1330,17 +1333,11 @@ export async function publishReleaseToExternal(
       gameKey: rec.game_key,
       releaseId,
       version: rec.version,
-      action: confirmedReleased
-        ? 'confirm_external_release'
-        : mode === 'gray'
-          ? 'publish_gray_guided'
-          : 'publish_full_guided',
+      action: 'confirm_external_release',
       actor,
       source: input.source || 'web',
-      result: confirmedReleased ? 'ok' : 'guided',
-      detail: confirmedReleased
-        ? `已确认微信外网发布 v${rec.version}，并同步小游戏端运行时版本闸门`
-        : `小游戏端运行时外网配置已同步生效（latest=${rec.version}, gray=${grayPercent}%）；微信包发布待第三方平台授权或 MP 后台确认`,
+      result: 'ok',
+      detail: `已确认微信外网发布 v${rec.version}，并同步小游戏端运行时版本闸门`,
     });
 
     return {
