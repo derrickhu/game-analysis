@@ -301,18 +301,34 @@ async function clickFirstVisible(page, selectors, timeout = 3000) {
 async function scrapeDouyinSnapshot(page) {
   try {
     const text = await page.locator('body').innerText();
-    const pickAfter = (label) => {
-      const re = new RegExp(`${label}[\\s\\S]{0,180}?v?(\\d+\\.\\d+\\.\\d+)`, 'i');
-      const m = text.match(re);
+    const sectionBetween = (startLabel, endLabels) => {
+      const idx = text.indexOf(startLabel);
+      if (idx < 0) return '';
+      let end = text.length;
+      for (const el of endLabels) {
+        const ei = text.indexOf(el, idx + startLabel.length);
+        if (ei > idx && ei < end) end = ei;
+      }
+      return text.slice(idx, Math.min(end, idx + 420));
+    };
+    const pickVer = (sec) => {
+      if (!sec || /暂无审核版本|暂无测试版本|暂无线上版本|待上传/.test(sec)) return '';
+      const m = sec.match(/版本号[\s:：]*v?(\d+\.\d+\.\d+)/i) || sec.match(/\bv?(\d+\.\d+\.\d+)\b/);
       return m ? m[1] : '';
     };
-    const onlineVer = pickAfter('线上版本');
-    const auditVer = pickAfter('审核版本');
-    const expVer = pickAfter('测试版本');
+    const onlineSec = sectionBetween('线上版本', ['审核版本', '测试版本']);
+    const auditSec = sectionBetween('审核版本', ['测试版本']);
+    const testSec = sectionBetween('测试版本', ['历史版本', '体验版本']);
+
+    const onlineVer = pickVer(onlineSec);
+    const auditVer = pickVer(auditSec);
+    const expVer = pickVer(testSec);
     let auditLabel = '';
-    if (/审核通过/.test(text)) auditLabel = '过审待发外网';
-    else if (/审核中|正在审核/.test(text)) auditLabel = '抖音审核中';
-    else if (/审核不通过|审核驳回/.test(text)) auditLabel = '审核被驳回';
+    if (auditSec && !/暂无审核版本/.test(auditSec)) {
+      if (/审核通过|待发布/.test(auditSec)) auditLabel = '过审待发外网';
+      else if (/审核不通过|审核驳回|未通过/.test(auditSec)) auditLabel = '审核被驳回';
+      else if (/审核中|正在审核|审核版本/.test(auditSec)) auditLabel = '抖音审核中';
+    }
     return {
       online_version: onlineVer || undefined,
       audit_version: auditVer || undefined,
@@ -397,17 +413,20 @@ async function openDouyinQrLoginPage(page) {
 
 async function navigateToDouyinVersionPage(page, job) {
   const appId = job.app_id;
+  // 抖音小游戏真实版本管理路由为 /game/{appId}/publish（已通过真机控制台实测确认）
   const directCandidates = [
+    `https://developer.open-douyin.com/game/${encodeURIComponent(appId)}/publish`,
     `https://developer.open-douyin.com/microapp/${encodeURIComponent(appId)}/version`,
-    `https://developer.open-douyin.com/microgame/${encodeURIComponent(appId)}/version`,
   ];
 
   const hasVersionUi = async (p) => {
+    const u = p.url();
+    if (/\/console(\?|$)/i.test(u)) return false;
     const t = await p.locator('body').innerText().catch(() => '');
     return (
-      !/欢迎登录抖音开放平台|使用抖音账号登录/.test(t) &&
-      /(测试版本|开发版本|审核版本|线上版本|提交审核|提审|版本管理)/.test(t) &&
-      (t.includes(job.version || '') || /(测试版本|开发版本|线上版本|提交审核)/.test(t))
+      !/欢迎登录抖音开放平台|使用抖音账号登录|入驻指引/.test(t) &&
+      /版本管理/.test(t) &&
+      /(线上版本|审核版本|测试版本|提交审核)/.test(t)
     );
   };
 
@@ -415,47 +434,46 @@ async function navigateToDouyinVersionPage(page, job) {
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
     await page.waitForTimeout(3500);
     if (await isDouyinLoggedOut(page)) return { page, loggedOut: true };
+    if (await isDouyinOnboardingPage(page)) return { page, loggedOut: false };
     if (await hasVersionUi(page)) return { page, loggedOut: false };
   }
 
-  // 兜底：从小游戏控制台列表点击对应游戏进入「版本管理」
+  // 兜底：从小游戏控制台列表点可见卡片（>> visible=true 规避隐藏 DOM 节点）→ 总览页点进入版本管理
   await page.goto('https://developer.open-douyin.com/console?type=2', {
     waitUntil: 'domcontentloaded',
     timeout: 30_000,
   });
   await page.waitForTimeout(3500);
   if (await isDouyinLoggedOut(page)) return { page, loggedOut: true };
+  if (await isDouyinOnboardingPage(page)) return { page, loggedOut: false };
 
   const ctx = page.context();
   let targetPage = page;
   const clickGameSelectors = [
-    job.display_name ? `text=${job.display_name}` : '',
-    `text=${appId}`,
+    `text=${appId} >> visible=true`,
+    job.display_name ? `text=${job.display_name} >> visible=true` : '',
   ].filter(Boolean);
 
   for (const sel of clickGameSelectors) {
     const loc = page.locator(sel).first();
     if (await loc.isVisible({ timeout: 3000 }).catch(() => false)) {
       const [popup] = await Promise.all([
-        ctx.waitForEvent('page', { timeout: 4000 }).catch(() => null),
+        ctx.waitForEvent('page', { timeout: 5000 }).catch(() => null),
         loc.click(),
       ]);
       targetPage = popup || page;
-      await targetPage.waitForTimeout(3000);
+      await targetPage.waitForTimeout(3500);
       break;
     }
   }
 
-  // 点击左侧菜单「开发」/「版本管理」
   if (!(await hasVersionUi(targetPage))) {
-    await clickFirstVisible(targetPage, ['text=版本管理', 'a:has-text("版本管理")', 'span:has-text("版本管理")'], 2500);
-    await targetPage.waitForTimeout(2500);
-  }
-  if (!(await hasVersionUi(targetPage))) {
-    await clickFirstVisible(targetPage, ['text=开发', 'span:has-text("开发")'], 2000);
-    await targetPage.waitForTimeout(1000);
-    await clickFirstVisible(targetPage, ['text=版本管理', 'a:has-text("版本管理")'], 2500);
-    await targetPage.waitForTimeout(2500);
+    // 若在总览页 /game/{appId}/indexpage，直跳同路由前缀 /publish
+    const m = targetPage.url().match(/(https:\/\/developer\.open-douyin\.com\/game\/[^/?#]+)/i);
+    if (m) {
+      await targetPage.goto(`${m[1]}/publish`, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
+      await targetPage.waitForTimeout(3500);
+    }
   }
   return { page: targetPage, loggedOut: false };
 }
@@ -555,17 +573,17 @@ async function executeDouyinJob(page, job) {
   }
 
   if (job.action === 'submit_audit') {
-    const autoPublish = Boolean(job.options?.auto_publish);
+    const autoPublish = job.options?.auto_publish !== false;
     await reportProgress(job.id, {
       status: 'running',
-      step_text: `正在定位测试版 v${job.version || ''} 并点击「提交审核」…`,
+      step_text: `正在定位测试版 v${job.version || ''} 并打开抖音提审表单…`,
     });
 
-    // 优先在匹配版本号所在卡片里点击提交审核/提审，否则点页面第一个可见按钮
+    // 第 1 步：在 /game/{appId}/publish 点击测试版卡片中的「提交审核」
     let clicked = false;
     if (job.version) {
       const cardBtn = page
-        .locator(`xpath=//*[contains(text(), "${job.version}")]/ancestor::*[.//button[contains(., "提交审核") or contains(., "提审")]][1]//button[contains(., "提交审核") or contains(., "提审")]`)
+        .locator(`xpath=//*[contains(text(), "${job.version}")]/ancestor::*[.//button[contains(., "提交审核")]][1]//button[contains(., "提交审核")]`)
         .first();
       if (await cardBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
         await cardBtn.click();
@@ -578,7 +596,6 @@ async function executeDouyinJob(page, job) {
         'button:has-text("提审")',
         'a:has-text("提交审核")',
         '[role="button"]:has-text("提交审核")',
-        'text=提交审核',
       ]);
     }
     if (!clicked) {
@@ -586,6 +603,10 @@ async function executeDouyinJob(page, job) {
       const visibleBtns = await page
         .evaluate(() =>
           [...document.querySelectorAll('button, a, [role="button"]')]
+            .filter((el) => {
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            })
             .map((el) => (el.innerText || '').trim())
             .filter((t) => t && t.length <= 16)
             .slice(0, 14),
@@ -593,56 +614,109 @@ async function executeDouyinJob(page, job) {
         .catch(() => []);
       throw Object.assign(
         new Error(
-          `在抖音页面 (${page.url().slice(0, 90)}) 未找到「提交审核」按钮。当前可见按钮: ${visibleBtns.join(' / ') || '无'}（请查看下方实时截图确认原因）`,
+          `在抖音页面 (${page.url().slice(0, 90)}) 未找到「提交审核」按钮。当前可见按钮: ${visibleBtns.join(' / ') || '无'}（可能当前已有审核中版本或尚未上传测试包）`,
         ),
         { screenshot: shot },
       );
     }
 
-    await page.waitForTimeout(1800);
+    // 第 2 步：等待跳入真实提审表单页 /game/{appId}/publish/submit?version=...
+    await page.waitForURL(/\/publish\/submit/i, { timeout: 10_000 }).catch(() => {});
+    await page.waitForTimeout(3000);
 
-    // 若弹窗有更新说明文本框且为空，自动填入版本描述
+    await reportProgress(job.id, {
+      status: 'running',
+      step_text: autoPublish
+        ? `已进入抖音提审表单，正在勾选「审核通过后，自动发布」并提交…`
+        : `已进入抖音提审表单，正在确认提交审核…`,
+    });
+
+    // 若表单有更新说明文本框且为空，填入版本描述
     if (job.description) {
       try {
-        const ta = page.locator('textarea').first();
-        if (await ta.isVisible({ timeout: 1500 }).catch(() => false)) {
+        const ta = page.locator('textarea >> visible=true').first();
+        if (await ta.isVisible({ timeout: 1200 }).catch(() => false)) {
           const cur = await ta.inputValue().catch(() => '');
           if (!cur.trim()) await ta.fill(job.description.slice(0, 120));
         }
       } catch {}
     }
 
-    // 勾选「审核通过后自动发布」（若老板在小程序里选择了过审自动发外网）
+    // 第 3 步：精准勾选底部栏「审核通过后，自动发布」（兼容中英文逗号与 Semi Checkbox 结构）
     if (autoPublish) {
-      await clickFirstVisible(
-        page,
-        [
-          'label:has-text("自动发布")',
-          'text=审核通过后自动发布',
-          'text=过审自动发布',
-        ],
-        1500,
-      );
-      await page.waitForTimeout(400);
+      const checkedAuto = await page
+        .evaluate(() => {
+          const inputs = [...document.querySelectorAll('input[type="checkbox"]')];
+          for (const inp of inputs) {
+            let cur = inp.parentElement;
+            for (let depth = 0; depth < 5 && cur; depth++, cur = cur.parentElement) {
+              const txt = (cur.innerText || '').trim();
+              if (/审核通过后/.test(txt) && /自动发布/.test(txt)) {
+                if (!inp.checked) {
+                  cur.click();
+                  if (!inp.checked) inp.click();
+                }
+                return { found: true, checked: Boolean(inp.checked) };
+              }
+            }
+          }
+          return { found: false, checked: false };
+        })
+        .catch(() => ({ found: false, checked: false }));
+
+      if (!checkedAuto.found) {
+        await clickFirstVisible(
+          page,
+          [
+            'text=审核通过后，自动发布',
+            'text=审核通过后自动发布',
+            'label:has-text("自动发布")',
+          ],
+          1500,
+        );
+      }
+      await page.waitForTimeout(500);
     }
 
-    // 点击弹窗确认提交按钮
+    // 第 4 步：点击提审表单右下角蓝色主按钮「提交」（实测 class=semi-dy-open-button-primary，文案精确为「提交」）
+    const submitted = await clickFirstVisible(
+      page,
+      [
+        'button.semi-dy-open-button-primary:text-is("提交")',
+        'button:text-is("提交")',
+        'button:text-is("确认提交")',
+        'button:text-is("提交审核")',
+        '.semi-dy-open-modal button:has-text("确定")',
+        '.semi-modal button:has-text("提交审核")',
+        '.semi-modal button:has-text("确定")',
+      ],
+      3500,
+    );
+    if (!submitted) {
+      const shot = await screenshotDataUrl(page, false);
+      throw Object.assign(new Error('在抖音提审表单页未找到最终「提交」按钮（请查看现场截图）'), {
+        screenshot: shot,
+      });
+    }
+
+    await page.waitForTimeout(2000);
+
+    // 若点击「提交」后还有二次确认弹窗，自动点「确定 / 确认提交 / 知道了」
     await clickFirstVisible(
       page,
       [
-        '.semi-modal button:has-text("提交审核")',
+        '.semi-dy-open-modal button:has-text("确认")',
+        '.semi-dy-open-modal button:has-text("确定")',
+        '.semi-modal button:has-text("确认")',
         '.semi-modal button:has-text("确定")',
-        '.semi-modal button:has-text("确认提交")',
-        '.arco-modal button:has-text("提交审核")',
-        '.arco-modal button:has-text("确定")',
-        'button:has-text("确认提交")',
-        'button:has-text("确定提交")',
+        'button:text-is("确认提交")',
+        'button:text-is("继续提交")',
       ],
-      2500,
+      2000,
     );
     await page.waitForTimeout(2500);
 
-    // 若抖音弹出扫码/二次核验窗，停机中继给手机扫码确认（绝不绕过）
+    // 若抖音弹出扫码/安全核验窗，停机中继给手机扫码确认（绝不绕过）
     const bodyAfter = await page.locator('body').innerText().catch(() => '');
     if (/请扫码|扫码验证|身份验证|安全验证/.test(bodyAfter)) {
       await waitForScanCompletion(page, job.id, {
@@ -655,14 +729,47 @@ async function executeDouyinJob(page, job) {
       });
     }
 
-    await page.waitForTimeout(1800);
+    // 第 5 步：严格验真！必须回到 /game/{appId}/publish 且确认「审核版本」确实已有在审版本，绝不报假成功！
+    await page.waitForURL(/\/game\/[^/]+\/publish(\?|$|#)/i, { timeout: 8000 }).catch(() => {});
+    if (/\/publish\/submit/i.test(page.url())) {
+      // 停留在表单页说明存在校验提示或拦截报错，立即截图如实报错！
+      const shot = await screenshotDataUrl(page, false);
+      const errHints = await page
+        .evaluate(() =>
+          [...document.querySelectorAll('[class*="error"], [class*="toast"], [class*="notice"], [role="alert"]')]
+            .map((el) => (el.innerText || '').trim())
+            .filter(Boolean)
+            .slice(0, 5),
+        )
+        .catch(() => []);
+      throw Object.assign(
+        new Error(
+          `抖音提审表单未跳转回版本管理页，可能存在必填项或审核校验拦截：${errHints.join('；') || '请点击查看下方现场截图'}`,
+        ),
+        { screenshot: shot },
+      );
+    }
+
+    await page.waitForTimeout(2500);
     const snapshotAfter = await scrapeDouyinSnapshot(page);
+    const bodyFinal = await page.locator('body').innerText().catch(() => '');
+    const verifiedInAudit = Boolean(
+      (snapshotAfter && snapshotAfter.audit_version) ||
+        (/审核版本/.test(bodyFinal) && !/暂无审核版本/.test(bodyFinal)),
+    );
     const shot = await screenshotDataUrl(page, false);
+    if (!verifiedInAudit) {
+      throw Object.assign(
+        new Error('已点击提交，但刷新抖音版本管理页后「审核版本」仍显示「暂无审核版本」，请查看现场截图确认原因'),
+        { screenshot: shot },
+      );
+    }
+
     await reportProgress(job.id, {
       status: 'succeeded',
       step_text: autoPublish
-        ? `抖音 v${job.version} 已提交审核（已勾选过审自动发外网）`
-        : `抖音 v${job.version} 已提交审核，请查看控制台回执截图`,
+        ? `抖音 v${job.version} 已真实提交审核（已勾选过审自动发外网）`
+        : `抖音 v${job.version} 已真实提交审核`,
       live_snapshot: snapshotAfter || snapshotBefore,
       result_screenshot_data_url: shot,
     });
@@ -673,7 +780,7 @@ async function executeDouyinJob(page, job) {
     const clicked = await clickFirstVisible(page, ['button:has-text("撤回审核")', 'text=撤回审核']);
     if (!clicked) throw new Error('抖音后台未找到「撤回审核」按钮（当前可能无审核中版本）');
     await page.waitForTimeout(1200);
-    await clickFirstVisible(page, ['.semi-modal button:has-text("确定")', '.arco-modal button:has-text("确定")', 'button:has-text("确认撤回")', 'button:has-text("确定")'], 2000);
+    await clickFirstVisible(page, ['.semi-dy-open-modal button:has-text("确定")', '.semi-dy-open-modal button:has-text("确认")', '.semi-modal button:has-text("确定")', '.arco-modal button:has-text("确定")', 'button:has-text("确认撤回")', 'button:has-text("确定")'], 2000);
     await page.waitForTimeout(2000);
     const shot = await screenshotDataUrl(page, false);
     await reportProgress(job.id, {
@@ -707,7 +814,7 @@ async function executeDouyinJob(page, job) {
     }
     await clickFirstVisible(
       page,
-      ['.semi-modal button:has-text("确定")', '.semi-modal button:has-text("确认发布")', '.arco-modal button:has-text("确定")', 'button:has-text("确认发布")', 'button:has-text("确定")'],
+      ['.semi-dy-open-modal button:has-text("确定")', '.semi-dy-open-modal button:has-text("确认发布")', '.semi-modal button:has-text("确定")', '.semi-modal button:has-text("确认发布")', '.arco-modal button:has-text("确定")', 'button:has-text("确认发布")', 'button:has-text("确定")'],
       2500,
     );
     await page.waitForTimeout(2500);
