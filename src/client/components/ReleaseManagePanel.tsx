@@ -55,7 +55,9 @@ import {
   type GameReleaseRecord,
   type OpenPlatformStatusSummary,
   type ReleaseActionResult,
+  type ReleaseAutomationJobRecord,
   type ReleasePlatform,
+  type ReleaseRunnerStatusSummary,
   type WechatHistoryVersionItem,
 } from '../../shared/game-release';
 import { ALL_GAMES } from '../../shared/games';
@@ -69,6 +71,7 @@ interface OverviewResponse {
   games?: GameReleaseOverviewRow[];
   open_platform?: OpenPlatformStatusSummary;
   douyin_open_platform?: DouyinOpenPlatformStatusSummary;
+  runner_status?: ReleaseRunnerStatusSummary;
   synced_at?: number;
   error?: string;
 }
@@ -184,6 +187,33 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
   // 引导回执弹窗（非第三方授权模式操作时展示透明说明与复制文案）
   const [guideResult, setGuideResult] = useState<ReleaseActionResult | null>(null);
 
+  // 本机双端发版执行器状态 + 实时扫码进度弹窗
+  const [runnerStatus, setRunnerStatus] = useState<ReleaseRunnerStatusSummary | null>(null);
+  const [activeRunnerJob, setActiveRunnerJob] = useState<ReleaseAutomationJobRecord | null>(null);
+
+  useEffect(() => {
+    if (!activeRunnerJob) return;
+    if (!['pending', 'running', 'awaiting_scan'].includes(activeRunnerJob.status)) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetchJson<{ ok: boolean; job?: ReleaseAutomationJobRecord }>(
+          `/api/manage/releases/jobs/${activeRunnerJob.id}`,
+        );
+        if (res.ok && res.job) {
+          setActiveRunnerJob(res.job);
+          if (res.job.status === 'succeeded') {
+            message.success(`发版执行器已完成：${res.job.step_text || '操作成功'}`);
+            void loadOverview(false);
+            if (drawerGameKey) void loadDetail(drawerGameKey, drawerPlatform, false);
+          }
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    }, 2200);
+    return () => window.clearInterval(timer);
+  }, [activeRunnerJob?.id, activeRunnerJob?.status]);
+
   const loadOverview = useCallback(async (refreshRemote = false) => {
     setLoading(true);
     setLoadError('');
@@ -196,6 +226,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
       setRows(data.games || []);
       setOpenPlatform(data.open_platform || null);
       setDouyinOpenPlatform(data.douyin_open_platform || null);
+      setRunnerStatus(data.runner_status || null);
       setSyncedAt(data.synced_at || Date.now());
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : String(err));
@@ -431,7 +462,10 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
           body: JSON.stringify({ actor: '胡毅', version_desc: rel.description, source: 'web' }),
         },
       );
-      if (res.executed_via === 'guided_only') {
+      if (res.executed_via === 'runner_queued' && res.job) {
+        setActiveRunnerJob(res.job);
+        message.info(res.message);
+      } else if (res.executed_via === 'guided_only') {
         setGuideResult(res);
       } else if (res.ok) {
         message.success(res.message);
@@ -455,7 +489,10 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
           body: JSON.stringify({ actor: '胡毅', source: 'web' }),
         },
       );
-      if (res.executed_via === 'guided_only') {
+      if (res.executed_via === 'runner_queued' && res.job) {
+        setActiveRunnerJob(res.job);
+        message.info(res.message);
+      } else if (res.executed_via === 'guided_only') {
         setGuideResult(res);
       } else if (res.ok) {
         message.success(res.message);
@@ -503,7 +540,10 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
         },
       );
       setPublishTarget(null);
-      if (res.executed_via === 'guided_only') {
+      if (res.executed_via === 'runner_queued' && res.job) {
+        setActiveRunnerJob(res.job);
+        message.info(res.message);
+      } else if (res.executed_via === 'guided_only') {
         setGuideResult(res);
       } else if (res.ok) {
         message.success(res.message);
@@ -537,7 +577,10 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
           }),
         },
       );
-      if (res.executed_via === 'guided_only') {
+      if (res.executed_via === 'runner_queued' && res.job) {
+        setActiveRunnerJob(res.job);
+        message.info(res.message);
+      } else if (res.executed_via === 'guided_only') {
         setGuideResult(res);
       } else if (res.ok) {
         message.success(res.message);
@@ -567,7 +610,10 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
           }),
         },
       );
-      if (res.executed_via === 'guided_only') {
+      if (res.executed_via === 'runner_queued' && res.job) {
+        setActiveRunnerJob(res.job);
+        message.info(res.message);
+      } else if (res.executed_via === 'guided_only') {
         setGuideResult(res);
       } else if (res.ok) {
         message.success(res.message);
@@ -1354,7 +1400,19 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
           </Card>
         </Col>
         <Col xs={12} md={6}>
-          {isDouyinOverview ? (
+          {runnerStatus && (
+        <Alert
+          type={runnerStatus.online ? 'success' : 'warning'}
+          showIcon
+          message={
+            runnerStatus.online
+              ? `双端受托发版执行器在线（${runnerStatus.runner_count} 台就绪 · 支持微信 MP + 抖音开放平台一键提审/发布/扫码中继）`
+              : '双端受托发版执行器当前离线（启动本机 npm run runner:start 后，小程序与 Web 均可一键直连微信/抖音后台提审与发外网）'
+          }
+        />
+      )}
+
+      {isDouyinOverview ? (
             <Card size="small" hoverable onClick={() => setDouyinOpenModalOpen(true)}>
               <Statistic
                 title="抖音服务商直发授权"
@@ -1381,6 +1439,18 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
           )}
         </Col>
       </Row>
+
+      {runnerStatus && (
+        <Alert
+          type={runnerStatus.online ? 'success' : 'warning'}
+          showIcon
+          message={
+            runnerStatus.online
+              ? `双端受托发版执行器在线（${runnerStatus.runner_count} 台就绪 · 支持微信 MP + 抖音开放平台一键提审/发布/扫码中继）`
+              : '双端受托发版执行器当前离线（启动本机 npm run runner:start 后，小程序与 Web 均可一键直连微信/抖音后台提审与发外网）'
+          }
+        />
+      )}
 
       {isDouyinOverview ? (
         <Alert
@@ -2626,6 +2696,76 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
             </Space>
           )}
         </Space>
+      </Modal>
+      <Modal
+        open={Boolean(activeRunnerJob)}
+        title={`双端发版执行器 · ${activeRunnerJob?.display_name || ''} (${activeRunnerJob?.platform === 'douyin' ? '抖音' : '微信'})`}
+        onCancel={() => setActiveRunnerJob(null)}
+        footer={
+          activeRunnerJob && ['pending', 'running', 'awaiting_scan'].includes(activeRunnerJob.status) ? (
+            <Space>
+              <Button
+                danger
+                onClick={async () => {
+                  await fetchJson(`/api/manage/releases/jobs/${activeRunnerJob.id}/cancel`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ actor: '胡毅' }),
+                  });
+                  setActiveRunnerJob(null);
+                  message.info('已取消任务');
+                }}
+              >
+                取消任务
+              </Button>
+              <Button onClick={() => setActiveRunnerJob(null)}>后台运行</Button>
+            </Space>
+          ) : (
+            <Button type="primary" onClick={() => setActiveRunnerJob(null)}>
+              完成关闭
+            </Button>
+          )
+        }
+      >
+        {activeRunnerJob && (
+          <Space direction="vertical" size={12} style={{ width: '100%' }}>
+            <Alert
+              type={
+                activeRunnerJob.status === 'succeeded'
+                  ? 'success'
+                  : activeRunnerJob.status === 'failed' || activeRunnerJob.status === 'cancelled'
+                    ? 'error'
+                    : activeRunnerJob.status === 'awaiting_scan'
+                      ? 'warning'
+                      : 'info'
+              }
+              showIcon
+              message={activeRunnerJob.step_text || activeRunnerJob.status}
+              description={activeRunnerJob.error_message || activeRunnerJob.scan_hint || undefined}
+            />
+            {activeRunnerJob.status === 'awaiting_scan' && activeRunnerJob.qr_image_data_url && (
+              <div style={{ textAlign: 'center', padding: 12, background: '#fafafa', borderRadius: 8 }}>
+                <img
+                  src={activeRunnerJob.qr_image_data_url}
+                  alt="官方扫码确认"
+                  style={{ maxWidth: 260, borderRadius: 8, border: '1px solid #e5e7eb' }}
+                />
+                <div style={{ marginTop: 8, fontSize: 12, color: '#64748b' }}>
+                  {activeRunnerJob.scan_hint || '请用管理员微信/抖音扫码确认，扫码后自动继续完成'}
+                </div>
+              </div>
+            )}
+            {activeRunnerJob.result_screenshot_data_url && (
+              <div style={{ textAlign: 'center' }}>
+                <img
+                  src={activeRunnerJob.result_screenshot_data_url}
+                  alt="控制台回执截图"
+                  style={{ maxWidth: '100%', maxHeight: 360, borderRadius: 8, border: '1px solid #e5e7eb' }}
+                />
+              </div>
+            )}
+          </Space>
+        )}
       </Modal>
     </Space>
   );

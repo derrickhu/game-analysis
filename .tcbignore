@@ -10,3 +10,4 @@ node_modules
 *.md
 specs
 packages
+scripts/release-runner

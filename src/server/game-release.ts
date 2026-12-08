@@ -49,6 +49,13 @@ import {
   getOpenPlatformStatusSummary,
   invalidateWechatLiveCache,
 } from './wechat-open-platform';
+import {
+  enqueueReleaseAutomationJob,
+  ensureReleaseRunnerTables,
+  getRunnerStatusSummary,
+  isRunnerOnlineForPlatform,
+  listAutomationJobsForGame,
+} from './release-runner';
 
 let releaseTablesReady = false;
 let releaseTablesPromise: Promise<void> | null = null;
@@ -126,6 +133,7 @@ export async function ensureGameReleaseTables(): Promise<void> {
 
     await ensureWechatOpenTables();
     await ensureDouyinOpenTables();
+    await ensureReleaseRunnerTables();
     // 幂等补齐抖音测试码 / 测试通道扩展字段（兼容存量 MySQL 库无痛迁移）
     const extraCols: Array<[string, string]> = [
       ['qr_data_url', 'MEDIUMTEXT NULL'],
@@ -647,6 +655,7 @@ export async function submitReleaseForAudit(
   input: {
     actor?: string;
     version_desc?: string;
+    auto_publish?: boolean;
     source?: ReleaseActionSource;
     skip_qa_check?: boolean;
   },
@@ -694,6 +703,32 @@ export async function submitReleaseForAudit(
       };
     }
     if (dyRes.executed_via === 'guided_only') {
+      if (await isRunnerOnlineForPlatform('douyin')) {
+        const autoPub = Boolean(input.auto_publish);
+        const job = await enqueueReleaseAutomationJob({
+          release_id: releaseId,
+          game_key: rec.game_key,
+          platform: 'douyin',
+          app_id: dyAppId,
+          version: rec.version,
+          description: desc,
+          test_channel: rec.test_channel || '',
+          action: 'submit_audit',
+          options: { auto_publish: autoPub },
+          actor,
+          source: input.source || 'web',
+        });
+        return {
+          ok: true,
+          executed_via: 'runner_queued',
+          release: rec,
+          job,
+          mp_url: dyConsoleUrl,
+          message: autoPub
+            ? `已派发抖音 v${rec.version} 提审指令（勾选过审自动发外网），如需扫码验证将在小程序自动亮码`
+            : `已派发抖音 v${rec.version} 提审指令，请在小程序实时查看进度（如需扫码将自动亮码）`,
+        };
+      }
       await pool.query(
         `UPDATE game_releases
             SET stage = 'audit_submitted', wx_audit_status = 'manual_dy_pending', updated_at = ?
@@ -776,6 +811,29 @@ export async function submitReleaseForAudit(
   }
 
   if (wxRes.executed_via === 'guided_only') {
+    if (await isRunnerOnlineForPlatform('wechat')) {
+      const wxAppId = getGameDescriptor(rec.game_key)?.wechatAppId || '';
+      const job = await enqueueReleaseAutomationJob({
+        release_id: releaseId,
+        game_key: rec.game_key,
+        platform: 'wechat',
+        app_id: wxAppId,
+        version: rec.version,
+        description: desc,
+        action: 'submit_audit',
+        options: {},
+        actor,
+        source: input.source || 'web',
+      });
+      return {
+        ok: true,
+        executed_via: 'runner_queued',
+        release: rec,
+        job,
+        mp_url: 'https://mp.weixin.qq.com/',
+        message: `已派发微信 v${rec.version} 提审指令，请在小程序实时查看进度（如需管理员扫码将自动亮码）`,
+      };
+    }
     await pool.query(
       `UPDATE game_releases
           SET stage = 'audit_submitted', wx_audit_status = 'manual_mp_pending', updated_at = ?
@@ -845,6 +903,26 @@ export async function undoReleaseAudit(
 
   if (platform === 'douyin') {
     const dyRes = await callDouyinUndoAudit(rec.game_key);
+    if (dyRes.executed_via === 'guided_only' && (await isRunnerOnlineForPlatform('douyin'))) {
+      const dyAppId = resolveDouyinGameCredential(rec.game_key)?.appId || '';
+      const job = await enqueueReleaseAutomationJob({
+        release_id: releaseId,
+        game_key: rec.game_key,
+        platform: 'douyin',
+        app_id: dyAppId,
+        version: rec.version,
+        action: 'undo_audit',
+        actor,
+        source: input.source || 'web',
+      });
+      return {
+        ok: true,
+        executed_via: 'runner_queued',
+        release: rec,
+        job,
+        message: `已派发抖音 v${rec.version} 撤回审核指令，执行器处理中`,
+      };
+    }
     if (dyRes.ok || dyRes.executed_via === 'guided_only') {
       await pool.query(
         `UPDATE game_releases SET stage = 'trial_verified', wx_audit_status = 'recalled', updated_at = ? WHERE id = ?`,
@@ -881,6 +959,27 @@ export async function undoReleaseAudit(
   }
 
   const wxRes = await callWechatUndoAudit(rec.game_key);
+
+  if (wxRes.executed_via === 'guided_only' && (await isRunnerOnlineForPlatform('wechat'))) {
+    const wxAppId = getGameDescriptor(rec.game_key)?.wechatAppId || '';
+    const job = await enqueueReleaseAutomationJob({
+      release_id: releaseId,
+      game_key: rec.game_key,
+      platform: 'wechat',
+      app_id: wxAppId,
+      version: rec.version,
+      action: 'undo_audit',
+      actor,
+      source: input.source || 'web',
+    });
+    return {
+      ok: true,
+      executed_via: 'runner_queued',
+      release: rec,
+      job,
+      message: `已派发微信 v${rec.version} 撤回审核指令，执行器处理中`,
+    };
+  }
 
   if (wxRes.ok || wxRes.executed_via === 'guided_only') {
     await pool.query(
@@ -999,6 +1098,32 @@ export async function publishReleaseToExternal(
 
     if (dyRes.executed_via === 'guided_only') {
       const confirmedReleased = input.confirm_wx_released === true;
+      if (!confirmedReleased && (await isRunnerOnlineForPlatform('douyin'))) {
+        const job = await enqueueReleaseAutomationJob({
+          release_id: releaseId,
+          game_key: rec.game_key,
+          platform: 'douyin',
+          app_id: dyAppId,
+          version: rec.version,
+          description: rec.description,
+          test_channel: rec.test_channel || '',
+          action: mode === 'gray' ? 'publish_gray' : 'publish_full',
+          options: { gray_percent: grayPercent },
+          actor,
+          source: input.source || 'web',
+        });
+        return {
+          ok: true,
+          executed_via: 'runner_queued',
+          release: rec,
+          job,
+          mp_url: dyConsoleUrl,
+          message:
+            mode === 'gray'
+              ? `已派发抖音 v${rec.version} ${grayPercent}% 灰度发布指令，请在小程序实时查看进度`
+              : `已派发抖音 v${rec.version} 全量发外网指令，请在小程序实时查看进度（如需扫码将自动亮码）`,
+        };
+      }
       const nextStage: ReleaseStage =
         mode === 'gray' ? 'gray_releasing' : confirmedReleased ? 'released' : 'audit_approved';
       await pool.query(
@@ -1129,6 +1254,32 @@ export async function publishReleaseToExternal(
   // 非第三方授权模式：同步自主可控的运行时外网闸门 + 如实引导微信侧点击发布（或登记已手动外网发布）
   if (wxRes.executed_via === 'guided_only') {
     const confirmedReleased = input.confirm_wx_released === true;
+    if (!confirmedReleased && (await isRunnerOnlineForPlatform('wechat'))) {
+      const wxAppId = getGameDescriptor(rec.game_key)?.wechatAppId || '';
+      const job = await enqueueReleaseAutomationJob({
+        release_id: releaseId,
+        game_key: rec.game_key,
+        platform: 'wechat',
+        app_id: wxAppId,
+        version: rec.version,
+        description: rec.description,
+        action: mode === 'gray' ? 'publish_gray' : 'publish_full',
+        options: { gray_percent: grayPercent },
+        actor,
+        source: input.source || 'web',
+      });
+      return {
+        ok: true,
+        executed_via: 'runner_queued',
+        release: rec,
+        job,
+        mp_url: 'https://mp.weixin.qq.com/',
+        message:
+          mode === 'gray'
+            ? `已派发微信 v${rec.version} ${grayPercent}% 灰度发布指令，管理员扫码后立即生效`
+            : `已派发微信 v${rec.version} 全量发外网指令，请在小程序内扫码确认发布`,
+      };
+    }
     const nextStage: ReleaseStage =
       mode === 'gray' ? 'gray_releasing' : confirmedReleased ? 'released' : 'audit_approved';
 
@@ -1238,6 +1389,25 @@ export async function rollbackGameRelease(
   if (platform === 'douyin') {
     const dyAppId = resolveDouyinGameCredential(gameKey)?.appId || '';
     const dyRes = await callDouyinRollbackRelease(gameKey);
+    if (dyRes.executed_via === 'guided_only' && (await isRunnerOnlineForPlatform('douyin'))) {
+      const job = await enqueueReleaseAutomationJob({
+        game_key: gameKey,
+        platform: 'douyin',
+        app_id: dyAppId,
+        version: input.target_version || '',
+        action: 'rollback',
+        options: { target_version: input.target_version, reason },
+        actor,
+        source: input.source || 'web',
+      });
+      return {
+        ok: true,
+        executed_via: 'runner_queued',
+        job,
+        mp_url: buildDouyinConsoleUrl(dyAppId),
+        message: '已派发抖音线上版本回滚指令，请在小程序查看进度与扫码确认',
+      };
+    }
     if (dyRes.ok) {
       await pool.query(
         `UPDATE game_releases SET stage = 'rolled_back', updated_at = ? WHERE game_key = ? AND platform = 'douyin' AND stage IN ('released', 'gray_releasing')`,
@@ -1285,6 +1455,27 @@ export async function rollbackGameRelease(
   }
 
   const wxRes = await callWechatRevertRelease(gameKey, input.target_app_version);
+
+  if (wxRes.executed_via === 'guided_only' && (await isRunnerOnlineForPlatform('wechat'))) {
+    const wxAppId = getGameDescriptor(gameKey)?.wechatAppId || '';
+    const job = await enqueueReleaseAutomationJob({
+      game_key: gameKey,
+      platform: 'wechat',
+      app_id: wxAppId,
+      version: input.target_version || '',
+      action: 'rollback',
+      options: { target_version: input.target_version, reason },
+      actor,
+      source: input.source || 'web',
+    });
+    return {
+      ok: true,
+      executed_via: 'runner_queued',
+      job,
+      mp_url: 'https://mp.weixin.qq.com/',
+      message: '已派发微信线上版本回滚指令，请在小程序扫码确认',
+    };
+  }
 
   if (wxRes.ok) {
     await pool.query(
@@ -1572,16 +1763,18 @@ export async function getReleaseOverview(opts?: { refreshWechat?: boolean; refre
   games: GameReleaseOverviewRow[];
   open_platform: ReturnType<typeof getOpenPlatformStatusSummary> extends Promise<infer U> ? U : never;
   douyin_open_platform: ReturnType<typeof getDouyinOpenPlatformStatusSummary> extends Promise<infer U> ? U : never;
+  runner_status: ReturnType<typeof getRunnerStatusSummary> extends Promise<infer U> ? U : never;
   synced_at: number;
 }> {
   await ensureGameReleaseTables();
   const pool = await getMysqlPool();
 
-  const [[releaseRows], [controlRows], openPlatform, douyinOpenPlatform] = await Promise.all([
+  const [[releaseRows], [controlRows], openPlatform, douyinOpenPlatform, runnerStatus] = await Promise.all([
     pool.query(`SELECT * FROM game_releases ORDER BY updated_at DESC`),
     pool.query(`SELECT * FROM game_release_controls`),
     getOpenPlatformStatusSummary(),
     getDouyinOpenPlatformStatusSummary(),
+    getRunnerStatusSummary(),
   ]);
 
   const releasesByGame = new Map<string, GameReleaseRecord[]>();
@@ -1684,6 +1877,7 @@ export async function getReleaseOverview(opts?: { refreshWechat?: boolean; refre
     games,
     open_platform: openPlatform,
     douyin_open_platform: douyinOpenPlatform,
+    runner_status: runnerStatus,
     synced_at: Date.now(),
   };
 }
@@ -1704,12 +1898,14 @@ export async function getGameReleaseDetail(
   await ensureGameReleaseTables();
   const pool = await getMysqlPool();
 
-  const [[relRows], [logRows], control, openPlatform, douyinOpenPlatform] = await Promise.all([
+  const [[relRows], [logRows], control, openPlatform, douyinOpenPlatform, runnerStatus, activeJobs] = await Promise.all([
     pool.query(`SELECT * FROM game_releases WHERE game_key = ? ORDER BY updated_at DESC LIMIT 80`, [gameKey]),
     pool.query(`SELECT * FROM game_release_logs WHERE game_key = ? ORDER BY created_at DESC LIMIT 60`, [gameKey]),
     getGameReleaseControl(gameKey),
     getOpenPlatformStatusSummary(),
     getDouyinOpenPlatformStatusSummary(),
+    getRunnerStatusSummary(),
+    listAutomationJobsForGame(gameKey, platform, 8),
   ]);
 
   const allReleases = (relRows as Array<Record<string, unknown>>).map(mapReleaseRow);
@@ -1768,5 +1964,7 @@ export async function getGameReleaseDetail(
     logs: (logRows as Array<Record<string, unknown>>).map(mapLogRow),
     open_platform: openPlatform,
     douyin_open_platform: douyinOpenPlatform,
+    runner_status: runnerStatus,
+    active_jobs: activeJobs,
   };
 }

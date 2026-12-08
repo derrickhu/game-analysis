@@ -1,0 +1,10 @@
+{
+  "name": "luckygua-release-runner",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Local trusted dual-platform (WeChat MP + Douyin Open Platform) release runner with live official QR scan relay to LuckyGua miniprogram",
+  "dependencies": {
+    "playwright-core": "^1.51.1"
+  }
+}

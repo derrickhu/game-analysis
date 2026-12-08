@@ -1,0 +1,596 @@
+/**
+ * 统一双端（微信 MP + 抖音开放平台）手机端一键发版执行器指令队列与实时扫码中继服务。
+ *
+ * 架构闭环：
+ *   1. 手机（幸运呱管理小程序）或 Web 下发提审 / 撤审 / 发布 / 灰度 / 回滚 / 实时抓取指令；
+ *   2. 若本机受托 Release Runner 在线（最近 45 秒有心跳），立即入队 release_automation_jobs；
+ *   3. 本机 Runner 认领任务，使用管理员本人预登录的真实 Chrome Profile 操作官方后台；
+ *   4. 任何需要登录或管理员确认扫码的节点（绝不绕过任何安全验证），Runner 截取官方二维码推送为 awaiting_scan，
+ *      小程序实时弹出官方二维码供老板手机直接扫码确认，确认后 Runner 自动走完并回传控制台回执截图，同步更新台账。
+ */
+
+import {
+  normalizeReleasePlatform,
+  type ReleaseActionSource,
+  type ReleaseAutomationAction,
+  type ReleaseAutomationJobRecord,
+  type ReleaseAutomationJobStatus,
+  type ReleaseAutomationLiveSnapshot,
+  type ReleasePlatform,
+  type ReleaseRunnerHostInfo,
+  type ReleaseRunnerStatusSummary,
+} from '../shared/game-release';
+import { getGameDescriptor, resolveCanonicalGameKey } from '../shared/games';
+import { getMysqlPool } from './db';
+
+const RUNNER_ONLINE_TTL_MS = 45_000;
+const JOB_STALE_TIMEOUT_MS = 12 * 60_000;
+
+let runnerTablesReady = false;
+let runnerTablesPromise: Promise<void> | null = null;
+
+export async function ensureReleaseRunnerTables(): Promise<void> {
+  if (runnerTablesReady) return;
+  if (runnerTablesPromise) return runnerTablesPromise;
+  runnerTablesPromise = (async () => {
+    const pool = await getMysqlPool();
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS release_runner_hosts (
+        runner_id VARCHAR(96) NOT NULL PRIMARY KEY,
+        hostname VARCHAR(128) NOT NULL DEFAULT '',
+        platforms_json VARCHAR(256) NOT NULL DEFAULT '["wechat","douyin"]',
+        busy_job_id BIGINT UNSIGNED NULL,
+        version VARCHAR(32) NOT NULL DEFAULT '1.0.0',
+        last_heartbeat_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS release_automation_jobs (
+        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        release_id BIGINT UNSIGNED NULL,
+        game_key VARCHAR(64) NOT NULL,
+        display_name VARCHAR(128) NOT NULL DEFAULT '',
+        platform VARCHAR(24) NOT NULL DEFAULT 'douyin',
+        app_id VARCHAR(64) NOT NULL DEFAULT '',
+        version VARCHAR(32) NOT NULL DEFAULT '',
+        description VARCHAR(512) NOT NULL DEFAULT '',
+        test_channel VARCHAR(32) NOT NULL DEFAULT '',
+        action VARCHAR(32) NOT NULL,
+        options_json TEXT NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'pending',
+        runner_id VARCHAR(96) NOT NULL DEFAULT '',
+        step_text VARCHAR(256) NOT NULL DEFAULT '',
+        scan_hint VARCHAR(256) NOT NULL DEFAULT '',
+        qr_image_data_url MEDIUMTEXT NULL,
+        result_screenshot_data_url MEDIUMTEXT NULL,
+        live_snapshot_json TEXT NULL,
+        error_message VARCHAR(1000) NOT NULL DEFAULT '',
+        actor VARCHAR(64) NOT NULL DEFAULT '管理员',
+        source VARCHAR(32) NOT NULL DEFAULT 'miniprogram',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        finished_at BIGINT NULL,
+        KEY idx_raj_status_created (status, created_at),
+        KEY idx_raj_game_plat (game_key, platform, updated_at)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+    runnerTablesReady = true;
+  })().finally(() => {
+    runnerTablesPromise = null;
+  });
+  return runnerTablesPromise;
+}
+
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (!raw || typeof raw !== 'string') return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function mapJobRow(row: Record<string, unknown>, opts?: { omitLargeImages?: boolean }): ReleaseAutomationJobRecord {
+  const omit = Boolean(opts?.omitLargeImages);
+  return {
+    id: Number(row.id),
+    release_id: row.release_id != null ? Number(row.release_id) : null,
+    game_key: String(row.game_key || ''),
+    display_name: String(row.display_name || ''),
+    platform: normalizeReleasePlatform(String(row.platform || 'wechat')),
+    app_id: String(row.app_id || ''),
+    version: String(row.version || ''),
+    description: String(row.description || ''),
+    test_channel: String(row.test_channel || ''),
+    action: String(row.action || 'sync_status') as ReleaseAutomationAction,
+    options: safeJsonParse(row.options_json, {}),
+    status: String(row.status || 'pending') as ReleaseAutomationJobStatus,
+    runner_id: String(row.runner_id || ''),
+    step_text: String(row.step_text || ''),
+    scan_hint: String(row.scan_hint || ''),
+    qr_image_data_url: omit ? '' : String(row.qr_image_data_url || ''),
+    result_screenshot_data_url: omit ? '' : String(row.result_screenshot_data_url || ''),
+    live_snapshot: safeJsonParse<ReleaseAutomationLiveSnapshot | null>(row.live_snapshot_json, null),
+    error_message: String(row.error_message || ''),
+    actor: String(row.actor || '管理员'),
+    source: (String(row.source || 'miniprogram') as ReleaseActionSource) || 'miniprogram',
+    created_at: Number(row.created_at || 0),
+    updated_at: Number(row.updated_at || 0),
+    finished_at: row.finished_at != null ? Number(row.finished_at) : null,
+  };
+}
+
+async function expireStaleJobs(): Promise<void> {
+  const pool = await getMysqlPool();
+  const now = Date.now();
+  const cutoff = now - JOB_STALE_TIMEOUT_MS;
+  await pool.query(
+    `UPDATE release_automation_jobs
+        SET status = 'failed',
+            error_message = IF(error_message = '', '执行器超时未响应（超过 12 分钟），请确认本机 Runner 运行正常后重试', error_message),
+            qr_image_data_url = NULL,
+            finished_at = ?,
+            updated_at = ?
+      WHERE status IN ('pending', 'running', 'awaiting_scan')
+        AND updated_at < ?`,
+    [now, now, cutoff],
+  );
+}
+
+export async function recordRunnerHeartbeat(input: {
+  runner_id: string;
+  hostname?: string;
+  platforms?: string[];
+  busy_job_id?: number | null;
+  version?: string;
+}): Promise<ReleaseRunnerStatusSummary> {
+  await ensureReleaseRunnerTables();
+  const runnerId = String(input.runner_id || '').trim().slice(0, 96);
+  if (!runnerId) throw new Error('缺少 runner_id');
+  const hostname = String(input.hostname || runnerId).trim().slice(0, 128);
+  const plats = Array.isArray(input.platforms) && input.platforms.length > 0
+    ? Array.from(new Set(input.platforms.map((p) => normalizeReleasePlatform(p))))
+    : (['wechat', 'douyin'] as ReleasePlatform[]);
+  const busyJobId = input.busy_job_id && Number.isInteger(Number(input.busy_job_id)) ? Number(input.busy_job_id) : null;
+  const version = String(input.version || '1.0.0').trim().slice(0, 32);
+  const now = Date.now();
+  const pool = await getMysqlPool();
+  await pool.query(
+    `INSERT INTO release_runner_hosts (
+       runner_id, hostname, platforms_json, busy_job_id, version, last_heartbeat_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE
+       hostname = VALUES(hostname),
+       platforms_json = VALUES(platforms_json),
+       busy_job_id = VALUES(busy_job_id),
+       version = VALUES(version),
+       last_heartbeat_at = VALUES(last_heartbeat_at),
+       updated_at = VALUES(updated_at)`,
+    [runnerId, hostname, JSON.stringify(plats), busyJobId, version, now, now],
+  );
+  return getRunnerStatusSummary();
+}
+
+export async function getRunnerStatusSummary(): Promise<ReleaseRunnerStatusSummary> {
+  await ensureReleaseRunnerTables();
+  await expireStaleJobs().catch(() => {});
+  const pool = await getMysqlPool();
+  const now = Date.now();
+  const [hostRows] = await pool.query(`SELECT * FROM release_runner_hosts ORDER BY last_heartbeat_at DESC LIMIT 20`);
+  const [activeRows] = await pool.query(
+    `SELECT COUNT(*) AS cnt FROM release_automation_jobs WHERE status IN ('pending', 'running', 'awaiting_scan')`,
+  );
+  const activeCount = Number((activeRows as Array<Record<string, unknown>>)[0]?.cnt || 0);
+
+  const runners: ReleaseRunnerHostInfo[] = (hostRows as Array<Record<string, unknown>>).map((r) => {
+    const lastHb = Number(r.last_heartbeat_at || 0);
+    const platforms = safeJsonParse<ReleasePlatform[]>(r.platforms_json, ['wechat', 'douyin']);
+    return {
+      runner_id: String(r.runner_id || ''),
+      hostname: String(r.hostname || ''),
+      platforms,
+      busy_job_id: r.busy_job_id != null ? Number(r.busy_job_id) : null,
+      version: String(r.version || '1.0.0'),
+      last_heartbeat_at: lastHb,
+      online: now - lastHb <= RUNNER_ONLINE_TTL_MS,
+    };
+  });
+
+  const onlineRunners = runners.filter((r) => r.online);
+  return {
+    online: onlineRunners.length > 0,
+    runner_count: onlineRunners.length,
+    wechat_online: onlineRunners.some((r) => r.platforms.includes('wechat')),
+    douyin_online: onlineRunners.some((r) => r.platforms.includes('douyin')),
+    active_jobs_count: activeCount,
+    runners,
+  };
+}
+
+export async function isRunnerOnlineForPlatform(platform: ReleasePlatform): Promise<boolean> {
+  const summary = await getRunnerStatusSummary();
+  return platform === 'douyin' ? summary.douyin_online : summary.wechat_online;
+}
+
+export async function enqueueReleaseAutomationJob(input: {
+  release_id?: number | null;
+  game_key: string;
+  platform: ReleasePlatform;
+  app_id?: string;
+  version?: string;
+  description?: string;
+  test_channel?: string;
+  action: ReleaseAutomationAction;
+  options?: {
+    auto_publish?: boolean;
+    gray_percent?: number;
+    target_version?: string;
+    reason?: string;
+  };
+  actor?: string;
+  source?: ReleaseActionSource;
+}): Promise<ReleaseAutomationJobRecord> {
+  await ensureReleaseRunnerTables();
+  await expireStaleJobs().catch(() => {});
+  const gameKey = resolveCanonicalGameKey(input.game_key);
+  const desc = getGameDescriptor(gameKey);
+  const displayName = desc?.displayName || gameKey;
+  const platform = normalizeReleasePlatform(input.platform);
+  const appId = String(
+    input.app_id || (platform === 'douyin' ? desc?.douyinAppId : desc?.wechatAppId) || '',
+  ).trim();
+  const version = String(input.version || '').trim().slice(0, 32);
+  const description = String(input.description || '').trim().slice(0, 500);
+  const testChannel = String(input.test_channel || '').trim().slice(0, 32);
+  const actor = String(input.actor || '管理员').trim().slice(0, 64);
+  const source = input.source || 'miniprogram';
+  const now = Date.now();
+  const pool = await getMysqlPool();
+
+  // 取消同一游戏+同平台残留的旧未完成任务，避免重复并发点击冲突
+  await pool.query(
+    `UPDATE release_automation_jobs
+        SET status = 'cancelled',
+            error_message = '已被新的发版指令替代',
+            qr_image_data_url = NULL,
+            finished_at = ?,
+            updated_at = ?
+      WHERE game_key = ? AND platform = ? AND status IN ('pending', 'awaiting_scan')`,
+    [now, now, gameKey, platform],
+  );
+
+  const platLabel = platform === 'douyin' ? '抖音开放平台' : '微信公众平台';
+  const [ins] = await pool.query(
+    `INSERT INTO release_automation_jobs (
+       release_id, game_key, display_name, platform, app_id, version, description, test_channel,
+       action, options_json, status, step_text, actor, source, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+    [
+      input.release_id ?? null,
+      gameKey,
+      displayName,
+      platform,
+      appId,
+      version,
+      description,
+      testChannel,
+      input.action,
+      JSON.stringify(input.options || {}),
+      `指令已入队，等待本机发版执行器连接${platLabel}…`,
+      actor,
+      source,
+      now,
+      now,
+    ],
+  );
+  const jobId = Number((ins as { insertId: number }).insertId);
+  return (await getAutomationJobById(jobId))!;
+}
+
+export async function getAutomationJobById(jobId: number): Promise<ReleaseAutomationJobRecord | null> {
+  await ensureReleaseRunnerTables();
+  const pool = await getMysqlPool();
+  const [rows] = await pool.query(`SELECT * FROM release_automation_jobs WHERE id = ? LIMIT 1`, [jobId]);
+  const first = (rows as Array<Record<string, unknown>>)[0];
+  return first ? mapJobRow(first) : null;
+}
+
+export async function listAutomationJobsForGame(
+  gameKeyInput: string,
+  platform?: ReleasePlatform,
+  limit = 10,
+): Promise<ReleaseAutomationJobRecord[]> {
+  await ensureReleaseRunnerTables();
+  await expireStaleJobs().catch(() => {});
+  const gameKey = resolveCanonicalGameKey(gameKeyInput);
+  const pool = await getMysqlPool();
+  const safeLimit = Math.max(1, Math.min(30, limit));
+  const [rows] = platform
+    ? await pool.query(
+        `SELECT * FROM release_automation_jobs
+          WHERE game_key = ? AND platform = ?
+          ORDER BY created_at DESC LIMIT ?`,
+        [gameKey, platform, safeLimit],
+      )
+    : await pool.query(
+        `SELECT * FROM release_automation_jobs
+          WHERE game_key = ?
+          ORDER BY created_at DESC LIMIT ?`,
+        [gameKey, safeLimit],
+      );
+  return (rows as Array<Record<string, unknown>>).map((r) => {
+    const active = ['pending', 'running', 'awaiting_scan'].includes(String(r.status || ''));
+    return mapJobRow(r, { omitLargeImages: !active });
+  });
+}
+
+export async function claimNextAutomationJob(input: {
+  runner_id: string;
+  platforms?: string[];
+}): Promise<ReleaseAutomationJobRecord | null> {
+  await ensureReleaseRunnerTables();
+  await expireStaleJobs().catch(() => {});
+  const runnerId = String(input.runner_id || '').trim().slice(0, 96);
+  if (!runnerId) throw new Error('缺少 runner_id');
+  const plats = Array.isArray(input.platforms) && input.platforms.length > 0
+    ? Array.from(new Set(input.platforms.map((p) => normalizeReleasePlatform(p))))
+    : (['wechat', 'douyin'] as ReleasePlatform[]);
+  const pool = await getMysqlPool();
+  const placeholders = plats.map(() => '?').join(', ');
+  const [rows] = await pool.query(
+    `SELECT id FROM release_automation_jobs
+      WHERE status = 'pending' AND platform IN (${placeholders})
+      ORDER BY created_at ASC LIMIT 1`,
+    plats,
+  );
+  const first = (rows as Array<Record<string, unknown>>)[0];
+  if (!first) return null;
+  const jobId = Number(first.id);
+  const now = Date.now();
+  const [upd] = await pool.query(
+    `UPDATE release_automation_jobs
+        SET status = 'running', runner_id = ?, step_text = '执行器已接单，正在拉起官方后台…', updated_at = ?
+      WHERE id = ? AND status = 'pending'`,
+    [runnerId, now, jobId],
+  );
+  if (Number((upd as { affectedRows?: number }).affectedRows || 0) === 0) {
+    return null;
+  }
+  await pool.query(
+    `UPDATE release_runner_hosts SET busy_job_id = ?, last_heartbeat_at = ?, updated_at = ? WHERE runner_id = ?`,
+    [jobId, now, now, runnerId],
+  );
+  return getAutomationJobById(jobId);
+}
+
+export async function cancelAutomationJob(jobId: number, actor = '管理员'): Promise<ReleaseAutomationJobRecord> {
+  await ensureReleaseRunnerTables();
+  const job = await getAutomationJobById(jobId);
+  if (!job) throw new Error(`未找到发版任务 #${jobId}`);
+  const now = Date.now();
+  const pool = await getMysqlPool();
+  await pool.query(
+    `UPDATE release_automation_jobs
+        SET status = 'cancelled',
+            step_text = '已手动取消',
+            error_message = ?,
+            qr_image_data_url = NULL,
+            finished_at = ?,
+            updated_at = ?
+      WHERE id = ? AND status IN ('pending', 'running', 'awaiting_scan')`,
+    [`由 ${actor} 在移动端取消`, now, now, jobId],
+  );
+  return (await getAutomationJobById(jobId))!;
+}
+
+export async function updateAutomationJobProgress(
+  jobId: number,
+  input: {
+    runner_id?: string;
+    status?: ReleaseAutomationJobStatus;
+    step_text?: string;
+    scan_hint?: string;
+    qr_image_data_url?: string | null;
+    result_screenshot_data_url?: string | null;
+    live_snapshot?: ReleaseAutomationLiveSnapshot | null;
+    error_message?: string;
+  },
+): Promise<ReleaseAutomationJobRecord> {
+  await ensureReleaseRunnerTables();
+  const existing = await getAutomationJobById(jobId);
+  if (!existing) throw new Error(`未找到发版任务 #${jobId}`);
+  if (existing.status === 'cancelled') return existing;
+
+  const pool = await getMysqlPool();
+  const now = Date.now();
+  const nextStatus = input.status || existing.status;
+  const isFinal = nextStatus === 'succeeded' || nextStatus === 'failed' || nextStatus === 'cancelled';
+
+  const nextQr =
+    nextStatus === 'awaiting_scan'
+      ? input.qr_image_data_url !== undefined
+        ? String(input.qr_image_data_url || '')
+        : existing.qr_image_data_url
+      : '';
+  const nextShot =
+    input.result_screenshot_data_url !== undefined
+      ? String(input.result_screenshot_data_url || '')
+      : existing.result_screenshot_data_url;
+  const nextSnapshot =
+    input.live_snapshot !== undefined ? input.live_snapshot : existing.live_snapshot;
+
+  await pool.query(
+    `UPDATE release_automation_jobs
+        SET status = ?,
+            step_text = ?,
+            scan_hint = ?,
+            qr_image_data_url = ?,
+            result_screenshot_data_url = ?,
+            live_snapshot_json = ?,
+            error_message = ?,
+            finished_at = CASE WHEN ? = 1 THEN COALESCE(finished_at, ?) ELSE finished_at END,
+            updated_at = ?
+      WHERE id = ?`,
+    [
+      nextStatus,
+      String(input.step_text ?? existing.step_text).slice(0, 255),
+      String(input.scan_hint ?? (nextStatus === 'awaiting_scan' ? existing.scan_hint : '')).slice(0, 255),
+      nextQr || null,
+      nextShot || null,
+      nextSnapshot ? JSON.stringify(nextSnapshot) : null,
+      String(input.error_message ?? existing.error_message).slice(0, 990),
+      isFinal ? 1 : 0,
+      now,
+      now,
+      jobId,
+    ],
+  );
+
+  if (isFinal && (input.runner_id || existing.runner_id)) {
+    await pool.query(
+      `UPDATE release_runner_hosts SET busy_job_id = NULL, last_heartbeat_at = ?, updated_at = ? WHERE runner_id = ?`,
+      [now, now, input.runner_id || existing.runner_id],
+    );
+  }
+
+  // 任务成功完成时，自动同步推进 game_releases 台账与审计日志，做到真正端到端闭环
+  if (nextStatus === 'succeeded') {
+    await syncLedgerOnRunnerSuccess(existing, nextSnapshot, now).catch(() => {});
+  } else if (nextStatus === 'failed' && existing.release_id) {
+    await pool
+      .query(
+        `INSERT INTO game_release_logs (game_key, release_id, version, action, actor, source, result, detail, created_at)
+         VALUES (?, ?, ?, ?, ?, 'runner', 'failed', ?, ?)`,
+        [
+          existing.game_key,
+          existing.release_id,
+          existing.version,
+          `runner_${existing.platform}_${existing.action}`,
+          existing.actor,
+          String(input.error_message || '执行失败').slice(0, 950),
+          now,
+        ],
+      )
+      .catch(() => {});
+  }
+
+  return (await getAutomationJobById(jobId))!;
+}
+
+async function syncLedgerOnRunnerSuccess(
+  job: ReleaseAutomationJobRecord,
+  snapshot: ReleaseAutomationLiveSnapshot | null,
+  now: number,
+): Promise<void> {
+  const pool = await getMysqlPool();
+  const relId = job.release_id;
+
+  if (job.action === 'submit_audit' && relId) {
+    const autoPub = Boolean(job.options?.auto_publish);
+    await pool.query(
+      `UPDATE game_releases
+          SET stage = 'audit_submitted',
+              wx_audit_status = ?,
+              wx_audit_reason = '',
+              updated_at = ?
+        WHERE id = ?`,
+      [autoPub ? 'submitted_auto_publish' : 'submitted', now, relId],
+    );
+  } else if (job.action === 'undo_audit' && relId) {
+    await pool.query(
+      `UPDATE game_releases
+          SET stage = 'trial_verified',
+              wx_audit_status = 'recalled',
+              updated_at = ?
+        WHERE id = ?`,
+      [now, relId],
+    );
+  } else if (job.action === 'publish_full' && relId) {
+    await pool.query(
+      `UPDATE game_releases
+          SET stage = 'released',
+              gray_percent = 0,
+              released_at = COALESCE(released_at, ?),
+              updated_at = ?
+        WHERE id = ?`,
+      [now, now, relId],
+    );
+    if (job.version) {
+      await pool.query(
+        `INSERT INTO game_release_controls (
+           game_key, latest_version, gray_percent, channel, updated_by, updated_at
+         ) VALUES (?, ?, 0, 'release', ?, ?)
+         ON DUPLICATE KEY UPDATE
+           latest_version = VALUES(latest_version),
+           gray_percent = 0,
+           channel = 'release',
+           updated_by = VALUES(updated_by),
+           updated_at = VALUES(updated_at)`,
+        [job.game_key, job.version, job.actor, now],
+      );
+    }
+  } else if (job.action === 'publish_gray' && relId) {
+    const pct = Math.max(1, Math.min(99, Number(job.options?.gray_percent || 10)));
+    await pool.query(
+      `UPDATE game_releases
+          SET stage = 'gray_releasing',
+              gray_percent = ?,
+              updated_at = ?
+        WHERE id = ?`,
+      [pct, now, relId],
+    );
+  } else if (job.action === 'rollback') {
+    await pool.query(
+      `UPDATE game_releases
+          SET stage = 'rolled_back', updated_at = ?
+        WHERE game_key = ? AND platform = ? AND stage IN ('released', 'gray_releasing')`,
+      [now, job.game_key, job.platform],
+    );
+  } else if (job.action === 'sync_status' && snapshot) {
+    if (snapshot.online_version) {
+      await pool.query(
+        `UPDATE game_releases
+            SET stage = 'released',
+                qa_status = CASE WHEN qa_status = 'pending' THEN 'approved' ELSE qa_status END,
+                released_at = COALESCE(released_at, ?),
+                updated_at = ?
+          WHERE game_key = ? AND platform = ? AND version = ?
+            AND stage IN ('trial_uploaded', 'trial_verified', 'audit_submitted', 'audit_approved', 'gray_releasing')`,
+        [now, now, job.game_key, job.platform, snapshot.online_version],
+      );
+    }
+    if (snapshot.audit_status_label && snapshot.audit_status_label.includes('通过')) {
+      await pool.query(
+        `UPDATE game_releases
+            SET stage = 'audit_approved', wx_audit_status = 'approved', updated_at = ?
+          WHERE game_key = ? AND platform = ? AND stage = 'audit_submitted'
+          ORDER BY updated_at DESC LIMIT 1`,
+        [now, job.game_key, job.platform],
+      );
+    }
+  }
+
+  const snapSummary = snapshot
+    ? [
+        snapshot.online_version ? `线上v${snapshot.online_version}` : '',
+        snapshot.audit_status_label ? `审核:${snapshot.audit_status_label}` : '',
+        snapshot.exp_version ? `测试v${snapshot.exp_version}` : '',
+      ]
+        .filter(Boolean)
+        .join(' / ')
+    : '';
+  await pool.query(
+    `INSERT INTO game_release_logs (game_key, release_id, version, action, actor, source, result, detail, created_at)
+     VALUES (?, ?, ?, ?, ?, 'runner', 'ok', ?, ?)`,
+    [
+      job.game_key,
+      relId,
+      job.version,
+      `runner_${job.platform}_${job.action}`,
+      job.actor,
+      `${job.platform === 'douyin' ? '抖音' : '微信'}受托执行器已完成 ${job.action}${job.options?.auto_publish ? '（过审自动发布）' : ''}${snapSummary ? ` · ${snapSummary}` : ''}`.slice(0, 950),
+      now,
+    ],
+  );
+}

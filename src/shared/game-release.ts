@@ -24,7 +24,81 @@ export function normalizeReleasePlatform(raw?: string | null): ReleasePlatform {
   return 'wechat';
 }
 
-export type ReleaseActionSource = 'web' | 'miniprogram' | 'cli' | 'wechat_callback' | 'douyin_callback' | 'system';
+export type ReleaseActionSource = 'web' | 'miniprogram' | 'cli' | 'runner' | 'wechat_callback' | 'douyin_callback' | 'system';
+
+export type ReleaseAutomationAction =
+  | 'submit_audit'
+  | 'undo_audit'
+  | 'publish_full'
+  | 'publish_gray'
+  | 'rollback'
+  | 'sync_status';
+
+export type ReleaseAutomationJobStatus =
+  | 'pending'
+  | 'running'
+  | 'awaiting_scan'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled';
+
+export interface ReleaseRunnerHostInfo {
+  runner_id: string;
+  hostname: string;
+  platforms: ReleasePlatform[];
+  busy_job_id: number | null;
+  version: string;
+  last_heartbeat_at: number;
+  online: boolean;
+}
+
+export interface ReleaseRunnerStatusSummary {
+  online: boolean;
+  runner_count: number;
+  wechat_online: boolean;
+  douyin_online: boolean;
+  active_jobs_count: number;
+  runners: ReleaseRunnerHostInfo[];
+}
+
+export interface ReleaseAutomationLiveSnapshot {
+  online_version?: string;
+  audit_status_label?: string;
+  audit_version?: string;
+  exp_version?: string;
+}
+
+export interface ReleaseAutomationJobRecord {
+  id: number;
+  release_id: number | null;
+  game_key: string;
+  display_name: string;
+  platform: ReleasePlatform;
+  app_id: string;
+  version: string;
+  description: string;
+  test_channel: string;
+  action: ReleaseAutomationAction;
+  options: {
+    auto_publish?: boolean;
+    gray_percent?: number;
+    target_version?: string;
+    reason?: string;
+  };
+  status: ReleaseAutomationJobStatus;
+  runner_id: string;
+  step_text: string;
+  scan_hint: string;
+  qr_image_data_url: string;
+  result_screenshot_data_url: string;
+  live_snapshot: ReleaseAutomationLiveSnapshot | null;
+  error_message: string;
+  actor: string;
+  source: ReleaseActionSource;
+  created_at: number;
+  updated_at: number;
+  finished_at: number | null;
+}
 
 export function getReleaseStageLabel(stage: ReleaseStage, platform: ReleasePlatform = 'wechat'): string {
   if (stage === 'audit_submitted') {
@@ -248,13 +322,16 @@ export interface GameReleaseDetailPayload {
   logs: GameReleaseLogRecord[];
   open_platform: OpenPlatformStatusSummary;
   douyin_open_platform: DouyinOpenPlatformStatusSummary;
+  runner_status?: ReleaseRunnerStatusSummary;
+  active_jobs?: ReleaseAutomationJobRecord[];
 }
 
 export interface ReleaseActionResult {
   ok: boolean;
-  executed_via: 'third_party' | 'direct_appsecret' | 'guided_only' | 'runtime_control';
+  executed_via: 'third_party' | 'direct_appsecret' | 'runner_queued' | 'guided_only' | 'runtime_control';
   release?: GameReleaseRecord;
   control?: GameReleaseControlRecord;
+  job?: ReleaseAutomationJobRecord;
   wx_errcode?: number;
   wx_errmsg?: string;
   message: string;

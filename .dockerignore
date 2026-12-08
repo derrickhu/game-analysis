@@ -12,3 +12,4 @@ specs
 packages
 .DS_Store
 .codebuddy
+scripts/release-runner

@@ -40,10 +40,20 @@ import {
   parseOpenPlatformAppEventXml,
   resolveGameKeyByWechatAppId,
 } from '../wechat-open-platform';
+import {
+  cancelAutomationJob,
+  claimNextAutomationJob,
+  enqueueReleaseAutomationJob,
+  getAutomationJobById,
+  getRunnerStatusSummary,
+  listAutomationJobsForGame,
+  recordRunnerHeartbeat,
+  updateAutomationJobProgress,
+} from '../release-runner';
 
 function parseSource(raw?: unknown): ReleaseActionSource {
   const s = String(raw || '').trim().toLowerCase();
-  if (s === 'miniprogram' || s === 'cli' || s === 'wechat_callback' || s === 'douyin_callback' || s === 'system') return s;
+  if (s === 'miniprogram' || s === 'cli' || s === 'runner' || s === 'wechat_callback' || s === 'douyin_callback' || s === 'system') return s;
   return 'web';
 }
 
@@ -290,6 +300,7 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
     const b = (request.body || {}) as {
       actor?: string;
       version_desc?: string;
+      auto_publish?: boolean;
       skip_qa_check?: boolean;
       source?: string;
     };
@@ -297,6 +308,7 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
       return await submitReleaseForAudit(releaseId, {
         actor: b.actor,
         version_desc: b.version_desc,
+        auto_publish: b.auto_publish,
         skip_qa_check: b.skip_qa_check,
         source: parseSource(b.source),
       });
@@ -450,6 +462,148 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
         ok: false,
         error: error instanceof Error ? error.message : String(error),
       });
+    }
+  });
+
+  // =========================================================================
+  // 一（续 0）、双端发版受托执行器（Local Release Runner）与实时扫码中继接口
+  // =========================================================================
+
+  app.get('/api/manage/releases/runner/status', async () => {
+    const runnerStatus = await getRunnerStatusSummary();
+    return { ok: true, runner_status: runnerStatus };
+  });
+
+  app.post('/api/manage/releases/runner/heartbeat', async (request, reply) => {
+    const b = (request.body || {}) as {
+      runner_id?: string;
+      hostname?: string;
+      platforms?: string[];
+      busy_job_id?: number | null;
+      version?: string;
+    };
+    try {
+      const runnerStatus = await recordRunnerHeartbeat({
+        runner_id: String(b.runner_id || ''),
+        hostname: b.hostname,
+        platforms: b.platforms,
+        busy_job_id: b.busy_job_id,
+        version: b.version,
+      });
+      return { ok: true, runner_status: runnerStatus };
+    } catch (error) {
+      return reply.code(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.post('/api/manage/releases/runner/claim', async (request, reply) => {
+    const b = (request.body || {}) as { runner_id?: string; platforms?: string[] };
+    try {
+      const job = await claimNextAutomationJob({
+        runner_id: String(b.runner_id || ''),
+        platforms: b.platforms,
+      });
+      return { ok: true, job };
+    } catch (error) {
+      return reply.code(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.post('/api/manage/releases/runner/jobs/:jobId/progress', async (request, reply) => {
+    const { jobId } = request.params as { jobId: string };
+    const id = Number(jobId);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的任务 ID' });
+    }
+    const b = (request.body || {}) as {
+      runner_id?: string;
+      status?: 'pending' | 'running' | 'awaiting_scan' | 'succeeded' | 'failed' | 'cancelled';
+      step_text?: string;
+      scan_hint?: string;
+      qr_image_data_url?: string | null;
+      result_screenshot_data_url?: string | null;
+      live_snapshot?: {
+        online_version?: string;
+        audit_status_label?: string;
+        audit_version?: string;
+        exp_version?: string;
+      } | null;
+      error_message?: string;
+    };
+    try {
+      const job = await updateAutomationJobProgress(id, b);
+      return { ok: true, job };
+    } catch (error) {
+      return reply.code(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.get('/api/manage/releases/jobs/:jobId', async (request, reply) => {
+    const { jobId } = request.params as { jobId: string };
+    const id = Number(jobId);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的任务 ID' });
+    }
+    const job = await getAutomationJobById(id);
+    if (!job) return reply.code(404).send({ ok: false, error: `任务 #${id} 不存在` });
+    return { ok: true, job };
+  });
+
+  app.get('/api/manage/releases/:gameKey/jobs', async (request, reply) => {
+    const { gameKey } = request.params as { gameKey: string };
+    const q = (request.query || {}) as { platform?: string; limit?: string };
+    try {
+      const plat = q.platform ? normalizeReleasePlatform(q.platform) : undefined;
+      const jobs = await listAutomationJobsForGame(gameKey, plat, Number(q.limit || 10));
+      return { ok: true, jobs };
+    } catch (error) {
+      return reply.code(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.post('/api/manage/releases/jobs/:jobId/cancel', async (request, reply) => {
+    const { jobId } = request.params as { jobId: string };
+    const id = Number(jobId);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的任务 ID' });
+    }
+    const b = (request.body || {}) as { actor?: string };
+    try {
+      const job = await cancelAutomationJob(id, b.actor || '管理员');
+      return { ok: true, job };
+    } catch (error) {
+      return reply.code(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.post('/api/manage/releases/:gameKey/runner-sync', async (request, reply) => {
+    const { gameKey } = request.params as { gameKey: string };
+    const b = (request.body || {}) as { platform?: string; actor?: string; source?: string };
+    const platform = normalizeReleasePlatform(b.platform);
+    try {
+      const status = await getRunnerStatusSummary();
+      const online = platform === 'douyin' ? status.douyin_online : status.wechat_online;
+      if (!online) {
+        return reply.code(400).send({
+          ok: false,
+          error: '本机双端发版执行器当前离线，请先在本机启动 luckygua-release-runner',
+        });
+      }
+      const job = await enqueueReleaseAutomationJob({
+        game_key: gameKey,
+        platform,
+        action: 'sync_status',
+        actor: b.actor || '管理员',
+        source: parseSource(b.source),
+      });
+      return {
+        ok: true,
+        executed_via: 'runner_queued',
+        job,
+        message: `已派发${platform === 'douyin' ? '抖音' : '微信'}后台实时状态同步指令`,
+      };
+    } catch (error) {
+      return reply.code(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
     }
   });
 
