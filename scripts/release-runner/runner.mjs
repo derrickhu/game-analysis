@@ -678,20 +678,33 @@ async function executeDouyinJob(page, job) {
       await page.waitForTimeout(500);
     }
 
-    // 第 4 步：点击提审表单右下角蓝色主按钮「提交」（实测 class=semi-dy-open-button-primary，文案精确为「提交」）
-    const submitted = await clickFirstVisible(
-      page,
-      [
-        'button.semi-dy-open-button-primary:text-is("提交")',
-        'button:text-is("提交")',
-        'button:text-is("确认提交")',
-        'button:text-is("提交审核")',
-        '.semi-dy-open-modal button:has-text("确定")',
-        '.semi-modal button:has-text("提交审核")',
-        '.semi-modal button:has-text("确定")',
-      ],
-      3500,
-    );
+    // 第 4 步：点击提审表单右下角蓝色主按钮「提交」（已实测 getByRole('button', { name: '提交', exact: true }) 精准触发 POST /bff_api_game/v1/versionPublish/AuditApp）
+    const auditRespPromise = page
+      .waitForResponse((res) => /versionPublish\/AuditApp/i.test(res.url()) && res.request().method() === 'POST', {
+        timeout: 15_000,
+      })
+      .catch(() => null);
+
+    let submitted = false;
+    const exactSubmitBtn = page.getByRole('button', { name: '提交', exact: true }).first();
+    if (await exactSubmitBtn.isVisible({ timeout: 3500 }).catch(() => false)) {
+      await exactSubmitBtn.click();
+      submitted = true;
+    }
+    if (!submitted) {
+      submitted = await clickFirstVisible(
+        page,
+        [
+          'button.semi-dy-open-button-primary:has-text("提交")',
+          'button:has-text("提交")',
+          'button:has-text("确认提交")',
+          'button:has-text("提交审核")',
+          '.semi-dy-open-modal button:has-text("确定")',
+          '.semi-modal button:has-text("确定")',
+        ],
+        3500,
+      );
+    }
     if (!submitted) {
       const shot = await screenshotDataUrl(page, false);
       throw Object.assign(new Error('在抖音提审表单页未找到最终「提交」按钮（请查看现场截图）'), {
@@ -699,9 +712,9 @@ async function executeDouyinJob(page, job) {
       });
     }
 
-    await page.waitForTimeout(2000);
+    await page.waitForTimeout(1800);
 
-    // 若点击「提交」后还有二次确认弹窗，自动点「确定 / 确认提交 / 知道了」
+    // 若点击「提交」后还有二次确认弹窗，自动点「确定 / 确认 / 确认提交」
     await clickFirstVisible(
       page,
       [
@@ -709,12 +722,32 @@ async function executeDouyinJob(page, job) {
         '.semi-dy-open-modal button:has-text("确定")',
         '.semi-modal button:has-text("确认")',
         '.semi-modal button:has-text("确定")',
-        'button:text-is("确认提交")',
-        'button:text-is("继续提交")',
+        'button:has-text("确认提交")',
+        'button:has-text("继续提交")',
       ],
-      2000,
+      1800,
     );
-    await page.waitForTimeout(2500);
+
+    const auditResp = await auditRespPromise;
+    if (auditResp) {
+      try {
+        const auditJson = await auditResp.json();
+        const errCode = Number(auditJson?.err_no ?? auditJson?.code ?? auditJson?.status_code ?? 0);
+        const errMsg = String(auditJson?.err_msg || auditJson?.message || auditJson?.msg || '');
+        console.log(`[runner] Douyin AuditApp response: status=${auditResp.status()} errCode=${errCode} msg=${errMsg}`);
+        if (errCode !== 0 && !/success|ok/i.test(errMsg)) {
+          const shot = await screenshotDataUrl(page, false);
+          throw Object.assign(
+            new Error(`抖音官方提审接口返回错误 (${errCode}): ${errMsg || JSON.stringify(auditJson).slice(0, 180)}`),
+            { screenshot: shot },
+          );
+        }
+      } catch (e) {
+        if (e && e.screenshot) throw e;
+      }
+    }
+
+    await page.waitForTimeout(2000);
 
     // 若抖音弹出扫码/安全核验窗，停机中继给手机扫码确认（绝不绕过）
     const bodyAfter = await page.locator('body').innerText().catch(() => '');
@@ -730,27 +763,21 @@ async function executeDouyinJob(page, job) {
     }
 
     // 第 5 步：严格验真！必须回到 /game/{appId}/publish 且确认「审核版本」确实已有在审版本，绝不报假成功！
-    await page.waitForURL(/\/game\/[^/]+\/publish(\?|$|#)/i, { timeout: 8000 }).catch(() => {});
+    await page.waitForURL(/\/game\/[^/]+\/publish(\?|$|#)/i, { timeout: 10_000 }).catch(() => {});
     if (/\/publish\/submit/i.test(page.url())) {
-      // 停留在表单页说明存在校验提示或拦截报错，立即截图如实报错！
-      const shot = await screenshotDataUrl(page, false);
-      const errHints = await page
-        .evaluate(() =>
-          [...document.querySelectorAll('[class*="error"], [class*="toast"], [class*="notice"], [role="alert"]')]
-            .map((el) => (el.innerText || '').trim())
-            .filter(Boolean)
-            .slice(0, 5),
-        )
-        .catch(() => []);
-      throw Object.assign(
-        new Error(
-          `抖音提审表单未跳转回版本管理页，可能存在必填项或审核校验拦截：${errHints.join('；') || '请点击查看下方现场截图'}`,
-        ),
-        { screenshot: shot },
-      );
+      // 若接口成功但停在成功提示弹窗，点「知道了」或直跳 /publish 复查
+      await clickFirstVisible(page, ['button:has-text("知道了")', 'button:has-text("返回")'], 1200);
+      await page.waitForTimeout(1500);
+    }
+    if (/\/publish\/submit/i.test(page.url())) {
+      await page.goto(`https://developer.open-douyin.com/game/${encodeURIComponent(appId)}/publish`, {
+        waitUntil: 'domcontentloaded',
+        timeout: 30_000,
+      }).catch(() => {});
+      await page.waitForTimeout(3000);
     }
 
-    await page.waitForTimeout(2500);
+    await page.waitForTimeout(2000);
     const snapshotAfter = await scrapeDouyinSnapshot(page);
     const bodyFinal = await page.locator('body').innerText().catch(() => '');
     const verifiedInAudit = Boolean(
