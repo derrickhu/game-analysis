@@ -239,6 +239,47 @@ export interface OpenPlatformAuthorizedGameItem {
   display_name: string;
   nick_name: string;
   authorized_at: number;
+  func_ids?: number[];
+  has_release_scope_18?: boolean;
+}
+
+export interface OpenPlatformProbeCheck {
+  key: string;
+  label: string;
+  ok: boolean;
+  wx_errcode?: number;
+  wx_errmsg?: string;
+  detail?: string;
+}
+
+export interface OpenPlatformAuthorizerSelfTest {
+  authorizer_appid: string;
+  game_key: string;
+  display_name: string;
+  nick_name: string;
+  principal_name: string;
+  func_ids: number[];
+  func_scopes: Array<{ id: number; name: string }>;
+  has_release_scope_18: boolean;
+  quota?: {
+    rest: number;
+    limit: number;
+    speedup_rest: number;
+    speedup_limit: number;
+  } | null;
+  api_checks: OpenPlatformProbeCheck[];
+  all_release_apis_ok: boolean;
+}
+
+export interface OpenPlatformSelfTestResult {
+  ok: boolean;
+  tested_at: number;
+  component_app_id: string;
+  component_name: string;
+  component_checks: OpenPlatformProbeCheck[];
+  synced_authorizer_count: number;
+  authorizers: OpenPlatformAuthorizerSelfTest[];
+  summary: string;
 }
 
 export interface OpenPlatformStatusSummary {

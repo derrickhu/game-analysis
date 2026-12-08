@@ -20,6 +20,9 @@ import crypto from 'node:crypto';
 
 import {
   type OpenPlatformAuthorizedGameItem,
+  type OpenPlatformAuthorizerSelfTest,
+  type OpenPlatformProbeCheck,
+  type OpenPlatformSelfTestResult,
   type OpenPlatformStatusSummary,
   type WechatAuditStatusInfo,
   type WechatGrayPlanInfo,
@@ -622,13 +625,92 @@ export async function getComponentAccessToken(): Promise<string> {
   return token;
 }
 
+const WECHAT_FUNCSCOPE_NAMES: Record<number, string> = {
+  17: '账号管理权限',
+  18: '开发管理与数据分析权限（提审/发布核心）',
+  19: '客服消息管理权限',
+  25: '开放平台账号管理权限',
+  30: '小程序基本信息设置权限',
+  31: '小程序认证权限',
+  36: '微信卡路里权限',
+  37: '附近地点权限',
+  40: '小程序插件管理权限',
+  41: '小程序搜索权限',
+  45: '微信广告权限',
+  48: '微信好物圈权限',
+  49: '小程序成员/体验者管理权限',
+  51: '小程序商品管理权限',
+  52: '小程序直播权限',
+  57: '小程序链接管理权限',
+  65: '小程序数据分析权限',
+  70: '标准版交易组件商品权限',
+  71: '自定义版交易组件权限',
+  85: '小程序推广员权限',
+  88: '微信小游戏/虚拟支付权限',
+  89: '小程序订阅消息权限',
+  93: '小程序云开发权限',
+  99: '小程序发货信息管理权限',
+  102: '小程序隐私保护指引配置权限',
+  104: '小程序备案权限',
+  114: '小程序联盟权限',
+  119: '小程序交易保障权限',
+  121: '小游戏数据助手权限',
+  122: '小游戏能力配置权限',
+  135: '小程序体验版与代码保护权限',
+};
+
+function parseFuncInfoIds(raw: unknown): number[] {
+  let list: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      list = JSON.parse(raw);
+    } catch {
+      list = [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  const ids = new Set<number>();
+  for (const item of list) {
+    if (typeof item === 'number' && Number.isFinite(item)) {
+      ids.add(item);
+      continue;
+    }
+    if (item && typeof item === 'object') {
+      const rec = item as Record<string, unknown>;
+      const cat = rec.funcscope_category as Record<string, unknown> | undefined;
+      const id = Number(cat?.id ?? rec.id);
+      if (Number.isInteger(id) && id > 0) ids.add(id);
+    }
+  }
+  return Array.from(ids).sort((a, b) => a - b);
+}
+
+export function buildRawWechatAuthUrls(params: {
+  componentAppId: string;
+  preAuthCode: string;
+  redirectUri?: string;
+}): { raw_pc_auth_url: string; raw_mobile_auth_url: string } {
+  const redirectUri = encodeURIComponent(params.redirectUri || `${PUBLIC_BASE}/api/wechat/open/auth-callback`);
+  return {
+    raw_pc_auth_url:
+      `https://mp.weixin.qq.com/cgi-bin/componentloginpage?component_appid=${encodeURIComponent(params.componentAppId)}` +
+      `&pre_auth_code=${encodeURIComponent(params.preAuthCode)}&redirect_uri=${redirectUri}&auth_type=2`,
+    raw_mobile_auth_url:
+      `https://open.weixin.qq.com/wxaopen/safe/bindcomponent?action=bindcomponent&no_scan=1` +
+      `&component_appid=${encodeURIComponent(params.componentAppId)}&pre_auth_code=${encodeURIComponent(params.preAuthCode)}` +
+      `&redirect_uri=${redirectUri}&auth_type=2#wechat_redirect`,
+  };
+}
+
 export async function createOpenPlatformAuthUrl(customRedirectUri?: string): Promise<{
   pre_auth_code: string;
   pc_auth_url: string;
   mobile_auth_url: string;
+  raw_pc_auth_url: string;
+  raw_mobile_auth_url: string;
   expires_in: number;
 }> {
-  const cfg = getOpenPlatformConfig();
+  const cfg = await refreshOpenPlatformRuntimeConfig();
   const componentToken = await getComponentAccessToken();
   const data = await fetchJson(
     `${WX_API}/cgi-bin/component/api_create_preauthcode?component_access_token=${encodeURIComponent(componentToken)}`,
@@ -642,17 +724,23 @@ export async function createOpenPlatformAuthUrl(customRedirectUri?: string): Pro
   if (!preAuthCode) {
     throw new Error(`生成预授权码失败: ${data.errcode} ${data.errmsg}`);
   }
-  const redirectUri = encodeURIComponent(customRedirectUri || `${PUBLIC_BASE}/api/wechat/open/auth-callback`);
+  const { raw_pc_auth_url, raw_mobile_auth_url } = buildRawWechatAuthUrls({
+    componentAppId: cfg.componentAppId,
+    preAuthCode,
+    redirectUri: customRedirectUri,
+  });
+  const redirectQuery = customRedirectUri ? `&redirect_uri=${encodeURIComponent(customRedirectUri)}` : '';
+  // 微信要求授权发起页 Referer 必须属于「授权发起页域名（www.luckygua.cn）」，
+  // 直接在地址栏粘贴 mp.weixin.qq.com/componentloginpage 会返回 ret=-14，因此统一经由本域名 go-auth 中转页跳转。
+  const pc_auth_url = `${PUBLIC_BASE}/api/wechat/open/go-auth?mode=pc&code=${encodeURIComponent(preAuthCode)}${redirectQuery}`;
+  const mobile_auth_url = `${PUBLIC_BASE}/api/wechat/open/go-auth?mode=mobile&code=${encodeURIComponent(preAuthCode)}${redirectQuery}`;
   return {
     pre_auth_code: preAuthCode,
     expires_in: Number(data.expires_in || 600),
-    pc_auth_url:
-      `https://mp.weixin.qq.com/cgi-bin/componentloginpage?component_appid=${encodeURIComponent(cfg.componentAppId)}` +
-      `&pre_auth_code=${encodeURIComponent(preAuthCode)}&redirect_uri=${redirectUri}&auth_type=2`,
-    mobile_auth_url:
-      `https://open.weixin.qq.com/wxaopen/safe/bindcomponent?action=bindcomponent&no_scan=1` +
-      `&component_appid=${encodeURIComponent(cfg.componentAppId)}&pre_auth_code=${encodeURIComponent(preAuthCode)}` +
-      `&redirect_uri=${redirectUri}&auth_type=2#wechat_redirect`,
+    pc_auth_url,
+    mobile_auth_url,
+    raw_pc_auth_url,
+    raw_mobile_auth_url,
   };
 }
 
@@ -822,7 +910,7 @@ export async function getOpenPlatformStatusSummary(): Promise<OpenPlatformStatus
       }
     }
     const [aRows] = await pool.query(
-      `SELECT authorizer_appid, game_key, nick_name, authorized_at
+      `SELECT authorizer_appid, game_key, nick_name, func_info_json, authorized_at
          FROM wx_open_authorizers
         WHERE authorized = 1
         ORDER BY updated_at DESC`,
@@ -833,12 +921,15 @@ export async function getOpenPlatformStatusSummary(): Promise<OpenPlatformStatus
       const appId = String(row.authorizer_appid || '');
       const gk = String(row.game_key || '') || resolveGameKeyByWechatAppId(appId);
       const desc = gk ? getGameDescriptor(gk) : undefined;
+      const funcIds = parseFuncInfoIds(row.func_info_json);
       return {
         authorizer_appid: appId,
         game_key: gk,
         display_name: desc?.displayName || String(row.nick_name || '') || appId,
         nick_name: String(row.nick_name || ''),
         authorized_at: Number(row.authorized_at || 0),
+        func_ids: funcIds,
+        has_release_scope_18: funcIds.includes(18),
       };
     });
   } catch {
@@ -862,6 +953,442 @@ export async function getOpenPlatformStatusSummary(): Promise<OpenPlatformStatus
     callback_url: `${PUBLIC_BASE}/api/wechat/open/callback`,
     event_url_template: `${PUBLIC_BASE}/api/wechat/open/events/$APPID$`,
     auth_redirect_url: `${PUBLIC_BASE}/api/wechat/open/auth-callback`,
+  };
+}
+
+/**
+ * 第三方平台全自动权限集与接口自测：
+ * 1) 校验 component_access_token 与平台级开发管理能力（模板库 / 第三方服务器域名 / 授权页 Referer）；
+ * 2) 调 api_get_authorizer_list 从微信拉取全部已授权小游戏并同步 func_info 权限集至本地库；
+ * 3) 对每个已授权小游戏解析权限集（重点校验 ID 18 开发管理与数据分析权限）并实测 4 个只读发版接口（含 queryquota 月提审额度）。
+ */
+export async function runOpenPlatformPermissionSelfTest(): Promise<OpenPlatformSelfTestResult> {
+  const cfg = await refreshOpenPlatformRuntimeConfig();
+  const componentChecks: OpenPlatformProbeCheck[] = [];
+  let componentName = '';
+  let componentToken = '';
+
+  try {
+    componentToken = await getComponentAccessToken();
+    componentChecks.push({
+      key: 'component_access_token',
+      label: '换取第三方平台令牌 (api_component_token)',
+      ok: true,
+      wx_errcode: 0,
+      detail: 'Token 正常有效',
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    componentChecks.push({
+      key: 'component_access_token',
+      label: '换取第三方平台令牌 (api_component_token)',
+      ok: false,
+      wx_errmsg: msg,
+    });
+    return {
+      ok: false,
+      tested_at: Date.now(),
+      component_app_id: cfg.componentAppId,
+      component_name: '',
+      component_checks: componentChecks,
+      synced_authorizer_count: 0,
+      authorizers: [],
+      summary: `无法换取第三方平台令牌：${msg}`,
+    };
+  }
+
+  // 1. 探测平台级小程序代码模板库接口（验证第三方平台已具备小程序开发管理类能力）
+  try {
+    const tpl = await fetchJson(
+      `${WX_API}/wxa/gettemplatelist?access_token=${encodeURIComponent(componentToken)}`,
+    );
+    const code = Number(tpl.errcode ?? 0);
+    const list = Array.isArray(tpl.template_list) ? tpl.template_list : [];
+    componentChecks.push({
+      key: 'wxa_gettemplatelist',
+      label: '小程序代码模板库 (/wxa/gettemplatelist)',
+      ok: code === 0,
+      wx_errcode: code,
+      wx_errmsg: String(tpl.errmsg || ''),
+      detail: code === 0 ? `接口放行，当前模板数 ${list.length}` : undefined,
+    });
+  } catch (err) {
+    componentChecks.push({
+      key: 'wxa_gettemplatelist',
+      label: '小程序代码模板库 (/wxa/gettemplatelist)',
+      ok: false,
+      wx_errmsg: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  // 2. 探测平台级草稿箱接口
+  try {
+    const draft = await fetchJson(
+      `${WX_API}/wxa/gettemplatedraftlist?access_token=${encodeURIComponent(componentToken)}`,
+    );
+    const code = Number(draft.errcode ?? 0);
+    const list = Array.isArray(draft.draft_list) ? draft.draft_list : [];
+    componentChecks.push({
+      key: 'wxa_gettemplatedraftlist',
+      label: '小程序代码草稿箱 (/wxa/gettemplatedraftlist)',
+      ok: code === 0,
+      wx_errcode: code,
+      wx_errmsg: String(draft.errmsg || ''),
+      detail: code === 0 ? `接口放行，当前草稿数 ${list.length}` : undefined,
+    });
+  } catch (err) {
+    componentChecks.push({
+      key: 'wxa_gettemplatedraftlist',
+      label: '小程序代码草稿箱 (/wxa/gettemplatedraftlist)',
+      ok: false,
+      wx_errmsg: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  // 3. 探测第三方平台服务器域名配置接口（小程序开发类专属接口）
+  try {
+    const dom = await fetchJson(
+      `${WX_API}/cgi-bin/component/modify_wxa_server_domain?access_token=${encodeURIComponent(componentToken)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'get' }),
+      },
+    );
+    const code = Number(dom.errcode ?? 0);
+    componentChecks.push({
+      key: 'modify_wxa_server_domain',
+      label: '第三方平台服务器域名查询 (modify_wxa_server_domain)',
+      ok: code === 0,
+      wx_errcode: code,
+      wx_errmsg: String(dom.errmsg || ''),
+      detail:
+        code === 0
+          ? `接口放行（已发布域名 ${Array.isArray(dom.published_wxa_server_domain) ? dom.published_wxa_server_domain.length : 0} 个）`
+          : undefined,
+    });
+  } catch (err) {
+    componentChecks.push({
+      key: 'modify_wxa_server_domain',
+      label: '第三方平台服务器域名查询 (modify_wxa_server_domain)',
+      ok: false,
+      wx_errmsg: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  // 4. 探测预授权码与授权页 Referer 域名校验
+  try {
+    const authData = await createOpenPlatformAuthUrl();
+    const pageRes = await fetch(authData.raw_pc_auth_url, {
+      headers: {
+        'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+        referer: `${PUBLIC_BASE}/api/wechat/open/go-auth`,
+      },
+    });
+    const html = await pageRes.text();
+    const retVal = html.match(/\bret\s*:\s*"([^"]*)"/)?.[1] ?? '';
+    const nameVal = html.match(/\bname\s*:\s*"([^"]*)"/)?.[1] ?? '';
+    componentName = nameVal;
+    const ok = pageRes.status === 200 && retVal === '0';
+    componentChecks.push({
+      key: 'oauth_page_referer',
+      label: '预授权码与授权页域名校验 (componentloginpage)',
+      ok,
+      wx_errcode: retVal ? Number(retVal) : undefined,
+      detail: ok
+        ? `ret=0 正常（平台名称：${nameVal || cfg.componentAppId}，已启用 go-auth Referer 护航）`
+        : `HTTP ${pageRes.status}, ret=${retVal || 'unknown'}`,
+    });
+  } catch (err) {
+    componentChecks.push({
+      key: 'oauth_page_referer',
+      label: '预授权码与授权页域名校验 (componentloginpage)',
+      ok: false,
+      wx_errmsg: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  // 5. 从微信服务器拉取全部已授权账号列表并同步入库
+  await ensureWechatOpenTables();
+  const pool = await getMysqlPool();
+  const discoveredAppIds = new Set<string>();
+  let totalFromWechat = 0;
+
+  try {
+    const listRes = await fetchJson(
+      `${WX_API}/cgi-bin/component/api_get_authorizer_list?component_access_token=${encodeURIComponent(componentToken)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          component_appid: cfg.componentAppId,
+          offset: 0,
+          count: 100,
+        }),
+      },
+    );
+    const code = Number(listRes.errcode ?? 0);
+    const list = Array.isArray(listRes.list) ? (listRes.list as Array<Record<string, unknown>>) : [];
+    totalFromWechat = Number(listRes.total_count ?? list.length);
+    componentChecks.push({
+      key: 'api_get_authorizer_list',
+      label: '拉取微信已授权账号列表 (api_get_authorizer_list)',
+      ok: code === 0,
+      wx_errcode: code,
+      wx_errmsg: String(listRes.errmsg || ''),
+      detail: code === 0 ? `微信侧已授权账号数：${totalFromWechat}` : undefined,
+    });
+
+    const now = Date.now();
+    for (const item of list) {
+      const appId = String(item.authorizer_appid || '').trim();
+      const refreshToken = String(item.refresh_token || '').trim();
+      const authTimeSec = Number(item.auth_time || 0);
+      if (!appId) continue;
+      discoveredAppIds.add(appId);
+      const gk = resolveGameKeyByWechatAppId(appId);
+
+      let nickName = '';
+      let principalName = '';
+      let funcInfo: unknown[] = [];
+      try {
+        const detail = await fetchJson(
+          `${WX_API}/cgi-bin/component/api_get_authorizer_info?component_access_token=${encodeURIComponent(componentToken)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              component_appid: cfg.componentAppId,
+              authorizer_appid: appId,
+            }),
+          },
+        );
+        const ai = detail.authorizer_info as Record<string, unknown> | undefined;
+        const authInfo = detail.authorization_info as Record<string, unknown> | undefined;
+        nickName = String(ai?.nick_name || '');
+        principalName = String(ai?.principal_name || '');
+        if (Array.isArray(authInfo?.func_info)) funcInfo = authInfo.func_info;
+      } catch {
+        // 单个详情失败不阻断其它账号同步
+      }
+
+      await pool.query(
+        `INSERT INTO wx_open_authorizers (
+           authorizer_appid, game_key, nick_name, principal_name,
+           authorizer_refresh_token, func_info_json, authorized, authorized_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+         ON DUPLICATE KEY UPDATE
+           game_key = IF(VALUES(game_key) <> '', VALUES(game_key), game_key),
+           nick_name = IF(VALUES(nick_name) <> '', VALUES(nick_name), nick_name),
+           principal_name = IF(VALUES(principal_name) <> '', VALUES(principal_name), principal_name),
+           authorizer_refresh_token = IF(VALUES(authorizer_refresh_token) <> '', VALUES(authorizer_refresh_token), authorizer_refresh_token),
+           func_info_json = IF(VALUES(func_info_json) <> '[]', VALUES(func_info_json), func_info_json),
+           authorized = 1,
+           updated_at = VALUES(updated_at)`,
+        [
+          appId,
+          gk,
+          nickName,
+          principalName,
+          refreshToken,
+          JSON.stringify(funcInfo),
+          authTimeSec > 0 ? authTimeSec * 1000 : now,
+          now,
+        ],
+      );
+      if (gk) liveSnapshotCache.delete(gk);
+    }
+  } catch (err) {
+    componentChecks.push({
+      key: 'api_get_authorizer_list',
+      label: '拉取微信已授权账号列表 (api_get_authorizer_list)',
+      ok: false,
+      wx_errmsg: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  // 6. 逐个实测已授权账号的 func_info 权限集 + 4 个只读发版 API（重点验权限集 ID 18）
+  const [aRows] = await pool.query(
+    `SELECT authorizer_appid, game_key, nick_name, principal_name, func_info_json
+       FROM wx_open_authorizers
+      WHERE authorized = 1
+      ORDER BY updated_at DESC`,
+  );
+  const authorizers: OpenPlatformAuthorizerSelfTest[] = [];
+
+  for (const row of aRows as Array<Record<string, unknown>>) {
+    const appId = String(row.authorizer_appid || '').trim();
+    if (!appId) continue;
+    const gk = String(row.game_key || '') || resolveGameKeyByWechatAppId(appId);
+    const desc = gk ? getGameDescriptor(gk) : undefined;
+    const funcIds = parseFuncInfoIds(row.func_info_json);
+    const funcScopes = funcIds.map((id) => ({
+      id,
+      name: WECHAT_FUNCSCOPE_NAMES[id] || `权限集 #${id}`,
+    }));
+    const hasReleaseScope18 = funcIds.includes(18);
+    const apiChecks: OpenPlatformProbeCheck[] = [];
+    let quota: OpenPlatformAuthorizerSelfTest['quota'] = null;
+
+    const authToken = await getAuthorizerAccessToken(appId).catch(() => null);
+    if (!authToken) {
+      apiChecks.push({
+        key: 'authorizer_access_token',
+        label: '刷新授权方令牌 (api_authorizer_token)',
+        ok: false,
+        wx_errmsg: '未能换取 authorizer_access_token',
+      });
+    } else {
+      // 6a. /wxa/getversioninfo
+      try {
+        const v = await fetchJson(`${WX_API}/wxa/getversioninfo?access_token=${encodeURIComponent(authToken)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        });
+        const code = Number(v.errcode ?? 0);
+        const rel = v.release_info as Record<string, unknown> | undefined;
+        const exp = v.exp_info as Record<string, unknown> | undefined;
+        apiChecks.push({
+          key: 'wxa_getversioninfo',
+          label: '查询线上/体验版本 (/wxa/getversioninfo)',
+          ok: code === 0,
+          wx_errcode: code,
+          wx_errmsg: String(v.errmsg || ''),
+          detail:
+            code === 0
+              ? `线上=${String(rel?.release_version || '无')} / 体验=${String(exp?.exp_version || '无')}`
+              : undefined,
+        });
+      } catch (err) {
+        apiChecks.push({
+          key: 'wxa_getversioninfo',
+          label: '查询线上/体验版本 (/wxa/getversioninfo)',
+          ok: false,
+          wx_errmsg: err instanceof Error ? err.message : String(err),
+        });
+      }
+
+      // 6b. /wxa/get_latest_auditstatus
+      try {
+        const a = await fetchJson(
+          `${WX_API}/wxa/get_latest_auditstatus?access_token=${encodeURIComponent(authToken)}`,
+        );
+        const code = Number(a.errcode ?? 0);
+        // 85058 = 从未提审过，说明接口权限本身已放行！
+        const permOk = code === 0 || code === 85058;
+        apiChecks.push({
+          key: 'wxa_get_latest_auditstatus',
+          label: '查询最新审核状态 (/wxa/get_latest_auditstatus)',
+          ok: permOk,
+          wx_errcode: code,
+          wx_errmsg: String(a.errmsg || ''),
+          detail:
+            code === 0
+              ? `状态=${mapAuditStatusLabel(Number(a.status))} (auditid=${String(a.auditid || '')})`
+              : code === 85058
+                ? '权限正常（该游戏尚无提审记录）'
+                : undefined,
+        });
+      } catch (err) {
+        apiChecks.push({
+          key: 'wxa_get_latest_auditstatus',
+          label: '查询最新审核状态 (/wxa/get_latest_auditstatus)',
+          ok: false,
+          wx_errmsg: err instanceof Error ? err.message : String(err),
+        });
+      }
+
+      // 6c. /wxa/queryquota (直接验证提审月度配额与权限集 ID 18)
+      try {
+        const q = await fetchJson(`${WX_API}/wxa/queryquota?access_token=${encodeURIComponent(authToken)}`);
+        const code = Number(q.errcode ?? 0);
+        if (code === 0) {
+          quota = {
+            rest: Number(q.rest ?? 0),
+            limit: Number(q.limit ?? 0),
+            speedup_rest: Number(q.speedup_rest ?? 0),
+            speedup_limit: Number(q.speedup_limit ?? 0),
+          };
+        }
+        apiChecks.push({
+          key: 'wxa_queryquota',
+          label: '查询提审配额 (/wxa/queryquota · 权限集 ID 18)',
+          ok: code === 0,
+          wx_errcode: code,
+          wx_errmsg: String(q.errmsg || ''),
+          detail:
+            code === 0 && quota
+              ? `本月提审剩余 ${quota.rest}/${quota.limit} 次，加急剩余 ${quota.speedup_rest}/${quota.speedup_limit} 次`
+              : undefined,
+        });
+      } catch (err) {
+        apiChecks.push({
+          key: 'wxa_queryquota',
+          label: '查询提审配额 (/wxa/queryquota · 权限集 ID 18)',
+          ok: false,
+          wx_errmsg: err instanceof Error ? err.message : String(err),
+        });
+      }
+
+      // 6d. /wxa/getgrayreleaseplan
+      try {
+        const g = await fetchJson(`${WX_API}/wxa/getgrayreleaseplan?access_token=${encodeURIComponent(authToken)}`);
+        const code = Number(g.errcode ?? 0);
+        apiChecks.push({
+          key: 'wxa_getgrayreleaseplan',
+          label: '查询灰度发布计划 (/wxa/getgrayreleaseplan)',
+          ok: code === 0,
+          wx_errcode: code,
+          wx_errmsg: String(g.errmsg || ''),
+          detail: code === 0 ? '灰度发布查询权限正常' : undefined,
+        });
+      } catch (err) {
+        apiChecks.push({
+          key: 'wxa_getgrayreleaseplan',
+          label: '查询灰度发布计划 (/wxa/getgrayreleaseplan)',
+          ok: false,
+          wx_errmsg: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    const allReleaseApisOk = hasReleaseScope18 && apiChecks.length > 0 && apiChecks.every((c) => c.ok);
+    authorizers.push({
+      authorizer_appid: appId,
+      game_key: gk,
+      display_name: desc?.displayName || String(row.nick_name || '') || appId,
+      nick_name: String(row.nick_name || ''),
+      principal_name: String(row.principal_name || ''),
+      func_ids: funcIds,
+      func_scopes: funcScopes,
+      has_release_scope_18: hasReleaseScope18,
+      quota,
+      api_checks: apiChecks,
+      all_release_apis_ok: allReleaseApisOk,
+    });
+  }
+
+  const allComponentOk = componentChecks.every((c) => c.ok);
+  let summary = '';
+  if (authorizers.length === 0) {
+    summary = allComponentOk
+      ? '平台级小程序开发能力接口已全部放行（模板库/草稿箱/域名/预授权/授权页均正常），微信侧当前已授权小游戏为 0 款；任意扫码授权 1 款测试小游戏后，本接口会自动实测权限集 ID 18 及提审额度。'
+      : '部分平台级接口校验未通过，请查看下方单项错误码。';
+  } else {
+    const readyCount = authorizers.filter((a) => a.all_release_apis_ok).length;
+    summary = `已自动同步并实测 ${authorizers.length} 款已授权小游戏：${readyCount}/${authorizers.length} 款已拥有权限集 ID 18（开发管理与数据分析权限）且 4 项发版接口全部放行。`;
+  }
+
+  return {
+    ok: allComponentOk && (authorizers.length === 0 || authorizers.every((a) => a.all_release_apis_ok)),
+    tested_at: Date.now(),
+    component_app_id: cfg.componentAppId,
+    component_name: componentName,
+    component_checks: componentChecks,
+    synced_authorizer_count: Math.max(totalFromWechat, discoveredAppIds.size, authorizers.length),
+    authorizers,
+    summary,
   };
 }
 

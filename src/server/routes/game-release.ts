@@ -32,13 +32,17 @@ import {
   upsertTesterAndSync,
 } from '../game-testers';
 import {
+  buildRawWechatAuthUrls,
   completeOpenPlatformAuthCode,
   createOpenPlatformAuthUrl,
   fetchMiniGameQrCodeBuffer,
+  getOpenPlatformConfig,
   getOpenPlatformStatusSummary,
   handleOpenPlatformCallbackXml,
   parseOpenPlatformAppEventXml,
+  refreshOpenPlatformRuntimeConfig,
   resolveGameKeyByWechatAppId,
+  runOpenPlatformPermissionSelfTest,
   saveOpenPlatformRuntimeConfig,
   triggerWechatStartPushTicket,
   verifyWechatOpenGetSignature,
@@ -119,6 +123,12 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
   app.post('/api/manage/releases/open-platform/trigger-ticket', async () => {
     return triggerWechatStartPushTicket();
   });
+
+  const handleOpenPlatformSelfTest = async () => {
+    return runOpenPlatformPermissionSelfTest();
+  };
+  app.post('/api/manage/releases/open-platform/self-test', handleOpenPlatformSelfTest);
+  app.get('/api/manage/releases/open-platform/self-test', handleOpenPlatformSelfTest);
 
   const handleSaveOpenConfig = async (
     request: { body: unknown },
@@ -818,6 +828,47 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
       request.log.warn(error, '微信第三方平台消息事件处理失败');
       return reply.code(400).type('text/plain').send('fail');
     }
+  });
+
+  app.get('/api/wechat/open/go-auth', async (request, reply) => {
+    const q = (request.query || {}) as { mode?: string; code?: string; redirect_uri?: string };
+    const code = String(q.code || '').trim();
+    const mode = String(q.mode || 'pc').toLowerCase() === 'mobile' ? 'mobile' : 'pc';
+    if (!/^preauthcode@@@[A-Za-z0-9_-]{16,180}$/.test(code)) {
+      return reply
+        .code(400)
+        .type('text/html; charset=utf-8')
+        .send('<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;padding:40px"><h3>授权链接参数无效或已过期</h3><p>请在经分管理端或经分小程序重新点击「生成授权链接」。</p></body>');
+    }
+    await refreshOpenPlatformRuntimeConfig();
+    const cfg = getOpenPlatformConfig();
+    if (!cfg.componentAppId) {
+      return reply.code(500).type('text/plain').send('WeChat Open Platform not configured');
+    }
+    const { raw_pc_auth_url, raw_mobile_auth_url } = buildRawWechatAuthUrls({
+      componentAppId: cfg.componentAppId,
+      preAuthCode: code,
+      redirectUri: q.redirect_uri || undefined,
+    });
+    const targetUrl = mode === 'mobile' ? raw_mobile_auth_url : raw_pc_auth_url;
+    const safeAttr = targetUrl.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    const safeJs = JSON.stringify(targetUrl);
+    return reply
+      .header('Referrer-Policy', 'origin')
+      .header('Cache-Control', 'no-store')
+      .type('text/html; charset=utf-8')
+      .send(
+        `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">` +
+          `<meta name="viewport" content="width=device-width,initial-scale=1">` +
+          `<meta name="referrer" content="origin">` +
+          `<title>正在前往微信第三方平台授权…</title>` +
+          `<style>body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;box-sizing:border-box}.card{max-width:440px;width:100%;background:#fff;border-radius:16px;padding:28px;box-shadow:0 8px 30px rgba(15,23,42,.08);text-align:center}h2{margin:0 0 10px;font-size:20px}p{margin:0 0 20px;font-size:14px;color:#475569;line-height:1.6}.btn{display:inline-block;background:#07c160;color:#fff;text-decoration:none;font-weight:600;font-size:15px;padding:12px 24px;border-radius:10px}</style>` +
+          `</head><body><div class="card">` +
+          `<h2>幸运呱科技 · 微信第三方授权</h2>` +
+          `<p>正在安全跳转至微信官方授权确认页（携带受信任发起页域名 www.luckygua.cn）…</p>` +
+          `<a id="wx-go-auth" class="btn" href="${safeAttr}">立即前往微信授权</a>` +
+          `</div><script>setTimeout(function(){var a=document.getElementById('wx-go-auth');if(a){a.click();}else{location.href=${safeJs};}},80);</script></body></html>`,
+      );
   });
 
   app.get('/api/wechat/open/auth-callback', async (request, reply) => {
