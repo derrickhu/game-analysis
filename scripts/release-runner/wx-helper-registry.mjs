@@ -317,6 +317,7 @@ export async function getWxHelperStatus(gameKeyOrAppId, { autoStart = false, sto
     const loggedIn = Boolean(appRes.ok && appRes.data?.success && appRes.data?.appid);
     const boundAppId = String(appRes.data?.appid || '').trim();
     const boundName = String(appRes.data?.appname || '').trim();
+    const account = appRes.data?.account || null;
     const matchedAppId = Boolean(loggedIn && (!resolved.appId || boundAppId === resolved.appId));
 
     return {
@@ -326,6 +327,7 @@ export async function getWxHelperStatus(gameKeyOrAppId, { autoStart = false, sto
       matchedAppId,
       boundAppId,
       boundName,
+      account,
       port,
       onboardingUrl,
       error: loggedIn ? (matchedAppId ? '' : `AppID 不匹配: 期望 ${resolved.appId}，实得 ${boundAppId}`) : appRes.error || '登录态未激活或已过期',
@@ -423,7 +425,7 @@ export async function syncWechatStatusViaHelper(job) {
  * 零扫码直接提交微信小游戏审核（通过腾讯官方 @weadmin/minigame-helper submit_version_by_agent）。
  */
 export async function submitWechatAuditViaHelper(job) {
-  return withWxHelperSession(job.game_key || job.app_id, async ({ resolved, ws }) => {
+  return withWxHelperSession(job.game_key || job.app_id, async ({ resolved, ws, status }) => {
     // 1. 拉取真实开发版本列表，精准匹配目标版本号的 version_key
     const devRes = await runMinigameHelper(
       ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify({ action: 'get_dev_version_list' })],
@@ -443,31 +445,64 @@ export async function submitWechatAuditViaHelper(job) {
       (targetVer && devList.find((x) => String(x.user_version || '').trim().replace(/^v/i, '') === targetVer)) ||
       devList[0];
 
-    // 2. 核对微信后台是否已有隐私保护指引，并同步本地 onboarding 前置标记
-    const privRes = await runMinigameHelper(
-      ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify({ action: 'get_privacy_agreement' })],
-      15_000,
+    // 2. 从微信平台拉齐真实进度（游戏信息/类目/备案/隐私），同步本地向导状态并进入版本提审步
+    //    避免新建的隔离 workspace 因本地 steps['game-info'] 仍为 todo 被 CLI 本地拦截报错「请先完成游戏信息填写」
+    const [initRes, privRes] = await Promise.all([
+      runMinigameHelper(
+        ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify({ action: 'initialize_progress' })],
+        15_000,
+      ),
+      runMinigameHelper(
+        ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify({ action: 'get_privacy_agreement' })],
+        15_000,
+      ),
+    ]);
+
+    const account = status?.account || {};
+    const hasPlatformGameInfo = Boolean(
+      account.appname &&
+        (Number(account.first_release_at || 0) > 0 ||
+          Number(initRes.data?.gameIntroSubmitState || 0) >= 3 ||
+          Number(account.category_2_id || 0) > 0),
     );
     const hasPrivacyDraft = Boolean(privRes.ok && privRes.data?.success && privRes.data?.draft);
+    const patch = {
+      ageRatingStatus: 'done',
+      versionReviewNoticeViewed: true,
+    };
     if (hasPrivacyDraft) {
-      await runMinigameHelper(
-        [
-          'onboarding',
-          'save',
-          '--workspace',
-          ws,
-          '--params',
-          JSON.stringify({
-            patch: {
-              privacyStatus: 'configured',
-              ageRatingStatus: 'done',
-              versionReviewNoticeViewed: true,
-            },
-          }),
-        ],
-        10_000,
-      );
+      patch.privacyStatus = 'configured';
     }
+    if (hasPlatformGameInfo) {
+      patch.steps = {
+        'game-info': {
+          status: 'done',
+          note: '已根据微信平台真实记录同步游戏信息',
+        },
+      };
+      patch.fields = {};
+      if (account.category_2_name) {
+        patch.fields.qualificationSecondCategory = { value: String(account.category_2_name) };
+      }
+      if (account.category_3_name) {
+        patch.fields.qualificationThirdCategory = { value: String(account.category_3_name) };
+      }
+    }
+    await runMinigameHelper(
+      ['onboarding', 'save', '--workspace', ws, '--params', JSON.stringify({ patch })],
+      10_000,
+    );
+    await runMinigameHelper(
+      [
+        'onboarding',
+        'enter-review',
+        '--workspace',
+        ws,
+        '--params',
+        JSON.stringify({ confirmedAppId: resolved.appId }),
+      ],
+      10_000,
+    );
 
     // 3. 调用腾讯官方 Agent 代理提审接口（零摄像头扫码！）
     const updateDesc =
