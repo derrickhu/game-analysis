@@ -324,6 +324,22 @@ async function scrapeDouyinSnapshot(page) {
   }
 }
 
+async function isDouyinOnboardingPage(page) {
+  const u = page.url();
+  if (/\/console\/info_complete|\/onboarding|\/register/i.test(u)) return true;
+  const body = await page.locator('body').innerText().catch(() => '');
+  return /入驻指引/.test(body) && /确认入驻|个人开发者入驻|企业入驻/.test(body);
+}
+
+async function clearDouyinCookies(context) {
+  try {
+    const cookies = await context.cookies();
+    const keep = cookies.filter((c) => !/(douyin|bytedance|toutiao|snssdk)/i.test(c.domain || ''));
+    await context.clearCookies();
+    if (keep.length > 0) await context.addCookies(keep);
+  } catch {}
+}
+
 async function isDouyinLoggedOut(page) {
   const u = page.url();
   if (/\/login\b|open\.douyin\.com\/platform\/oauth|passport\.|sso\/auth/i.test(u)) {
@@ -467,8 +483,8 @@ async function executeDouyinJob(page, job) {
     });
     await openDouyinQrLoginPage(page);
     await waitForScanCompletion(page, job.id, {
-      stepText: '请使用抖音 App 扫码登录开放平台（登录后自动保存登录态）',
-      scanHint: '点击二维码放大并保存到相册，打开抖音 App 左上角扫一扫确认登录，登录后自动继续发版',
+      stepText: '请使用「已绑定公司开发者主体」的抖音 App 扫码登录开放平台',
+      scanHint: '注意：须使用已绑定「深圳幸运呱科技有限公司」开发者账号的抖音号扫码；若公司账号是用手机号注册的，请先在 Mac 执行一次 npm run runner:login 手机号登录',
       isDone: async () => !(await isDouyinLoggedOut(page)),
       refreshQrCheck: async () => {
         const expired = await page
@@ -485,6 +501,18 @@ async function executeDouyinJob(page, job) {
     await page.waitForTimeout(2500);
   }
 
+  // 防呆拦截：如果登录进了未入驻的个人空号（/console/info_complete 入驻指引），立即清理误登 Cookie 并给出明确指引
+  if (await isDouyinOnboardingPage(page)) {
+    const shot = await screenshotDataUrl(page, false);
+    await clearDouyinCookies(page.context());
+    throw Object.assign(
+      new Error(
+        '当前扫码登录的抖音号未绑定公司开发者主体（进入了新账号「入驻指引」），已自动清理该误登会话。请先在 Mac 端用注册主体的手机号/邮箱登录一次保存登录态（或在抖音开放平台「账号设置」绑定当前抖音号后再扫码）。',
+      ),
+      { screenshot: shot },
+    );
+  }
+
   await reportProgress(job.id, {
     status: 'running',
     step_text: `已登录抖音开放平台，正在进入「${job.display_name}」版本管理页…`,
@@ -495,6 +523,16 @@ async function executeDouyinJob(page, job) {
   page = nav.page;
   if (nav.loggedOut) {
     throw new Error('进入版本管理页时登录态已失效，请重新点击发起并扫码登录');
+  }
+  if (await isDouyinOnboardingPage(page)) {
+    const shot = await screenshotDataUrl(page, false);
+    await clearDouyinCookies(page.context());
+    throw Object.assign(
+      new Error(
+        '当前抖音账号未入驻「深圳幸运呱科技有限公司」主体（停留在「入驻指引」页），已自动清理误登会话。请用公司主体的手机号/邮箱在 Mac 浏览器登录一次即可长期免登。',
+      ),
+      { screenshot: shot },
+    );
   }
 
   await reportProgress(job.id, {
@@ -971,7 +1009,67 @@ async function processJob(job) {
   }
 }
 
+async function runInteractiveDouyinLogin(resetDouyin = false) {
+  console.log('══════════════════════════════════════════════════════════════');
+  console.log('🔐 LuckyGua 抖音开放平台登录初始化模式');
+  console.log(`   Profile: ${PROFILE_DIR}`);
+  console.log('   请在弹出的 Chrome 窗口用「深圳幸运呱科技有限公司」对应的手机号/邮箱登录。');
+  console.log('   登录进入小游戏控制台后，脚本会自动保存持久化登录态并退出！');
+  console.log('══════════════════════════════════════════════════════════════');
+  const ctx = await ensureBrowserContext();
+  if (resetDouyin) {
+    await clearDouyinCookies(ctx);
+    console.log('🧹 已清理上次误登的未入驻抖音会话 Cookie');
+  }
+  const page = ctx.pages()[0] || (await ctx.newPage());
+  await page.goto('https://developer.open-douyin.com/login?type=2', {
+    waitUntil: 'domcontentloaded',
+    timeout: 30_000,
+  });
+  await page.bringToFront().catch(() => {});
+
+  const deadline = Date.now() + 10 * 60_000;
+  while (Date.now() < deadline) {
+    await page.waitForTimeout(2000);
+    const u = page.url();
+    const out = await isDouyinLoggedOut(page);
+    const onboarding = await isDouyinOnboardingPage(page);
+    if (!out && !onboarding && /developer\.open-douyin\.com/i.test(u)) {
+      console.log(`✅ 检测到抖音开放平台已登录成功！当前页: ${u}`);
+      // 顺便探测灵宠消消塔版本管理页真实 URL 与按钮结构（只读不点击提审）
+      const probeJob = { app_id: 'tt64d6126bfab7cc5502', display_name: '灵宠消消塔', version: '2.21.0' };
+      const nav = await navigateToDouyinVersionPage(page, probeJob);
+      const vp = nav.page;
+      await vp.waitForTimeout(2500);
+      await vp.screenshot({ path: '/tmp/dy_logged_in_version_page.png' }).catch(() => {});
+      const domSummary = await vp
+        .evaluate(() => ({
+          url: location.href,
+          title: document.title,
+          buttons: [...document.querySelectorAll('button, a, [role="button"]')]
+            .map((el) => (el.innerText || '').trim())
+            .filter((t) => t && t.length <= 24)
+            .slice(0, 40),
+          textPreview: (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 1200),
+        }))
+        .catch(() => null);
+      fs.writeFileSync('/tmp/dy_logged_in_dom.json', JSON.stringify(domSummary, null, 2), 'utf-8');
+      console.log(`📸 已保存已登录版本页现场信息: ${domSummary?.url}`);
+      await ctx.close();
+      return;
+    }
+  }
+  await ctx.close();
+  throw new Error('等待手动登录超时（10 分钟）');
+}
+
 async function main() {
+  const argv = process.argv.slice(2);
+  if (argv.includes('--login')) {
+    await runInteractiveDouyinLogin(argv.includes('--reset-douyin'));
+    return;
+  }
+
   console.log('══════════════════════════════════════════════════════════════');
   console.log(`🚀 LuckyGua 双端发版执行器已启动 (runner_id=${RUNNER_ID})`);
   console.log(`   后端地址: ${API.baseUrl}`);
