@@ -15,6 +15,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
+import {
+  keepaliveAllBoundGames,
+  submitWechatAuditViaHelper,
+  syncWechatStatusViaHelper,
+} from './wx-helper-registry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER_VERSION = '1.0.0';
@@ -964,8 +969,8 @@ async function ensureWechatLoginForGame(page, job) {
     if (!token) {
       await ensureQrMode();
       await waitForScanCompletion(page, job.id, {
-        stepText: `请微信扫码登录「${job.display_name}」公众平台`,
-        scanHint: `长按识别二维码或在微信扫一扫，选择「${job.display_name}」确认登录（不要选错游戏），登录后自动继续`,
+        stepText: `请用手机微信「扫一扫」摄像头对准电脑/经分 Web 屏幕扫码登录「${job.display_name}」`,
+        scanHint: `微信官方禁止相册识别/长按识别：请用管理员微信「扫一扫」摄像头对准电脑 Chrome 或经分 Web 屏幕扫码，选择「${job.display_name}」确认登录（或先在 Mac 绑定官方小游戏助手即可永久免扫码提审）`,
         isDone: async () => Boolean(extractMpToken(page.url())),
         refreshQrCheck: async () => {
           await clickFirstVisible(page, ['text=刷新', 'text=重新加载', 'text=点击刷新'], 800);
@@ -992,7 +997,52 @@ async function ensureWechatLoginForGame(page, job) {
   throw new Error(`扫码登录的微信小游戏账号与目标「${job.display_name}」不一致，请重新点击并在微信里选择「${job.display_name}」`);
 }
 
-async function executeWechatJob(page, job) {
+async function executeWechatJob(ensurePage, job) {
+  // 优先走腾讯官方 @weadmin/minigame-helper Agent 网关（已绑定游戏 100% 免摄像头扫码、免开 Chrome，~2 秒直提审核/同步状态！）
+  if (job.action === 'sync_status') {
+    await reportProgress(job.id, {
+      status: 'running',
+      step_text: `正在通过腾讯官方小游戏助手同步「${job.display_name}」状态…`,
+    });
+    const helperRes = await syncWechatStatusViaHelper(job).catch((err) => ({
+      available: false,
+      reason: err?.message || String(err),
+    }));
+    if (helperRes.available && helperRes.ok) {
+      await reportProgress(job.id, {
+        status: 'succeeded',
+        step_text: helperRes.step_text,
+        live_snapshot: helperRes.live_snapshot,
+      });
+      return;
+    }
+    console.log(`[runner] ${job.display_name} sync_status 未命中官方助手免扫码通道 (${helperRes.reason})，降级走公众平台浏览器`);
+  }
+
+  if (job.action === 'submit_audit') {
+    await reportProgress(job.id, {
+      status: 'running',
+      step_text: `正在通过腾讯官方小游戏助手免扫码提审「${job.display_name}」v${job.version}…`,
+    });
+    const helperRes = await submitWechatAuditViaHelper(job).catch((err) => ({
+      available: false,
+      reason: err?.message || String(err),
+    }));
+    if (helperRes.available) {
+      if (helperRes.ok) {
+        await reportProgress(job.id, {
+          status: 'succeeded',
+          step_text: helperRes.step_text,
+          live_snapshot: helperRes.live_snapshot,
+        });
+        return;
+      }
+      throw new Error(helperRes.error || '腾讯官方代理提审失败');
+    }
+    console.log(`[runner] ${job.display_name} submit_audit 尚未绑定官方助手 (${helperRes.reason})，降级走公众平台扫码流程`);
+  }
+
+  const page = await ensurePage();
   await reportProgress(job.id, {
     status: 'running',
     step_text: `正在打开微信公众平台（${job.display_name} 版本管理）…`,
@@ -1194,13 +1244,18 @@ async function processJob(job) {
   busyJobId = job.id;
   console.log(`[runner] ▶ Claimed job #${job.id}: ${job.platform} ${job.game_key} (${job.display_name}) action=${job.action} v${job.version}`);
   let page = null;
+  const ensurePage = async () => {
+    if (!page) {
+      const ctx = await ensureBrowserContext();
+      page = await ctx.newPage();
+    }
+    return page;
+  };
   try {
-    const ctx = await ensureBrowserContext();
-    page = await ctx.newPage();
     if (job.platform === 'douyin') {
-      await executeDouyinJob(page, job);
+      await executeDouyinJob(await ensurePage(), job);
     } else {
-      await executeWechatJob(page, job);
+      await executeWechatJob(ensurePage, job);
     }
     console.log(`[runner] ✅ Job #${job.id} completed!`);
   } catch (err) {
@@ -1294,9 +1349,14 @@ async function main() {
   console.log('══════════════════════════════════════════════════════════════');
 
   await sendHeartbeat();
+  void keepaliveAllBoundGames().catch(() => {});
   setInterval(() => {
     void sendHeartbeat();
   }, 10_000);
+  // 每 20 分钟自动保活本机所有已绑定的腾讯官方 minigame-helper 会话
+  setInterval(() => {
+    void keepaliveAllBoundGames().catch(() => {});
+  }, 20 * 60_000);
 
   while (true) {
     try {
