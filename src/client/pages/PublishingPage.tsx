@@ -27,6 +27,8 @@ import {
   CloseCircleFilled,
   CloudUploadOutlined,
   DeleteOutlined,
+  ExportOutlined,
+  PlayCircleOutlined,
   PlusOutlined,
   ReloadOutlined,
   SafetyCertificateOutlined,
@@ -50,6 +52,7 @@ import {
   type PublishingDigestResponse,
 } from '../../shared/publishing';
 import { GameIcon } from '../components/GameIcon';
+import { PublishingCreativeReviewPanel } from '../components/PublishingCreativeReviewPanel';
 import {
   PublishingDecisionCardsPanel,
   StudioMatrixConsolePanel,
@@ -366,6 +369,17 @@ export function PublishingPage() {
     }
   };
 
+  const creativesById = useMemo(() => {
+    const map = new Map<string, PromoCreativeRecord>();
+    for (const c of creatives) map.set(c.creative_id, c);
+    return map;
+  }, [creatives]);
+
+  const previewableCreativeCount = useMemo(
+    () => creatives.filter((c) => Boolean(c.preview_url && c.preview_url.trim())).length,
+    [creatives],
+  );
+
   // ── 表格列定义 ─────────────────────────────────────────────────────────────
   const channelCols: ColumnsType<PublishingChannelGroupRow> = [
     {
@@ -461,15 +475,25 @@ export function PublishingPage() {
     {
       title: 'Creative ID / 标题',
       key: 'creative_id',
-      width: 240,
-      render: (_, r) => (
-        <Space direction="vertical" size={0}>
-          <Text strong>{r.title}</Text>
-          <Text code style={{ fontSize: 11 }}>
-            {r.creative_id}
-          </Text>
-        </Space>
-      ),
+      width: 260,
+      render: (_, r) => {
+        const previewUrl = creativesById.get(r.creative_id)?.preview_url;
+        return (
+          <Space direction="vertical" size={0}>
+            <Space size={6} wrap>
+              <Text strong>{r.title}</Text>
+              {previewUrl && (
+                <a href={previewUrl} target="_blank" rel="noopener noreferrer" style={{ fontSize: 12 }}>
+                  <PlayCircleOutlined /> 播放直链
+                </a>
+              )}
+            </Space>
+            <Text code style={{ fontSize: 11 }}>
+              {r.creative_id}
+            </Text>
+          </Space>
+        );
+      },
     },
     {
       title: '渠道 & 形式',
@@ -692,7 +716,16 @@ export function PublishingPage() {
             </Space>
           </Col>
           <Col>
-            <Space>
+            <Space wrap>
+              <Button
+                type="primary"
+                ghost
+                icon={<ExportOutlined />}
+                href={`https://726f-rosa-env-d7grf78r5dbd37323-1414200063.tcb.qcloud.la/publishing/review/${encodeURIComponent(gameKey)}/index.html`}
+                target="_blank"
+              >
+                高清素材审阅大厅
+              </Button>
               <Tooltip title="基于最新埋点重新执行四轨归因与 7 天口令码防串账反向染色">
                 <Button
                   icon={<SyncOutlined spin={backfilling} />}
@@ -826,6 +859,17 @@ export function PublishingPage() {
                     scroll={{ x: 1020 }}
                   />
                 </Space>
+              ),
+            },
+            {
+              key: 'creative_review',
+              label: `🎬 素材审阅台 (${previewableCreativeCount})`,
+              children: (
+                <PublishingCreativeReviewPanel
+                  gameKey={gameKey}
+                  creatives={creatives}
+                  onUpdated={loadAll}
+                />
               ),
             },
             {
@@ -1091,6 +1135,9 @@ export function PublishingPage() {
               </Form.Item>
             </Col>
           </Row>
+          <Form.Item name="preview_url" label="在线预览直链（HTTPS MP4/JPG，可选）">
+            <Input placeholder="https://...tcb.qcloud.la/publishing/review/.../video.mp4" />
+          </Form.Item>
           <Form.Item name="asset_source_path" label="本地/CDN 素材路径（可选）">
             <Input placeholder="例如：promo_output/ua_videos/bh_h1_v1.mp4" />
           </Form.Item>
