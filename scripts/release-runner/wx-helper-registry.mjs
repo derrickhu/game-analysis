@@ -402,35 +402,20 @@ function mapVersionSubmitStateLabel(stateCode, hasFirstRelease) {
  */
 export async function syncWechatStatusViaHelper(job) {
   return withWxHelperSession(job.game_key || job.app_id, async ({ ws }) => {
-    const [appRes, devRes, progRes] = await Promise.all([
-      runMinigameHelper(
-        ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify({ action: 'get_app_info' })],
-        12_000,
-      ),
-      runMinigameHelper(
-        ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify({ action: 'get_dev_version_list' })],
-        15_000,
-      ),
-      runMinigameHelper(
-        ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify({ action: 'initialize_progress' })],
-        15_000,
-      ),
-    ]);
+    const devRes = await runMinigameHelper(
+      ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify({ action: 'get_dev_version_list' })],
+      15_000,
+    );
     const devList = Array.isArray(devRes.data?.list) ? devRes.data.list : [];
     const latestDev = devList[0] || null;
-    const hasFirstRelease = Number(appRes.data?.account?.first_release_at || 0) > 0;
-    const auditLabel = mapVersionSubmitStateLabel(progRes.data?.versionSubmitState, hasFirstRelease);
-    const liveHint = hasFirstRelease
-      ? '已上线游戏 · 过审通知请留意微信「小程序助手」'
-      : auditLabel || '尚未首次过审';
-
     return {
       available: true,
       ok: true,
-      step_text: `✅ 腾讯官方助手免扫码同步完成（最新开发版 v${latestDev?.user_version || '-'} · ${auditLabel || liveHint}）`,
+      step_text: latestDev
+        ? `✅ 微信最新开发版：v${latestDev.user_version}（审核进度与发外网请看微信「小程序助手」）`
+        : '✅ 已连接微信官方助手（当前暂无已上传开发版）',
       live_snapshot: {
         exp_version: latestDev?.user_version || undefined,
-        audit_status_label: auditLabel || undefined,
       },
     };
   });
@@ -505,44 +490,25 @@ export async function submitWechatAuditViaHelper(job) {
 
     if (!subRes.ok || !subRes.data?.success) {
       const errText = String(subRes.data?.message || subRes.error || '未知错误');
-      // 幂等兜底：若该版本已在微信后台处于审核中，不再报错把小程序卡死在「待提审」，直接同步为「微信审核中」
-      if (/已有.*审核|审核中|正在审核|85009|重复提[审交]/i.test(errText)) {
-        const ver = String(matched.user_version || targetVer);
-        return {
-          available: true,
-          ok: true,
-          actual_user_version: ver,
-          step_text: `✅ 微信后台已处于审核中（v${ver}），已自动同步台账为「微信审核中」`,
-          live_snapshot: {
-            exp_version: matched.user_version || ver,
-            audit_version: ver,
-            audit_status_label: '微信审核中',
-          },
-        };
-      }
+      const hint = /已有.*审核|审核中|正在审核|85009|重复提[审交]/i.test(errText)
+        ? `微信反馈当前已有版本在审核中（${errText}），请先在微信「小程序助手」查看或撤回后再提审`
+        : `微信提审未成功：${errText}`;
       return {
         available: true,
         ok: false,
-        error: `腾讯官方代理提审返回失败：${errText}`,
+        error: hint,
       };
     }
 
     const actualVer = String(subRes.data.actual_user_version || matched.user_version || targetVer);
-    // 4. 顺手刷新官方进度
-    await runMinigameHelper(
-      ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify({ action: 'initialize_progress' })],
-      12_000,
-    ).catch(() => {});
-
     return {
       available: true,
       ok: true,
       actual_user_version: actualVer,
-      step_text: `🎉 已通过腾讯官方 Agent 免扫码提交微信审核（v${actualVer}）！过审后可在微信「小程序助手」单手机一键发外网`,
+      step_text: `🎉 微信 v${actualVer} 已免扫码提交审核！过审后请在微信「小程序助手」直接点发布`,
       live_snapshot: {
         exp_version: matched.user_version || actualVer,
         audit_version: actualVer,
-        audit_status_label: '微信审核中',
       },
     };
   });
