@@ -387,13 +387,14 @@ export async function withWxHelperSession(gameKeyOrAppId, fn, { keepRunning = fa
 }
 
 function mapVersionSubmitStateLabel(stateCode, hasFirstRelease) {
+  // 实证 WeChat getgovrecordinfo 口径：2=审核中, 3=审核通过, 4=审核被驳回
   switch (Number(stateCode)) {
-    case 1:
-      return '微信审核中';
     case 2:
-      return '审核被驳回';
+      return '微信审核中';
     case 3:
       return hasFirstRelease ? '' : '首次审核已通过（可发外网）';
+    case 4:
+      return '审核被驳回';
     default:
       return '';
   }
@@ -423,14 +424,64 @@ export async function syncWechatStatusViaHelper(job) {
 
 /**
  * 零扫码直接提交微信小游戏审核（通过腾讯官方 @weadmin/minigame-helper submit_version_by_agent）。
+ *
+ * 关键根因修复（2026-12-09）：
+ *   @weadmin/minigame-helper 为单次“新游上线向导”设计，每次调用 submit_version_by_agent 成功后会在本地
+ *   onboarding.json 持久化 `versionReviewSubmission = { awaitingPlatform: true, previousStatus: 3 }`。
+ *   对于已上线老游戏（微信服务端平时 versionSubmitState=3），当上一版本审过并发布后，服务端再次返回 3，
+ *   helper 认为 `remote === previousStatus` 从而丢弃远端 versionSubmitState、永远不清除 awaitingPlatform=true，
+ *   导致下一版本提审被 helper 本地前置校验直接拦截（skipped=true，「当前已有版本提交审核，请先核对审核状态。」），
+ *   实际根本没向微信发请求！
+ *
+ *   修法：每次提审前先调用官方 `reset_onboarding` 清空本地陈旧向导态（不动 macOS 钥匙串全局登录态），
+ *   立即重新 `get_app_info` 断言 AppID，再拉取微信服务端真实 `initialize_progress` / `get_dev_version_list` /
+ *   `get_privacy_agreement` / `get_game_intro` 判定真实 `versionSubmitState` 后提审。
  */
-export async function submitWechatAuditViaHelper(job) {
+export async function submitWechatAuditViaHelper(job, { dryRun = false } = {}) {
   return withWxHelperSession(job.game_key || job.app_id, async ({ resolved, ws, status }) => {
-    // 1. 拉取真实开发版本列表，精准匹配目标版本号的 version_key
-    const devRes = await runMinigameHelper(
-      ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify({ action: 'get_dev_version_list' })],
-      15_000,
+    // 0. 清空本地陈旧向导状态（杜绝上一次提审残留的 awaitingPlatform=true 锁死后续所有版本提审）
+    const resetRes = await runMinigameHelper(
+      ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify({ action: 'reset_onboarding' })],
+      10_000,
     );
+    if (!resetRes.ok) {
+      console.warn(`[wx-helper] reset_onboarding warn (${resolved.gameKey}): ${resetRes.error || 'unknown'}`);
+    }
+
+    // 1. 重新注入 Keychain 登录态并严格二次断言 AppID（防串号）
+    const appRes = await runMinigameHelper(
+      ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify({ action: 'get_app_info' })],
+      12_000,
+    );
+    const boundAppId = String(appRes.data?.appid || '').trim();
+    if (!appRes.ok || !appRes.data?.success || boundAppId !== resolved.appId) {
+      return {
+        available: true,
+        ok: false,
+        error: `刷新微信登录绑定失败（期望 ${resolved.displayName}/${resolved.appId}，实得 ${boundAppId || '空'}）：${appRes.error || appRes.data?.message || '登录态异常'}`,
+      };
+    }
+
+    // 2. 拉取微信服务端实时开发版列表 + 真实审核状态 + 隐私指引 + 玩法类型（全部以服务端真实状态为准）
+    const [devRes, initRes, privRes, introRes] = await Promise.all([
+      runMinigameHelper(
+        ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify({ action: 'get_dev_version_list' })],
+        15_000,
+      ),
+      runMinigameHelper(
+        ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify({ action: 'initialize_progress' })],
+        15_000,
+      ),
+      runMinigameHelper(
+        ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify({ action: 'get_privacy_agreement' })],
+        15_000,
+      ),
+      runMinigameHelper(
+        ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify({ action: 'get_game_intro' })],
+        15_000,
+      ),
+    ]);
+
     const devList = Array.isArray(devRes.data?.list) ? devRes.data.list : [];
     if (!devRes.ok || devList.length === 0) {
       return {
@@ -440,25 +491,23 @@ export async function submitWechatAuditViaHelper(job) {
       };
     }
 
+    // 仅当微信服务端实时返回 versionSubmitState === 2（审核中）时才真实拦截
+    const liveSubmitState = Number(initRes.data?.versionSubmitState ?? 0);
+    if (liveSubmitState === 2) {
+      return {
+        available: true,
+        ok: false,
+        error: `微信服务端当前确实有版本审核中（versionSubmitState=2），请在小程序助手查看或撤回后再重试`,
+      };
+    }
+
     const targetVer = String(job.version || '').trim().replace(/^v/i, '');
     const matched =
       (targetVer && devList.find((x) => String(x.user_version || '').trim().replace(/^v/i, '') === targetVer)) ||
       devList[0];
 
-    // 2. 从微信平台拉齐真实进度（游戏信息/类目/备案/隐私），同步本地向导状态并进入版本提审步
-    //    避免新建的隔离 workspace 因本地 steps['game-info'] 仍为 todo 被 CLI 本地拦截报错「请先完成游戏信息填写」
-    const [initRes, privRes] = await Promise.all([
-      runMinigameHelper(
-        ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify({ action: 'initialize_progress' })],
-        15_000,
-      ),
-      runMinigameHelper(
-        ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify({ action: 'get_privacy_agreement' })],
-        15_000,
-      ),
-    ]);
-
-    const account = status?.account || {};
+    // 3. 根据微信平台真实记录回填本地向导前置条件并进入版本提审步
+    const account = appRes.data?.account || status?.account || {};
     const hasPlatformGameInfo = Boolean(
       account.appname &&
         (Number(account.first_release_at || 0) > 0 ||
@@ -504,28 +553,53 @@ export async function submitWechatAuditViaHelper(job) {
       10_000,
     );
 
-    // 3. 调用腾讯官方 Agent 代理提审接口（零摄像头扫码！）
     const updateDesc =
       String(job.description || '').trim() ||
       String(matched.desc || '').trim() ||
       `v${matched.user_version} 版本功能优化与体验提升`;
+    const resolvedNetworkType = Number(introRes.data?.lastNetworkType || resolved.networkType || 1);
     const submitParams = {
       action: 'submit_version_by_agent',
       version_key: matched.version_key,
       version_update_desc: updateDesc.slice(0, 120),
       game_engine: resolved.engine || 'Unity',
-      network_type: resolved.networkType || 1,
+      network_type: resolvedNetworkType,
     };
+
+    if (dryRun) {
+      return {
+        available: true,
+        ok: true,
+        dry_run: true,
+        boundAppId,
+        liveSubmitState,
+        matchedVersion: matched.user_version,
+        hasPrivacyDraft,
+        hasPlatformGameInfo,
+        resolvedNetworkType,
+      };
+    }
+
+    // 4. 调用腾讯官方 Agent 代理提审接口（零摄像头扫码！）
     const subRes = await runMinigameHelper(
       ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify(submitParams)],
       25_000,
     );
+    console.log(
+      `[wx-helper] submit_version_by_agent (${resolved.displayName} v${matched.user_version}): ok=${subRes.ok} success=${Boolean(subRes.data?.success)} skipped=${Boolean(subRes.data?.skipped)} liveState=${liveSubmitState} msg=${subRes.data?.message || subRes.error || 'ok'}`,
+    );
 
     if (!subRes.ok || !subRes.data?.success) {
       const errText = String(subRes.data?.message || subRes.error || '未知错误');
-      const hint = /已有.*审核|审核中|正在审核|85009|重复提[审交]/i.test(errText)
-        ? `微信当前已有审核中版本，请在小程序助手查看或撤回后再重试`
-        : `提交审核未成功：${errText}`;
+      const isLocalSkipped = subRes.data?.skipped === true;
+      let hint;
+      if (isLocalSkipped) {
+        hint = `提审前置校验未通过（未发往微信）：${errText}`;
+      } else if (/已有.*审核|审核中|正在审核|85009|重复提[审交]/i.test(errText)) {
+        hint = `微信当前已有审核中版本（${errText}），请在小程序助手查看或撤回后再重试`;
+      } else {
+        hint = `提交审核未成功：${errText}`;
+      }
       return {
         available: true,
         ok: false,
