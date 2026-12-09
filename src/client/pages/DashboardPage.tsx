@@ -200,7 +200,7 @@ function CoreMetricCell({ label, value, tooltip, sub, delta, badge, valueTone, m
           <div className="cd-meter-track" aria-hidden>
             <div
               className={`cd-meter-fill is-${meter.tone}`}
-              style={{ width: `${Math.max(2, Math.min(100, meter.pct))}%` }}
+              style={{ width: `${meter.pct <= 0 ? 0 : Math.max(3, Math.min(100, meter.pct))}%` }}
             />
           </div>
         )}
@@ -1048,6 +1048,27 @@ export function DashboardPage() {
       ? pub.d30_projected_roas * roasMult
       : null;
 
+  const pubVerdict = (() => {
+    if (!pub || (!(pub.spend_cny > 0) && d30RoasVal === null && d0RoasVal === null)) {
+      return {
+        label: '自然量运行',
+        color: 'default' as const,
+        desc: '近窗无付费投放消耗，以自然、官方推荐与生态互推变现为主；建议同步拉高广告渗透率夯实基盘 LTV。',
+      };
+    }
+    const target = d30RoasVal ?? d7RoasVal ?? d0RoasVal;
+    if (target === null) {
+      return { label: '样本累积中', color: 'default' as const, desc: '等待新增队列满 3–7 天以稳定核算 LTV 与 ROAS。' };
+    }
+    if (target >= 1) {
+      return { label: '预计回本', color: 'green' as const, desc: `当前加权预测 ROAS ${fmtPctRatio(target)}，具备阶梯放量空间。` };
+    }
+    if (target >= 0.75) {
+      return { label: '临界观察', color: 'orange' as const, desc: `当前加权 ROAS ${fmtPctRatio(target)}，紧盯次留与 eCPM，小步迭代素材降 CPI。` };
+    }
+    return { label: '需控成本', color: 'red' as const, desc: `当前加权 ROAS ${fmtPctRatio(target)}，低于回本安全线，优先止损低效计划。` };
+  })();
+
   return (
     <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
       {isEmpty && (
@@ -1509,12 +1530,12 @@ export function DashboardPage() {
               }
               sub={
                 pubExpRate !== null && pubExpRate !== undefined
-                  ? `${mon?.publisher_exposure_scope === 'trailing_7d' ? '近7日流量主' : '流量主'} ${pubExpRate.toFixed(1)}% · ${
-                      mon?.client_fill_rate !== null ? `端填充 ${fmtPctVal(mon?.client_fill_rate)}` : '未埋请求'
+                  ? `${mon?.publisher_exposure_scope === 'trailing_7d' ? '7日流量主' : '流量主'} ${pubExpRate.toFixed(1)}% · ${
+                      mon?.client_fill_rate != null ? `填充 ${Math.round(mon.client_fill_rate)}%` : '未埋请求'
                     }`
-                  : mon?.client_fill_rate !== null
-                    ? `端填充 ${fmtPctVal(mon?.client_fill_rate)} (${fmtInt(mon?.ad_request_cnt)} 请求)`
-                    : '客户端未上报 ad_request'
+                  : mon?.client_fill_rate != null
+                    ? `填充 ${fmtPctVal(mon.client_fill_rate)} (${fmtInt(mon?.ad_request_cnt)}次)`
+                    : '未上报 ad_request'
               }
               tooltip="激励视频完播率（健康线 ≥85%–90%）与微信流量主曝光率（健康线 ≥80%–85%，<65% 通常为 SDK 预加载/重复请求浪费）。未埋 ad_request 时如实显示「未埋请求」，绝不误显 0%。"
             />
@@ -1650,10 +1671,29 @@ export function DashboardPage() {
               <CoreMetricCell
                 label="全周期 LTV 阶梯"
                 value={pub?.ltv_d7 != null ? `D7 ${fmtMoney(pub.ltv_d7, 2)}` : pub?.ltv_d3 != null ? `D3 ${fmtMoney(pub.ltv_d3, 2)}` : fmtMoney(pub?.ltv_d0, 2)}
-                sub={`D0 ${fmtMoney(pub?.ltv_d0, 2)} · D3 ${fmtMoney(pub?.ltv_d3, 2)} · D14 ${fmtMoney(pub?.ltv_d14, 2)}`}
+                sub={`D0 ${fmtMoney(pub?.ltv_d0, 2)} · D3 ${fmtMoney(pub?.ltv_d3, 2)} · D14 ${fmtMoney(pub?.ltv_d14, 2)}`.replace(/ · /g, '/')}
                 tooltip="新增队列累计人均贡献（LTV 爬坡）：按队列新增人数加权，优先使用流量主分广告位真实 eCPM 校准。"
               />
             )}
+          </div>
+
+          {/* 发行回本与扩量研判条（与左侧广告观看深度对称等高） */}
+          <div className="cd-pub-verdict-box">
+            <div className="cd-pub-verdict-top">
+              <span className="cd-pub-verdict-title">
+                <span>投放回本与扩量研判</span>
+                <Tag color={pubVerdict.color} style={{ margin: 0, fontSize: 11, lineHeight: '18px' }}>
+                  {pubVerdict.label}
+                </Tag>
+              </span>
+              <span className="cd-pub-verdict-meta mono">
+                {pub?.break_even_cpi_cny != null
+                  ? `盈亏平衡 CPI ${fmtMoney(pub.break_even_cpi_cny * roasMult, 2)}`
+                  : `预估 D30 LTV ${fmtMoney(pub?.ltv_d30_projected, 3)}`}
+                {canUseIncentive ? ` · ${roasMode === 'incentive' ? '含180天×1.35' : '裸现金'}` : ''}
+              </span>
+            </div>
+            <div className="cd-pub-verdict-desc">{pubVerdict.desc}</div>
           </div>
         </section>
       </div>
