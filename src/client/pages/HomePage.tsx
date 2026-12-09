@@ -14,11 +14,14 @@ import type { ThemePalette } from '../theme/themes';
 
 type RevenueGranularity = 'day' | 'month';
 type RevenueChannel = 'total' | 'wechat' | 'douyin';
+type HomeSortMode = 'dau' | 'penetration' | 'revenue';
 
 interface HomePlatformDau {
   platform: PlatformFilter;
   label: string;
   dau: number;
+  ad_users?: number;
+  ad_penetration_rate?: number;
   ad_show_cnt: number;
   t1_revenue_cny: number;
 }
@@ -27,6 +30,8 @@ interface HomeGameDau {
   game_key: string;
   display_name: string;
   total_dau: number;
+  total_ad_users?: number;
+  ad_penetration_rate?: number;
   total_ad_show: number;
   month_t1_revenue_cny: number;
   platforms: HomePlatformDau[];
@@ -97,6 +102,8 @@ interface HomeDauResponse {
   daily_trend?: HomeDailyTrend;
   monthly_trend?: HomeMonthlyTrend;
   today_total_dau?: number;
+  today_total_ad_users?: number;
+  today_ad_penetration_rate?: number;
   today_total_ad_show?: number;
   activity_daily?: HomeActivityWindow;
   activity_monthly?: HomeActivityWindow;
@@ -484,6 +491,8 @@ export function HomePage() {
   const [dailyTrend, setDailyTrend] = useState<HomeDailyTrend | null>(null);
   const [monthlyTrend, setMonthlyTrend] = useState<HomeMonthlyTrend | null>(null);
   const [todayTotalDau, setTodayTotalDau] = useState(0);
+  const [todayTotalAdUsers, setTodayTotalAdUsers] = useState(0);
+  const [todayAdPenetration, setTodayAdPenetration] = useState(0);
   const [todayTotalAdShow, setTodayTotalAdShow] = useState(0);
   const [activityDaily, setActivityDaily] = useState<HomeActivityWindow | null>(null);
   const [activityMonthly, setActivityMonthly] = useState<HomeActivityWindow | null>(null);
@@ -492,6 +501,8 @@ export function HomePage() {
   const [earliestRevenueDate, setEarliestRevenueDate] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const [revenueGranularity, setRevenueGranularity] = useState<RevenueGranularity>('day');
+  const [sortMode, setSortMode] = useState<HomeSortMode>('dau');
+  const [activeOnly, setActiveOnly] = useState(false);
   const [legendSelected, setLegendSelected] = useState<Record<string, boolean> | null>(null);
   const [dauLegendSelected, setDauLegendSelected] = useState<Record<string, boolean> | null>(null);
   const [adLegendSelected, setAdLegendSelected] = useState<Record<string, boolean> | null>(null);
@@ -516,8 +527,15 @@ export function HomePage() {
       setDailyFromDate(data.daily_from_date || '');
       setDailyTrend(data.daily_trend || null);
       setMonthlyTrend(data.monthly_trend || null);
-      setTodayTotalDau(
-        data.today_total_dau ?? (data.games || []).reduce((sum, game) => sum + (game.total_dau || 0), 0),
+      const nextDau =
+        data.today_total_dau ?? (data.games || []).reduce((sum, game) => sum + (game.total_dau || 0), 0);
+      const nextAdUsers =
+        data.today_total_ad_users ?? (data.games || []).reduce((sum, game) => sum + (game.total_ad_users || 0), 0);
+      setTodayTotalDau(nextDau);
+      setTodayTotalAdUsers(nextAdUsers);
+      setTodayAdPenetration(
+        data.today_ad_penetration_rate ??
+          (nextDau > 0 ? Math.round((nextAdUsers / nextDau) * 10000) / 100 : 0),
       );
       setTodayTotalAdShow(
         data.today_total_ad_show ??
@@ -699,6 +717,27 @@ export function HomePage() {
     [games],
   );
 
+  const visibleGames = useMemo(() => {
+    const base = activeOnly
+      ? games.filter((g) => g.total_dau > 0 || (g.total_ad_show || 0) > 0 || (g.month_t1_revenue_cny || 0) > 0)
+      : games;
+    return [...base].sort((a, b) => {
+      if (sortMode === 'revenue') {
+        return (
+          (b.month_t1_revenue_cny || 0) - (a.month_t1_revenue_cny || 0) ||
+          b.total_dau - a.total_dau ||
+          a.display_name.localeCompare(b.display_name, 'zh-CN')
+        );
+      }
+      if (sortMode === 'penetration') {
+        const pa = a.total_dau > 0 ? (a.ad_penetration_rate ?? -1) : -1;
+        const pb = b.total_dau > 0 ? (b.ad_penetration_rate ?? -1) : -1;
+        return pb - pa || b.total_dau - a.total_dau || a.display_name.localeCompare(b.display_name, 'zh-CN');
+      }
+      return b.total_dau - a.total_dau || (b.month_t1_revenue_cny || 0) - (a.month_t1_revenue_cny || 0);
+    });
+  }, [activeOnly, games, sortMode]);
+
   const todayByActivity: Record<ActivityMetric, number> = {
     dau: todayTotalDau,
     ad: todayTotalAdShow,
@@ -742,6 +781,12 @@ export function HomePage() {
               <span className="home-deck-stat home-deck-stat-teal">
                 <span className="home-deck-stat-k">今日总日活</span>
                 <span className="home-deck-stat-v mono">{formatCount(todayTotalDau)}</span>
+              </span>
+              <span className="home-deck-stat home-deck-stat-emerald">
+                <span className="home-deck-stat-k">看广 / 渗透</span>
+                <span className="home-deck-stat-v mono">
+                  {formatCount(todayTotalAdUsers)}人 · {todayAdPenetration.toFixed(1)}%
+                </span>
               </span>
               <span className="home-deck-stat home-deck-stat-warm">
                 <span className="home-deck-stat-k">今日总曝光</span>
@@ -908,14 +953,47 @@ export function HomePage() {
 
       {error && <Alert type="error" showIcon className="home-alert" message={error} />}
 
+      {games.length > 0 && (
+        <div className="home-matrix-bar">
+          <div className="home-matrix-left">
+            <span className="home-matrix-title">全工作室游戏矩阵</span>
+            <span className="home-matrix-meta mono">
+              活跃 {activeGameCount}/{games.length} 款 · 今日看广 {formatCount(todayTotalAdUsers)}/{formatCount(todayTotalDau)} 人（渗透率 {todayAdPenetration.toFixed(1)}%）
+            </span>
+          </div>
+          <div className="home-matrix-right">
+            <button
+              type="button"
+              className={`home-filter-toggle${activeOnly ? ' is-on' : ''}`}
+              onClick={() => setActiveOnly((v) => !v)}
+            >
+              仅看活跃
+            </button>
+            <Segmented
+              size="small"
+              value={sortMode}
+              onChange={(v) => setSortMode(v as HomeSortMode)}
+              options={[
+                { label: '按日活', value: 'dau' },
+                { label: '按渗透', value: 'penetration' },
+                { label: '按收入', value: 'revenue' },
+              ]}
+            />
+          </div>
+        </div>
+      )}
+
       <Spin spinning={loading && games.length === 0}>
         <div className="home-game-grid">
-          {games.map((game, index) => {
+          {visibleGames.map((game, index) => {
             const rank = index + 1;
             const isActive =
               game.total_dau > 0 ||
               (game.total_ad_show || 0) > 0 ||
               (game.month_t1_revenue_cny || 0) > 0;
+            const adUsers = game.total_ad_users ?? 0;
+            const adPen = game.ad_penetration_rate ?? (game.total_dau > 0 ? Math.round((adUsers / game.total_dau) * 1000) / 10 : 0);
+            const penTone = adPen >= 60 ? 'good' : adPen >= 40 ? 'warn' : 'bad';
             const tierClass =
               rank === 1
                 ? 'is-rank-1'
@@ -964,12 +1042,22 @@ export function HomePage() {
                     <GameIcon gameKey={game.game_key} name={game.display_name} />
                     <div className="home-card-title-wrap">
                       <h2 className="home-game-name">{game.display_name}</h2>
-                      {gameOnline > 0 ? (
-                        <span className="home-card-online mono">
-                          <i aria-hidden />
-                          {gameOnline}在线
-                        </span>
-                      ) : null}
+                      <div className="home-card-subpills">
+                        {gameOnline > 0 ? (
+                          <span className="home-card-online mono">
+                            <i aria-hidden />
+                            {gameOnline}在线
+                          </span>
+                        ) : null}
+                        {game.total_dau > 0 ? (
+                          <span
+                            className={`home-card-pen is-${penTone} mono`}
+                            title={`今日看过广告 ${adUsers} 人 / 活跃 ${game.total_dau} 人 · 零广 ${Math.max(0, game.total_dau - adUsers)} 人`}
+                          >
+                            看广 {adUsers}/{game.total_dau} · {adPen.toFixed(0)}%
+                          </span>
+                        ) : null}
+                      </div>
                     </div>
                   </div>
                   <div className="home-card-banner-right">
@@ -1009,9 +1097,16 @@ export function HomePage() {
                           hasData ? ' has-data' : ' is-idle'
                         }`}
                         style={{ ['--plat-pct' as string]: `${pct}%` }}
-                        aria-label={`${p.label} 日活 ${formatCount(p.dau)}，曝光 ${formatCount(
+                        aria-label={`${p.label} 日活 ${formatCount(p.dau)}，看广 ${formatCount(
+                          p.ad_users || 0,
+                        )} 人 (${(p.ad_penetration_rate ?? 0).toFixed(1)}%)，曝光 ${formatCount(
                           p.ad_show_cnt || 0,
                         )}，T-1 ${formatYuan(p.t1_revenue_cny || 0)} 元`}
+                        title={
+                          p.dau > 0
+                            ? `${p.label}：日活 ${formatCount(p.dau)} · 看广 ${formatCount(p.ad_users || 0)} 人（渗透 ${(p.ad_penetration_rate ?? 0).toFixed(1)}%）· 曝光 ${formatCount(p.ad_show_cnt || 0)}`
+                            : `${p.label} 今日暂无数据`
+                        }
                         onClick={() => openGamePlatform(game.game_key, p.platform)}
                       >
                         <span className="home-platform-label">
@@ -1037,7 +1132,7 @@ export function HomePage() {
                   <div className="home-card-title-wrap">
                     <h2 className="home-game-name">全盘渠道总计</h2>
                     <span className="home-portfolio-sub mono">
-                      活跃 {activeGameCount}/{games.length} 款
+                      活跃 {activeGameCount}/{games.length} · 看广 {formatCount(todayTotalAdUsers)}人 ({todayAdPenetration.toFixed(0)}%)
                     </span>
                   </div>
                 </div>

@@ -1,3 +1,4 @@
+import { CheckCircleOutlined, DownOutlined, ExclamationCircleOutlined, SafetyCertificateOutlined, UpOutlined } from '@ant-design/icons';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
@@ -25,15 +26,17 @@ import type {
 import { getGameDescriptor } from '../../shared/games';
 import { appendPlatformQuery, PLATFORM_LABEL } from '../../shared/platforms';
 import { useAnalyticsFilter } from '../context/AnalyticsFilterContext';
+import { useAppearance } from '../context/AppearanceContext';
 import { fetchJson } from '../fetchJson';
 import { chartColors } from '../theme/chartPalette';
 import { buildWindowQuery, type WindowValue } from '../timeWindow';
 
 const { Text } = Typography;
 
-type TrendView = 'scale' | 'monetization' | 'publishing';
+type TrendView = 'scale' | 'ad_penetration' | 'monetization' | 'publishing';
 type TrendSpan = 14 | 30;
 type RoasMode = 'cash' | 'incentive';
+type LedgerMode = 'all' | 'ad' | 'payback';
 
 function fmtInt(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—';
@@ -177,9 +180,10 @@ interface CoreMetricCellProps {
   delta?: { text: string; tone: 'good' | 'bad' | 'neutral' };
   badge?: { label: string; tone: 'good' | 'warn' | 'bad' | 'neutral' };
   valueTone?: 'good' | 'warn' | 'bad' | 'neutral';
+  meter?: { pct: number; tone: 'good' | 'warn' | 'bad' | 'neutral' };
 }
 
-function CoreMetricCell({ label, value, tooltip, sub, delta, badge, valueTone }: CoreMetricCellProps) {
+function CoreMetricCell({ label, value, tooltip, sub, delta, badge, valueTone, meter }: CoreMetricCellProps) {
   return (
     <Tooltip title={tooltip} mouseEnterDelay={0.2}>
       <div className="cd-metric-cell">
@@ -192,6 +196,14 @@ function CoreMetricCell({ label, value, tooltip, sub, delta, badge, valueTone }:
         <div className={`cd-metric-value mono${valueTone ? ` is-${valueTone}` : ''}`}>
           {value}
         </div>
+        {meter && (
+          <div className="cd-meter-track" aria-hidden>
+            <div
+              className={`cd-meter-fill is-${meter.tone}`}
+              style={{ width: `${Math.max(2, Math.min(100, meter.pct))}%` }}
+            />
+          </div>
+        )}
         <div className="cd-metric-foot">
           {delta && (
             <span className={`cd-delta is-${delta.tone}`}>{delta.text}</span>
@@ -203,6 +215,18 @@ function CoreMetricCell({ label, value, tooltip, sub, delta, badge, valueTone }:
       </div>
     </Tooltip>
   );
+}
+
+function fmtBootMs(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms <= 0) return '—';
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)}s`;
+  return `${Math.round(ms)}ms`;
+}
+
+function dauSourceLabel(src: string | undefined): string {
+  if (src === 'user_daily_stitched') return '已归并日表';
+  if (src === 'hybrid_stitched') return '历史日表+今日实时';
+  return '实时归并打点';
 }
 
 /**
@@ -227,11 +251,14 @@ export function DashboardPage() {
   const gameDescriptor = getGameDescriptor(gameKey);
   const isIntegrated = gameDescriptor?.hasAnalyticsSdk === true;
 
+  const { palette } = useAppearance();
   const [data, setData] = useState<CoreDashboardResponse | null>(null);
   const [fetching, setFetching] = useState(false);
   const [trendView, setTrendView] = useState<TrendView>('scale');
   const [trendSpan, setTrendSpan] = useState<TrendSpan>(14);
   const [roasMode, setRoasMode] = useState<RoasMode>('cash');
+  const [ledgerMode, setLedgerMode] = useState<LedgerMode>('all');
+  const [trustExpanded, setTrustExpanded] = useState(false);
   const requestSeqRef = useRef(0);
 
   const loadAll = useCallback(
@@ -285,22 +312,32 @@ export function DashboardPage() {
     [dailyRows],
   );
 
-  // 核心经营趋势图（3 视角单卡切换）
+  // 核心经营趋势图（4 视角单卡切换：规模留存 / 广告渗透 / 商业化 / 发行回收）
   const trendChartOption = useMemo(() => {
+    const ct = palette.chart;
+    const baseTooltip = {
+      trigger: 'axis' as const,
+      backgroundColor: ct.tooltipBg,
+      borderColor: ct.tooltipBorder,
+      borderWidth: 1,
+      textStyle: { color: ct.tooltipText, fontSize: 12 },
+      extraCssText: 'border-radius:10px;box-shadow:0 10px 28px rgba(15,23,42,0.18);',
+    };
     const labels = orderedDaily.map((r) => (r.is_today ? `${r.date_key.slice(5)} 今` : r.date_key.slice(5)));
     if (trendView === 'scale') {
       return {
-        tooltip: { trigger: 'axis' as const },
-        legend: { top: 4, data: ['DAU 活跃', 'DNU 新增', 'D1 次留(%)'] },
+        tooltip: baseTooltip,
+        legend: { top: 4, data: ['DAU 活跃', 'DNU 新增', 'D1 次留(%)'], textStyle: { color: ct.legendText } },
         grid: { left: 16, right: 20, top: 44, bottom: 24, containLabel: true },
-        xAxis: { type: 'category' as const, data: labels },
+        xAxis: { type: 'category' as const, data: labels, axisLabel: { color: ct.axisLabel } },
         yAxis: [
-          { type: 'value' as const, name: '人数', minInterval: 1 },
+          { type: 'value' as const, name: '人数', minInterval: 1, axisLabel: { color: ct.axisLabel }, splitLine: { lineStyle: { color: ct.splitLine, type: 'dashed' as const } } },
           {
             type: 'value' as const,
             name: '留存 %',
             min: 0,
             max: (val: { max: number }) => Math.max(40, Math.ceil((val.max || 0) / 10) * 10 + 10),
+            axisLabel: { color: ct.axisLabel },
             splitLine: { show: false },
           },
         ],
@@ -336,21 +373,97 @@ export function DashboardPage() {
       };
     }
 
+    if (trendView === 'ad_penetration') {
+      return {
+        tooltip: baseTooltip,
+        legend: { top: 4, data: ['DAU 活跃', '看广人数', '广告渗透率(%)', '人均曝光(次)'], textStyle: { color: ct.legendText } },
+        grid: { left: 16, right: 64, top: 44, bottom: 24, containLabel: true },
+        xAxis: { type: 'category' as const, data: labels, axisLabel: { color: ct.axisLabel } },
+        yAxis: [
+          { type: 'value' as const, name: '人数', minInterval: 1, axisLabel: { color: ct.axisLabel }, splitLine: { lineStyle: { color: ct.splitLine, type: 'dashed' as const } } },
+          {
+            type: 'value' as const,
+            name: '渗透率 %',
+            position: 'right' as const,
+            min: 0,
+            max: 100,
+            axisLabel: { color: ct.axisLabel, formatter: (v: number) => `${v}%` },
+            splitLine: { show: false },
+          },
+          {
+            type: 'value' as const,
+            name: '人均次',
+            position: 'right' as const,
+            offset: 54,
+            min: 0,
+            axisLabel: { color: ct.axisLabel },
+            splitLine: { show: false },
+          },
+        ],
+        series: [
+          {
+            name: 'DAU 活跃',
+            type: 'bar' as const,
+            barMaxWidth: 22,
+            itemStyle: { color: 'rgba(148, 163, 184, 0.34)', borderRadius: [5, 5, 1, 1] },
+            data: orderedDaily.map((r) => r.dau),
+          },
+          {
+            name: '看广人数',
+            type: 'bar' as const,
+            barMaxWidth: 22,
+            barGap: '-100%',
+            itemStyle: { color: '#10b981', borderRadius: [5, 5, 1, 1] },
+            data: orderedDaily.map((r) => r.ad_users),
+          },
+          {
+            name: '广告渗透率(%)',
+            type: 'line' as const,
+            yAxisIndex: 1,
+            smooth: 0.35,
+            symbolSize: 6,
+            connectNulls: true,
+            itemStyle: { color: '#f59e0b' },
+            lineStyle: { width: 2.6, color: '#f59e0b' },
+            markLine: {
+              silent: true,
+              symbol: 'none',
+              lineStyle: { type: 'dashed' as const, color: '#10b981', opacity: 0.55 },
+              label: { formatter: '60% 健康线', position: 'insideEndTop' as const, fontSize: 10.5 },
+              data: [{ yAxis: 60 }],
+            },
+            data: orderedDaily.map((r) => r.ad_penetration_rate),
+          },
+          {
+            name: '人均曝光(次)',
+            type: 'line' as const,
+            yAxisIndex: 2,
+            smooth: 0.35,
+            symbolSize: 5,
+            connectNulls: true,
+            itemStyle: { color: '#818cf8' },
+            lineStyle: { width: 2, type: 'dashed' as const, color: '#818cf8' },
+            data: orderedDaily.map((r) => r.imps_per_dau),
+          },
+        ],
+      };
+    }
+
     if (trendView === 'monetization') {
       return {
-        tooltip: { trigger: 'axis' as const },
-        legend: { top: 4, data: ['结算日收入(元)', 'ARPDAU(元)', '真实eCPM(元)'] },
+        tooltip: baseTooltip,
+        legend: { top: 4, data: ['结算日收入(元)', 'ARPDAU(元)', '真实eCPM(元)'], textStyle: { color: ct.legendText } },
         grid: { left: 16, right: 64, top: 44, bottom: 24, containLabel: true },
-        xAxis: { type: 'category' as const, data: labels },
+        xAxis: { type: 'category' as const, data: labels, axisLabel: { color: ct.axisLabel } },
         yAxis: [
-          { type: 'value' as const, name: '收入(元)', min: 0 },
+          { type: 'value' as const, name: '收入(元)', min: 0, axisLabel: { color: ct.axisLabel }, splitLine: { lineStyle: { color: ct.splitLine, type: 'dashed' as const } } },
           {
             type: 'value' as const,
             name: 'ARPDAU',
             position: 'right' as const,
             min: 0,
             splitLine: { show: false },
-            axisLabel: { formatter: (v: number) => `¥${v.toFixed(2)}` },
+            axisLabel: { color: ct.axisLabel, formatter: (v: number) => `¥${v.toFixed(2)}` },
           },
           {
             type: 'value' as const,
@@ -358,6 +471,7 @@ export function DashboardPage() {
             position: 'right' as const,
             offset: 56,
             min: 0,
+            axisLabel: { color: ct.axisLabel },
             splitLine: { show: false },
           },
         ],
@@ -397,18 +511,18 @@ export function DashboardPage() {
 
     // publishing: 消耗 / 结算收入 / D0 ROAS / D7 ROAS
     return {
-      tooltip: { trigger: 'axis' as const },
-      legend: { top: 4, data: ['投放消耗(元)', '结算收入(元)', 'D0 ROAS(%)', 'D7 ROAS(%)'] },
+      tooltip: baseTooltip,
+      legend: { top: 4, data: ['投放消耗(元)', '结算收入(元)', 'D0 ROAS(%)', 'D7 ROAS(%)'], textStyle: { color: ct.legendText } },
       grid: { left: 16, right: 20, top: 44, bottom: 24, containLabel: true },
-      xAxis: { type: 'category' as const, data: labels },
+      xAxis: { type: 'category' as const, data: labels, axisLabel: { color: ct.axisLabel } },
       yAxis: [
-        { type: 'value' as const, name: '金额(元)', min: 0 },
+        { type: 'value' as const, name: '金额(元)', min: 0, axisLabel: { color: ct.axisLabel }, splitLine: { lineStyle: { color: ct.splitLine, type: 'dashed' as const } } },
         {
           type: 'value' as const,
           name: 'ROAS %',
           min: 0,
           splitLine: { show: false },
-          axisLabel: { formatter: (v: number) => `${v}%` },
+          axisLabel: { color: ct.axisLabel, formatter: (v: number) => `${v}%` },
         },
       ],
       series: [
@@ -461,7 +575,7 @@ export function DashboardPage() {
         },
       ],
     };
-  }, [orderedDaily, trendView, roasMult]);
+  }, [orderedDaily, trendView, roasMult, palette]);
 
   // 实时在线脉搏图
   const onlineChartOption = useMemo(() => {
@@ -529,7 +643,13 @@ export function DashboardPage() {
   // 汇总行统计（收入/ARPDAU/eCPM/D0 ROAS 严格仅汇总已出账自然日，不与未出账日混算）
   const ledgerSummary = useMemo(() => {
     const count = dailyRows.length || 1;
-    const avgDau = dailyRows.reduce((s, r) => s + r.dau, 0) / count;
+    const sumDau = dailyRows.reduce((s, r) => s + r.dau, 0);
+    const avgDau = sumDau / count;
+    const sumAdUsers = dailyRows.reduce((s, r) => s + (r.ad_users || 0), 0);
+    const avgAdUsers = sumAdUsers / count;
+    const avgAdPen = sumDau > 0 ? (sumAdUsers / sumDau) * 100 : null;
+    const sumAdShows = dailyRows.reduce((s, r) => s + (r.ad_show_cnt || 0), 0);
+    const avgImpsPerDau = sumDau > 0 ? sumAdShows / sumDau : 0;
     const sumNew = dailyRows.reduce((s, r) => s + r.new_users, 0);
     const sumSpend = dailyRows.reduce((s, r) => s + r.spend_cny, 0);
     const settledRows = dailyRows.filter((r) => r.revenue_cny !== null);
@@ -556,6 +676,10 @@ export function DashboardPage() {
 
     return {
       avgDau,
+      avgAdUsers,
+      avgAdPen,
+      sumAdShows,
+      avgImpsPerDau,
       sumNew,
       sumSpend,
       sumRev,
@@ -563,6 +687,7 @@ export function DashboardPage() {
       cpi: sumSpend > 0 && sumNew > 0 ? sumSpend / sumNew : null,
       arpdau: sumRev !== null && settledActiveDays > 0 ? sumRev / settledActiveDays : null,
       ecpm: sumRev !== null && settledAdShows > 0 ? (sumRev / settledAdShows) * 1000 : null,
+      pubExpAvg: wAvg((r) => r.publisher_exposure_rate, (r) => Math.max(1, r.ad_show_cnt)),
       d1: wAvg((r) => (r.d1_ready ? r.d1_retention : null), (r) => r.new_users),
       d3: wAvg((r) => (r.d3_ready ? r.d3_retention : null), (r) => r.new_users),
       d7: wAvg((r) => (r.d7_ready ? r.d7_retention : null), (r) => r.new_users),
@@ -576,187 +701,243 @@ export function DashboardPage() {
     };
   }, [dailyRows]);
 
-  const ledgerColumns: ColumnsType<CoreDashboardDailyRow> = useMemo(
-    () => [
-      {
-        title: '日期',
-        dataIndex: 'date_key',
-        fixed: 'left',
-        width: 102,
-        render: (v: string, row) => (
-          <Space size={4}>
-            <span className="mono">{v.slice(5)}</span>
-            {row.is_today && <Tag color="blue" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>今</Tag>}
-          </Space>
+  const activeLedgerColumns = useMemo<Array<ColumnsType<CoreDashboardDailyRow>[number] & { summaryKey: string }>>(() => {
+    const colDate = {
+      summaryKey: 'date',
+      title: '日期',
+      dataIndex: 'date_key',
+      fixed: 'left' as const,
+      width: 98,
+      render: (v: string, row: CoreDashboardDailyRow) => (
+        <Space size={4}>
+          <span className="mono">{v.slice(5)}</span>
+          {row.is_today && <Tag color="blue" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>今</Tag>}
+        </Space>
+      ),
+    };
+    const colDau = { summaryKey: 'dau', title: 'DAU', dataIndex: 'dau', align: 'right' as const, width: 66, render: (v: number) => <span className="mono">{fmtInt(v)}</span> };
+    const colNew = { summaryKey: 'new', title: '新增', dataIndex: 'new_users', align: 'right' as const, width: 66, render: (v: number) => <span className="mono">{fmtInt(v)}</span> };
+    const colAdUsers = {
+      summaryKey: 'ad_users',
+      title: '看广人数',
+      align: 'right' as const,
+      width: 84,
+      render: (_: unknown, r: CoreDashboardDailyRow) => (
+        <Tooltip title={`看过广告 ${fmtInt(r.ad_users)} 人 · 零广 ${fmtInt(r.zero_ad_users)} 人`}>
+          <span className="mono">{fmtInt(r.ad_users)}</span>
+        </Tooltip>
+      ),
+    };
+    const colAdPen = {
+      summaryKey: 'ad_pen',
+      title: '广告渗透',
+      align: 'right' as const,
+      width: 84,
+      render: (_: unknown, r: CoreDashboardDailyRow) =>
+        r.ad_penetration_rate !== null ? (
+          <span className="mono" style={retentionBgStyle(r.ad_penetration_rate / 100, 0.6, 0.4)}>
+            {fmtPctVal(r.ad_penetration_rate)}
+          </span>
+        ) : (
+          <Text type="secondary">—</Text>
         ),
-      },
-      { title: 'DAU', dataIndex: 'dau', align: 'right', width: 68, render: (v: number) => fmtInt(v) },
-      { title: '新增', dataIndex: 'new_users', align: 'right', width: 68, render: (v: number) => fmtInt(v) },
-      {
-        title: '消耗',
-        dataIndex: 'spend_cny',
-        align: 'right',
-        width: 82,
-        render: (v: number) => (v > 0 ? fmtMoney(v) : <Text type="secondary">—</Text>),
-      },
-      {
-        title: '结算收入',
-        dataIndex: 'revenue_cny',
-        align: 'right',
-        width: 92,
-        render: (v: number | null, row) => {
-          if (row.revenue_source === 'pending' || v === null) {
-            return (
-              <Tooltip title={row.revenue_source === 'unsupported' ? '该渠道暂无官方流量主账单接口' : '微信/抖音流量主 T+1 出账，当日尚未结算'}>
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  {row.revenue_source === 'unsupported' ? '—' : '未出账'}
-                </Text>
-              </Tooltip>
-            );
-          }
-          if (row.revenue_source === 'iap_only') {
-            return (
-              <Tooltip title="广告尚未出账，当前仅计入真实 IAP 内购收入">
-                <span>
-                  {fmtMoney(v)}
-                  <Text type="secondary" style={{ fontSize: 10, marginLeft: 3 }}>内购</Text>
-                </span>
-              </Tooltip>
-            );
-          }
+    };
+    const colAdShows = {
+      summaryKey: 'ad_shows',
+      title: '曝光/人均',
+      align: 'right' as const,
+      width: 102,
+      render: (_: unknown, r: CoreDashboardDailyRow) => (
+        <Tooltip title={`总曝光 ${fmtInt(r.ad_show_cnt)} 次 · DAU人均 ${fmtNum(r.imps_per_dau, 1)} 次 · 看广人均 ${fmtNum(r.imps_per_ad_user, 1)} 次`}>
+          <span className="mono">
+            {fmtInt(r.ad_show_cnt)}
+            <Text type="secondary" style={{ fontSize: 11, marginLeft: 4 }}>({fmtNum(r.imps_per_dau, 1)})</Text>
+          </span>
+        </Tooltip>
+      ),
+    };
+    const colPubExp = {
+      summaryKey: 'pub_exp',
+      title: '流量主曝光率',
+      align: 'right' as const,
+      width: 102,
+      render: (_: unknown, r: CoreDashboardDailyRow) =>
+        r.publisher_exposure_rate !== null ? (
+          <span className="mono" style={retentionBgStyle(r.publisher_exposure_rate / 100, 0.8, 0.65)}>
+            {fmtPctVal(r.publisher_exposure_rate)}
+          </span>
+        ) : (
+          <Text type="secondary">—</Text>
+        ),
+    };
+    const colSpend = {
+      summaryKey: 'spend',
+      title: '消耗',
+      dataIndex: 'spend_cny',
+      align: 'right' as const,
+      width: 82,
+      render: (v: number) => (v > 0 ? <span className="mono">{fmtMoney(v)}</span> : <Text type="secondary">—</Text>),
+    };
+    const colRev = {
+      summaryKey: 'rev',
+      title: '结算收入',
+      dataIndex: 'revenue_cny',
+      align: 'right' as const,
+      width: 92,
+      render: (v: number | null, row: CoreDashboardDailyRow) => {
+        if (row.revenue_source === 'pending' || v === null) {
           return (
-            <Tooltip title="官方流量主 T+1 结算真实收入（含真实内购）">
-              <span>{fmtMoney(v)}</span>
+            <Tooltip title={row.revenue_source === 'unsupported' ? '该渠道暂无官方流量主账单接口' : '微信/抖音流量主 T+1 出账，当日尚未结算'}>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                {row.revenue_source === 'unsupported' ? '—' : '未出账'}
+              </Text>
             </Tooltip>
           );
-        },
-      },
-      {
-        title: 'CPI',
-        align: 'right',
-        width: 74,
-        render: (_, r) => (r.cpi_cny !== null ? fmtMoney(r.cpi_cny, 2) : <Text type="secondary">—</Text>),
-      },
-      {
-        title: 'ARPDAU',
-        align: 'right',
-        width: 82,
-        render: (_, r) => (r.arpdau_cny !== null ? fmtMoney(r.arpdau_cny, 3) : <Text type="secondary">—</Text>),
-      },
-      {
-        title: 'eCPM',
-        align: 'right',
-        width: 72,
-        render: (_, r) => (r.ecpm_cny !== null ? fmtNum(r.ecpm_cny, 1) : <Text type="secondary">—</Text>),
-      },
-      {
-        title: 'D1 留存',
-        align: 'right',
-        width: 82,
-        render: (_, r) => {
-          if (r.d1_retention === null) return <Text type="secondary">{r.is_today ? '—' : '未成熟'}</Text>;
+        }
+        if (row.revenue_source === 'iap_only') {
           return (
-            <span style={retentionBgStyle(r.d1_retention, 0.22, 0.14)}>
-              {fmtPctRatio(r.d1_retention)}
-              {r.d1_live && <Text type="secondary" style={{ fontSize: 10, marginLeft: 2 }}>实</Text>}
-            </span>
+            <Tooltip title="广告尚未出账，当前仅计入真实 IAP 内购收入">
+              <span className="mono">
+                {fmtMoney(v)}
+                <Text type="secondary" style={{ fontSize: 10, marginLeft: 3 }}>内购</Text>
+              </span>
+            </Tooltip>
           );
-        },
+        }
+        return (
+          <Tooltip title="官方流量主 T+1 结算真实收入（含真实内购）">
+            <span className="mono">{fmtMoney(v)}</span>
+          </Tooltip>
+        );
       },
-      {
-        title: 'D3 留存',
-        align: 'right',
-        width: 78,
-        render: (_, r) => {
-          if (r.d3_retention === null) return <Text type="secondary">未成熟</Text>;
-          return (
-            <span style={retentionBgStyle(r.d3_retention, 0.12, 0.06)}>
-              {fmtPctRatio(r.d3_retention)}
-              {r.d3_live && <Text type="secondary" style={{ fontSize: 10, marginLeft: 2 }}>实</Text>}
-            </span>
-          );
-        },
+    };
+    const colCpi = {
+      summaryKey: 'cpi',
+      title: 'CPI',
+      align: 'right' as const,
+      width: 74,
+      render: (_: unknown, r: CoreDashboardDailyRow) => (r.cpi_cny !== null ? <span className="mono">{fmtMoney(r.cpi_cny, 2)}</span> : <Text type="secondary">—</Text>),
+    };
+    const colArpdau = {
+      summaryKey: 'arpdau',
+      title: 'ARPDAU',
+      align: 'right' as const,
+      width: 82,
+      render: (_: unknown, r: CoreDashboardDailyRow) => (r.arpdau_cny !== null ? <span className="mono">{fmtMoney(r.arpdau_cny, 3)}</span> : <Text type="secondary">—</Text>),
+    };
+    const colEcpm = {
+      summaryKey: 'ecpm',
+      title: 'eCPM',
+      align: 'right' as const,
+      width: 72,
+      render: (_: unknown, r: CoreDashboardDailyRow) => (r.ecpm_cny !== null ? <span className="mono">{fmtNum(r.ecpm_cny, 1)}</span> : <Text type="secondary">—</Text>),
+    };
+    const colD1 = {
+      summaryKey: 'd1',
+      title: 'D1 留存',
+      align: 'right' as const,
+      width: 80,
+      render: (_: unknown, r: CoreDashboardDailyRow) => {
+        if (r.d1_retention === null) return <Text type="secondary">{r.is_today ? '—' : '未成熟'}</Text>;
+        return (
+          <span className="mono" style={retentionBgStyle(r.d1_retention, 0.22, 0.14)}>
+            {fmtPctRatio(r.d1_retention)}
+            {r.d1_live && <Text type="secondary" style={{ fontSize: 10, marginLeft: 2 }}>实</Text>}
+          </span>
+        );
       },
-      {
-        title: 'D7 留存',
-        align: 'right',
-        width: 78,
-        render: (_, r) => {
-          if (r.d7_retention === null) return <Text type="secondary">未成熟</Text>;
-          return (
-            <span style={retentionBgStyle(r.d7_retention, 0.08, 0.04)}>
-              {fmtPctRatio(r.d7_retention)}
-              {r.d7_live && <Text type="secondary" style={{ fontSize: 10, marginLeft: 2 }}>实</Text>}
-            </span>
-          );
-        },
+    };
+    const colD3 = {
+      summaryKey: 'd3',
+      title: 'D3 留存',
+      align: 'right' as const,
+      width: 76,
+      render: (_: unknown, r: CoreDashboardDailyRow) => {
+        if (r.d3_retention === null) return <Text type="secondary">未成熟</Text>;
+        return (
+          <span className="mono" style={retentionBgStyle(r.d3_retention, 0.12, 0.06)}>
+            {fmtPctRatio(r.d3_retention)}
+            {r.d3_live && <Text type="secondary" style={{ fontSize: 10, marginLeft: 2 }}>实</Text>}
+          </span>
+        );
       },
-      {
-        title: 'D0 LTV',
-        align: 'right',
-        width: 76,
-        render: (_, r) => (r.d0_ltv_cny !== null ? fmtMoney(r.d0_ltv_cny, 3) : <Text type="secondary">—</Text>),
+    };
+    const colD7 = {
+      summaryKey: 'd7',
+      title: 'D7 留存',
+      align: 'right' as const,
+      width: 76,
+      render: (_: unknown, r: CoreDashboardDailyRow) => {
+        if (r.d7_retention === null) return <Text type="secondary">未成熟</Text>;
+        return (
+          <span className="mono" style={retentionBgStyle(r.d7_retention, 0.08, 0.04)}>
+            {fmtPctRatio(r.d7_retention)}
+            {r.d7_live && <Text type="secondary" style={{ fontSize: 10, marginLeft: 2 }}>实</Text>}
+          </span>
+        );
       },
-      {
-        title: 'D7 LTV',
-        align: 'right',
-        width: 76,
-        render: (_, r) => (r.d7_ltv_cny !== null ? fmtMoney(r.d7_ltv_cny, 3) : <Text type="secondary">—</Text>),
+    };
+    const colD0Ltv = { summaryKey: 'd0_ltv', title: 'D0 LTV', align: 'right' as const, width: 76, render: (_: unknown, r: CoreDashboardDailyRow) => (r.d0_ltv_cny !== null ? <span className="mono">{fmtMoney(r.d0_ltv_cny, 3)}</span> : <Text type="secondary">—</Text>) };
+    const colD7Ltv = { summaryKey: 'd7_ltv', title: 'D7 LTV', align: 'right' as const, width: 76, render: (_: unknown, r: CoreDashboardDailyRow) => (r.d7_ltv_cny !== null ? <span className="mono">{fmtMoney(r.d7_ltv_cny, 3)}</span> : <Text type="secondary">—</Text>) };
+    const colD30Ltv = { summaryKey: 'd30_ltv', title: 'D30预估LTV', align: 'right' as const, width: 92, render: (_: unknown, r: CoreDashboardDailyRow) => (r.d30_projected_ltv_cny !== null ? <span className="mono">{fmtMoney(r.d30_projected_ltv_cny, 3)}</span> : <Text type="secondary">—</Text>) };
+    const colD0Roas = {
+      summaryKey: 'd0_roas',
+      title: 'D0 ROAS',
+      align: 'right' as const,
+      width: 80,
+      render: (_: unknown, r: CoreDashboardDailyRow) => {
+        const val = r.d0_roas !== null ? r.d0_roas * roasMult : null;
+        return val !== null ? <span className="mono" style={roasStyle(val)}>{fmtPctRatio(val)}</span> : <Text type="secondary">—</Text>;
       },
-      {
-        title: 'D30预估LTV',
-        align: 'right',
-        width: 92,
-        render: (_, r) =>
-          r.d30_projected_ltv_cny !== null ? fmtMoney(r.d30_projected_ltv_cny, 3) : <Text type="secondary">—</Text>,
+    };
+    const colD3Roas = {
+      summaryKey: 'd3_roas',
+      title: 'D3 ROAS',
+      align: 'right' as const,
+      width: 80,
+      render: (_: unknown, r: CoreDashboardDailyRow) => {
+        const val = r.d3_roas !== null ? r.d3_roas * roasMult : null;
+        return val !== null ? <span className="mono" style={roasStyle(val)}>{fmtPctRatio(val)}</span> : <Text type="secondary">—</Text>;
       },
-      {
-        title: 'D0 ROAS',
-        align: 'right',
-        width: 82,
-        render: (_, r) => {
-          const val = r.d0_roas !== null ? r.d0_roas * roasMult : null;
-          return val !== null ? <span style={roasStyle(val)}>{fmtPctRatio(val)}</span> : <Text type="secondary">—</Text>;
-        },
+    };
+    const colD7Roas = {
+      summaryKey: 'd7_roas',
+      title: 'D7 ROAS',
+      align: 'right' as const,
+      width: 80,
+      render: (_: unknown, r: CoreDashboardDailyRow) => {
+        const val = r.d7_roas !== null ? r.d7_roas * roasMult : null;
+        return val !== null ? <span className="mono" style={roasStyle(val)}>{fmtPctRatio(val)}</span> : <Text type="secondary">—</Text>;
       },
-      {
-        title: 'D3 ROAS',
-        align: 'right',
-        width: 82,
-        render: (_, r) => {
-          const val = r.d3_roas !== null ? r.d3_roas * roasMult : null;
-          return val !== null ? <span style={roasStyle(val)}>{fmtPctRatio(val)}</span> : <Text type="secondary">—</Text>;
-        },
+    };
+    const colD30Roas = {
+      summaryKey: 'd30_roas',
+      title: 'D30预估ROAS',
+      align: 'right' as const,
+      width: 100,
+      render: (_: unknown, r: CoreDashboardDailyRow) => {
+        const val = r.d30_projected_roas !== null ? r.d30_projected_roas * roasMult : null;
+        return val !== null ? <span className="mono" style={roasStyle(val)}>{fmtPctRatio(val)}</span> : <Text type="secondary">—</Text>;
       },
-      {
-        title: 'D7 ROAS',
-        align: 'right',
-        width: 82,
-        render: (_, r) => {
-          const val = r.d7_roas !== null ? r.d7_roas * roasMult : null;
-          return val !== null ? <span style={roasStyle(val)}>{fmtPctRatio(val)}</span> : <Text type="secondary">—</Text>;
-        },
+    };
+    const colPayback = {
+      summaryKey: 'payback',
+      title: '回本状态',
+      width: 92,
+      render: (_: unknown, r: CoreDashboardDailyRow) => {
+        const b = paybackBadge(r, roasMult);
+        return <Tag color={b.color} style={{ margin: 0 }}>{b.label}</Tag>;
       },
-      {
-        title: 'D30预估ROAS',
-        align: 'right',
-        width: 102,
-        render: (_, r) => {
-          const val = r.d30_projected_roas !== null ? r.d30_projected_roas * roasMult : null;
-          return val !== null ? <span style={roasStyle(val)}>{fmtPctRatio(val)}</span> : <Text type="secondary">—</Text>;
-        },
-      },
-      {
-        title: '回本状态',
-        width: 96,
-        render: (_, r) => {
-          const b = paybackBadge(r, roasMult);
-          return <Tag color={b.color} style={{ margin: 0 }}>{b.label}</Tag>;
-        },
-      },
-    ],
-    [roasMult],
-  );
+    };
+
+    if (ledgerMode === 'ad') {
+      return [colDate, colDau, colAdUsers, colAdPen, colAdShows, colPubExp, colRev, colArpdau, colEcpm];
+    }
+    if (ledgerMode === 'payback') {
+      return [colDate, colDau, colNew, colSpend, colCpi, colD1, colD3, colD7, colD0Ltv, colD7Ltv, colD30Ltv, colD0Roas, colD7Roas, colD30Roas, colPayback];
+    }
+    return [colDate, colDau, colNew, colAdUsers, colAdPen, colAdShows, colRev, colArpdau, colEcpm, colSpend, colCpi, colD1, colD3, colD7, colD0Ltv, colD7Ltv, colD30Ltv, colD0Roas, colD3Roas, colD7Roas, colD30Roas, colPayback];
+  }, [ledgerMode, roasMult]);
 
   // 未接入 SDK 拦截
   if (!isIntegrated) {
@@ -783,6 +964,8 @@ export function DashboardPage() {
   const mon = data?.monetization;
   const pub = data?.publishing;
   const traffic = data?.traffic_mix;
+  const dataHealth = data?.data_health;
+  const tech = dataHealth?.tech;
   const compareLabel = data?.query?.compare_label || '较昨日同期';
   const revBadge = revenueSourceBadge(mon?.revenue_source, mon?.settled_days, mon?.unsettled_days);
   const revPending = mon?.revenue_source === 'pending';
@@ -851,6 +1034,10 @@ export function DashboardPage() {
 
   const zeroAdPct = mon ? Math.max(0, Math.round((100 - mon.ad_penetration_rate) * 10) / 10) : null;
   const pubExpRate = mon?.publisher_exposure_rate;
+  const adPenTone = mon ? healthTone(mon.ad_penetration_rate, 60, 40) : 'neutral';
+  const adDepthBins = mon?.ad_depth_bins || [];
+  const hasDepthData = adDepthBins.some((b) => b.users > 0);
+  const anomalies = dataHealth?.anomalies || [];
   const hasUaFunnel = (pub?.ad_impressions ?? 0) > 0 || (pub?.ad_clicks ?? 0) > 0;
   const d0RoasVal = pub?.d0_roas !== null && pub?.d0_roas !== undefined ? pub.d0_roas * roasMult : null;
   const prevD0RoasVal = pub?.prev_d0_roas !== null && pub?.prev_d0_roas !== undefined ? pub.prev_d0_roas * roasMult : null;
@@ -869,6 +1056,160 @@ export function DashboardPage() {
           showIcon
           title={`当前筛选暂无活跃与收入（${gameDescriptor?.displayName ?? gameKey} · ${PLATFORM_LABEL[platform]}），可切换游戏/渠道或点击右上角「拉取最新」`}
         />
+      )}
+
+      {/* ================================================================
+          第零层：北极星五维速览条 + 数据可信度与技术体检条
+         ================================================================ */}
+      {data?.ok && (
+        <section className="cd-northstar-wrap">
+          <div className="cd-northstar-grid">
+            <div className="cd-ns-tile is-scale">
+              <div className="cd-ns-top">
+                <span className="cd-ns-label">活跃 DAU</span>
+                <span className={`cd-delta is-${computeDelta(scale?.dau, scale?.prev_dau, compareLabel).tone}`}>
+                  {computeDelta(scale?.dau, scale?.prev_dau, compareLabel).text}
+                </span>
+              </div>
+              <div className="cd-ns-val mono">{fmtInt(scale?.dau)}</div>
+              <div className="cd-ns-sub mono">
+                新客 {fmtInt(scale?.new_users)} · 老客 {fmtInt(scale?.returning_users)} · 在线 {fmtInt(scale?.online_current)}
+              </div>
+            </div>
+
+            <div className="cd-ns-tile is-ad">
+              <div className="cd-ns-top">
+                <span className="cd-ns-label">看广人数 · 广告渗透率</span>
+                <span className={`cd-health-pill is-${adPenTone}`}>
+                  {mon ? (mon.ad_penetration_rate >= 60 ? '健康' : mon.ad_penetration_rate >= 40 ? '可提效' : '零广偏多') : '—'}
+                </span>
+              </div>
+              <div className="cd-ns-val mono">
+                <span>{fmtInt(mon?.ad_users_in_dau)}</span>
+                <span className="cd-ns-unit">/{fmtInt(scale?.dau)}人</span>
+                <span className={`cd-ns-pct is-${adPenTone}`}>{fmtPctVal(mon?.ad_penetration_rate)}</span>
+              </div>
+              <div className="cd-meter-track cd-ns-meter" aria-hidden>
+                <div className={`cd-meter-fill is-${adPenTone}`} style={{ width: `${Math.max(2, Math.min(100, mon?.ad_penetration_rate ?? 0))}%` }} />
+              </div>
+              <div className="cd-ns-sub mono">
+                零广 {fmtInt(mon?.zero_ad_users)} 人 · 总曝光 {fmtInt(mon?.ad_show_cnt)} ({fmtNum(mon?.imps_per_dau, 1)}次/人)
+              </div>
+            </div>
+
+            <div className="cd-ns-tile is-rev">
+              <div className="cd-ns-top">
+                <span className="cd-ns-label">结算总收入</span>
+                <Tag color={revBadge.color} style={{ margin: 0, fontSize: 10.5, lineHeight: '17px', padding: '0 6px' }}>
+                  {revBadge.label}
+                </Tag>
+              </div>
+              <div className={`cd-ns-val mono${mon?.revenue_cny === null ? ' is-muted' : ''}`}>{revValueText}</div>
+              <div className="cd-ns-sub mono">{revSubText}</div>
+            </div>
+
+            <div className="cd-ns-tile is-arpdau">
+              <div className="cd-ns-top">
+                <span className="cd-ns-label">ARPDAU / 真实 eCPM</span>
+                {pubExpRate !== null && pubExpRate !== undefined && (
+                  <span className={`cd-health-pill is-${healthTone(pubExpRate, 80, 65)}`}>
+                    曝光率 {pubExpRate.toFixed(0)}%
+                  </span>
+                )}
+              </div>
+              <div className="cd-ns-val mono">
+                {mon?.arpdau_cny != null ? fmtMoney(mon.arpdau_cny, 3) : '—'}
+              </div>
+              <div className="cd-ns-sub mono">
+                真实 eCPM {mon?.ecpm_cny != null ? fmtMoney(mon.ecpm_cny) : (mon?.recent_real_ecpm_cny != null ? `14日均 ${fmtMoney(mon.recent_real_ecpm_cny)}` : '待出账')}
+              </div>
+            </div>
+
+            <div className="cd-ns-tile is-ret">
+              <div className="cd-ns-top">
+                <span className="cd-ns-label">D1 次日留存</span>
+                {primaryD1 !== null && (
+                  <span className={`cd-health-pill is-${healthTone(primaryD1, 0.25, 0.17)}`}>
+                    {primaryD1 >= 0.25 ? '优秀' : primaryD1 >= 0.17 ? '达标' : '预警'}
+                  </span>
+                )}
+              </div>
+              <div className="cd-ns-val mono">{fmtPctRatio(primaryD1)}</div>
+              <div className="cd-ns-sub mono">
+                D3 {fmtPctRatio(retention?.d3_weighted)} · D7 {fmtPctRatio(retention?.d7_weighted)} · 时长 {scale ? `${fmtNum(scale.minutes_per_user, 1)}分` : '—'}
+              </div>
+            </div>
+          </div>
+
+          {/* 数据可信度与技术健康体检条 */}
+          {dataHealth && (
+            <div className={`cd-trust-bar is-${dataHealth.status}`}>
+              <div className="cd-trust-main">
+                <div className="cd-trust-left">
+                  <span className={`cd-trust-badge is-${dataHealth.status}`}>
+                    {dataHealth.status === 'healthy' ? <CheckCircleOutlined /> : <ExclamationCircleOutlined />}
+                    <span>{dataHealth.status === 'healthy' ? '数据校验通过' : dataHealth.status === 'critical' ? '数据/技术高危预警' : '数据/技术提醒'}</span>
+                  </span>
+                  <span className="cd-trust-chip">
+                    <SafetyCertificateOutlined />
+                    <span>{dauSourceLabel(dataHealth.dau_source)} · 身份归并 · 已剔GM</span>
+                  </span>
+                  {tech?.boot_p50_ms ? (
+                    <Tooltip title={`首屏阶段 ${tech.boot_stage || 'home_ready'} · P50 ${fmtBootMs(tech.boot_p50_ms)} / P90 ${fmtBootMs(tech.boot_p90_ms)}`}>
+                      <span className="cd-trust-chip mono">首屏 P50 {fmtBootMs(tech.boot_p50_ms)}</span>
+                    </Tooltip>
+                  ) : null}
+                  {tech?.error_rate !== null && tech?.error_rate !== undefined ? (
+                    <span className={`cd-trust-chip mono${tech.error_rate > 0.05 ? ' is-warn' : ''}`}>
+                      报错率 {fmtPctRatio(tech.error_rate)} ({fmtInt(tech.error_users)}人)
+                    </span>
+                  ) : null}
+                  {tech?.openid_coverage_rate !== null && tech?.openid_coverage_rate !== undefined ? (
+                    <span className={`cd-trust-chip mono${tech.openid_coverage_rate < 60 ? ' is-warn' : ''}`}>
+                      OpenID {tech.openid_coverage_rate.toFixed(0)}%
+                    </span>
+                  ) : null}
+                  {tech?.latest_app_version ? (
+                    <span className="cd-trust-chip mono">版本 v{tech.latest_app_version}</span>
+                  ) : null}
+                </div>
+                {anomalies.length > 0 ? (
+                  <button
+                    type="button"
+                    className={`cd-trust-toggle is-${dataHealth.status}`}
+                    onClick={() => setTrustExpanded((v) => !v)}
+                  >
+                    <span>
+                      {anomalies.length} 项体检提醒
+                      {dataHealth.p0_count > 0 ? ` (${dataHealth.p0_count} P0)` : ''}
+                    </span>
+                    {trustExpanded ? <UpOutlined /> : <DownOutlined />}
+                  </button>
+                ) : (
+                  <span className="cd-trust-ok">0 项异常 · 口径可信</span>
+                )}
+              </div>
+              {trustExpanded && anomalies.length > 0 && (
+                <div className="cd-trust-panel">
+                  {anomalies.map((a) => (
+                    <div key={a.anomaly_key} className="cd-trust-item">
+                      <Tag
+                        color={a.severity === 'P0' ? 'red' : a.severity === 'P1' ? 'orange' : 'default'}
+                        style={{ margin: 0, fontWeight: 700, flexShrink: 0 }}
+                      >
+                        {a.severity}
+                      </Tag>
+                      <div className="cd-trust-item-copy">
+                        <div className="cd-trust-item-title">{a.title}</div>
+                        <div className="cd-trust-item-detail">{a.detail}</div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
       )}
 
       {/* ================================================================
@@ -905,6 +1246,11 @@ export function DashboardPage() {
             <CoreMetricCell
               label="粘性 DAU/MAU"
               value={fmtPctRatio(scale?.stickiness_dau_mau)}
+              meter={
+                scale?.stickiness_dau_mau !== null && scale?.stickiness_dau_mau !== undefined
+                  ? { pct: scale.stickiness_dau_mau * 300, tone: healthTone(scale.stickiness_dau_mau, 0.2, 0.12) }
+                  : undefined
+              }
               badge={
                 scale?.stickiness_dau_mau !== null && scale?.stickiness_dau_mau !== undefined
                   ? {
@@ -962,6 +1308,11 @@ export function DashboardPage() {
             <CoreMetricCell
               label="D1 次日留存"
               value={fmtPctRatio(primaryD1)}
+              meter={
+                primaryD1 !== null
+                  ? { pct: primaryD1 * 250, tone: healthTone(primaryD1, 0.25, 0.17) }
+                  : undefined
+              }
               badge={
                 primaryD1 !== null
                   ? {
@@ -981,6 +1332,11 @@ export function DashboardPage() {
             <CoreMetricCell
               label="D3 三日留存"
               value={fmtPctRatio(retention?.d3_weighted)}
+              meter={
+                retention?.d3_weighted !== null && retention?.d3_weighted !== undefined
+                  ? { pct: retention.d3_weighted * 400, tone: healthTone(retention.d3_weighted, 0.12, 0.08) }
+                  : undefined
+              }
               badge={
                 retention?.d3_weighted !== null && retention?.d3_weighted !== undefined
                   ? {
@@ -1000,6 +1356,11 @@ export function DashboardPage() {
             <CoreMetricCell
               label="D7 七日留存"
               value={fmtPctRatio(retention?.d7_weighted)}
+              meter={
+                retention?.d7_weighted !== null && retention?.d7_weighted !== undefined
+                  ? { pct: retention.d7_weighted * 600, tone: healthTone(retention.d7_weighted, 0.08, 0.05) }
+                  : undefined
+              }
               badge={
                 retention?.d7_weighted !== null && retention?.d7_weighted !== undefined
                   ? {
@@ -1096,44 +1457,105 @@ export function DashboardPage() {
                 mon
                   ? {
                       label:
-                        mon.ad_penetration_rate >= 65
+                        mon.ad_penetration_rate >= 60
                           ? '优秀'
-                          : mon.ad_penetration_rate >= 45
+                          : mon.ad_penetration_rate >= 40
                             ? '达标'
                             : '零广偏多',
-                      tone: healthTone(mon.ad_penetration_rate, 65, 45),
+                      tone: healthTone(mon.ad_penetration_rate, 60, 40),
                     }
                   : undefined
               }
+              meter={mon ? { pct: mon.ad_penetration_rate, tone: adPenTone } : undefined}
               delta={computeDelta(mon?.ad_penetration_rate, mon?.prev_ad_penetration_rate, compareLabel)}
-              sub={zeroAdPct !== null ? `零广告占比 ${zeroAdPct.toFixed(1)}%` : undefined}
-              tooltip="看过 ≥1 次广告的日活人数 ÷ DAU。行业达标 ≥55%–65%，头部 ≥70%；若零广告占比 >50%，优先补充低门槛激励点位（倍速/里程碑/离线翻倍）。"
+              sub={
+                mon
+                  ? `看广 ${fmtInt(mon.ad_users_in_dau)}/${fmtInt(scale?.dau)}人 · 零广 ${fmtInt(mon.zero_ad_users)}人 (${zeroAdPct?.toFixed(0)}%)`
+                  : undefined
+              }
+              tooltip={`当期 DAU 中实际看过 ≥1 次广告的人数 ÷ DAU（已做匿名→实名身份归并并剔除 GM 测试号，分子严格 ≤ 分母）。${mon && mon.ad_uau > mon.ad_users_in_dau ? `另含 ${mon.ad_uau - mon.ad_users_in_dau} 位跨零点会话看广用户。` : ''}行业健康线 ≥55%–65%，头部 ≥70%。`}
             />
             <CoreMetricCell
               label="DAU 人均展示"
               value={mon ? `${fmtNum(mon.imps_per_dau, 2)} 次` : '—'}
               delta={computeDelta(mon?.imps_per_dau, mon?.prev_imps_per_dau, compareLabel)}
-              sub={`看广人均 ${fmtNum(mon?.imps_per_ad_user, 2)} 次`}
-              tooltip="广告总曝光 ÷ 活跃人日（与看广人均展示并看，直接乘以 eCPM/1000 即得 ARPDAU）。"
+              sub={`看广人均 ${fmtNum(mon?.imps_per_ad_user, 2)} 次 · 共 ${fmtInt(mon?.ad_show_cnt)} 次`}
+              tooltip="广告总曝光 ÷ 活跃人日（与看广人均展示并看，直接乘以 eCPM/1000 即得 ARPDAU）。若看广人均远高于 DAU 人均，说明少数重度用户撑起主要曝光，应优先拉升广告渗透率。"
             />
             <CoreMetricCell
               label="完播率 / 曝光率"
-              value={mon ? `${fmtPctVal(mon.completion_rate)} / ${fmtPctVal(pubExpRate ?? mon.client_fill_rate)}` : '—'}
+              value={
+                mon
+                  ? `${mon.completion_rate !== null ? fmtPctVal(mon.completion_rate) : '—'} / ${
+                      pubExpRate !== null && pubExpRate !== undefined
+                        ? fmtPctVal(pubExpRate)
+                        : mon.client_fill_rate !== null
+                          ? fmtPctVal(mon.client_fill_rate)
+                          : '—'
+                    }`
+                  : '—'
+              }
               badge={
                 pubExpRate !== null && pubExpRate !== undefined && pubExpRate < 65
                   ? { label: '双加载预警', tone: 'bad' }
-                  : mon && mon.completion_rate > 0 && mon.completion_rate < 85
+                  : mon && mon.completion_rate !== null && mon.completion_rate > 0 && mon.completion_rate < 85
                     ? { label: '完播偏低', tone: 'warn' }
                     : undefined
               }
+              meter={
+                pubExpRate !== null && pubExpRate !== undefined
+                  ? { pct: pubExpRate, tone: healthTone(pubExpRate, 80, 65) }
+                  : undefined
+              }
               sub={
                 pubExpRate !== null && pubExpRate !== undefined
-                  ? `流量主 ${pubExpRate.toFixed(1)}% · 端填充 ${fmtPctVal(mon?.client_fill_rate)}`
-                  : `端填充 ${fmtPctVal(mon?.client_fill_rate)} (${fmtInt(mon?.ad_request_cnt)} 请求)`
+                  ? `${mon?.publisher_exposure_scope === 'trailing_7d' ? '近7日流量主' : '流量主'} ${pubExpRate.toFixed(1)}% · ${
+                      mon?.client_fill_rate !== null ? `端填充 ${fmtPctVal(mon?.client_fill_rate)}` : '未埋请求'
+                    }`
+                  : mon?.client_fill_rate !== null
+                    ? `端填充 ${fmtPctVal(mon?.client_fill_rate)} (${fmtInt(mon?.ad_request_cnt)} 请求)`
+                    : '客户端未上报 ad_request'
               }
-              tooltip="激励视频完播率（健康线 ≥85%–90%）与流量主曝光率（健康线 ≥80%–85%，<65% 通常为 SDK 重复请求浪费）。"
+              tooltip="激励视频完播率（健康线 ≥85%–90%）与微信流量主曝光率（健康线 ≥80%–85%，<65% 通常为 SDK 预加载/重复请求浪费）。未埋 ad_request 时如实显示「未埋请求」，绝不误显 0%。"
             />
           </div>
+
+          {/* 广告观看深度分布（0次零广 → 10+次重度，直击零广大多数与鲸鱼偏斜） */}
+          {hasDepthData && (
+            <div className="cd-depth-box">
+              <div className="cd-depth-head">
+                <span className="cd-depth-title">广告观看深度分布（按 DAU 人数）</span>
+                <span className="cd-depth-meta mono">
+                  总活跃 {fmtInt(scale?.dau)} 人 · 看广 {fmtInt(mon?.ad_users_in_dau)} 人 · 零广 {fmtInt(mon?.zero_ad_users)} 人
+                </span>
+              </div>
+              <div className="cd-depth-bar" aria-label="广告观看次数分布">
+                {adDepthBins
+                  .filter((b) => b.users > 0)
+                  .map((b) => (
+                    <Tooltip
+                      key={b.key}
+                      title={`${b.label}：${fmtInt(b.users)} 人（占活跃 ${fmtPctRatio(b.share)}）`}
+                    >
+                      <div
+                        className={`cd-depth-seg is-${b.tone}`}
+                        style={{ width: `${Math.max(3, b.share * 100)}%` }}
+                      />
+                    </Tooltip>
+                  ))}
+              </div>
+              <div className="cd-depth-legend">
+                {adDepthBins.map((b) => (
+                  <span key={b.key} className={`cd-depth-chip is-${b.tone}${b.users === 0 ? ' is-empty' : ''}`}>
+                    <i className={`cd-depth-dot is-${b.tone}`} />
+                    <span>{b.label}</span>
+                    <strong className="mono">{fmtInt(b.users)}人</strong>
+                    <span className="cd-depth-pct mono">{fmtPctRatio(b.share, 0)}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
         </section>
 
         {/* Pillar 4: 发行 · 买量与回收 */}
@@ -1252,6 +1674,7 @@ export function DashboardPage() {
                   onChange={(v) => setTrendView(v as TrendView)}
                   options={[
                     { label: '规模与留存', value: 'scale' },
+                    { label: '广告渗透', value: 'ad_penetration' },
                     { label: '商业化效率', value: 'monetization' },
                     { label: '发行与回收', value: 'publishing' },
                   ]}
@@ -1359,11 +1782,21 @@ export function DashboardPage() {
       <Card
         title="每日经营与 Cohort 留存回本总表"
         extra={
-          <Space size={8} wrap>
+          <Space size={10} wrap>
+            <Segmented
+              size="small"
+              value={ledgerMode}
+              onChange={(v) => setLedgerMode(v as LedgerMode)}
+              options={[
+                { label: '全量总表', value: 'all' },
+                { label: '广告与变现', value: 'ad' },
+                { label: '留存与回本', value: 'payback' },
+              ]}
+            />
             <Text type="secondary" style={{ fontSize: 12 }}>
               近 {dailyRows.length} 天
-              {mon?.settled_through_date ? ` · 结算截至 ${mon.settled_through_date.slice(5)}` : ''} · ROAS 口径：
-              {roasMult > 1 ? `含微信 180 天激励 ×${roasMult}` : '裸现金'}
+              {mon?.settled_through_date ? ` · 结算截至 ${mon.settled_through_date.slice(5)}` : ''} · ROAS：
+              {roasMult > 1 ? `含激励×${roasMult}` : '裸现金'}
             </Text>
           </Space>
         }
@@ -1373,88 +1806,127 @@ export function DashboardPage() {
           size="small"
           loading={fetching}
           dataSource={dailyRows}
-          columns={ledgerColumns}
+          columns={activeLedgerColumns}
           pagination={false}
-          scroll={{ x: 1520 }}
+          scroll={{ x: ledgerMode === 'ad' ? 840 : ledgerMode === 'payback' ? 1240 : 1780 }}
           summary={() =>
             dailyRows.length > 0 ? (
               <Table.Summary fixed>
                 <Table.Summary.Row className="cd-summary-row">
-                  <Table.Summary.Cell index={0}>
-                    <Text strong>区间汇总</Text>
-                  </Table.Summary.Cell>
-                  <Table.Summary.Cell index={1} align="right">
-                    <Tooltip title="日均 DAU">
-                      <span className="mono">{fmtInt(ledgerSummary.avgDau)}</span>
-                    </Tooltip>
-                  </Table.Summary.Cell>
-                  <Table.Summary.Cell index={2} align="right">
-                    <span className="mono">{fmtInt(ledgerSummary.sumNew)}</span>
-                  </Table.Summary.Cell>
-                  <Table.Summary.Cell index={3} align="right">
-                    <span className="mono">{ledgerSummary.sumSpend > 0 ? fmtMoney(ledgerSummary.sumSpend) : '—'}</span>
-                  </Table.Summary.Cell>
-                  <Table.Summary.Cell index={4} align="right">
-                    <Tooltip title={ledgerSummary.settledCount > 0 ? `仅汇总已出账 ${ledgerSummary.settledCount} 天真实收入` : '区间内暂无已出账收入'}>
-                      <span className="mono">{ledgerSummary.sumRev !== null ? fmtMoney(ledgerSummary.sumRev) : '未出账'}</span>
-                    </Tooltip>
-                  </Table.Summary.Cell>
-                  <Table.Summary.Cell index={5} align="right">
-                    <span className="mono">{ledgerSummary.cpi !== null ? fmtMoney(ledgerSummary.cpi) : '—'}</span>
-                  </Table.Summary.Cell>
-                  <Table.Summary.Cell index={6} align="right">
-                    <span className="mono">{ledgerSummary.arpdau !== null ? fmtMoney(ledgerSummary.arpdau, 3) : '—'}</span>
-                  </Table.Summary.Cell>
-                  <Table.Summary.Cell index={7} align="right">
-                    <span className="mono">{ledgerSummary.ecpm !== null ? fmtNum(ledgerSummary.ecpm, 1) : '—'}</span>
-                  </Table.Summary.Cell>
-                  <Table.Summary.Cell index={8} align="right">
-                    <span className="mono" style={retentionBgStyle(ledgerSummary.d1, 0.22, 0.14)}>
-                      {fmtPctRatio(ledgerSummary.d1)}
-                    </span>
-                  </Table.Summary.Cell>
-                  <Table.Summary.Cell index={9} align="right">
-                    <span className="mono" style={retentionBgStyle(ledgerSummary.d3, 0.12, 0.06)}>
-                      {fmtPctRatio(ledgerSummary.d3)}
-                    </span>
-                  </Table.Summary.Cell>
-                  <Table.Summary.Cell index={10} align="right">
-                    <span className="mono" style={retentionBgStyle(ledgerSummary.d7, 0.08, 0.04)}>
-                      {fmtPctRatio(ledgerSummary.d7)}
-                    </span>
-                  </Table.Summary.Cell>
-                  <Table.Summary.Cell index={11} align="right">
-                    <span className="mono">{ledgerSummary.d0Ltv !== null ? fmtMoney(ledgerSummary.d0Ltv, 3) : '—'}</span>
-                  </Table.Summary.Cell>
-                  <Table.Summary.Cell index={12} align="right">
-                    <span className="mono">{ledgerSummary.d7Ltv !== null ? fmtMoney(ledgerSummary.d7Ltv, 3) : '—'}</span>
-                  </Table.Summary.Cell>
-                  <Table.Summary.Cell index={13} align="right">
-                    <span className="mono">{ledgerSummary.d30Ltv !== null ? fmtMoney(ledgerSummary.d30Ltv, 3) : '—'}</span>
-                  </Table.Summary.Cell>
-                  <Table.Summary.Cell index={14} align="right">
-                    <span className="mono" style={roasStyle(ledgerSummary.d0Roas !== null ? ledgerSummary.d0Roas * roasMult : null)}>
-                      {fmtPctRatio(ledgerSummary.d0Roas !== null ? ledgerSummary.d0Roas * roasMult : null)}
-                    </span>
-                  </Table.Summary.Cell>
-                  <Table.Summary.Cell index={15} align="right">
-                    <span className="mono" style={roasStyle(ledgerSummary.d3Roas !== null ? ledgerSummary.d3Roas * roasMult : null)}>
-                      {fmtPctRatio(ledgerSummary.d3Roas !== null ? ledgerSummary.d3Roas * roasMult : null)}
-                    </span>
-                  </Table.Summary.Cell>
-                  <Table.Summary.Cell index={16} align="right">
-                    <span className="mono" style={roasStyle(ledgerSummary.d7Roas !== null ? ledgerSummary.d7Roas * roasMult : null)}>
-                      {fmtPctRatio(ledgerSummary.d7Roas !== null ? ledgerSummary.d7Roas * roasMult : null)}
-                    </span>
-                  </Table.Summary.Cell>
-                  <Table.Summary.Cell index={17} align="right">
-                    <span className="mono" style={roasStyle(ledgerSummary.d30Roas !== null ? ledgerSummary.d30Roas * roasMult : null)}>
-                      {fmtPctRatio(ledgerSummary.d30Roas !== null ? ledgerSummary.d30Roas * roasMult : null)}
-                    </span>
-                  </Table.Summary.Cell>
-                  <Table.Summary.Cell index={18}>
-                    <Text type="secondary" style={{ fontSize: 11 }}>加权汇总</Text>
-                  </Table.Summary.Cell>
+                  {activeLedgerColumns.map((col, idx) => {
+                    const key = col.summaryKey;
+                    if (key === 'date') {
+                      return (
+                        <Table.Summary.Cell key={key} index={idx}>
+                          <Text strong>区间汇总</Text>
+                        </Table.Summary.Cell>
+                      );
+                    }
+                    if (key === 'dau') {
+                      return (
+                        <Table.Summary.Cell key={key} index={idx} align="right">
+                          <Tooltip title="日均 DAU"><span className="mono">{fmtInt(ledgerSummary.avgDau)}</span></Tooltip>
+                        </Table.Summary.Cell>
+                      );
+                    }
+                    if (key === 'new') {
+                      return <Table.Summary.Cell key={key} index={idx} align="right"><span className="mono">{fmtInt(ledgerSummary.sumNew)}</span></Table.Summary.Cell>;
+                    }
+                    if (key === 'ad_users') {
+                      return (
+                        <Table.Summary.Cell key={key} index={idx} align="right">
+                          <Tooltip title="日均看广人数"><span className="mono">{fmtInt(ledgerSummary.avgAdUsers)}</span></Tooltip>
+                        </Table.Summary.Cell>
+                      );
+                    }
+                    if (key === 'ad_pen') {
+                      return (
+                        <Table.Summary.Cell key={key} index={idx} align="right">
+                          <span className="mono" style={ledgerSummary.avgAdPen !== null ? retentionBgStyle(ledgerSummary.avgAdPen / 100, 0.6, 0.4) : undefined}>
+                            {ledgerSummary.avgAdPen !== null ? fmtPctVal(ledgerSummary.avgAdPen) : '—'}
+                          </span>
+                        </Table.Summary.Cell>
+                      );
+                    }
+                    if (key === 'ad_shows') {
+                      return (
+                        <Table.Summary.Cell key={key} index={idx} align="right">
+                          <Tooltip title={`区间总曝光 ${fmtInt(ledgerSummary.sumAdShows)} 次 · 均 ${fmtNum(ledgerSummary.avgImpsPerDau, 1)} 次/人日`}>
+                            <span className="mono">{fmtInt(ledgerSummary.sumAdShows)} ({fmtNum(ledgerSummary.avgImpsPerDau, 1)})</span>
+                          </Tooltip>
+                        </Table.Summary.Cell>
+                      );
+                    }
+                    if (key === 'pub_exp') {
+                      return (
+                        <Table.Summary.Cell key={key} index={idx} align="right">
+                          <span className="mono" style={ledgerSummary.pubExpAvg !== null ? retentionBgStyle(ledgerSummary.pubExpAvg / 100, 0.8, 0.65) : undefined}>
+                            {ledgerSummary.pubExpAvg !== null ? fmtPctVal(ledgerSummary.pubExpAvg) : '—'}
+                          </span>
+                        </Table.Summary.Cell>
+                      );
+                    }
+                    if (key === 'spend') {
+                      return <Table.Summary.Cell key={key} index={idx} align="right"><span className="mono">{ledgerSummary.sumSpend > 0 ? fmtMoney(ledgerSummary.sumSpend) : '—'}</span></Table.Summary.Cell>;
+                    }
+                    if (key === 'rev') {
+                      return (
+                        <Table.Summary.Cell key={key} index={idx} align="right">
+                          <Tooltip title={ledgerSummary.settledCount > 0 ? `仅汇总已出账 ${ledgerSummary.settledCount} 天真实收入` : '区间内暂无已出账收入'}>
+                            <span className="mono">{ledgerSummary.sumRev !== null ? fmtMoney(ledgerSummary.sumRev) : '未出账'}</span>
+                          </Tooltip>
+                        </Table.Summary.Cell>
+                      );
+                    }
+                    if (key === 'cpi') {
+                      return <Table.Summary.Cell key={key} index={idx} align="right"><span className="mono">{ledgerSummary.cpi !== null ? fmtMoney(ledgerSummary.cpi) : '—'}</span></Table.Summary.Cell>;
+                    }
+                    if (key === 'arpdau') {
+                      return <Table.Summary.Cell key={key} index={idx} align="right"><span className="mono">{ledgerSummary.arpdau !== null ? fmtMoney(ledgerSummary.arpdau, 3) : '—'}</span></Table.Summary.Cell>;
+                    }
+                    if (key === 'ecpm') {
+                      return <Table.Summary.Cell key={key} index={idx} align="right"><span className="mono">{ledgerSummary.ecpm !== null ? fmtNum(ledgerSummary.ecpm, 1) : '—'}</span></Table.Summary.Cell>;
+                    }
+                    if (key === 'd1') {
+                      return <Table.Summary.Cell key={key} index={idx} align="right"><span className="mono" style={retentionBgStyle(ledgerSummary.d1, 0.22, 0.14)}>{fmtPctRatio(ledgerSummary.d1)}</span></Table.Summary.Cell>;
+                    }
+                    if (key === 'd3') {
+                      return <Table.Summary.Cell key={key} index={idx} align="right"><span className="mono" style={retentionBgStyle(ledgerSummary.d3, 0.12, 0.06)}>{fmtPctRatio(ledgerSummary.d3)}</span></Table.Summary.Cell>;
+                    }
+                    if (key === 'd7') {
+                      return <Table.Summary.Cell key={key} index={idx} align="right"><span className="mono" style={retentionBgStyle(ledgerSummary.d7, 0.08, 0.04)}>{fmtPctRatio(ledgerSummary.d7)}</span></Table.Summary.Cell>;
+                    }
+                    if (key === 'd0_ltv') {
+                      return <Table.Summary.Cell key={key} index={idx} align="right"><span className="mono">{ledgerSummary.d0Ltv !== null ? fmtMoney(ledgerSummary.d0Ltv, 3) : '—'}</span></Table.Summary.Cell>;
+                    }
+                    if (key === 'd7_ltv') {
+                      return <Table.Summary.Cell key={key} index={idx} align="right"><span className="mono">{ledgerSummary.d7Ltv !== null ? fmtMoney(ledgerSummary.d7Ltv, 3) : '—'}</span></Table.Summary.Cell>;
+                    }
+                    if (key === 'd30_ltv') {
+                      return <Table.Summary.Cell key={key} index={idx} align="right"><span className="mono">{ledgerSummary.d30Ltv !== null ? fmtMoney(ledgerSummary.d30Ltv, 3) : '—'}</span></Table.Summary.Cell>;
+                    }
+                    if (key === 'd0_roas') {
+                      const v = ledgerSummary.d0Roas !== null ? ledgerSummary.d0Roas * roasMult : null;
+                      return <Table.Summary.Cell key={key} index={idx} align="right"><span className="mono" style={roasStyle(v)}>{fmtPctRatio(v)}</span></Table.Summary.Cell>;
+                    }
+                    if (key === 'd3_roas') {
+                      const v = ledgerSummary.d3Roas !== null ? ledgerSummary.d3Roas * roasMult : null;
+                      return <Table.Summary.Cell key={key} index={idx} align="right"><span className="mono" style={roasStyle(v)}>{fmtPctRatio(v)}</span></Table.Summary.Cell>;
+                    }
+                    if (key === 'd7_roas') {
+                      const v = ledgerSummary.d7Roas !== null ? ledgerSummary.d7Roas * roasMult : null;
+                      return <Table.Summary.Cell key={key} index={idx} align="right"><span className="mono" style={roasStyle(v)}>{fmtPctRatio(v)}</span></Table.Summary.Cell>;
+                    }
+                    if (key === 'd30_roas') {
+                      const v = ledgerSummary.d30Roas !== null ? ledgerSummary.d30Roas * roasMult : null;
+                      return <Table.Summary.Cell key={key} index={idx} align="right"><span className="mono" style={roasStyle(v)}>{fmtPctRatio(v)}</span></Table.Summary.Cell>;
+                    }
+                    return (
+                      <Table.Summary.Cell key={key} index={idx}>
+                        <Text type="secondary" style={{ fontSize: 11 }}>加权汇总</Text>
+                      </Table.Summary.Cell>
+                    );
+                  })}
                 </Table.Summary.Row>
               </Table.Summary>
             ) : null

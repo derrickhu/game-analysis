@@ -2,6 +2,12 @@ import { CHANNEL_PLATFORMS, PLATFORM_LABEL, type PlatformFilter } from '../../sh
 import { getEnabledAnalyticsGames } from '../config/analytics-games';
 import { getDb, getMysqlPool, isMysqlMode } from '../db';
 import {
+  PROD_ENV_FILTER_SQL,
+  isGmUserKey,
+  normalizeIdentityForGmMatch,
+  resolveStitchedUserKey,
+} from '../identity-stitching';
+import {
   ensureLtvTables,
   getEarliestBusinessDailyRevenueDate,
   listBusinessDailyRevenue,
@@ -28,6 +34,10 @@ export interface HomePlatformDau {
   platform: HomePlatform;
   label: string;
   dau: number;
+  /** 当日该渠道活跃用户中看过 ≥1 次广告的人数（严格 ≤ dau，与 core-dashboard 同口径） */
+  ad_users: number;
+  /** 当日该渠道广告渗透率（%）：ad_users ÷ dau × 100 */
+  ad_penetration_rate: number;
   ad_show_cnt: number;
   /** 该平台昨天（T-1）流量主真实收入，元；Tap / 华为 / 快手暂无官方接口，固定 0 */
   t1_revenue_cny: number;
@@ -37,6 +47,10 @@ export interface HomeGameDau {
   game_key: string;
   display_name: string;
   total_dau: number;
+  /** 当日全部渠道看广活跃人数之和 */
+  total_ad_users: number;
+  /** 当日广告渗透率（%）：total_ad_users ÷ total_dau × 100 */
+  ad_penetration_rate: number;
   total_ad_show: number;
   /** 当月截至昨天（T-1）微信+抖音流量主真实收入，元 */
   month_t1_revenue_cny: number;
@@ -81,11 +95,12 @@ export interface HomeActivityTrend {
   total: number[];
 }
 
-/** 全部游戏的日活 / 曝光曲线。日活按渠道相加，和卡片上的总日活同一口径。 */
+/** 全部游戏的日活 / 看广人数 / 曝光曲线。按渠道相加，和卡片口径一致。 */
 export interface HomeActivityWindow {
   buckets: string[];
   dau: HomeActivityTrend;
   ad_show: HomeActivityTrend;
+  ad_users?: HomeActivityTrend;
 }
 
 /**
@@ -117,6 +132,10 @@ export interface HomeDauResult {
   monthly_trend: HomeMonthlyTrend;
   /** 全部游戏今日日活，等于各游戏卡片总日活之和 */
   today_total_dau: number;
+  /** 全部游戏今日看过 ≥1 次广告的活跃人数合计 */
+  today_total_ad_users: number;
+  /** 全工作室今日综合广告渗透率（%）：today_total_ad_users ÷ today_total_dau × 100 */
+  today_ad_penetration_rate: number;
   /** 全部游戏今日广告曝光次数 */
   today_total_ad_show: number;
   /** 活跃曲线起点（含今天） */
@@ -200,19 +219,17 @@ function listDayKeys(fromTs: number, toTs: number): string[] {
   return keys;
 }
 
-interface RawDauRow {
-  game_key: string;
-  platform: string;
+interface TodayStitchedCell {
   dau: number;
-}
-
-interface RawAdShowRow {
-  game_key: string;
-  platform: string;
+  ad_users: number;
   ad_show_cnt: number;
 }
 
 type SqlParam = string | number;
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
 
 async function queryGroupedRows<T extends Record<string, unknown>>(
   sql: string,
@@ -228,58 +245,167 @@ async function queryGroupedRows<T extends Record<string, unknown>>(
   return rows.map(mapRow);
 }
 
-async function queryTodayDauRows(fromTs: number, toTs: number, gameKeys: string[]): Promise<RawDauRow[]> {
-  if (gameKeys.length === 0 || toTs < fromTs) return [];
+/**
+ * 批量加载今日所有游戏的「身份归并 + 剔除 GM/测试环境」DAU、看广人数与曝光数：
+ * 保证总览主页与单游核心大盘 100% 同源无偏差，且 ad_users 严格 ≤ dau。
+ */
+async function queryTodayStitchedCells(
+  fromTs: number,
+  toTs: number,
+  gameKeys: string[],
+): Promise<Map<string, TodayStitchedCell>> {
+  const out = new Map<string, TodayStitchedCell>();
+  if (gameKeys.length === 0 || toTs < fromTs) return out;
 
   const placeholders = gameKeys.map(() => '?').join(', ');
   const platformPlaceholders = HOME_PLATFORMS.map(() => '?').join(', ');
+
+  // 1) 批量加载匿名→实名映射与 GM 剔除集（MySQL 模式下 2 次小查）
+  const anonByGame = new Map<string, Map<string, string>>();
+  const gmByGame = new Map<string, Set<string>>();
+  const globalGm = new Set<string>();
+
+  if (isMysqlMode()) {
+    const pool = await getMysqlPool();
+    const now = Date.now();
+    await Promise.all([
+      pool
+        .query(
+          `SELECT game_key, anonymous_id, user_id
+             FROM analytics_user_first_seen
+            WHERE game_key IN (${placeholders})
+              AND anonymous_id <> ''
+              AND user_id <> ''`,
+          gameKeys,
+        )
+        .then(([rows]) => {
+          for (const r of rows as Array<{ game_key: string; anonymous_id: string; user_id: string }>) {
+            let m = anonByGame.get(r.game_key);
+            if (!m) {
+              m = new Map();
+              anonByGame.set(r.game_key, m);
+            }
+            if (!m.has(r.anonymous_id)) m.set(r.anonymous_id, r.user_id);
+          }
+        })
+        .catch(() => {}),
+      pool
+        .query(
+          `SELECT game_key, account_id_norm, account_id
+             FROM game_gm_accounts
+            WHERE enabled = 1
+              AND (game_key = '*' OR game_key IN (${placeholders}))
+              AND (expires_at IS NULL OR expires_at = 0 OR expires_at > ?)`,
+          [...gameKeys, now],
+        )
+        .then(([rows]) => {
+          for (const r of rows as Array<{ game_key: string; account_id_norm?: string; account_id?: string }>) {
+            const a = normalizeIdentityForGmMatch(String(r.account_id_norm || ''));
+            const b = normalizeIdentityForGmMatch(String(r.account_id || ''));
+            if (r.game_key === '*') {
+              if (a) globalGm.add(a);
+              if (b) globalGm.add(b);
+            } else {
+              let set = gmByGame.get(r.game_key);
+              if (!set) {
+                set = new Set();
+                gmByGame.set(r.game_key, set);
+              }
+              if (a) set.add(a);
+              if (b) set.add(b);
+            }
+          }
+        })
+        .catch(() => {}),
+    ]);
+  }
+
+  // 2) 单次扫描今日 session_start + ad_show（仅生产流量）
   const sql = `
-    SELECT game_key,
-           platform,
-           COUNT(DISTINCT ${USER_KEY_SQL}) AS dau
+    SELECT game_key, platform, event_name, user_id, anonymous_id
       FROM analytics_events
-     WHERE event_name = ?
+     WHERE event_name IN (?, ?)
        AND event_ts BETWEEN ? AND ?
        AND game_key IN (${placeholders})
-       AND platform IN (${platformPlaceholders})
-     GROUP BY game_key, platform`;
-  const params = [SESSION_START, fromTs, toTs, ...gameKeys, ...HOME_PLATFORMS];
+       AND platform IN (${platformPlaceholders})${PROD_ENV_FILTER_SQL}`;
+  const params: SqlParam[] = [SESSION_START, AD_SHOW, fromTs, toTs, ...gameKeys, ...HOME_PLATFORMS];
 
-  return queryGroupedRows(sql, params, (r) => ({
-    game_key: String(r.game_key),
+  const rows = await queryGroupedRows(sql, params, (r) => ({
+    game_key: String(r.game_key || ''),
     platform: String(r.platform || ''),
-    dau: Number(r.dau || 0),
+    event_name: String(r.event_name || ''),
+    user_id: String(r.user_id || ''),
+    anonymous_id: String(r.anonymous_id || ''),
   }));
-}
 
-async function queryTodayAdShowRows(fromTs: number, toTs: number, gameKeys: string[]): Promise<RawAdShowRow[]> {
-  if (gameKeys.length === 0 || toTs < fromTs) return [];
+  // 先补今日同批次内新产生的 anonymous_id -> user_id 映射
+  for (const r of rows) {
+    if (r.anonymous_id && r.user_id) {
+      let m = anonByGame.get(r.game_key);
+      if (!m) {
+        m = new Map();
+        anonByGame.set(r.game_key, m);
+      }
+      m.set(r.anonymous_id, r.user_id);
+    }
+  }
 
-  const placeholders = gameKeys.map(() => '?').join(', ');
-  const platformPlaceholders = HOME_PLATFORMS.map(() => '?').join(', ');
-  const sql = `
-    SELECT game_key,
-           platform,
-           COUNT(*) AS ad_show_cnt
-      FROM analytics_events
-     WHERE event_name = ?
-       AND event_ts BETWEEN ? AND ?
-       AND game_key IN (${placeholders})
-       AND platform IN (${platformPlaceholders})
-     GROUP BY game_key, platform`;
-  const params = [AD_SHOW, fromTs, toTs, ...gameKeys, ...HOME_PLATFORMS];
+  const dauSets = new Map<string, Set<string>>();
+  const adSets = new Map<string, Set<string>>();
+  const showCounts = new Map<string, number>();
 
-  return queryGroupedRows(sql, params, (r) => ({
-    game_key: String(r.game_key),
-    platform: String(r.platform || ''),
-    ad_show_cnt: Number(r.ad_show_cnt || 0),
-  }));
+  for (const r of rows) {
+    const anonMap = anonByGame.get(r.game_key);
+    const uk = resolveStitchedUserKey(r.user_id, r.anonymous_id, anonMap || new Map());
+    if (!uk) continue;
+    if (isGmUserKey(uk, globalGm)) continue;
+    const gameGm = gmByGame.get(r.game_key);
+    if (gameGm && isGmUserKey(uk, gameGm)) continue;
+
+    const cellKey = `${r.game_key}\0${r.platform}`;
+    if (r.event_name === SESSION_START) {
+      let s = dauSets.get(cellKey);
+      if (!s) {
+        s = new Set();
+        dauSets.set(cellKey, s);
+      }
+      s.add(uk);
+    } else if (r.event_name === AD_SHOW) {
+      let s = adSets.get(cellKey);
+      if (!s) {
+        s = new Set();
+        adSets.set(cellKey, s);
+      }
+      s.add(uk);
+      showCounts.set(cellKey, (showCounts.get(cellKey) || 0) + 1);
+    }
+  }
+
+  const allKeys = new Set([...dauSets.keys(), ...showCounts.keys()]);
+  for (const cellKey of allKeys) {
+    const dauSet = dauSets.get(cellKey);
+    const adSet = adSets.get(cellKey);
+    let adInDau = 0;
+    if (dauSet && adSet) {
+      for (const uk of dauSet) {
+        if (adSet.has(uk)) adInDau += 1;
+      }
+    }
+    out.set(cellKey, {
+      dau: dauSet ? dauSet.size : 0,
+      ad_users: adInDau,
+      ad_show_cnt: showCounts.get(cellKey) || 0,
+    });
+  }
+
+  return out;
 }
 
 interface RawActivityRow {
   game_key: string;
   bucket: string;
   dau: number;
+  ad_users: number;
   ad_show_cnt: number;
 }
 
@@ -300,7 +426,8 @@ async function queryActivityByDay(gameKeys: string[], fromDate: string, toDate: 
     const sql = `
       SELECT game_key,
              date_key AS bucket,
-             SUM(CASE WHEN session_cnt > 0 THEN 1 ELSE 0 END) AS dau,
+             SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS dau,
+             SUM(CASE WHEN is_active = 1 AND ad_show_cnt > 0 THEN 1 ELSE 0 END) AS ad_users,
              SUM(ad_show_cnt) AS ad_show_cnt
         FROM analytics_user_daily
        WHERE date_key BETWEEN ? AND ?
@@ -311,6 +438,7 @@ async function queryActivityByDay(gameKeys: string[], fromDate: string, toDate: 
       game_key: String(row.game_key),
       bucket: String(row.bucket),
       dau: Number(row.dau || 0),
+      ad_users: Number(row.ad_users || 0),
       ad_show_cnt: Number(row.ad_show_cnt || 0),
     }));
   } catch (error) {
@@ -340,6 +468,7 @@ async function queryActivityByMonth(gameKeys: string[], fromDate: string, toDate
       game_key: String(row.game_key),
       bucket: String(row.bucket),
       dau: Number(row.dau || 0),
+      ad_users: 0,
       ad_show_cnt: 0,
     }));
   } catch (error) {
@@ -533,10 +662,9 @@ export async function getHomeDau(now = Date.now()): Promise<HomeDauResult> {
   const activityDayKeys = listDayKeys(activityDailyFromTs, fromTs);
   const onlineSamples = listOnlineSamples(now - ONLINE_CURVE_MS, now);
   const onlineQueryFrom = Math.max(0, (onlineSamples[0]?.endTs || now) - ONLINE_BUCKET_MS);
-  const [dauRows, adShowRows, revenueMap, monthlyRowsRaw, dailyRows, activityDailyRows, activityMonthRows, onlineRows, onlineNowRows, earliestRevenueDate] =
+  const [todayCells, revenueMap, monthlyRowsRaw, dailyRows, activityDailyRows, activityMonthRows, onlineRows, onlineNowRows, earliestRevenueDate] =
     await Promise.all([
-      queryTodayDauRows(fromTs, toTs, gameKeys),
-      queryTodayAdShowRows(fromTs, toTs, gameKeys),
+      queryTodayStitchedCells(fromTs, toTs, gameKeys),
       sumBusinessDailyRevenueByGame(gameKeys, monthFromDate, monthT1Date),
       listBusinessMonthlyRevenue(gameKeys, fromMonth, toMonth),
       listBusinessDailyRevenue(gameKeys, dailyFromDate, monthT1Date),
@@ -559,16 +687,6 @@ export async function getHomeDau(now = Date.now()): Promise<HomeDauResult> {
     monthlyRows = await listBusinessMonthlyRevenue(gameKeys, fromMonth, toMonth);
   }
 
-  const dauMap = new Map<string, number>();
-  for (const row of dauRows) {
-    if (!(HOME_PLATFORMS as readonly string[]).includes(row.platform)) continue;
-    dauMap.set(`${row.game_key}\0${row.platform}`, row.dau);
-  }
-  const adShowMap = new Map<string, number>();
-  for (const row of adShowRows) {
-    if (!(HOME_PLATFORMS as readonly string[]).includes(row.platform)) continue;
-    adShowMap.set(`${row.game_key}\0${row.platform}`, row.ad_show_cnt);
-  }
   const t1RevenueByGame = new Map<string, { wechat_cny: number; douyin_cny: number }>();
   for (const row of dailyRows) {
     if (row.date_key !== monthT1Date) continue;
@@ -580,19 +698,27 @@ export async function getHomeDau(now = Date.now()): Promise<HomeDauResult> {
 
   const games: HomeGameDau[] = enabled.map((g) => {
     const t1Channel = t1RevenueByGame.get(g.gameKey);
-    const platforms: HomePlatformDau[] = HOME_PLATFORMS.map((platform) => ({
-      platform,
-      label: PLATFORM_LABEL[platform],
-      dau: dauMap.get(`${g.gameKey}\0${platform}`) || 0,
-      ad_show_cnt: adShowMap.get(`${g.gameKey}\0${platform}`) || 0,
-      t1_revenue_cny:
-        platform === 'wechat'
-          ? t1Channel?.wechat_cny || 0
-          : platform === 'douyin'
-            ? t1Channel?.douyin_cny || 0
-            : 0,
-    }));
+    const platforms: HomePlatformDau[] = HOME_PLATFORMS.map((platform) => {
+      const cell = todayCells.get(`${g.gameKey}\0${platform}`);
+      const dau = cell?.dau || 0;
+      const ad_users = cell?.ad_users || 0;
+      return {
+        platform,
+        label: PLATFORM_LABEL[platform],
+        dau,
+        ad_users,
+        ad_penetration_rate: dau > 0 ? round2((ad_users / dau) * 100) : 0,
+        ad_show_cnt: cell?.ad_show_cnt || 0,
+        t1_revenue_cny:
+          platform === 'wechat'
+            ? t1Channel?.wechat_cny || 0
+            : platform === 'douyin'
+              ? t1Channel?.douyin_cny || 0
+              : 0,
+      };
+    });
     const total_dau = platforms.reduce((sum, p) => sum + p.dau, 0);
+    const total_ad_users = platforms.reduce((sum, p) => sum + p.ad_users, 0);
     const total_ad_show = platforms.reduce((sum, p) => sum + p.ad_show_cnt, 0);
     const channel = revenueMap.get(g.gameKey);
     const month_t1_revenue_cny = channel?.total_cny || 0;
@@ -600,6 +726,8 @@ export async function getHomeDau(now = Date.now()): Promise<HomeDauResult> {
       game_key: g.gameKey,
       display_name: g.displayName,
       total_dau,
+      total_ad_users,
+      ad_penetration_rate: total_dau > 0 ? round2((total_ad_users / total_dau) * 100) : 0,
       total_ad_show,
       month_t1_revenue_cny,
       platforms,
@@ -666,13 +794,17 @@ export async function getHomeDau(now = Date.now()): Promise<HomeDauResult> {
   const activityByDay = indexActivityRows(activityDailyRows);
   const activityDauByMonth = indexActivityRows(activityMonthRows);
   const liveByGame = new Map(games.map((game) => [game.game_key, game]));
-  const pickDailyActivity = (metric: 'dau' | 'ad') => (gameKey: string, bucket: string) => {
+  const pickDailyActivity = (metric: 'dau' | 'ad' | 'ad_users') => (gameKey: string, bucket: string) => {
     if (bucket === todayKey) {
       const live = liveByGame.get(gameKey);
-      return metric === 'dau' ? live?.total_dau || 0 : live?.total_ad_show || 0;
+      if (metric === 'dau') return live?.total_dau || 0;
+      if (metric === 'ad_users') return live?.total_ad_users || 0;
+      return live?.total_ad_show || 0;
     }
     const point = activityByDay.get(gameKey)?.get(bucket);
-    return metric === 'dau' ? point?.dau || 0 : point?.ad_show_cnt || 0;
+    if (metric === 'dau') return point?.dau || 0;
+    if (metric === 'ad_users') return point?.ad_users || 0;
+    return point?.ad_show_cnt || 0;
   };
   const pickMonthAds = (gameKey: string, bucket: string) => {
     let total = 0;
@@ -690,6 +822,7 @@ export async function getHomeDau(now = Date.now()): Promise<HomeDauResult> {
     buckets: activityDayKeys,
     dau: buildActivityTrend(activityDayKeys, games, pickDailyActivity('dau')),
     ad_show: buildActivityTrend(activityDayKeys, games, pickDailyActivity('ad')),
+    ad_users: buildActivityTrend(activityDayKeys, games, pickDailyActivity('ad_users')),
   };
   const activityMonthly: HomeActivityWindow = {
     buckets: monthKeys,
@@ -701,6 +834,9 @@ export async function getHomeDau(now = Date.now()): Promise<HomeDauResult> {
     ad_show: buildActivityTrend(monthKeys, games, pickMonthAds),
   };
   const today_total_dau = games.reduce((sum, game) => sum + game.total_dau, 0);
+  const today_total_ad_users = games.reduce((sum, game) => sum + game.total_ad_users, 0);
+  const today_ad_penetration_rate =
+    today_total_dau > 0 ? round2((today_total_ad_users / today_total_dau) * 100) : 0;
   const today_total_ad_show = games.reduce((sum, game) => sum + game.total_ad_show, 0);
   const onlineByBucket = new Map<string, Map<number, number>>();
   for (const row of onlineRows) {
@@ -729,6 +865,8 @@ export async function getHomeDau(now = Date.now()): Promise<HomeDauResult> {
     daily_trend: { days: dayKeys, ...dailyTrend },
     monthly_trend: { months: monthKeys, ...monthlyTrend },
     today_total_dau,
+    today_total_ad_users,
+    today_ad_penetration_rate,
     today_total_ad_show,
     activity_daily_from_date: activityDayKeys[0] || todayKey,
     activity_daily: activityDaily,

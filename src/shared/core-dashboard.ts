@@ -58,6 +58,48 @@ export interface CoreDashboardRetention {
   share_per_user: number;
 }
 
+export interface CoreDashboardAdDepthBin {
+  key: 'zero' | '1' | '2_3' | '4_9' | '10_plus';
+  label: string;
+  users: number;
+  share: number;
+  tone: 'muted' | 'blue' | 'teal' | 'amber' | 'purple';
+}
+
+export interface CoreDashboardTechHealth {
+  boot_p50_ms: number | null;
+  boot_p90_ms: number | null;
+  boot_stage: string;
+  error_users: number;
+  error_cnt: number;
+  error_rate: number | null;
+  sdk_dropped_cnt: number;
+  openid_coverage_rate: number | null;
+  latest_app_version: string;
+  sample_days: number;
+}
+
+export interface CoreDashboardAnomalyItem {
+  anomaly_key: string;
+  severity: 'P0' | 'P1' | 'P2';
+  category: string;
+  title: string;
+  detail: string;
+}
+
+export interface CoreDashboardDataHealth {
+  status: 'healthy' | 'warning' | 'critical';
+  dau_source: 'user_daily_stitched' | 'realtime_stitched' | 'hybrid_stitched';
+  revenue_truth: 'settled' | 'partial_settled' | 'pending_t1' | 'iap_only' | 'unsupported';
+  gm_excluded: boolean;
+  identity_stitched: boolean;
+  p0_count: number;
+  p1_count: number;
+  p2_count: number;
+  anomalies: CoreDashboardAnomalyItem[];
+  tech: CoreDashboardTechHealth;
+}
+
 export interface CoreDashboardMonetization {
   /** 窗口内官方已结算收入（流量主 T+1 真实收入 + 真实 IAP）；未出账或无官方账单渠道且无 IAP 时为 null，绝不拿估算假钱充数 */
   revenue_cny: number | null;
@@ -94,21 +136,33 @@ export interface CoreDashboardMonetization {
   ecpm_cny: number | null;
   prev_ecpm_cny: number | null;
   ecpm_source: 'publisher_settled' | 'pending' | 'no_impressions' | 'unsupported';
+  /** 窗口内有 ad_show 的全部去重用户数（含跨日未触发 session_start 用户） */
   ad_uau: number;
+  /** 当期 DAU 活跃用户中实际看过 ≥1 次广告的人数（严格 ≤ dau，与 ad_penetration_rate 分子完全一致） */
+  ad_users_in_dau: number;
+  /** 当期活跃但未看过任何广告的人数（dau - ad_users_in_dau） */
+  zero_ad_users: number;
+  prev_ad_users_in_dau: number | null;
+  /** 广告渗透率（%）：ad_users_in_dau ÷ dau × 100，精准可验算 */
   ad_penetration_rate: number;
   prev_ad_penetration_rate: number | null;
+  /** 广告观看深度分布（0次零广 / 1次 / 2-3次 / 4-9次 / 10+次），各档人数之和严格等于 dau */
+  ad_depth_bins: CoreDashboardAdDepthBin[];
   ad_show_cnt: number;
   ad_request_cnt: number;
   ad_complete_cnt: number;
   imps_per_dau: number;
   prev_imps_per_dau: number | null;
   imps_per_ad_user: number;
-  client_fill_rate: number;
+  /** 客户端请求→展示填充率（%）；若客户端未埋 ad_request 则返回 null，绝不误显 0% */
+  client_fill_rate: number | null;
   prev_client_fill_rate: number | null;
   publisher_exposure_rate: number | null;
+  publisher_exposure_scope: 'window' | 'trailing_7d' | 'none';
   publisher_req_succ_cnt: number;
   publisher_exposure_cnt: number;
-  completion_rate: number;
+  /** 广告完播率（%）；无展示时返回 null */
+  completion_rate: number | null;
   prev_completion_rate: number | null;
 }
 
@@ -162,7 +216,12 @@ export interface CoreDashboardDailyRow {
   ecpm_cny: number | null;
   cpi_cny: number | null;
   ad_show_cnt: number;
+  ad_users: number;
+  zero_ad_users: number;
   ad_penetration_rate: number | null;
+  imps_per_dau: number;
+  imps_per_ad_user: number;
+  publisher_exposure_rate: number | null;
   d1_retention: number | null;
   d1_ready: boolean;
   d1_live: boolean;
@@ -233,6 +292,7 @@ export interface CoreDashboardResponse {
     peak_label: string;
     points: CoreDashboardOnlinePoint[];
   };
+  data_health?: CoreDashboardDataHealth;
   code?: string;
   error?: string;
 }
