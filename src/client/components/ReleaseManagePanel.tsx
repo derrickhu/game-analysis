@@ -124,8 +124,15 @@ function formatElapsed(ts: number | null | undefined): string {
   return remHours > 0 ? `${days}天${remHours}小时` : `${days}天`;
 }
 
+function getEffectiveRelease(row: GameReleaseOverviewRow, platform: ReleasePlatform) {
+  if (platform === 'douyin') {
+    return row.active_douyin_audit_release || row.latest_douyin_release;
+  }
+  return row.active_audit_release || row.latest_release;
+}
+
 function getRowActionRank(row: GameReleaseOverviewRow, platform: ReleasePlatform): number {
-  const rel = platform === 'douyin' ? row.latest_douyin_release : row.latest_release;
+  const rel = getEffectiveRelease(row, platform);
   const dyAudit = platform === 'douyin' ? row.douyin_live?.audit_status : null;
   if (rel?.stage === 'audit_approved' || rel?.stage === 'gray_releasing' || dyAudit?.status === 0) {
     return 0;
@@ -446,7 +453,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
       updated_at: number;
     }> = [];
     for (const row of filteredRows) {
-      const rel = activePlatform === 'douyin' ? row.latest_douyin_release : row.latest_release;
+      const rel = getEffectiveRelease(row, activePlatform);
       if (!rel) continue;
       const dyAudit = activePlatform === 'douyin' ? row.douyin_live?.audit_status : null;
       if (rel.stage === 'audit_approved' || rel.stage === 'gray_releasing' || dyAudit?.status === 0) {
@@ -981,10 +988,15 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
       width: 260,
       render: (_, row) => {
         const wl = row.wechat_live;
-        const rel = row.latest_release;
-        const expVer = wl.exp_version || rel?.version || '';
-        const expDesc = wl.exp_desc || rel?.description || '';
-        const expTime = wl.exp_commit_time || rel?.updated_at || null;
+        const activeAudit = row.active_audit_release || null;
+        const rel = activeAudit || row.latest_release;
+        const latestTrial = row.latest_release;
+        const hasNewerTrial = Boolean(
+          activeAudit && latestTrial && latestTrial.version !== activeAudit.version,
+        );
+        const expVer = activeAudit?.version || wl.exp_version || rel?.version || '';
+        const expDesc = rel?.description || wl.exp_desc || '';
+        const expTime = rel?.updated_at || wl.exp_commit_time || null;
         if (!expVer && !wl.audit_status) {
           return (
             <Text type="secondary" style={{ fontSize: 12 }}>
@@ -1000,7 +1012,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
             <Space size={6} wrap>
               {expVer && (
                 <Text strong style={{ fontSize: 13 }}>
-                  体验 v{expVer}
+                  {activeAudit ? `在审 v${expVer}` : `体验 v${expVer}`}
                 </Text>
               )}
               {wl.audit_status ? (
@@ -1021,6 +1033,11 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
                   {meta.label}
                 </Tag>
               ) : null}
+              {hasNewerTrial && latestTrial && (
+                <Tag color="default" style={{ marginInlineEnd: 0 }}>
+                  新包 v{latestTrial.version}
+                </Tag>
+              )}
               {rel && rel.stage === 'gray_releasing' && rel.gray_percent > 0 && (
                 <Tag color="purple" style={{ marginInlineEnd: 0 }}>
                   {rel.gray_percent}%
@@ -1175,10 +1192,11 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
       width: 280,
       render: (_, row) => {
         const dl = row.douyin_live;
-        const rel = row.latest_douyin_release;
-        const expVer = dl?.exp_version || rel?.version || '';
-        const expDesc = dl?.exp_desc || rel?.description || '';
-        const expTime = dl?.exp_commit_time || rel?.updated_at || null;
+        const activeDyAudit = row.active_douyin_audit_release || null;
+        const rel = activeDyAudit || row.latest_douyin_release;
+        const expVer = activeDyAudit?.version || dl?.exp_version || rel?.version || '';
+        const expDesc = rel?.description || dl?.exp_desc || '';
+        const expTime = rel?.updated_at || dl?.exp_commit_time || null;
         const expChannel = dl?.exp_channel || rel?.test_channel || '';
         const qrExpire = dl?.exp_qr_expire_at ?? rel?.qr_expire_at ?? null;
         const isExpired = Boolean(qrExpire && qrExpire < Date.now());

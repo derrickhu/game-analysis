@@ -2229,6 +2229,47 @@ export async function getReleaseOverview(opts?: { refreshWechat?: boolean; refre
       (x) => x.stage === 'trial_verified' || x.stage === 'audit_approved' || x.stage === 'gray_releasing',
     ).length;
 
+    const pickActiveAuditRelease = (
+      list: GameReleaseRecord[],
+      liveOnlineVersion: string,
+    ): GameReleaseRecord | null => {
+      const releasedVersions = list
+        .filter((x) => x.stage === 'released')
+        .map((x) => x.version);
+      if (liveOnlineVersion) releasedVersions.push(liveOnlineVersion);
+      releasedVersions.sort((a, b) => compareSemverStr(b, a));
+      const maxOnlineVer = releasedVersions[0] || '';
+
+      const isActiveCandidate = (x: GameReleaseRecord): boolean => {
+        if (x.stage !== 'audit_approved' && x.stage !== 'gray_releasing' && x.stage !== 'audit_submitted') {
+          return false;
+        }
+        if (maxOnlineVer && compareSemverStr(x.version, maxOnlineVer) <= 0) {
+          return false;
+        }
+        return true;
+      };
+
+      const candidates = list.filter(isActiveCandidate);
+      if (!candidates.length) return null;
+      const stagePriority = (s: ReleaseStage): number => {
+        if (s === 'audit_approved' || s === 'gray_releasing') return 0;
+        if (s === 'audit_submitted') return 1;
+        return 2;
+      };
+      candidates.sort((a, b) => {
+        const pa = stagePriority(a.stage);
+        const pb = stagePriority(b.stage);
+        if (pa !== pb) return pa - pb;
+        const verCmp = compareSemverStr(b.version, a.version);
+        return verCmp !== 0 ? verCmp : b.updated_at - a.updated_at;
+      });
+      return candidates[0] || null;
+    };
+
+    const activeWxAudit = pickActiveAuditRelease(wxList, wechatLive.online_version || '');
+    const activeDyAudit = pickActiveAuditRelease(dyList, douyinLive.online_version || '');
+
     return {
       game_key: g.gameKey,
       display_name: g.displayName,
@@ -2239,6 +2280,8 @@ export async function getReleaseOverview(opts?: { refreshWechat?: boolean; refre
       douyin_live: douyinLive,
       latest_release: wxList[0] || null,
       latest_douyin_release: latestDy,
+      active_audit_release: activeWxAudit,
+      active_douyin_audit_release: activeDyAudit,
       control,
       pending_qa_count: pendingQaCount,
       ready_to_release_count: readyToReleaseCount,

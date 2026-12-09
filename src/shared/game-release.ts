@@ -355,6 +355,10 @@ export interface GameReleaseOverviewRow {
   douyin_live: DouyinLiveVersionSnapshot;
   latest_release: GameReleaseRecord | null;
   latest_douyin_release: GameReleaseRecord | null;
+  /** 微信当前在途审核/待发外网版本（audit_approved / gray_releasing / audit_submitted），不会被后续新上传的体验版覆盖隐藏 */
+  active_audit_release?: GameReleaseRecord | null;
+  /** 抖音当前在途审核/待发外网版本（audit_approved / gray_releasing / audit_submitted），不会被后续新上传的测试版覆盖隐藏 */
+  active_douyin_audit_release?: GameReleaseRecord | null;
   control: GameReleaseControlRecord;
   pending_qa_count: number;
   ready_to_release_count: number;
