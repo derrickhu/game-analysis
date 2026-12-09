@@ -22,6 +22,7 @@ import {
 } from '../shared/game-release';
 import { getGameDescriptor, resolveCanonicalGameKey } from '../shared/games';
 import { getMysqlPool } from './db';
+import { fetchWechatLiveVersionSnapshot } from './wechat-open-platform';
 
 const RUNNER_ONLINE_TTL_MS = 45_000;
 const JOB_STALE_TIMEOUT_MS = 12 * 60_000;
@@ -488,14 +489,26 @@ async function syncLedgerOnRunnerSuccess(
 
   if (job.action === 'submit_audit' && relId) {
     const autoPub = Boolean(job.options?.auto_publish);
+    // 微信提审成功瞬间记录当前微信回滚历史顶部 app_version 基准，用于后续 0 玩家自动感知「已发外网」
+    let baselineAppVer: number | null = null;
+    if (job.platform === 'wechat') {
+      try {
+        const snap = await fetchWechatLiveVersionSnapshot(job.game_key, { forceRefresh: true });
+        const topAppVer = Number(snap.history_versions?.[0]?.app_version || 0);
+        if (topAppVer > 0) baselineAppVer = topAppVer;
+      } catch {
+        // ignore transient fetch failure; next overview/detail refresh backfills baseline
+      }
+    }
     await pool.query(
       `UPDATE game_releases
           SET stage = 'audit_submitted',
               wx_audit_status = ?,
               wx_audit_reason = '',
+              wx_baseline_app_version = COALESCE(?, wx_baseline_app_version),
               updated_at = ?
         WHERE id = ?`,
-      [autoPub ? 'submitted_auto_publish' : 'submitted', now, relId],
+      [autoPub ? 'submitted_auto_publish' : 'submitted', baselineAppVer, now, relId],
     );
   } else if (job.action === 'undo_audit' && relId) {
     await pool.query(

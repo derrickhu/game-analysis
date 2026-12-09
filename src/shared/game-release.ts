@@ -145,6 +145,7 @@ export interface GameReleaseRecord {
   wx_audit_status: string;
   wx_audit_reason: string;
   wx_app_version: number | null;
+  wx_baseline_app_version?: number | null;
   gray_percent: number;
   qr_data_url?: string;
   qr_short_url?: string;

@@ -23,6 +23,7 @@ import {
   type ReleasePlatform,
   type ReleaseQaStatus,
   type ReleaseStage,
+  type WechatLiveVersionSnapshot,
 } from '../shared/game-release';
 import { ALL_GAMES, getGameDescriptor, resolveCanonicalGameKey } from '../shared/games';
 import { getMysqlPool } from './db';
@@ -140,6 +141,7 @@ export async function ensureGameReleaseTables(): Promise<void> {
       ['qr_short_url', "VARCHAR(512) NOT NULL DEFAULT ''"],
       ['qr_expire_at', 'BIGINT NULL'],
       ['test_channel', "VARCHAR(32) NOT NULL DEFAULT ''"],
+      ['wx_baseline_app_version', 'BIGINT NULL'],
     ];
     for (const [col, def] of extraCols) {
       const [cols] = await pool.query(
@@ -211,6 +213,8 @@ function mapReleaseRow(row: Record<string, unknown>): GameReleaseRecord {
     wx_audit_status: String(row.wx_audit_status || ''),
     wx_audit_reason: String(row.wx_audit_reason || ''),
     wx_app_version: row.wx_app_version != null ? Number(row.wx_app_version) : null,
+    wx_baseline_app_version:
+      row.wx_baseline_app_version != null ? Number(row.wx_baseline_app_version) : null,
     gray_percent: Number(row.gray_percent || 0),
     qr_data_url: String(row.qr_data_url || ''),
     qr_short_url: String(row.qr_short_url || ''),
@@ -1874,6 +1878,208 @@ async function reconcileWechatExpAndAuditWithLedger(
   }
 }
 
+interface TelemetryOnlineVersionInfo {
+  version: string;
+  lastTs: number;
+  events: number;
+}
+
+const TELEMETRY_RELEASE_CACHE_TTL_MS = 60_000;
+let telemetryReleaseCache: { fetchedAt: number; map: Map<string, TelemetryOnlineVersionInfo> } | null = null;
+
+function isValidReleaseSemver(ver: string): boolean {
+  const s = String(ver || '').trim().replace(/^v/i, '');
+  if (!s || s === '0.0.0' || s === '0.1.0' || s === '1.0.0') return false;
+  return /^\d+\.\d+(?:\.\d+)?$/.test(s);
+}
+
+/**
+ * 信号 1：从真实微信正式版玩家埋点（params_json._env = 'release'）聚合各游戏当前真实外网版本号。
+ * 60 秒内存缓存；用户点「刷新」(forceRefresh=true) 时立即实时查询。
+ */
+async function fetchTelemetryWechatReleaseVersions(
+  forceRefresh = false,
+): Promise<Map<string, TelemetryOnlineVersionInfo>> {
+  const now = Date.now();
+  if (!forceRefresh && telemetryReleaseCache && now - telemetryReleaseCache.fetchedAt < TELEMETRY_RELEASE_CACHE_TTL_MS) {
+    return telemetryReleaseCache.map;
+  }
+  const map = new Map<string, TelemetryOnlineVersionInfo>();
+  try {
+    const pool = await getMysqlPool();
+    const sinceTs = now - 14 * 24 * 3600 * 1000;
+    const [rows] = await pool.query(
+      `SELECT game_key, app_version, MAX(event_ts) AS last_ts, COUNT(*) AS evs
+         FROM analytics_events
+        WHERE event_ts >= ?
+          AND JSON_UNQUOTE(JSON_EXTRACT(params_json, '$._env')) = 'release'
+          AND LOWER(IFNULL(platform, '')) IN ('wechat', 'wx', 'weixin', 'minigame')
+          AND IFNULL(app_version, '') NOT IN ('', '0.0.0', '0.1.0', '1.0.0')
+        GROUP BY game_key, app_version`,
+      [sinceTs],
+    );
+    for (const r of rows as Array<Record<string, unknown>>) {
+      const gk = resolveCanonicalGameKey(String(r.game_key || ''));
+      const ver = String(r.app_version || '').trim().replace(/^v/i, '');
+      const lastTs = Number(r.last_ts || 0);
+      const events = Number(r.evs || 0);
+      if (!gk || !isValidReleaseSemver(ver) || events < 1) continue;
+      const prev = map.get(gk);
+      if (!prev || compareSemverStr(ver, prev.version) > 0) {
+        map.set(gk, { version: ver, lastTs, events });
+      }
+    }
+  } catch {
+    // 若埋点表暂不可用，不影响主流程，退回已有缓存或空表
+    if (telemetryReleaseCache) return telemetryReleaseCache.map;
+  }
+  telemetryReleaseCache = { fetchedAt: now, map };
+  return map;
+}
+
+/**
+ * 双信号自动检测微信实际外网版本并自动把已发布版本推进为 released：
+ *   - 信号 1（真实正式版玩家上报 _env='release'）：只要真实玩家启动了新正式版，直接锁定精确外网版本号并自动推进台账；
+ *   - 信号 2（微信官方 /wxa/getrevertcoderelease 历史回滚基准递增）：提审时记录 wx_baseline_app_version，
+ *     只要微信发布后 history_versions[0].app_version 严格大于基准，0 玩家也能在刷新瞬间自动识别已发外网！
+ */
+async function autoDetectAndSyncWechatOnline(
+  gameKey: string,
+  wechatLive: WechatLiveVersionSnapshot,
+  wxList: GameReleaseRecord[],
+  telemetryMap: Map<string, TelemetryOnlineVersionInfo>,
+): Promise<boolean> {
+  const pool = await getMysqlPool();
+  const now = Date.now();
+  let mutated = false;
+
+  const telemetry = telemetryMap.get(gameKey) || null;
+  const topHist = wechatLive.history_versions?.[0];
+  const currentTopAppVer = Number(topHist?.app_version || 0);
+
+  // 信号 1：真实微信正式版玩家上报版本 → 自动推进同版本或更低版本的未闭环台账为 released
+  if (telemetry && isValidReleaseSemver(telemetry.version)) {
+    for (const item of wxList) {
+      if (
+        item.stage !== 'released' &&
+        item.stage !== 'rolled_back' &&
+        compareSemverStr(telemetry.version, item.version) >= 0
+      ) {
+        const isExact = compareSemverStr(telemetry.version, item.version) === 0;
+        if (!isExact && item.stage !== 'audit_submitted' && item.stage !== 'audit_approved') continue;
+        await pool.query(
+          `UPDATE game_releases
+              SET stage = 'released',
+                  qa_status = CASE WHEN qa_status = 'pending' THEN 'approved' ELSE qa_status END,
+                  wx_audit_status = 'released',
+                  wx_app_version = COALESCE(wx_app_version, ?),
+                  released_at = COALESCE(released_at, ?),
+                  updated_at = ?
+            WHERE id = ? AND stage <> 'released'`,
+          [currentTopAppVer > 0 ? currentTopAppVer : null, telemetry.lastTs || now, now, item.id],
+        );
+        item.stage = 'released';
+        item.wx_audit_status = 'released';
+        item.released_at = item.released_at || telemetry.lastTs || now;
+        item.updated_at = now;
+        mutated = true;
+        await appendReleaseLog({
+          gameKey,
+          releaseId: item.id,
+          version: item.version,
+          action: 'auto_sync_released',
+          actor: '系统自动同步',
+          source: 'system',
+          result: 'ok',
+          detail: `检测到微信正式版玩家已运行 v${telemetry.version}，自动更新 v${item.version} 为已发外网`,
+        }).catch(() => {});
+      }
+    }
+  }
+
+  // 信号 2：微信官方回滚历史 app_version 基准递增（0 玩家也可瞬间感知已发外网）
+  const activeSubmitted = wxList
+    .filter((x) => x.stage === 'audit_submitted' || x.stage === 'audit_approved')
+    .sort((a, b) => compareSemverStr(b.version, a.version) || b.updated_at - a.updated_at)[0];
+
+  if (activeSubmitted && currentTopAppVer > 0) {
+    const baseline = Number(activeSubmitted.wx_baseline_app_version || 0);
+    if (baseline > 0 && currentTopAppVer > baseline) {
+      await pool.query(
+        `UPDATE game_releases
+            SET stage = 'released',
+                qa_status = CASE WHEN qa_status = 'pending' THEN 'approved' ELSE qa_status END,
+                wx_audit_status = 'released',
+                wx_app_version = COALESCE(wx_app_version, ?),
+                released_at = COALESCE(released_at, ?),
+                updated_at = ?
+          WHERE id = ? AND stage IN ('audit_submitted', 'audit_approved')`,
+        [currentTopAppVer + 1, now, now, activeSubmitted.id],
+      );
+      activeSubmitted.stage = 'released';
+      activeSubmitted.wx_audit_status = 'released';
+      activeSubmitted.released_at = activeSubmitted.released_at || now;
+      activeSubmitted.updated_at = now;
+      mutated = true;
+      await appendReleaseLog({
+        gameKey,
+        releaseId: activeSubmitted.id,
+        version: activeSubmitted.version,
+        action: 'auto_sync_released',
+        actor: '系统自动同步',
+        source: 'system',
+        result: 'ok',
+        detail: `微信线上版本已更新（回滚基准 #${baseline} → #${currentTopAppVer}），自动更新 v${activeSubmitted.version} 为已发外网`,
+      }).catch(() => {});
+    } else if (baseline === 0) {
+      // 首次补录基准水位，供下次发外网自动识别
+      await pool
+        .query(`UPDATE game_releases SET wx_baseline_app_version = ? WHERE id = ? AND wx_baseline_app_version IS NULL`, [
+          currentTopAppVer,
+          activeSubmitted.id,
+        ])
+        .catch(() => {});
+      activeSubmitted.wx_baseline_app_version = currentTopAppVer;
+    }
+  }
+
+  // 合成最准确的外网正式版本号回填到 wechatLive.online_version（供小程序与经分 Web 直接展示）
+  const latestReleasedRec = wxList
+    .filter((x) => x.stage === 'released')
+    .sort((a, b) => compareSemverStr(b.version, a.version) || b.updated_at - a.updated_at)[0];
+
+  const candidates = [
+    wechatLive.online_version,
+    telemetry?.version || '',
+    latestReleasedRec?.version || '',
+  ].filter((v) => isValidReleaseSemver(v));
+
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => compareSemverStr(b, a));
+    const bestOnline = candidates[0];
+    if (!wechatLive.online_version || compareSemverStr(bestOnline, wechatLive.online_version) > 0) {
+      wechatLive.online_version = bestOnline;
+      if (!wechatLive.online_commit_time) {
+        wechatLive.online_commit_time =
+          (telemetry && telemetry.version === bestOnline ? telemetry.lastTs : null) ||
+          (latestReleasedRec && latestReleasedRec.version === bestOnline ? latestReleasedRec.released_at : null);
+      }
+    }
+  }
+
+  if (mutated && wechatLive.online_version) {
+    await updateGameReleaseControl(gameKey, {
+      latest_version: wechatLive.online_version,
+      gray_percent: 0,
+      channel: 'release',
+      actor: '系统自动同步',
+      source: 'system',
+    }).catch(() => {});
+  }
+
+  return mutated;
+}
+
 /**
  * 自动将微信线上真实已发布版本与本地 game_releases 台账对账：
  * 若微信线上版本号已包含某条未闭环记录，则自动将其推进为 released，保证多端状态真实一致。
@@ -1933,13 +2139,15 @@ export async function getReleaseOverview(opts?: { refreshWechat?: boolean; refre
   await ensureGameReleaseTables();
   const pool = await getMysqlPool();
 
-  const [[releaseRows], [controlRows], openPlatform, douyinOpenPlatform, runnerStatus] = await Promise.all([
-    pool.query(`SELECT * FROM game_releases ORDER BY updated_at DESC`),
-    pool.query(`SELECT * FROM game_release_controls`),
-    getOpenPlatformStatusSummary(),
-    getDouyinOpenPlatformStatusSummary(),
-    getRunnerStatusSummary(),
-  ]);
+  const [[releaseRows], [controlRows], openPlatform, douyinOpenPlatform, runnerStatus, telemetryReleaseMap] =
+    await Promise.all([
+      pool.query(`SELECT * FROM game_releases ORDER BY updated_at DESC`),
+      pool.query(`SELECT * FROM game_release_controls`),
+      getOpenPlatformStatusSummary(),
+      getDouyinOpenPlatformStatusSummary(),
+      getRunnerStatusSummary(),
+      fetchTelemetryWechatReleaseVersions(Boolean(opts?.refreshWechat)),
+    ]);
 
   const releasesByGame = new Map<string, GameReleaseRecord[]>();
   for (const r of releaseRows as Array<Record<string, unknown>>) {
@@ -1992,6 +2200,8 @@ export async function getReleaseOverview(opts?: { refreshWechat?: boolean; refre
         wechatLive.audit_status,
       ).catch(() => {});
     }
+
+    await autoDetectAndSyncWechatOnline(g.gameKey, wechatLive, wxList, telemetryReleaseMap).catch(() => {});
 
     for (const item of wxList) {
       if (
@@ -2079,12 +2289,13 @@ export async function getGameReleaseDetail(
     return cmp !== 0 ? cmp : b.updated_at - a.updated_at;
   });
 
-  const [wechatLive, douyinLive] = await Promise.all([
+  const [wechatLive, douyinLive, telemetryReleaseMap] = await Promise.all([
     fetchWechatLiveVersionSnapshot(gameKey, { forceRefresh: opts?.refreshWechat }),
     fetchDouyinLiveVersionSnapshot(gameKey, {
       forceRefresh: opts?.refreshDouyin || (platform === 'douyin' && opts?.refreshWechat),
       latestReported: dyAll[0] || null,
     }),
+    fetchTelemetryWechatReleaseVersions(Boolean(opts?.refreshWechat)),
   ]);
 
   let ledgerMutated = false;
@@ -2104,6 +2315,16 @@ export async function getGameReleaseDetail(
       wechatLive.exp_desc,
       wechatLive.audit_status,
     ).catch(() => {});
+    ledgerMutated = true;
+  }
+  const wxAll = allReleases.filter((x) => normalizeReleasePlatform(x.platform) === 'wechat');
+  const autoDetected = await autoDetectAndSyncWechatOnline(
+    gameKey,
+    wechatLive,
+    wxAll,
+    telemetryReleaseMap,
+  ).catch(() => false);
+  if (autoDetected) {
     ledgerMutated = true;
   }
 
