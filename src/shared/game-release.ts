@@ -61,11 +61,38 @@ export interface ReleaseRunnerStatusSummary {
   runners: ReleaseRunnerHostInfo[];
 }
 
+export interface WechatMpDraftItem {
+  version: string;
+  desc?: string;
+  uploader?: string;
+  submit_time?: string;
+}
+
 export interface ReleaseAutomationLiveSnapshot {
   online_version?: string;
   audit_status_label?: string;
   audit_version?: string;
+  audit_reject_reason?: string;
   exp_version?: string;
+  draft_versions?: WechatMpDraftItem[];
+  session_alive?: boolean;
+  account_name?: string;
+}
+
+export interface WechatMpSessionSnapshot {
+  game_key: string;
+  runner_id: string;
+  session_alive: boolean;
+  account_name: string;
+  online_version: string;
+  audit_version: string;
+  audit_status_label: string;
+  audit_reject_reason: string;
+  exp_version: string;
+  draft_versions: WechatMpDraftItem[];
+  last_synced_at: number;
+  last_alive_at: number | null;
+  last_error: string;
 }
 
 export interface ReleaseAutomationJobRecord {
@@ -204,6 +231,7 @@ export interface WechatAuditStatusInfo {
   status: number;
   status_label: string;
   reason: string;
+  audit_version?: string;
   submit_audit_time?: number;
 }
 
@@ -353,6 +381,8 @@ export interface GameReleaseOverviewRow {
   workspace_dir: string;
   wechat_live: WechatLiveVersionSnapshot;
   douyin_live: DouyinLiveVersionSnapshot;
+  /** 本机受托浏览器持久化微信 MP Cookie 会话实时状态（定时保活 + 自动抓取线上/审核/草稿三态） */
+  wx_mp_session?: WechatMpSessionSnapshot | null;
   latest_release: GameReleaseRecord | null;
   latest_douyin_release: GameReleaseRecord | null;
   /** 微信当前在途审核/待发外网版本（audit_approved / gray_releasing / audit_submitted），不会被后续新上传的体验版覆盖隐藏 */
@@ -378,6 +408,7 @@ export interface GameReleaseDetailPayload {
   };
   wechat_live: WechatLiveVersionSnapshot;
   douyin_live: DouyinLiveVersionSnapshot;
+  wx_mp_session?: WechatMpSessionSnapshot | null;
   control: GameReleaseControlRecord;
   releases: GameReleaseRecord[];
   logs: GameReleaseLogRecord[];

@@ -55,7 +55,9 @@ import {
   getAutomationJobById,
   getRunnerStatusSummary,
   listAutomationJobsForGame,
+  listWechatMpSessionSnapshots,
   recordRunnerHeartbeat,
+  recordWechatMpSessionSync,
   updateAutomationJobProgress,
 } from '../release-runner';
 
@@ -686,6 +688,69 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
     } catch (error) {
       return reply.code(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
     }
+  });
+
+  // 本机受托 Runner 定时保活/自动巡检回传微信 MP Cookie 会话真实三态（审核通过/驳回/草稿/线上）
+  app.post('/api/manage/releases/runner/wx-mp-sync', async (request, reply) => {
+    const b = (request.body || {}) as {
+      runner_id?: string;
+      game_key?: string;
+      session_alive?: boolean;
+      account_name?: string;
+      online_version?: string;
+      audit_version?: string;
+      audit_status_label?: string;
+      audit_reject_reason?: string;
+      exp_version?: string;
+      draft_versions?: Array<{ version: string; desc?: string; uploader?: string; submit_time?: string }>;
+      error?: string;
+      actor?: string;
+    };
+    if (!b.game_key) {
+      return reply.code(400).send({ ok: false, error: '缺少 game_key' });
+    }
+    try {
+      return await recordWechatMpSessionSync({
+        runner_id: b.runner_id,
+        game_key: b.game_key,
+        session_alive: Boolean(b.session_alive),
+        account_name: b.account_name,
+        online_version: b.online_version,
+        audit_version: b.audit_version,
+        audit_status_label: b.audit_status_label,
+        audit_reject_reason: b.audit_reject_reason,
+        exp_version: b.exp_version,
+        draft_versions: b.draft_versions,
+        error: b.error,
+        actor: b.actor || 'MP自动巡检',
+        source: 'runner',
+      });
+    } catch (error) {
+      return reply.code(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  // 供本机 Runner 获取需要优先巡检的微信小游戏清单（当前在审 + 已存 MP 会话）
+  app.get('/api/manage/releases/runner/wx-poll-targets', async () => {
+    const [ov, mpMap] = await Promise.all([
+      getReleaseOverview({ refreshWechat: false, refreshDouyin: false }),
+      listWechatMpSessionSnapshots().catch(() => new Map()),
+    ]);
+    const targets = ov.games
+      .filter((g) => Boolean(g.wechat_app_id))
+      .map((g) => {
+        const snap = mpMap.get(g.game_key) || null;
+        return {
+          game_key: g.game_key,
+          display_name: g.display_name,
+          wechat_app_id: g.wechat_app_id,
+          active_audit_stage: g.active_audit_release?.stage || '',
+          active_audit_version: g.active_audit_release?.version || '',
+          session_alive: Boolean(snap?.session_alive),
+          last_synced_at: snap?.last_synced_at || 0,
+        };
+      });
+    return { ok: true, targets };
   });
 
   // =========================================================================

@@ -133,14 +133,15 @@ function getEffectiveRelease(row: GameReleaseOverviewRow, platform: ReleasePlatf
 
 function getRowActionRank(row: GameReleaseOverviewRow, platform: ReleasePlatform): number {
   const rel = getEffectiveRelease(row, platform);
-  const dyAudit = platform === 'douyin' ? row.douyin_live?.audit_status : null;
-  if (rel?.stage === 'audit_approved' || rel?.stage === 'gray_releasing' || dyAudit?.status === 0) {
+  const liveAudit =
+    platform === 'douyin' ? row.douyin_live?.audit_status : row.wechat_live?.audit_status;
+  if (rel?.stage === 'audit_approved' || rel?.stage === 'gray_releasing' || liveAudit?.status === 0) {
     return 0;
   }
-  if (rel?.stage === 'audit_submitted' || dyAudit?.status === 2) {
+  if (rel?.stage === 'audit_submitted' || liveAudit?.status === 2) {
     return 1;
   }
-  if (rel?.stage === 'rejected' || dyAudit?.status === 1) {
+  if (rel?.stage === 'rejected' || liveAudit?.status === 1) {
     return 2;
   }
   if (rel?.stage === 'trial_uploaded' || rel?.stage === 'trial_verified') {
@@ -442,6 +443,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
       game_key: string;
       display_name: string;
       release_id: number;
+      release: GameReleaseRecord;
       version: string;
       updated_at: number;
     }> = [];
@@ -449,33 +451,44 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
       game_key: string;
       display_name: string;
       release_id: number;
+      release: GameReleaseRecord;
       version: string;
       updated_at: number;
+      mp_alive: boolean;
     }> = [];
     for (const row of filteredRows) {
       const rel = getEffectiveRelease(row, activePlatform);
       if (!rel) continue;
-      const dyAudit = activePlatform === 'douyin' ? row.douyin_live?.audit_status : null;
-      if (rel.stage === 'audit_approved' || rel.stage === 'gray_releasing' || dyAudit?.status === 0) {
+      const liveAudit =
+        activePlatform === 'douyin' ? row.douyin_live?.audit_status : row.wechat_live?.audit_status;
+      if (rel.stage === 'audit_approved' || rel.stage === 'gray_releasing' || liveAudit?.status === 0) {
         readyToPublish.push({
           game_key: row.game_key,
           display_name: row.display_name,
           release_id: rel.id,
+          release: rel,
           version: rel.version,
           updated_at: rel.updated_at,
         });
-      } else if (rel.stage === 'audit_submitted' || dyAudit?.status === 2) {
+      } else if (rel.stage === 'audit_submitted' || liveAudit?.status === 2) {
         inAudit.push({
           game_key: row.game_key,
           display_name: row.display_name,
           release_id: rel.id,
+          release: rel,
           version: rel.version,
           updated_at: rel.updated_at,
+          mp_alive: Boolean(row.wx_mp_session?.session_alive),
         });
       }
     }
     return { readyToPublish, inAudit };
   }, [filteredRows, activePlatform]);
+
+  const wxMpAliveCount = useMemo(
+    () => rows.filter((r) => Boolean(r.wx_mp_session?.session_alive)).length,
+    [rows],
+  );
 
   const kpis = useMemo(() => {
     if (activePlatform === 'douyin') {
@@ -724,6 +737,35 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
     }
   };
 
+  const handleRunnerSync = async (gameKey: string, platform: ReleasePlatform) => {
+    try {
+      const res = await fetchJson<ReleaseActionResult>(
+        `/api/manage/releases/${encodeURIComponent(gameKey)}/runner-sync`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            platform,
+            actor: '胡毅',
+            source: 'web',
+          }),
+        },
+      );
+      if (res.executed_via === 'runner_queued' && res.job) {
+        setActiveRunnerJob(res.job);
+        message.info(res.message);
+      } else if (res.ok) {
+        message.success(res.message);
+        void loadOverview(false);
+        if (drawerGameKey) void loadDetail(drawerGameKey, drawerPlatform, false);
+      } else {
+        message.warning(res.message || '本机发版执行器暂未在线');
+      }
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleDouyinRollback = async () => {
     if (!drawerGameKey) return;
     try {
@@ -953,9 +995,9 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
           return (
             <Space direction="vertical" size={2}>
               <Space size={6} wrap>
-                <Tooltip title="微信 /wxa/getversioninfo（当前线上版）仅第三方平台授权后可拉取；get_history_version 仅返回可回滚的历史上一版（不含当前最新版），故不冒充为当前线上版。">
+                <Tooltip title="点右侧「查进度 / 扫码监控」登录一次该游戏微信 MP 会话，即可自动同步当前线上版、审核结果与草稿列表，并每 4 分钟自动保活巡检。">
                   <Tag color="blue" style={{ marginInlineEnd: 0 }}>
-                    已上线 · 待授权拉取最新版
+                    已上线 · 点查进度拉齐
                   </Tag>
                 </Tooltip>
                 {wl.gray_plan && wl.gray_plan.status === 1 && (
@@ -1019,7 +1061,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
                 <Tag
                   color={
                     wl.audit_status.status === 0
-                      ? 'blue'
+                      ? 'green'
                       : wl.audit_status.status === 1
                         ? 'red'
                         : 'processing'
@@ -1027,12 +1069,18 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
                   style={{ marginInlineEnd: 0 }}
                 >
                   {wl.audit_status.status_label}
+                  {wl.audit_status.audit_version ? ` · v${wl.audit_status.audit_version}` : ''}
                 </Tag>
               ) : rel ? (
                 <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
                   {meta.label}
                 </Tag>
               ) : null}
+              {row.wx_mp_session && row.wx_mp_session.draft_versions.length > 0 && (
+                <Tag color="geekblue" style={{ marginInlineEnd: 0 }}>
+                  草稿 {row.wx_mp_session.draft_versions.length}
+                </Tag>
+              )}
               {hasNewerTrial && latestTrial && (
                 <Tag color="default" style={{ marginInlineEnd: 0 }}>
                   新包 v{latestTrial.version}
@@ -1078,34 +1126,60 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
       },
     },
     {
-      title: '微信通道 & 体验员',
+      title: '微信 MP 会话 & 体验员',
       key: 'channel',
-      width: 170,
-      render: (_, row) => (
-        <Space direction="vertical" size={2}>
-          {row.wechat_live.third_party_authorized ? (
-            <Tag color="green">第三方直发已授权</Tag>
-          ) : (
-            <Tooltip title="已直连读取微信线上历史版本/灰度/太阳码；配置开放平台第三方授权后可一键零跳转直调提审与发外网">
-              <Tag color="cyan">直连 + 自主闸门</Tag>
-            </Tooltip>
-          )}
-          <Text type="secondary" style={{ fontSize: 11 }}>
-            体验成员：
-            {row.wechat_live.experiencer_count != null
-              ? `${row.wechat_live.experiencer_count} 人`
-              : '—'}
-          </Text>
-        </Space>
-      ),
+      width: 190,
+      render: (_, row) => {
+        const mp = row.wx_mp_session;
+        return (
+          <Space direction="vertical" size={2}>
+            {mp?.session_alive ? (
+              <Tooltip
+                title={`已保存独立微信 MP 会话 Cookie，本机 Runner 每 4 分钟自动保活续期并同步线上/审核/草稿三态（最近同步：${formatTs(mp.last_synced_at)}）`}
+              >
+                <Tag color="green" style={{ marginInlineEnd: 0 }}>
+                  MP 自动监控中 · {formatElapsed(mp.last_synced_at) || '刚刚'}
+                </Tag>
+              </Tooltip>
+            ) : mp ? (
+              <Tooltip title={mp.last_error || '微信公众平台会话已超时，点右侧「扫码监控」重扫一次即可恢复自动监控'}>
+                <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+                  MP 会话已过期
+                </Tag>
+              </Tooltip>
+            ) : (
+              <Tooltip title="点右侧「扫码监控」或在本机终端运行 npm run runner:wx-login 扫码一次，即可像抖音一样自动监控审核通过与一键发外网">
+                <Tag color="default" style={{ marginInlineEnd: 0 }}>
+                  MP 未登录
+                </Tag>
+              </Tooltip>
+            )}
+            <Text type="secondary" style={{ fontSize: 11 }}>
+              体验成员：
+              {row.wechat_live.experiencer_count != null
+                ? `${row.wechat_live.experiencer_count} 人`
+                : '—'}
+            </Text>
+          </Space>
+        );
+      },
     },
     {
       title: '操作',
       key: 'action',
-      width: 210,
+      width: 280,
       fixed: 'right',
       render: (_, row) => (
         <Space size={6}>
+          {runnerStatus?.wechat_online && (
+            <Button
+              size="small"
+              icon={<ReloadOutlined />}
+              onClick={() => void handleRunnerSync(row.game_key, 'wechat')}
+            >
+              {row.wx_mp_session?.session_alive ? '查进度' : '扫码监控'}
+            </Button>
+          )}
           <Button
             size="small"
             icon={<QrcodeOutlined />}
@@ -1312,10 +1386,19 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
     {
       title: '操作',
       key: 'dy_action',
-      width: 215,
+      width: 275,
       fixed: 'right',
       render: (_, row) => (
         <Space size={6}>
+          {runnerStatus?.douyin_online && row.douyin_app_id && (
+            <Button
+              size="small"
+              icon={<ReloadOutlined />}
+              onClick={() => void handleRunnerSync(row.game_key, 'douyin')}
+            >
+              查进度
+            </Button>
+          )}
           <Button
             size="small"
             icon={<QrcodeOutlined />}
@@ -1470,8 +1553,23 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
           )}
           {rec.stage === 'audit_submitted' && (
             <>
+              {((rec.platform === 'wechat' && runnerStatus?.wechat_online) ||
+                (rec.platform === 'douyin' && runnerStatus?.douyin_online)) && (
+                <Button
+                  type="primary"
+                  size="small"
+                  icon={<ReloadOutlined />}
+                  onClick={() =>
+                    void handleRunnerSync(
+                      rec.game_key,
+                      rec.platform === 'douyin' ? 'douyin' : 'wechat',
+                    )
+                  }
+                >
+                  查实时进度
+                </Button>
+              )}
               <Button
-                type="primary"
                 size="small"
                 onClick={() =>
                   void handleManualStage(rec.id, 'audit_approved', `v${rec.version} 已标为待发外网`)
@@ -1487,7 +1585,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
               >
                 <Button size="small">已发外网</Button>
               </Popconfirm>
-              {rec.platform === 'douyin' && (
+              {(rec.platform === 'douyin' || runnerStatus?.wechat_online) && (
                 <Popconfirm
                   title="确认撤回审核？"
                   onConfirm={() => void handleUndoAudit(rec)}
@@ -1499,7 +1597,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
           )}
           {(rec.stage === 'audit_approved' || rec.stage === 'gray_releasing') && (
             <>
-              {rec.platform === 'wechat' ? (
+              {rec.platform === 'wechat' && !runnerStatus?.wechat_online ? (
                 <>
                   <Button
                     type="primary"
@@ -1530,8 +1628,18 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
                     全量发外网
                   </Button>
                   <Button size="small" onClick={() => openPublishModal(rec, 'gray')}>
-                    调整灰度
+                    {rec.platform === 'wechat' ? '分阶段灰度' : '调整灰度'}
                   </Button>
+                  {rec.platform === 'wechat' && (
+                    <Popconfirm
+                      title={`确认 v${rec.version} 已在微信公众平台发外网？`}
+                      onConfirm={() =>
+                        void handleManualStage(rec.id, 'released', `v${rec.version} 已标为已发外网`)
+                      }
+                    >
+                      <Button size="small">标已发</Button>
+                    </Popconfirm>
+                  )}
                 </>
               )}
             </>
@@ -1639,14 +1747,19 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
         <Col xs={12} md={6}>
           <Card size="small">
             <Statistic
-              title="发版服务状态"
+              title={isDouyinOverview ? '发版服务状态（抖音）' : '微信 MP 自动监控'}
               value={
-                runnerStatus
-                  ? (isDouyinOverview ? runnerStatus.douyin_online : runnerStatus.wechat_online)
-                    ? '在线'
-                    : '离线'
-                  : '检测中'
+                isDouyinOverview
+                  ? runnerStatus
+                    ? runnerStatus.douyin_online
+                      ? '在线'
+                      : '离线'
+                    : '检测中'
+                  : runnerStatus?.wechat_online
+                    ? `${wxMpAliveCount} / ${rows.length}`
+                    : '执行器离线'
               }
+              suffix={!isDouyinOverview && runnerStatus?.wechat_online ? '款保活' : undefined}
               valueStyle={{
                 color:
                   runnerStatus && (isDouyinOverview ? runnerStatus.douyin_online : runnerStatus.wechat_online)
@@ -1657,6 +1770,33 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
           </Card>
         </Col>
       </Row>
+
+      {!isDouyinOverview && runnerStatus?.wechat_online && wxMpAliveCount < rows.length && (
+        <Alert
+          type="info"
+          showIcon
+          message={
+            <Space wrap style={{ width: '100%', justifyContent: 'space-between' }}>
+              <span>
+                微信 MP 会话仓已就绪：每款游戏独立保存浏览器 Cookie 并每 4 分钟自动保活巡检（当前 {wxMpAliveCount}/{rows.length} 款在线）
+              </span>
+              <Button
+                size="small"
+                icon={<CopyOutlined />}
+                onClick={() =>
+                  copyText(
+                    'cd /Users/huyi/dk_proj/game-analysis && npm run runner:wx-login',
+                    '已复制一键批量扫码登录命令',
+                  )
+                }
+              >
+                复制本机批量登录命令
+              </Button>
+            </Space>
+          }
+          description="可直接点表格或待跟进卡片里的「查进度 / 扫码监控」单款登录一次，或在 Mac 终端运行 npm run runner:wx-login 连续扫码多个小游戏（自动识别对应游戏并分别保存 Cookie，互不顶号）。"
+        />
+      )}
 
       {actionLists.readyToPublish.length > 0 && (
         <Alert
@@ -1703,6 +1843,17 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
                   <Tag color="purple" style={{ margin: 0 }}>
                     v{item.version}
                   </Tag>
+                  {((!isDouyinOverview && runnerStatus?.wechat_online) ||
+                    (isDouyinOverview && runnerStatus?.douyin_online)) && (
+                    <Button
+                      type="primary"
+                      size="small"
+                      style={{ height: 22, padding: '0 8px', fontSize: 12 }}
+                      onClick={() => openPublishModal(item.release, 'full')}
+                    >
+                      发外网
+                    </Button>
+                  )}
                   <Button
                     type="link"
                     size="small"
@@ -1726,7 +1877,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
                       size="small"
                       style={{ padding: '0 4px', height: 'auto', color: '#059669' }}
                     >
-                      已发外网
+                      标已发
                     </Button>
                   </Popconfirm>
                 </Space>
@@ -1763,6 +1914,17 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
                   <Tag color="orange" style={{ margin: 0 }}>
                     v{item.version} · {formatElapsed(item.updated_at)}
                   </Tag>
+                  {((!isDouyinOverview && runnerStatus?.wechat_online) ||
+                    (isDouyinOverview && runnerStatus?.douyin_online)) && (
+                    <Button
+                      type="primary"
+                      size="small"
+                      style={{ height: 22, padding: '0 8px', fontSize: 12 }}
+                      onClick={() => void handleRunnerSync(item.game_key, activePlatform)}
+                    >
+                      {!isDouyinOverview && !item.mp_alive ? '扫码查进度' : '查进度'}
+                    </Button>
+                  )}
                   <Button
                     type="link"
                     size="small"
@@ -1865,17 +2027,34 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
         }
         extra={
           drawerGameKey && (
-            <Button
-              size="small"
-              icon={<ReloadOutlined />}
-              loading={detailLoading}
-              onClick={() => {
-                void loadDetail(drawerGameKey, drawerPlatform, true);
-                void loadQrCodesForDrawer(drawerGameKey, drawerPlatform);
-              }}
-            >
-              {isDouyinDrawer ? '同步抖音' : '同步微信'}
-            </Button>
+            <Space size={8}>
+              {((!isDouyinDrawer && runnerStatus?.wechat_online) ||
+                (isDouyinDrawer && runnerStatus?.douyin_online)) && (
+                <Button
+                  type="primary"
+                  size="small"
+                  icon={<ReloadOutlined />}
+                  onClick={() => void handleRunnerSync(drawerGameKey, drawerPlatform)}
+                >
+                  {isDouyinDrawer
+                    ? '同步抖音三态'
+                    : detail?.wx_mp_session?.session_alive
+                      ? '查微信进度 / 刷新Cookie'
+                      : '扫码登录微信 MP'}
+                </Button>
+              )}
+              <Button
+                size="small"
+                icon={<ReloadOutlined />}
+                loading={detailLoading}
+                onClick={() => {
+                  void loadDetail(drawerGameKey, drawerPlatform, true);
+                  void loadQrCodesForDrawer(drawerGameKey, drawerPlatform);
+                }}
+              >
+                刷新
+              </Button>
+            </Space>
           )
         }
       >
@@ -2010,13 +2189,20 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
                       </Space>
                     ) : detail.wechat_live.last_rollback_version ? (
                       <Space direction="vertical" size={4}>
-                        <Tag color="blue">已上线 · 待第三方授权拉取最新版</Tag>
+                        <Tag color="blue">已上线 · 点右上角查进度同步</Tag>
                         <Text type="secondary" style={{ fontSize: 12 }}>
                           微信可回滚上一历史版：v{detail.wechat_live.last_rollback_version}（非当前线上版）
                         </Text>
-                        <Button type="link" size="small" style={{ padding: 0 }} onClick={() => setOpenModalOpen(true)}>
-                          配置第三方授权拉齐当前线上版 ›
-                        </Button>
+                        {runnerStatus?.wechat_online && (
+                          <Button
+                            type="link"
+                            size="small"
+                            style={{ padding: 0 }}
+                            onClick={() => void handleRunnerSync(detail.game.game_key, 'wechat')}
+                          >
+                            立即同步微信 MP 线上版本 ›
+                          </Button>
+                        )}
                       </Space>
                     ) : (
                       <Text type="secondary">暂未发布外网</Text>
@@ -2038,10 +2224,20 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
                           style={{ fontSize: 14, padding: '2px 8px' }}
                         >
                           {detail.wechat_live.audit_status.status_label}
+                          {detail.wechat_live.audit_status.audit_version
+                            ? ` · v${detail.wechat_live.audit_status.audit_version}`
+                            : ''}
                         </Tag>
-                        <Text type="secondary" style={{ fontSize: 12 }}>
-                          审核单号：{detail.wechat_live.audit_status.audit_id}
-                        </Text>
+                        {detail.wechat_live.audit_status.audit_id && (
+                          <Text type="secondary" style={{ fontSize: 12 }}>
+                            审核单号：{detail.wechat_live.audit_status.audit_id}
+                          </Text>
+                        )}
+                        {detail.wx_mp_session?.last_synced_at ? (
+                          <Text type="secondary" style={{ fontSize: 11 }}>
+                            MP 巡检：{formatTs(detail.wx_mp_session.last_synced_at)}
+                          </Text>
+                        ) : null}
                         {detail.wechat_live.audit_status.reason && (
                           <Text type="danger" style={{ fontSize: 12 }}>
                             {detail.wechat_live.audit_status.reason}
@@ -2051,9 +2247,9 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
                     ) : (
                       <Space direction="vertical" size={4}>
                         <Text type="secondary" style={{ fontSize: 12 }}>
-                          {detail.wechat_live.third_party_authorized
-                            ? '当前无审核中版本'
-                            : '需第三方授权才能拉取微信审核中状态'}
+                          {detail.wx_mp_session?.session_alive
+                            ? '当前无审核中版本（MP Cookie 每 4 分钟自动巡检中）'
+                            : '尚未登录该游戏微信 MP 会话，点右上角「扫码登录微信 MP」一次即可自动监控审核结果'}
                         </Text>
                       </Space>
                     )}
@@ -2156,18 +2352,54 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
                           ? `${detail.wechat_live.experiencer_count} 人`
                           : '—'}
                       </Descriptions.Item>
-                      <Descriptions.Item label="微信直发通道" span={2}>
-                        {detail.wechat_live.third_party_authorized ? (
-                          <Tag color="green">第三方平台已授权（支持实时拉全三栏 + 一键提审/发外网/回滚）</Tag>
+                      <Descriptions.Item label="微信 MP 会话保活" span={2}>
+                        {detail.wx_mp_session?.session_alive ? (
+                          <Space size={6} wrap>
+                            <Tag color="green">
+                              MP Cookie 自动监控中（每 4 分钟自动续期）
+                            </Tag>
+                            <Text type="secondary" style={{ fontSize: 11 }}>
+                              最近巡检：{formatTs(detail.wx_mp_session.last_synced_at)}
+                              {detail.wx_mp_session.account_name
+                                ? ` · ${detail.wx_mp_session.account_name}`
+                                : ''}
+                            </Text>
+                          </Space>
                         ) : (
-                          <Space size={6}>
-                            <Tag color="cyan">AppSecret 直连（仅历史/灰度/太阳码）</Tag>
-                            <Button type="link" size="small" onClick={() => setOpenModalOpen(true)}>
-                              配置第三方平台拉全线上/审核/体验版
-                            </Button>
+                          <Space size={6} wrap>
+                            <Tag color={detail.wx_mp_session ? 'orange' : 'default'}>
+                              {detail.wx_mp_session ? 'MP 会话已过期' : 'MP 未登录'}
+                            </Tag>
+                            {runnerStatus?.wechat_online && (
+                              <Button
+                                type="link"
+                                size="small"
+                                style={{ padding: 0 }}
+                                onClick={() => void handleRunnerSync(detail.game.game_key, 'wechat')}
+                              >
+                                立即扫码登录一次（后续自动保活）
+                              </Button>
+                            )}
                           </Space>
                         )}
                       </Descriptions.Item>
+                      {detail.wx_mp_session && detail.wx_mp_session.draft_versions.length > 0 && (
+                        <Descriptions.Item label="MP 开发草稿列表" span={2}>
+                          <Space wrap size={[6, 6]}>
+                            {detail.wx_mp_session.draft_versions.map((d) => (
+                              <Tooltip
+                                key={d.version}
+                                title={`${d.submit_time || ''}${d.desc ? ` · ${d.desc}` : ''}`}
+                              >
+                                <Tag color="geekblue" style={{ marginInlineEnd: 0 }}>
+                                  v{d.version}
+                                  {d.desc ? ` · ${d.desc.slice(0, 18)}` : ''}
+                                </Tag>
+                              </Tooltip>
+                            ))}
+                          </Space>
+                        </Descriptions.Item>
+                      )}
                     </Descriptions>
                   </Card>
                 )}
@@ -2649,27 +2881,43 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
               : detail?.wechat_live.third_party_authorized) &&
               publishMode === 'full' && (
                 <Alert
-                  type="warning"
+                  type={
+                    runnerStatus && (isDouyinPublish ? runnerStatus.douyin_online : runnerStatus.wechat_online)
+                      ? 'info'
+                      : 'warning'
+                  }
                   showIcon
                   message={
-                    isDouyinPublish
-                      ? '当前处于抖音 AppSecret 直连模式（服务商尚未授权）'
-                      : '当前处于 AppSecret 直连模式'
+                    runnerStatus && (isDouyinPublish ? runnerStatus.douyin_online : runnerStatus.wechat_online)
+                      ? isDouyinPublish
+                        ? '将通过本机抖音发版执行器自动执行全量发外网'
+                        : detail?.wx_mp_session?.session_alive
+                          ? '将直接复用已保存的微信 MP Cookie 执行全量发外网（免登录扫码）'
+                          : '将通过本机微信发版执行器驱动 MP 后台执行全量发外网'
+                      : isDouyinPublish
+                        ? '本机抖音发版执行器暂未在线'
+                        : '本机微信发版执行器暂未在线'
                   }
                   description={
                     <Space direction="vertical" size={6}>
                       <div style={{ fontSize: 12 }}>
-                        {isDouyinPublish
-                          ? '小游戏端版本闸门会立刻生效；抖音侧代码包发布需完成「第三方服务商授权」或前往抖音开放平台后台点击「发布」。'
-                          : '小游戏端版本闸门会立刻生效；微信侧代码包发布需完成「第三方平台授权」或前往 MP 后台点击「发布」。'}
+                        {runnerStatus && (isDouyinPublish ? runnerStatus.douyin_online : runnerStatus.wechat_online)
+                          ? isDouyinPublish
+                            ? '点击确认后将自动复用已保存的抖音浏览器会话前往发布页；如平台弹出确认码，将在弹窗内实时显示供扫码。'
+                            : detail?.wx_mp_session?.session_alive
+                              ? '点击确认后将免登录直达该游戏微信 MP 版本管理点击「提交发布」，仅当微信要求管理员安全扫码确认时才需手机一扫即发。'
+                              : '首次操作需在弹窗内扫一次登录码，登录成功后该游戏 Cookie 将独立保存并每 4 分钟自动保活。'
+                          : isDouyinPublish
+                            ? '请先启动本机 Runner，或前往抖音开放平台手动发布后勾选下方项同步台账。'
+                            : '请先启动本机 Runner，或前往微信公众平台手动发布后勾选下方项同步台账。'}
                       </div>
                       <Checkbox
                         checked={publishConfirmWx}
                         onChange={(e) => setPublishConfirmWx(e.target.checked)}
                       >
                         {isDouyinPublish
-                          ? '我已在抖音开放平台后台点过「发布」，直接将该版标记为「已发外网全量」'
-                          : '我已在微信 MP 后台点过「发布」，直接将该版标记为「已发外网全量」'}
+                          ? '我已在抖音开放平台后台手动点过「发布」，直接标记为「已发外网全量」（不调执行器）'
+                          : '我已在微信 MP 后台手动点过「发布」，直接标记为「已发外网全量」（不调执行器）'}
                       </Checkbox>
                     </Space>
                   }

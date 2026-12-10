@@ -24,6 +24,7 @@ import {
   type ReleaseQaStatus,
   type ReleaseStage,
   type WechatLiveVersionSnapshot,
+  type WechatMpSessionSnapshot,
 } from '../shared/game-release';
 import { ALL_GAMES, getGameDescriptor, resolveCanonicalGameKey } from '../shared/games';
 import { getMysqlPool } from './db';
@@ -54,8 +55,10 @@ import {
   enqueueReleaseAutomationJob,
   ensureReleaseRunnerTables,
   getRunnerStatusSummary,
+  getWechatMpSessionSnapshot,
   isRunnerOnlineForPlatform,
   listAutomationJobsForGame,
+  listWechatMpSessionSnapshots,
 } from './release-runner';
 
 let releaseTablesReady = false;
@@ -2127,6 +2130,46 @@ async function mapWithConcurrency<T, R>(
 }
 
 /**
+ * 将本机受托浏览器持久化 MP 会话最近抓取到的真实三态融合进 wechatLive，
+ * 让 Web 与经分小程序在无微信第三方授权的情况下也能直接看到真实线上/过审/审核中/驳回/草稿版本。
+ */
+function hydrateWechatLiveWithMpSession(
+  wechatLive: WechatLiveVersionSnapshot,
+  mpSnap: WechatMpSessionSnapshot | null | undefined,
+): void {
+  if (!mpSnap) return;
+  const freshEnough = mpSnap.session_alive || (mpSnap.last_alive_at != null && Date.now() - mpSnap.last_alive_at < 24 * 3600_000);
+  if (!freshEnough) return;
+
+  if (mpSnap.online_version && isValidReleaseSemver(mpSnap.online_version)) {
+    if (!wechatLive.online_version || compareSemverStr(mpSnap.online_version, wechatLive.online_version) > 0) {
+      wechatLive.online_version = mpSnap.online_version;
+    }
+  }
+  if (mpSnap.exp_version && !wechatLive.exp_version) {
+    wechatLive.exp_version = mpSnap.exp_version;
+  }
+  if (!wechatLive.audit_status && mpSnap.audit_status_label) {
+    const lbl = mpSnap.audit_status_label;
+    const isApproved = /通过|待发布|待发外网/.test(lbl);
+    const isRejected = /驳回|不通过|拒绝/.test(lbl);
+    const isInAudit = /审核中|审中/.test(lbl) && !isApproved && !isRejected;
+    const auditVer = mpSnap.audit_version || '';
+    const alreadySuperseded =
+      Boolean(auditVer && wechatLive.online_version && compareSemverStr(auditVer, wechatLive.online_version) <= 0);
+    if (!alreadySuperseded && (isApproved || isRejected || isInAudit)) {
+      wechatLive.audit_status = {
+        audit_id: 'mp_browser',
+        status: isApproved ? 0 : isRejected ? 1 : 2,
+        status_label: isApproved ? '过审待发外网' : isRejected ? '审核未通过' : '微信审核中',
+        reason: isRejected ? mpSnap.audit_reject_reason || '' : '',
+        audit_version: auditVer || undefined,
+      };
+    }
+  }
+}
+
+/**
  * 获取全部 14 款游戏的统一版本管理总览（并发实时拉取微信线上版本 + 灰度 + 体验人数 + 本地验收台账）。
  */
 export async function getReleaseOverview(opts?: { refreshWechat?: boolean; refreshDouyin?: boolean }): Promise<{
@@ -2139,7 +2182,7 @@ export async function getReleaseOverview(opts?: { refreshWechat?: boolean; refre
   await ensureGameReleaseTables();
   const pool = await getMysqlPool();
 
-  const [[releaseRows], [controlRows], openPlatform, douyinOpenPlatform, runnerStatus, telemetryReleaseMap] =
+  const [[releaseRows], [controlRows], openPlatform, douyinOpenPlatform, runnerStatus, telemetryReleaseMap, mpSessionMap] =
     await Promise.all([
       pool.query(`SELECT * FROM game_releases ORDER BY updated_at DESC`),
       pool.query(`SELECT * FROM game_release_controls`),
@@ -2147,6 +2190,7 @@ export async function getReleaseOverview(opts?: { refreshWechat?: boolean; refre
       getDouyinOpenPlatformStatusSummary(),
       getRunnerStatusSummary(),
       fetchTelemetryWechatReleaseVersions(Boolean(opts?.refreshWechat)),
+      listWechatMpSessionSnapshots().catch(() => new Map<string, WechatMpSessionSnapshot>()),
     ]);
 
   const releasesByGame = new Map<string, GameReleaseRecord[]>();
@@ -2202,6 +2246,9 @@ export async function getReleaseOverview(opts?: { refreshWechat?: boolean; refre
     }
 
     await autoDetectAndSyncWechatOnline(g.gameKey, wechatLive, wxList, telemetryReleaseMap).catch(() => {});
+
+    const mpSnap = mpSessionMap.get(g.gameKey) || null;
+    hydrateWechatLiveWithMpSession(wechatLive, mpSnap);
 
     for (const item of wxList) {
       if (
@@ -2278,6 +2325,7 @@ export async function getReleaseOverview(opts?: { refreshWechat?: boolean; refre
       workspace_dir: g.workspaceDir || '',
       wechat_live: wechatLive,
       douyin_live: douyinLive,
+      wx_mp_session: mpSnap,
       latest_release: wxList[0] || null,
       latest_douyin_release: latestDy,
       active_audit_release: activeWxAudit,
@@ -2315,7 +2363,7 @@ export async function getGameReleaseDetail(
   await ensureGameReleaseTables();
   const pool = await getMysqlPool();
 
-  const [[relRows], [logRows], control, openPlatform, douyinOpenPlatform, runnerStatus, activeJobs] = await Promise.all([
+  const [[relRows], [logRows], control, openPlatform, douyinOpenPlatform, runnerStatus, activeJobs, mpSnap] = await Promise.all([
     pool.query(`SELECT * FROM game_releases WHERE game_key = ? ORDER BY updated_at DESC LIMIT 80`, [gameKey]),
     pool.query(`SELECT * FROM game_release_logs WHERE game_key = ? ORDER BY created_at DESC LIMIT 60`, [gameKey]),
     getGameReleaseControl(gameKey),
@@ -2323,6 +2371,7 @@ export async function getGameReleaseDetail(
     getDouyinOpenPlatformStatusSummary(),
     getRunnerStatusSummary(),
     listAutomationJobsForGame(gameKey, platform, 8),
+    getWechatMpSessionSnapshot(gameKey).catch(() => null),
   ]);
 
   const allReleases = (relRows as Array<Record<string, unknown>>).map(mapReleaseRow);
@@ -2370,6 +2419,7 @@ export async function getGameReleaseDetail(
   if (autoDetected) {
     ledgerMutated = true;
   }
+  hydrateWechatLiveWithMpSession(wechatLive, mpSnap);
 
   let finalAllReleases = allReleases;
   if (ledgerMutated && platform === 'wechat') {
@@ -2399,6 +2449,7 @@ export async function getGameReleaseDetail(
     },
     wechat_live: wechatLive,
     douyin_live: douyinLive,
+    wx_mp_session: mpSnap,
     control,
     releases,
     logs: (logRows as Array<Record<string, unknown>>).map(mapLogRow),

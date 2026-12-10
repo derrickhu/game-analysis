@@ -1,0 +1,368 @@
+/**
+ * 微信公众平台（mp.weixin.qq.com）一游一独立持久化 Cookie 会话仓 + 定时保活自动巡检器
+ *
+ * 合规与设计原则：
+ *   1. 每款微信小游戏在 `~/.config/luckygua-release-runner/wx-mp-sessions/<gameKey>.json`
+ *      维护完全独立的 Playwright storageState（Cookie）与 URL token，16 款小游戏互不顶号、永不互相清 Cookie；
+ *   2. 严禁绕过微信任何登录鉴权或管理员确认扫码——仅在管理员本人显式扫码登录后，持久化其本机合法浏览器会话；
+ *   3. 后台定时（默认每 4 分钟）以独立无头上下文静默访问 `getcodepage?token=...`：
+ *      - 一举两得：既刷新续活 MP 会话 Cookie（回写最新 Set-Cookie），又精准抓取线上/审核/草稿三态；
+ *      - 一旦微信审核通过（页面出现「审核通过」或「提交发布」按钮），自动推回后端把经分小程序/Web 翻成绿色「待发外网」；
+ *      - 若微信服务端绝对超时回收会话，如实标记 `session_alive=false`，绝不死循环弹窗打扰用户。
+ */
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { STUDIO_WX_GAMES, findStudioWxGame } from './wx-helper-registry.mjs';
+
+export const WX_MP_SESSION_DIR = path.join(os.homedir(), '.config', 'luckygua-release-runner', 'wx-mp-sessions');
+
+function ensureSessionDir() {
+  fs.mkdirSync(WX_MP_SESSION_DIR, { recursive: true, mode: 0o700 });
+}
+
+export function getMpSessionFilePath(gameKey) {
+  const safe = String(gameKey || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!safe) throw new Error(`无效的 gameKey: ${gameKey}`);
+  return path.join(WX_MP_SESSION_DIR, `${safe}.json`);
+}
+
+export function loadMpSession(gameKey) {
+  try {
+    const file = getMpSessionFilePath(gameKey);
+    if (!fs.existsSync(file)) return null;
+    const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    if (!data || !data.storageState || !Array.isArray(data.storageState.cookies)) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+export function saveMpSession(gameKey, patch) {
+  ensureSessionDir();
+  const file = getMpSessionFilePath(gameKey);
+  const existing = loadMpSession(gameKey) || {};
+  const entry = findStudioWxGame(gameKey);
+  const next = {
+    ...existing,
+    ...patch,
+    gameKey,
+    displayName: patch.displayName || existing.displayName || entry?.displayName || gameKey,
+    appId: patch.appId || existing.appId || entry?.appId || '',
+    updatedAt: Date.now(),
+  };
+  fs.writeFileSync(file, JSON.stringify(next, null, 2), { encoding: 'utf-8', mode: 0o600 });
+  return next;
+}
+
+export function markMpSessionExpired(gameKey, reason = '微信公众平台登录态已超时失效，请重新扫码一次') {
+  const existing = loadMpSession(gameKey);
+  if (!existing) return null;
+  return saveMpSession(gameKey, {
+    alive: false,
+    expiredAt: Date.now(),
+    lastError: reason,
+  });
+}
+
+export function listSavedMpSessions() {
+  ensureSessionDir();
+  const out = [];
+  for (const fname of fs.readdirSync(WX_MP_SESSION_DIR)) {
+    if (!fname.endsWith('.json')) continue;
+    const gameKey = fname.slice(0, -5);
+    const s = loadMpSession(gameKey);
+    if (s) out.push(s);
+  }
+  return out;
+}
+
+export function extractMpToken(url) {
+  const m = String(url || '').match(/[?&]token=(\d+)/);
+  return m ? m[1] : '';
+}
+
+export function buildWechatVersionPageUrl(token) {
+  return `https://mp.weixin.qq.com/wxamp/wacodepage/getcodepage?token=${encodeURIComponent(token)}&lang=zh_CN`;
+}
+
+/**
+ * 识别当前已登录微信公众平台页面对应的是工作室哪一款小游戏（防串号、且支持免指定游戏名扫码自动归档）。
+ */
+export async function detectLoggedInWxGame(page) {
+  try {
+    const info = await page.evaluate(() => {
+      const nickSelectors = [
+        '.weui-desktop-account__nickname',
+        '.account_nickname',
+        '.weui-desktop-account__info .weui-desktop-account__name',
+        '.weui-desktop-head .weui-desktop-account__nickname',
+        '[class*="account"] [class*="nickname"]',
+        '[class*="account"] [class*="name"]',
+      ];
+      let nickname = '';
+      for (const sel of nickSelectors) {
+        const el = document.querySelector(sel);
+        const txt = (el?.textContent || '').trim();
+        if (txt && txt.length >= 2 && txt.length <= 32) {
+          nickname = txt;
+          break;
+        }
+      }
+      const bodyText = (document.body?.innerText || '').slice(0, 6000);
+      return { nickname, bodyText, title: document.title || '' };
+    });
+
+    const nick = String(info?.nickname || '').trim();
+    const text = `${nick}\n${info?.title || ''}\n${info?.bodyText || ''}`;
+
+    // 1. 优先精确匹配昵称
+    if (nick) {
+      const exact = STUDIO_WX_GAMES.find((g) => g.displayName === nick);
+      if (exact) return { matched: exact, accountName: nick };
+    }
+    // 2. 匹配 AppID
+    const byAppId = STUDIO_WX_GAMES.find((g) => g.appId && text.includes(g.appId));
+    if (byAppId) return { matched: byAppId, accountName: nick || byAppId.displayName };
+    // 3. 匹配页头/正文中的完整游戏名（按名称长度降序，避免短名误命中长名）
+    const sorted = [...STUDIO_WX_GAMES].sort((a, b) => b.displayName.length - a.displayName.length);
+    const byName = sorted.find((g) => text.includes(g.displayName));
+    if (byName) return { matched: byName, accountName: nick || byName.displayName };
+
+    return { matched: null, accountName: nick };
+  } catch {
+    return { matched: null, accountName: '' };
+  }
+}
+
+/**
+ * 判断当前页面是否已处于有效登录态（非登录页 / 非超时页）。
+ */
+export async function isMpSessionLoggedIn(page) {
+  const token = extractMpToken(page.url());
+  if (!token) return { ok: false, token: '', reason: 'URL 中无有效 token（可能已跳回登录页）' };
+  const check = await page
+    .evaluate(() => {
+      const txt = (document.body?.innerText || '').slice(0, 2500);
+      const hasLoginForm = Boolean(
+        document.querySelector('img[src*="scanloginqrcode"], .login__type__container__scan__qrcode, form[action*="bizlogin"]'),
+      );
+      const hasExpiredText = /登录超时|请重新登录|你的登录状态已失效|帐号或密码登录/.test(txt);
+      return { hasLoginForm, hasExpiredText, bodyLen: txt.trim().length };
+    })
+    .catch(() => ({ hasLoginForm: true, hasExpiredText: true, bodyLen: 0 }));
+
+  if (check.hasLoginForm || check.hasExpiredText) {
+    return { ok: false, token: '', reason: '微信公众平台提示登录态已过期，请重新扫码一次' };
+  }
+  return { ok: true, token, reason: '' };
+}
+
+/**
+ * 纯函数解析微信公众平台「版本管理」（/wxamp/wacodepage/getcodepage）页面纯文本与可见按钮，
+ * 拆分为纯函数便于单元测试覆盖线上/审核/驳回/草稿全场景。
+ */
+export function parseWechatMpVersionText(fullText, visibleButtons = []) {
+  const text = String(fullText || '').replace(/\r/g, '');
+  const buttons = Array.isArray(visibleButtons) ? visibleButtons : [];
+
+  const sliceSection = (startLabel, endLabels) => {
+    const sIdx = text.indexOf(startLabel);
+    if (sIdx < 0) return '';
+    const after = text.slice(sIdx);
+    let endIdx = after.length;
+    for (const el of endLabels) {
+      const idx = after.indexOf(el, startLabel.length);
+      if (idx > 0 && idx < endIdx) endIdx = idx;
+    }
+    return after.slice(0, endIdx);
+  };
+
+  const onlineSec = sliceSection('线上版本', ['审核版本', '开发版本']);
+  const auditSec = sliceSection('审核版本', ['开发版本']);
+  const devSec = sliceSection('开发版本', ['关于我们', 'Copyright', '腾讯公司']);
+
+  const pickVer = (sec) => {
+    if (!sec || /暂无线上版本|暂无审核版本|暂无提交审核|暂无开发版本|你暂无/.test(sec.slice(0, 120))) {
+      return '';
+    }
+    // 优先匹配「版本号 2.23.0」或独立语义化版本号（避开日期 2026-12-10）
+    const mExplicit = sec.match(/版本号[\s\S]{0,30}?v?(\d+\.\d+\.\d+(?:-[a-zA-Z0-9.]+)?)/i);
+    if (mExplicit) return mExplicit[1];
+    const mAny = sec.match(/(?:^|[\s:：vV])(\d+\.\d+\.\d+)(?=$|[\s\n,，。])/);
+    return mAny ? mAny[1] : '';
+  };
+
+  const onlineVer = pickVer(onlineSec);
+  const auditVer = pickVer(auditSec);
+
+  // 审核状态精准判定（仅在审核版本区块内判定！）
+  let auditLabel = '';
+  let auditRejectReason = '';
+  const hasNoAudit = !auditSec || /暂无审核版本|暂无提交审核|你暂无提交审核/.test(auditSec);
+  if (!hasNoAudit) {
+    const hasPublishBtn =
+      /提交发布|全量发布|分阶段发布/.test(auditSec) ||
+      buttons.some((b) => /^(提交发布|全量发布|分阶段发布)$/.test(b));
+    if (/分阶段发布中|灰度发布中/.test(auditSec)) {
+      auditLabel = '过审待发外网';
+    } else if (/审核通过|已通过审核|待发布/.test(auditSec) || (auditVer && hasPublishBtn)) {
+      auditLabel = '过审待发外网';
+    } else if (/审核不通过|审核驳回|未通过|已驳回/.test(auditSec)) {
+      auditLabel = '审核被驳回';
+      const reasonMatch = auditSec.match(/(?:驳回原因|不通过原因|原因|详情)[：:\s]+([^\n]{4,240})/);
+      if (reasonMatch) auditRejectReason = reasonMatch[1].trim();
+    } else if (/审核中|正在审核|审核延后|等待审核/.test(auditSec) || auditVer) {
+      auditLabel = '微信审核中';
+    }
+  }
+
+  // 解析开发版本 / 体验版（草稿列表）
+  const draftVersions = [];
+  let expVer = '';
+  if (devSec && !/暂无开发版本|暂无上传/.test(devSec.slice(0, 100))) {
+    const verRegex = /(?:^|[\s:：vV])(\d+\.\d+\.\d+)(?=$|[\s\n,，。])/g;
+    const seen = new Set();
+    const matches = [];
+    let match;
+    while ((match = verRegex.exec(devSec)) !== null && matches.length < 8) {
+      const ver = match[1];
+      if (seen.has(ver)) continue;
+      seen.add(ver);
+      matches.push({ ver, index: match.index });
+    }
+    for (let i = 0; i < matches.length; i++) {
+      const cur = matches[i];
+      const prevIdx = i > 0 ? matches[i - 1].index + matches[i - 1].ver.length : 0;
+      const nextIdx = i + 1 < matches.length ? matches[i + 1].index : Math.min(devSec.length, cur.index + 280);
+      const bodyChunk = devSec.slice(cur.index, nextIdx);
+      const badgeWindow = devSec.slice(Math.max(prevIdx, cur.index - 24), Math.min(nextIdx, cur.index + 40));
+      const timeMatch = bodyChunk.match(/(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)/);
+      const descMatch = bodyChunk.match(/(?:项目备注|备注|描述)[：:\s]*([^\n]{2,120})/);
+      const rawDesc = descMatch ? descMatch[1].trim() : '';
+      const cleanDesc = /^(提交审核|设为体验版|取消体验版|删除|下载|更多|版本号|上传者|上传时间)$/.test(rawDesc)
+        ? ''
+        : rawDesc;
+      const isExp = /体验版/.test(badgeWindow) || /体验版/.test(bodyChunk);
+      if (isExp && !expVer) expVer = cur.ver;
+      draftVersions.push({
+        version: cur.ver,
+        desc: cleanDesc,
+        submit_time: timeMatch ? timeMatch[1].trim() : '',
+      });
+    }
+    if (!expVer && draftVersions.length > 0) {
+      expVer = draftVersions[0].version;
+    }
+  }
+
+  return {
+    online_version: onlineVer || undefined,
+    audit_version: auditVer || undefined,
+    audit_status_label: auditLabel || undefined,
+    audit_reject_reason: auditRejectReason || undefined,
+    exp_version: expVer || undefined,
+    draft_versions: draftVersions,
+  };
+}
+
+/**
+ * 精准解析微信公众平台「版本管理」（/wxamp/wacodepage/getcodepage）三态与开发/草稿列表：
+ *   - 严格按「线上版本」「审核版本」「开发版本」分区块解析，避免跨区块关键词误判；
+ *   - 同时结合审核区块内的真实按钮文案（「提交发布」「分阶段发布」「撤回审核」）精准判定「过审待发外网」。
+ */
+export async function scrapeWechatMpVersionPage(page) {
+  try {
+    const raw = await page.evaluate(() => {
+      const fullText = (document.body?.innerText || '').replace(/\r/g, '');
+      // 收集可见按钮文本，辅助判断审核版本是否已出现「提交发布 / 分阶段发布」按钮
+      const visibleButtons = [...document.querySelectorAll('button, a.weui-desktop-btn, [role="button"]')]
+        .filter((el) => {
+          const rect = el.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        })
+        .map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim())
+        .filter((t) => t && t.length <= 28);
+
+      return { fullText, visibleButtons };
+    });
+
+    const parsed = parseWechatMpVersionText(raw.fullText, raw.visibleButtons);
+    const detected = await detectLoggedInWxGame(page);
+    return {
+      session_alive: true,
+      account_name: detected.accountName || '',
+      ...parsed,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 使用指定游戏已保存的独立 MP Cookie 在无头浏览器中刷新一次会话 & 抓取真实三态。
+ * 返回：
+ *   - `{ ok: true, alive: true, snapshot, token }`（同时自动把最新 Set-Cookie 回写磁盘保活！）
+ *   - `{ ok: false, alive: false, reason }`（未登录或会话已过期）
+ */
+export async function probeWechatMpSessionHeadless(browser, gameKey, expectedDisplayName = '') {
+  const saved = loadMpSession(gameKey);
+  if (!saved || !saved.token || !saved.storageState) {
+    return { ok: false, alive: false, reason: '本地尚未保存该游戏的微信 MP 登录会话' };
+  }
+  const ctx = await browser.newContext({
+    storageState: saved.storageState,
+    viewport: { width: 1360, height: 900 },
+    locale: 'zh-CN',
+  });
+  try {
+    const page = await ctx.newPage();
+    const targetUrl = buildWechatVersionPageUrl(saved.token);
+    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+    await page.waitForTimeout(2400);
+
+    const auth = await isMpSessionLoggedIn(page);
+    if (!auth.ok) {
+      markMpSessionExpired(gameKey, auth.reason);
+      return { ok: false, alive: false, reason: auth.reason };
+    }
+
+    // 校验防串号：确认页面确实是目标游戏
+    const detected = await detectLoggedInWxGame(page);
+    if (expectedDisplayName && detected.matched && detected.matched.gameKey !== gameKey) {
+      const err = `MP 会话账号不匹配：期望 ${expectedDisplayName}，实得 ${detected.matched.displayName}`;
+      markMpSessionExpired(gameKey, err);
+      return { ok: false, alive: false, reason: err };
+    }
+
+    const snapshot = await scrapeWechatMpVersionPage(page);
+    const freshState = await ctx.storageState();
+    saveMpSession(gameKey, {
+      displayName: expectedDisplayName || detected.accountName || saved.displayName,
+      token: auth.token,
+      storageState: freshState,
+      alive: true,
+      lastAliveAt: Date.now(),
+      lastError: '',
+      lastSnapshot: snapshot,
+    });
+
+    return {
+      ok: true,
+      alive: true,
+      token: auth.token,
+      snapshot,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      alive: saved.alive !== false,
+      transient: true,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+}
