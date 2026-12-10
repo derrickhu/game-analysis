@@ -36,6 +36,7 @@ import {
   saveMpSession,
   scrapeWechatMpVersionPage,
   summarizeWxCookieTtl,
+  waitForWechatVersionPageReady,
 } from './wx-mp-session.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1174,8 +1175,9 @@ async function executeWechatJob(job) {
     const versionPageUrl = buildWechatVersionPageUrl(token);
     if (!page.url().includes('/wxamp/wacodepage/getcodepage')) {
       await page.goto(versionPageUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
-      await page.waitForTimeout(2400);
     }
+    await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => {});
+    await waitForWechatVersionPageReady(page, 12_000);
 
     await reportProgress(job.id, {
       status: 'running',
@@ -1240,7 +1242,10 @@ async function executeWechatJob(job) {
       let clicked = false;
       if (job.version) {
         const rowBtn = page
-          .locator(`xpath=//*[contains(text(), "${job.version}")]/ancestor::*[.//button[contains(., "提交审核")]][1]//button[contains(., "提交审核")]`)
+          .locator(
+            `xpath=//*[normalize-space(.)="${job.version}"]/ancestor::*[.//*[normalize-space(.)="提交审核"]][1]//*[self::button or self::a or self::span][normalize-space(.)="提交审核"]`,
+          )
+          .locator('visible=true')
           .first();
         if (await rowBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
           await rowBtn.click();
@@ -1248,7 +1253,18 @@ async function executeWechatJob(job) {
         }
       }
       if (!clicked) {
-        clicked = await clickFirstVisible(page, ['button:has-text("提交审核")', 'text=提交审核']);
+        const exactBtn = page.getByText('提交审核', { exact: true }).locator('visible=true').first();
+        if (await exactBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
+          await exactBtn.click();
+          clicked = true;
+        }
+      }
+      if (!clicked) {
+        clicked = await clickFirstVisible(page, [
+          'button:has-text("提交审核") >> visible=true',
+          'a.weui-desktop-btn:has-text("提交审核") >> visible=true',
+          '.weui-desktop-btn:has-text("提交审核") >> visible=true',
+        ]);
       }
       if (!clicked) throw new Error('微信版本管理页未找到「提交审核」按钮（请确认是否已有开发版本或已有版本在审核中）');
 
@@ -1300,7 +1316,18 @@ async function executeWechatJob(job) {
     }
 
     if (job.action === 'undo_audit') {
-      const clicked = await clickFirstVisible(page, ['button:has-text("撤回审核")', 'text=撤回审核']);
+      let clicked = false;
+      const exactUndo = page.getByText('撤回审核', { exact: true }).locator('visible=true').first();
+      if (await exactUndo.isVisible({ timeout: 2500 }).catch(() => false)) {
+        await exactUndo.click();
+        clicked = true;
+      }
+      if (!clicked) {
+        clicked = await clickFirstVisible(page, [
+          'button:has-text("撤回审核") >> visible=true',
+          'a:has-text("撤回审核") >> visible=true',
+        ]);
+      }
       if (!clicked) throw new Error('微信后台未找到「撤回审核」按钮');
       await page.waitForTimeout(1000);
       await clickFirstVisible(page, ['.weui-desktop-dialog button:has-text("确定")', 'button:has-text("确定")', 'button:has-text("确认撤回")'], 2000);
@@ -1321,12 +1348,24 @@ async function executeWechatJob(job) {
 
     if (job.action === 'publish_full' || job.action === 'publish_gray') {
       const isGray = job.action === 'publish_gray';
-      const clicked = await clickFirstVisible(
-        page,
-        isGray
-          ? ['button:has-text("分阶段发布")', 'button:has-text("灰度发布")', 'text=分阶段发布']
-          : ['button:has-text("提交发布")', 'button:has-text("全量发布")', 'text=提交发布'],
-      );
+      const targetLabels = isGray ? ['分阶段发布', '灰度发布'] : ['提交发布', '全量发布'];
+      let clicked = false;
+      for (const lbl of targetLabels) {
+        const el = page.getByText(lbl, { exact: true }).locator('visible=true').first();
+        if (await el.isVisible({ timeout: 1800 }).catch(() => false)) {
+          await el.click();
+          clicked = true;
+          break;
+        }
+      }
+      if (!clicked) {
+        clicked = await clickFirstVisible(
+          page,
+          isGray
+            ? ['button:has-text("分阶段发布") >> visible=true', 'a:has-text("分阶段发布") >> visible=true', 'button:has-text("灰度发布") >> visible=true']
+            : ['button:has-text("提交发布") >> visible=true', 'a:has-text("提交发布") >> visible=true', 'button:has-text("全量发布") >> visible=true'],
+        );
+      }
       if (!clicked) throw new Error(`微信后台未找到「${isGray ? '分阶段发布' : '提交发布'}」按钮（请确认审核是否已通过）`);
       await page.waitForTimeout(1200);
       if (isGray && job.options?.gray_percent) {
@@ -1599,7 +1638,8 @@ async function runInteractiveWechatMpLogin(targetArgs = []) {
 
       // 立即跳转版本管理页抓取完整三态并识别账号
       await page.goto(buildWechatVersionPageUrl(loggedToken), { waitUntil: 'domcontentloaded', timeout: 30_000 });
-      await page.waitForTimeout(2500);
+      await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => {});
+      await waitForWechatVersionPageReady(page, 12_000);
 
       const detected = await detectLoggedInWxGame(page);
       const resolved = target && findStudioWxGame(target.gameKey)

@@ -362,6 +362,26 @@ export async function scrapeWechatMpVersionPage(page) {
 }
 
 /**
+ * 等待微信 MP 版本管理页 Vue 异步数据真正渲染出「线上版本 / 审核版本 / 开发版本」内容，
+ * 避免在骨架屏阶段提前抓取导致空快照或找不到「提交审核 / 提交发布」按钮。
+ */
+export async function waitForWechatVersionPageReady(page, timeoutMs = 12_000) {
+  await page
+    .waitForFunction(
+      () => {
+        const txt = document.body?.innerText || '';
+        const hasVersionData =
+          /(?:线上版本|审核版本|开发版本)[\s\S]{0,120}(?:版本号|暂无|你暂无)/.test(txt);
+        const hasLogin = /扫码登录|帐号或密码登录|登录超时|请重新登录/.test(txt);
+        return hasVersionData || hasLogin;
+      },
+      { timeout: timeoutMs },
+    )
+    .catch(() => {});
+  await page.waitForTimeout(800);
+}
+
+/**
  * 使用指定游戏已保存的独立 MP Cookie 在无头浏览器中刷新一次会话 & 抓取真实三态。
  * 返回：
  *   - `{ ok: true, alive: true, snapshot, token }`（同时自动把最新 Set-Cookie 回写磁盘保活！）
@@ -393,8 +413,8 @@ export async function probeWechatMpSessionHeadless(browser, gameKey, expectedDis
 
     const targetUrl = buildWechatVersionPageUrl(saved.token);
     await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-    await page.waitForLoadState('networkidle', { timeout: 7_000 }).catch(() => {});
-    await page.waitForTimeout(1500);
+    await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => {});
+    await waitForWechatVersionPageReady(page, 12_000);
 
     let auth = await isMpSessionLoggedIn(page);
     // 遇到一次非明确登录页的临时抖动时，原地重试一次避免误杀仍有效的 Cookie
@@ -402,7 +422,7 @@ export async function probeWechatMpSessionHeadless(browser, gameKey, expectedDis
       await page.waitForTimeout(2000);
       await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
       await page.waitForLoadState('networkidle', { timeout: 6_000 }).catch(() => {});
-      await page.waitForTimeout(1500);
+      await waitForWechatVersionPageReady(page, 10_000);
       auth = await isMpSessionLoggedIn(page);
     }
 
