@@ -736,6 +736,18 @@ export async function getWechatMpSessionSnapshot(gameKeyInput: string): Promise<
  *       4) 审核中 → 若对应版本还在 trial_uploaded/trial_verified，自动校准为 audit_submitted。
  *   - 当 session_alive=false（会话被微信服务端超时回收）时，仅标记会话已过期，保留上次已知快照且绝不误改台账。
  */
+function compareSemverStr(a: string, b: string): number {
+  const pa = String(a || '').replace(/^v/i, '').split('.').map((x) => Number.parseInt(x, 10) || 0);
+  const pb = String(b || '').replace(/^v/i, '').split('.').map((x) => Number.parseInt(x, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da !== db) return da > db ? 1 : -1;
+  }
+  return 0;
+}
+
 export async function recordWechatMpSessionSync(input: {
   runner_id?: string;
   game_key: string;
@@ -825,8 +837,13 @@ export async function recordWechatMpSessionSync(input: {
     const actor = String(input.actor || 'MP自动巡检').trim().slice(0, 64);
     const src = input.source || 'runner';
 
-    // 1. 线上版本已更新 → 自动推进对应版本为 released
-    if (onlineVer) {
+    const isApproved = /通过|待发布|待发外网/.test(auditLabel);
+    const isRejected = /驳回|不通过|拒绝/.test(auditLabel);
+    const isInAudit = /审核中|审中/.test(auditLabel) && !isApproved && !isRejected;
+    const sameVerReauditedApproved = Boolean(isApproved && auditVer && onlineVer && auditVer === onlineVer);
+
+    // 1. 线上版本已更新 → 自动推进对应版本为 released（若同一版本号恰好再次过审待发布，则优先保持 audit_approved 便于继续点发布）
+    if (onlineVer && !sameVerReauditedApproved) {
       const [rUpd] = await pool.query(
         `UPDATE game_releases
             SET stage = 'released',
@@ -862,98 +879,121 @@ export async function recordWechatMpSessionSync(input: {
       }
     }
 
-    // 2. 审核通过 / 待发布 → 自动翻为 audit_approved（经分小程序瞬间变绿「待发外网」！）
-    const isApproved = /通过|待发布|待发外网/.test(auditLabel);
-    const isRejected = /驳回|不通过|拒绝/.test(auditLabel);
-    const isInAudit = /审核中|审中/.test(auditLabel) && !isApproved && !isRejected;
+    // 2. 严格按微信 MP 真实 auditVer 对齐「审核中 / 过审待发外网 / 审核驳回」，严禁跨版本号串改！
+    const ensureAuditRowStage = async (
+      targetStage: 'audit_submitted' | 'audit_approved' | 'rejected',
+      wxStatus: string,
+      reason: string,
+      allowFromReleased: boolean,
+    ): Promise<boolean> => {
+      if (!auditVer) return false;
+      const fromStages = allowFromReleased
+        ? `('trial_uploaded', 'trial_verified', 'audit_submitted', 'audit_approved', 'rejected', 'released')`
+        : `('trial_uploaded', 'trial_verified', 'audit_submitted', 'audit_approved', 'rejected')`;
+      const [u1] = await pool.query(
+        `UPDATE game_releases
+            SET stage = ?,
+                qa_status = CASE WHEN qa_status = 'pending' THEN 'approved' ELSE qa_status END,
+                wx_audit_status = ?,
+                wx_audit_reason = ?,
+                updated_at = ?
+          WHERE game_key = ? AND platform = 'wechat' AND version = ?
+            AND stage IN ${fromStages}
+            AND stage <> ?`,
+        [targetStage, wxStatus, reason, now, gameKey, auditVer, targetStage],
+      );
+      if (Number((u1 as { affectedRows?: number }).affectedRows || 0) > 0) {
+        return true;
+      }
+      // 检查该版本号是否已在库里（已处于目标状态则无需重复插入）
+      const [existingRows] = await pool.query(
+        `SELECT id, stage FROM game_releases WHERE game_key = ? AND platform = 'wechat' AND version = ? LIMIT 1`,
+        [gameKey, auditVer],
+      );
+      if (Array.isArray(existingRows) && existingRows.length > 0) {
+        return false;
+      }
+      // 库里尚无该版本号记录（如人工在开发者工具上传提审），自动补建一条以精确匹配微信 MP 真实状态
+      await pool.query(
+        `INSERT INTO game_releases (
+           game_key, platform, version, description, stage, qa_status, wx_audit_status, wx_audit_reason,
+           uploaded_by, created_at, updated_at
+         ) VALUES (?, 'wechat', ?, ?, ?, 'approved', ?, ?, 'wx-mp-sync', ?, ?)`,
+        [gameKey, auditVer, `从微信公众平台同步的审核版本 v${auditVer}`, targetStage, wxStatus, reason, now, now],
+      );
+      return true;
+    };
 
-    if (isApproved) {
-      let affected = 0;
-      if (auditVer) {
-        const [u1] = await pool.query(
-          `UPDATE game_releases
-              SET stage = 'audit_approved',
-                  qa_status = CASE WHEN qa_status = 'pending' THEN 'approved' ELSE qa_status END,
-                  wx_audit_status = 'approved',
-                  wx_audit_reason = '',
-                  updated_at = ?
-            WHERE game_key = ? AND platform = 'wechat' AND version = ?
-              AND stage IN ('audit_submitted', 'trial_uploaded', 'trial_verified', 'rejected')`,
-          [now, gameKey, auditVer],
-        );
-        affected = Number((u1 as { affectedRows?: number }).affectedRows || 0);
-      }
-      if (affected === 0) {
-        const [u2] = await pool.query(
-          `UPDATE game_releases
-              SET stage = 'audit_approved',
-                  wx_audit_status = 'approved',
-                  wx_audit_reason = '',
-                  updated_at = ?
-            WHERE game_key = ? AND platform = 'wechat' AND stage = 'audit_submitted'
-            ORDER BY updated_at DESC LIMIT 1`,
-          [now, gameKey],
-        );
-        affected = Number((u2 as { affectedRows?: number }).affectedRows || 0);
-      }
-      if (affected > 0) {
-        transitions.push(`audit_approved:v${auditVer || '?'}`);
+    if (isApproved && auditVer) {
+      const changed = await ensureAuditRowStage('audit_approved', 'approved', '', true);
+      if (changed) {
+        transitions.push(`audit_approved:v${auditVer}`);
         await pool.query(
           `INSERT INTO game_release_logs (game_key, release_id, version, action, actor, source, result, detail, created_at)
            VALUES (?, NULL, ?, 'mp_auto_sync_approved', ?, ?, 'ok', ?, ?)`,
-          [gameKey, auditVer || '', actor, src, `🎉 微信 MP 自动巡检检测到 v${auditVer || ''} 已审核通过，待发外网！`, now],
+          [gameKey, auditVer, actor, src, `🎉 微信 MP 自动巡检检测到 v${auditVer} 已审核通过，待发外网！`, now],
         ).catch(() => {});
       }
-    } else if (isRejected) {
-      let affected = 0;
-      if (auditVer) {
-        const [u1] = await pool.query(
-          `UPDATE game_releases
-              SET stage = 'rejected',
-                  wx_audit_status = 'rejected',
-                  wx_audit_reason = ?,
-                  updated_at = ?
-            WHERE game_key = ? AND platform = 'wechat' AND version = ?
-              AND stage IN ('audit_submitted', 'audit_approved')`,
-          [auditReason || '微信审核未通过，请查看驳回原因', now, gameKey, auditVer],
-        );
-        affected = Number((u1 as { affectedRows?: number }).affectedRows || 0);
-      }
-      if (affected === 0) {
-        const [u2] = await pool.query(
-          `UPDATE game_releases
-              SET stage = 'rejected',
-                  wx_audit_status = 'rejected',
-                  wx_audit_reason = ?,
-                  updated_at = ?
-            WHERE game_key = ? AND platform = 'wechat' AND stage = 'audit_submitted'
-            ORDER BY updated_at DESC LIMIT 1`,
-          [auditReason || '微信审核未通过，请查看驳回原因', now, gameKey],
-        );
-        affected = Number((u2 as { affectedRows?: number }).affectedRows || 0);
-      }
-      if (affected > 0) {
-        transitions.push(`rejected:v${auditVer || '?'}`);
+    } else if (isRejected && auditVer) {
+      const reasonText = auditReason || '微信审核未通过，请查看驳回原因';
+      const changed = await ensureAuditRowStage('rejected', 'rejected', reasonText, false);
+      if (changed) {
+        transitions.push(`rejected:v${auditVer}`);
         await pool.query(
           `INSERT INTO game_release_logs (game_key, release_id, version, action, actor, source, result, detail, created_at)
            VALUES (?, NULL, ?, 'mp_auto_sync_rejected', ?, ?, 'failed', ?, ?)`,
-          [gameKey, auditVer || '', actor, src, `微信 MP 自动巡检检测到审核未通过：${auditReason || '请在 MP 查看驳回详情'}`, now],
+          [gameKey, auditVer, actor, src, `微信 MP 自动巡检检测到 v${auditVer} 审核未通过：${reasonText}`, now],
         ).catch(() => {});
       }
     } else if (isInAudit && auditVer) {
-      const [u1] = await pool.query(
-        `UPDATE game_releases
-            SET stage = 'audit_submitted',
-                qa_status = CASE WHEN qa_status = 'pending' THEN 'approved' ELSE qa_status END,
-                wx_audit_status = 'submitted',
-                wx_audit_reason = '',
-                updated_at = ?
-          WHERE game_key = ? AND platform = 'wechat' AND version = ?
-            AND stage IN ('trial_uploaded', 'trial_verified')`,
-        [now, gameKey, auditVer],
-      );
-      if (Number((u1 as { affectedRows?: number }).affectedRows || 0) > 0) {
+      const changed = await ensureAuditRowStage('audit_submitted', 'submitted', '', true);
+      if (changed) {
         transitions.push(`audit_submitted:v${auditVer}`);
+      }
+    }
+
+    // 3. 以真实微信 MP 页面为准自动纠偏历史脏台账（消除版本错位，如 v2.32.2 仍在开发版却错标成待发外网/已发布）
+    const [staleAuditRows] = await pool.query(
+      `SELECT id, version, stage FROM game_releases
+        WHERE game_key = ? AND platform = 'wechat'
+          AND stage IN ('audit_submitted', 'audit_approved', 'gray_releasing')`,
+      [gameKey],
+    );
+    for (const r of (staleAuditRows as Array<{ id: number; version: string; stage: string }>) || []) {
+      const ver = cleanVer(r.version);
+      if (auditVer && ver === auditVer) continue;
+      if (onlineVer && ver === onlineVer && !sameVerReauditedApproved) {
+        await pool.query(
+          `UPDATE game_releases SET stage = 'released', wx_audit_status = 'released', gray_percent = 0, released_at = COALESCE(released_at, ?), updated_at = ? WHERE id = ?`,
+          [now, now, r.id],
+        );
+        transitions.push(`reconciled_released:v${ver}`);
+      } else {
+        await pool.query(
+          `UPDATE game_releases SET stage = 'trial_uploaded', wx_audit_status = '', gray_percent = 0, updated_at = ? WHERE id = ?`,
+          [now, r.id],
+        );
+        transitions.push(`reconciled_draft:v${ver}`);
+      }
+    }
+
+    // 若某版本明显高于当前微信线上版本、且真实停留在 MP 开发草稿区（非审核中/非线上版），却被误标为 released，自动纠偏回 trial_uploaded
+    if (onlineVer && drafts.length > 0) {
+      const draftSet = new Set(drafts.map((d) => cleanVer(d.version)));
+      const [relRows] = await pool.query(
+        `SELECT id, version FROM game_releases
+          WHERE game_key = ? AND platform = 'wechat' AND stage = 'released'`,
+        [gameKey],
+      );
+      for (const r of (relRows as Array<{ id: number; version: string }>) || []) {
+        const ver = cleanVer(r.version);
+        if (ver !== onlineVer && ver !== auditVer && draftSet.has(ver) && compareSemverStr(ver, onlineVer) > 0) {
+          await pool.query(
+            `UPDATE game_releases SET stage = 'trial_uploaded', wx_audit_status = '', released_at = NULL, updated_at = ? WHERE id = ?`,
+            [now, r.id],
+          );
+          transitions.push(`reconciled_unreleased_draft:v${ver}`);
+        }
       }
     }
   }
