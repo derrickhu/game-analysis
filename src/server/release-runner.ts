@@ -972,7 +972,7 @@ export async function recordWechatMpSessionSync(input: {
         transitions.push(`reconciled_released:v${ver}`);
       } else {
         await pool.query(
-          `UPDATE game_releases SET stage = 'trial_uploaded', wx_audit_status = '', gray_percent = 0, updated_at = ? WHERE id = ?`,
+          `UPDATE game_releases SET stage = 'trial_uploaded', wx_audit_id = '', wx_audit_status = '', gray_percent = 0, updated_at = ? WHERE id = ?`,
           [now, r.id],
         );
         transitions.push(`reconciled_draft:v${ver}`);
@@ -990,7 +990,7 @@ export async function recordWechatMpSessionSync(input: {
         const ver = cleanVer(r.version);
         if (ver !== onlineVer && ver !== auditVer && compareSemverStr(ver, onlineVer) > 0) {
           await pool.query(
-            `UPDATE game_releases SET stage = 'trial_uploaded', wx_audit_status = '', released_at = NULL, updated_at = ? WHERE id = ?`,
+            `UPDATE game_releases SET stage = 'trial_uploaded', wx_audit_id = '', wx_audit_status = '', released_at = NULL, updated_at = ? WHERE id = ?`,
             [now, r.id],
           );
           transitions.push(`reconciled_unreleased_draft:v${ver}`);

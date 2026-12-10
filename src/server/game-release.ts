@@ -2165,8 +2165,8 @@ function hydrateWechatLiveWithMpSession(
   if (mpSnap.exp_version && (mpSnap.session_alive || !wechatLive.exp_version)) {
     wechatLive.exp_version = mpSnap.exp_version;
   }
-  if (!wechatLive.audit_status && mpSnap.audit_status_label) {
-    const lbl = mpSnap.audit_status_label;
+  if (mpSnap.session_alive || !wechatLive.audit_status) {
+    const lbl = mpSnap.audit_status_label || '';
     const isApproved = /通过|待发布|待发外网/.test(lbl);
     const isRejected = /驳回|不通过|拒绝/.test(lbl);
     const isInAudit = /审核中|审中/.test(lbl) && !isApproved && !isRejected;
@@ -2185,6 +2185,9 @@ function hydrateWechatLiveWithMpSession(
         reason: isRejected ? mpSnap.audit_reject_reason || '' : '',
         audit_version: auditVer || undefined,
       };
+    } else if (mpSnap.session_alive) {
+      // 实时 MP 页面明确无在审/待发布版本时，清空第三方平台可能残留的历史旧 audit_status
+      wechatLive.audit_status = null;
     }
   }
 }
@@ -2260,7 +2263,7 @@ export async function getReleaseOverview(opts?: { refreshWechat?: boolean; refre
         protectedAuditVer,
       ).catch(() => {});
     }
-    if (wechatLive.exp_version || wechatLive.audit_status) {
+    if (!mpSnap?.session_alive && (wechatLive.exp_version || wechatLive.audit_status)) {
       await reconcileWechatExpAndAuditWithLedger(
         g.gameKey,
         wechatLive.exp_version,
@@ -2437,7 +2440,7 @@ export async function getGameReleaseDetail(
     ).catch(() => {});
     ledgerMutated = true;
   }
-  if (wechatLive.exp_version || wechatLive.audit_status) {
+  if (!mpSnap?.session_alive && (wechatLive.exp_version || wechatLive.audit_status)) {
     await reconcileWechatExpAndAuditWithLedger(
       gameKey,
       wechatLive.exp_version,
