@@ -1445,13 +1445,29 @@ async function executeWechatJob(job) {
         );
       }
 
-      await auditPage.waitForTimeout(1800);
-      // 若表单内弹出二次确认弹窗（如确认提交），自动点「确定 / 确认」
-      await clickFirstVisible(
-        formScope,
-        ['button:has-text("确认提交")', 'button:has-text("确定")', 'button:has-text("确认")', 'button:has-text("继续提交")'],
-        1800,
-      );
+      await auditPage.waitForTimeout(1500);
+      // 若表单内弹出隐私合规/二次确认弹窗（微信 submitVerify.html 使用 <a class="btn btn_primary">继续提交</a>！），连续最多处理 2 层确认弹窗
+      for (let round = 0; round < 2; round++) {
+        const confirmed = await clickFirstVisible(
+          formScope,
+          [
+            '.dialog_ft a.btn_primary:has-text("继续提交")',
+            '.dialog_ft a.btn_primary:has-text("确定")',
+            '.dialog_ft a.btn_primary:has-text("确认")',
+            'a.btn_primary:has-text("继续提交")',
+            'a.btn_primary:has-text("确认提交")',
+            'a.btn_primary:has-text("确定")',
+            'a:has-text("继续提交")',
+            'button:has-text("继续提交")',
+            'button:has-text("确认提交")',
+            'button:has-text("确定")',
+            'button:has-text("确认")',
+          ],
+          2200,
+        );
+        if (!confirmed) break;
+        await auditPage.waitForTimeout(1500);
+      }
 
       // 若提交后触发管理员扫码安全验证（caas/qrcheck iframe），自动推送到手机小程序扫码确认
       await waitForWechatConfirmQr(
@@ -1460,9 +1476,22 @@ async function executeWechatJob(job) {
         '请用该小游戏管理员微信扫描确认二维码，扫码后立即完成提交审核',
       );
 
+      await auditPage.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => {});
       await auditPage.waitForTimeout(2500);
       const formShotBeforeNav = await screenshotDataUrl(auditPage, false);
-      const formBodyText = await formScope.locator('body').innerText().catch(() => '');
+      const visibleFormErr = await formScope
+        .evaluate(() => {
+          const errs = [...document.querySelectorAll('.frm_msg.fail, .weui-desktop-form__msg.fail, .error, [class*="err"]')]
+            .filter((el) => {
+              const r = el.getBoundingClientRect();
+              const cs = getComputedStyle(el);
+              return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
+            })
+            .map((el) => (el.innerText || '').trim())
+            .filter((t) => t && t.length >= 2 && t.length <= 120);
+          return errs[0] || '';
+        })
+        .catch(() => '');
 
       // 6. 回到原版本管理页刷新并严格验真「审核版本」确实已进入审核中！
       await page.goto(versionPageUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
@@ -1473,15 +1502,11 @@ async function executeWechatJob(job) {
       const verified = Boolean(snapAfter?.audit_version || (snapAfter?.audit_status_label && /审核中|过审/.test(snapAfter.audit_status_label)));
       await persistWxContextSession(ctx, job.game_key, { displayName: job.display_name, token, snapshot: snapAfter });
       if (!verified) {
-        const hintLine = formBodyText
-          .split('\n')
-          .map((s) => s.trim())
-          .find((s) => /请填写|不能为空|必填|请选择|报错|失败|异常|未完善|限制/.test(s));
         throw Object.assign(
           new Error(
-            hintLine
-              ? `微信提审表单提示未通过校验：${hintLine}（请查看表单现场截图）`
-              : '已操作微信提审表单，但刷新版本管理页仍未检测到「审核中」版本，请查看提审表单现场截图确认必填项',
+            visibleFormErr
+              ? `微信提审表单提示未通过校验：${visibleFormErr}（请查看表单现场截图）`
+              : '已操作微信提审表单，但刷新版本管理页仍未检测到「审核中」版本，请查看提审表单现场截图确认状态',
           ),
           { screenshot: formShotBeforeNav || versionShot },
         );
