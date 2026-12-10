@@ -47,8 +47,21 @@ const ECPM_TABLE: Record<string, number> = {
   'petTower.reward': 24,
   'petTower._default': 15,
 
-  // cunkou（村口大战外星人）广告位跟 code_1 现网按钮对齐
+  // cunkou（村口大战外星人）Unity v1.3.1 全场景广告位（兼容旧 PixiJS 历史键）
   'cunkou.reward.revive': 28,
+  'cunkou.reward.double': 26,
+  'cunkou.reward.all_perks': 28,
+  'cunkou.reward.reroll': 24,
+  'cunkou.reward.speed_2x': 24,
+  'cunkou.reward.auto_host': 26,
+  'cunkou.reward.shop_ingot': 24,
+  'cunkou.reward.shop_stamina': 24,
+  'cunkou.reward.recruit': 25,
+  'cunkou.reward.stamina': 24,
+  'cunkou.reward.idle': 25,
+  'cunkou.reward.welfare_double': 24,
+  'cunkou.reward.sign_double': 24,
+  'cunkou.reward.patrol_sweep': 25,
   'cunkou.reward.settleDouble': 26,
   'cunkou.reward.loseBonus': 24,
   'cunkou.reward.stallPellets': 24,
@@ -57,6 +70,7 @@ const ECPM_TABLE: Record<string, number> = {
   'cunkou.reward.junkyard': 24,
   'cunkou.reward.pileFill': 24,
   'cunkou.reward': 25,
+  'cunkou.interstitial': 10,
   'cunkou._default': 15,
 
   // wujin_wenzhang（无尽纹章）

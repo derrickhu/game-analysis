@@ -88,7 +88,7 @@ export const STUDIO_WX_GAMES = [
     displayName: '村口大战外星人',
     appId: 'wx4afec790790030e8',
     originalId: 'gh_8452aecadf17',
-    engine: 'PixiJS',
+    engine: 'Unity',
     networkType: 1,
   },
   {

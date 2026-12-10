@@ -153,6 +153,7 @@ export const ALL_GAMES: GameDescriptor[] = [
     gameKey: 'cunkou',
     displayName: '村口大战外星人',
     wechatAppId: 'wx4afec790790030e8',
+    douyinAppId: 'tt5b402dfdc53db6ff07',
     workspaceDir: 'code_1',
     hasAnalyticsSdk: true,
     hasSnapshotIngest: false,
