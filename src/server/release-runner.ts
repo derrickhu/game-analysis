@@ -540,16 +540,18 @@ async function syncLedgerOnRunnerSuccess(
       [now, relId],
     );
   } else if (job.action === 'publish_full' && relId) {
+    const publishedVer = String(snapshot?.online_version || job.version || '').trim().replace(/^v/i, '');
     await pool.query(
       `UPDATE game_releases
           SET stage = 'released',
+              wx_audit_status = 'released',
               gray_percent = 0,
               released_at = COALESCE(released_at, ?),
               updated_at = ?
         WHERE id = ?`,
       [now, now, relId],
     );
-    if (job.version) {
+    if (publishedVer) {
       await pool.query(
         `INSERT INTO game_release_controls (
            game_key, latest_version, gray_percent, channel, updated_by, updated_at
@@ -560,7 +562,7 @@ async function syncLedgerOnRunnerSuccess(
            channel = 'release',
            updated_by = VALUES(updated_by),
            updated_at = VALUES(updated_at)`,
-        [job.game_key, job.version, job.actor, now],
+        [job.game_key, publishedVer, job.actor, now],
       );
     }
   } else if (job.action === 'publish_gray' && relId) {
@@ -977,9 +979,8 @@ export async function recordWechatMpSessionSync(input: {
       }
     }
 
-    // 若某版本明显高于当前微信线上版本、且真实停留在 MP 开发草稿区（非审核中/非线上版），却被误标为 released，自动纠偏回 trial_uploaded
-    if (onlineVer && drafts.length > 0) {
-      const draftSet = new Set(drafts.map((d) => cleanVer(d.version)));
+    // 若某版本严格高于当前微信公众平台真实「线上版本」（非审核中/非线上版），却被旧台账误标为 released，自动纠偏回 trial_uploaded
+    if (onlineVer) {
       const [relRows] = await pool.query(
         `SELECT id, version FROM game_releases
           WHERE game_key = ? AND platform = 'wechat' AND stage = 'released'`,
@@ -987,13 +988,26 @@ export async function recordWechatMpSessionSync(input: {
       );
       for (const r of (relRows as Array<{ id: number; version: string }>) || []) {
         const ver = cleanVer(r.version);
-        if (ver !== onlineVer && ver !== auditVer && draftSet.has(ver) && compareSemverStr(ver, onlineVer) > 0) {
+        if (ver !== onlineVer && ver !== auditVer && compareSemverStr(ver, onlineVer) > 0) {
           await pool.query(
             `UPDATE game_releases SET stage = 'trial_uploaded', wx_audit_status = '', released_at = NULL, updated_at = ? WHERE id = ?`,
             [now, r.id],
           );
           transitions.push(`reconciled_unreleased_draft:v${ver}`);
         }
+      }
+      // 同时纠偏被历史误操作推高的 game_release_controls.latest_version，使其不高于真实微信线上版
+      const [ctrlRows] = await pool.query(
+        `SELECT latest_version FROM game_release_controls WHERE game_key = ? LIMIT 1`,
+        [gameKey],
+      );
+      const ctrlVer = cleanVer(String((ctrlRows as Array<{ latest_version?: string }>)[0]?.latest_version || ''));
+      if (ctrlVer && compareSemverStr(ctrlVer, onlineVer) > 0) {
+        await pool.query(
+          `UPDATE game_release_controls SET latest_version = ?, updated_by = ?, updated_at = ? WHERE game_key = ?`,
+          [onlineVer, actor, now, gameKey],
+        ).catch(() => {});
+        transitions.push(`reconciled_control:v${ctrlVer}->v${onlineVer}`);
       }
     }
   }
