@@ -2141,12 +2141,13 @@ function hydrateWechatLiveWithMpSession(
   const freshEnough = mpSnap.session_alive || (mpSnap.last_alive_at != null && Date.now() - mpSnap.last_alive_at < 24 * 3600_000);
   if (!freshEnough) return;
 
+  // 当实时 MP 会话在线时，微信公众平台页面直接抓取的线上/开发/审核三态为最高权威真源，优先覆盖本地台账或历史回退估算
   if (mpSnap.online_version && isValidReleaseSemver(mpSnap.online_version)) {
-    if (!wechatLive.online_version || compareSemverStr(mpSnap.online_version, wechatLive.online_version) > 0) {
+    if (mpSnap.session_alive || !wechatLive.online_version || compareSemverStr(mpSnap.online_version, wechatLive.online_version) > 0) {
       wechatLive.online_version = mpSnap.online_version;
     }
   }
-  if (mpSnap.exp_version && !wechatLive.exp_version) {
+  if (mpSnap.exp_version && (mpSnap.session_alive || !wechatLive.exp_version)) {
     wechatLive.exp_version = mpSnap.exp_version;
   }
   if (!wechatLive.audit_status && mpSnap.audit_status_label) {
@@ -2155,8 +2156,12 @@ function hydrateWechatLiveWithMpSession(
     const isRejected = /驳回|不通过|拒绝/.test(lbl);
     const isInAudit = /审核中|审中/.test(lbl) && !isApproved && !isRejected;
     const auditVer = mpSnap.audit_version || '';
-    const alreadySuperseded =
-      Boolean(auditVer && wechatLive.online_version && compareSemverStr(auditVer, wechatLive.online_version) <= 0);
+    const alreadySuperseded = Boolean(
+      !mpSnap.session_alive &&
+        auditVer &&
+        wechatLive.online_version &&
+        compareSemverStr(auditVer, wechatLive.online_version) <= 0,
+    );
     if (!alreadySuperseded && (isApproved || isRejected || isInAudit)) {
       wechatLive.audit_status = {
         audit_id: 'mp_browser',
