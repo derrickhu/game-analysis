@@ -22,6 +22,7 @@ import {
   submitWechatAuditViaHelper,
 } from './wx-helper-registry.mjs';
 import {
+  DEFAULT_MAC_CHROME_UA,
   WX_MP_SESSION_DIR,
   buildWechatVersionPageUrl,
   detectLoggedInWxGame,
@@ -30,9 +31,11 @@ import {
   listSavedMpSessions,
   loadMpSession,
   markMpSessionExpired,
+  normalizeChromeUserAgent,
   probeWechatMpSessionHeadless,
   saveMpSession,
   scrapeWechatMpVersionPage,
+  summarizeWxCookieTtl,
 } from './wx-mp-session.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -85,9 +88,10 @@ function resolveApiConfig() {
 }
 
 const API = resolveApiConfig();
-const WX_MP_POLL_INTERVAL_MS = Math.max(60_000, Number(process.env.WX_MP_POLL_INTERVAL_MS || 4 * 60_000));
+const WX_MP_POLL_INTERVAL_MS = Math.max(60_000, Number(process.env.WX_MP_POLL_INTERVAL_MS || 3 * 60_000));
 let busyJobId = null;
 let wxMpPolling = false;
+let lastWakeWatchAt = Date.now();
 let sharedContext = null;
 let headlessBrowser = null;
 let wxInteractiveBrowser = null;
@@ -124,6 +128,7 @@ async function openIsolatedWechatContext(gameKey, { headless = false } = {}) {
   const browser = headless ? await ensureHeadlessBrowser() : await ensureWxInteractiveBrowser();
   const saved = loadMpSession(gameKey);
   const ctxOpts = {
+    userAgent: normalizeChromeUserAgent(saved?.userAgent || DEFAULT_MAC_CHROME_UA),
     viewport: { width: 1360, height: 900 },
     locale: 'zh-CN',
   };
@@ -134,15 +139,24 @@ async function openIsolatedWechatContext(gameKey, { headless = false } = {}) {
   return { ctx, saved };
 }
 
-async function persistWxContextSession(ctx, gameKey, { displayName = '', token = '', snapshot = null } = {}) {
+async function persistWxContextSession(ctx, gameKey, { displayName = '', token = '', snapshot = null, userAgent = '' } = {}) {
   try {
     const freshState = await ctx.storageState();
+    const cookieTtl = summarizeWxCookieTtl(freshState);
+    let ua = userAgent;
+    if (!ua) {
+      const p = ctx.pages()[0];
+      if (p) ua = await p.evaluate(() => navigator.userAgent).catch(() => '');
+    }
     return saveMpSession(gameKey, {
       displayName: displayName || snapshot?.account_name || '',
       token,
+      userAgent: normalizeChromeUserAgent(ua),
       storageState: freshState,
       alive: true,
+      consecutiveAuthFails: 0,
       lastAliveAt: Date.now(),
+      cookieTtlSummary: cookieTtl.summary,
       lastError: '',
       lastSnapshot: snapshot || undefined,
     });
@@ -1512,8 +1526,9 @@ async function pollSavedWechatMpSessions({ includeExpired = false, verbose = fal
           draft_versions: snap.draft_versions || [],
         });
         const trans = (syncRes?.transitions || []).join(', ');
+        const ttlInfo = res.cookieTtl?.summary ? ` | Cookie(${res.cookieTtl.summary}, Set-Cookie=${res.setCookieCount || 0})` : '';
         console.log(
-          `[wx-mp-poll] ✅ ${s.displayName}(${s.gameKey}) 保活成功 | 线上=${snap.online_version || '-'} 审核=${snap.audit_status_label || '无'}${snap.audit_version ? ` v${snap.audit_version}` : ''} 草稿=${snap.exp_version || '-'}${trans ? ` | 🚀 状态推进: ${trans}` : ''}`,
+          `[wx-mp-poll] ✅ ${s.displayName}(${s.gameKey}) 保活成功 | 线上=${snap.online_version || '-'} 审核=${snap.audit_status_label || '无'}${snap.audit_version ? ` v${snap.audit_version}` : ''} 草稿=${snap.exp_version || '-'}${ttlInfo}${trans ? ` | 🚀 状态推进: ${trans}` : ''}`,
         );
       } else if (!res.transient) {
         await pushWechatMpSyncToServer(s.gameKey, {
@@ -1555,7 +1570,11 @@ async function runInteractiveWechatMpLogin(targetArgs = []) {
   const browser = await ensureWxInteractiveBrowser();
   for (let i = 0; i < rounds.length; i++) {
     const target = rounds[i];
-    const ctx = await browser.newContext({ viewport: { width: 1360, height: 900 }, locale: 'zh-CN' });
+    const ctx = await browser.newContext({
+      userAgent: DEFAULT_MAC_CHROME_UA,
+      viewport: { width: 1360, height: 900 },
+      locale: 'zh-CN',
+    });
     try {
       const page = await ctx.newPage();
       await page.goto('https://mp.weixin.qq.com/', { waitUntil: 'domcontentloaded', timeout: 30_000 });
@@ -1669,6 +1688,17 @@ async function main() {
   setInterval(() => {
     void pollSavedWechatMpSessions().catch(() => {});
   }, WX_MP_POLL_INTERVAL_MS);
+  // 休眠唤醒立即抢救保活：若 macOS 休眠导致时钟跳变 > 90 秒，醒来第一时间立刻刷新所有微信 MP Cookie 与官方助手会话
+  setInterval(() => {
+    const now = Date.now();
+    const gap = now - lastWakeWatchAt;
+    lastWakeWatchAt = now;
+    if (gap > 90_000) {
+      console.log(`[runner] ⏰ 检测到系统休眠唤醒（间隔 ${Math.round(gap / 1000)}s），立即抢救保活全部微信会话…`);
+      void pollSavedWechatMpSessions().catch(() => {});
+      void keepaliveAllBoundGames().catch(() => {});
+    }
+  }, 15_000);
   // 每 20 分钟自动保活本机所有已绑定的腾讯官方 minigame-helper 会话
   setInterval(() => {
     void keepaliveAllBoundGames().catch(() => {});

@@ -4,7 +4,35 @@ import {
   extractMpToken,
   buildWechatVersionPageUrl,
   parseWechatMpVersionText,
+  normalizeChromeUserAgent,
+  summarizeWxCookieTtl,
 } from '../wx-mp-session.mjs';
+
+test('normalizeChromeUserAgent strips HeadlessChrome to match ua_id cookie', () => {
+  assert.equal(
+    normalizeChromeUserAgent('Mozilla/5.0 HeadlessChrome/131.0.0.0 Safari/537.36'),
+    'Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36',
+  );
+  assert.ok(normalizeChromeUserAgent('').includes('Chrome/'));
+});
+
+test('summarizeWxCookieTtl reports remaining TTL for core MP cookies', () => {
+  const now = 1_700_000_000_000;
+  const res = summarizeWxCookieTtl(
+    {
+      cookies: [
+        { name: 'slave_sid', value: 'x', expires: Math.floor(now / 1000) + 4 * 3600 },
+        { name: 'data_ticket', value: 'y', expires: -1 },
+      ],
+    },
+    now,
+  );
+  assert.equal(res.hasCoreCookies, true);
+  assert.equal(res.earliestHours, 4);
+  assert.equal(res.sessionOnlyCount, 1);
+  assert.match(res.summary, /slave_sid=4h/);
+  assert.match(res.summary, /data_ticket=session/);
+});
 
 test('extractMpToken and buildWechatVersionPageUrl handle valid & empty URLs', () => {
   assert.equal(

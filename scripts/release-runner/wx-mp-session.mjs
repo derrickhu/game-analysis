@@ -18,6 +18,52 @@ import { STUDIO_WX_GAMES, findStudioWxGame } from './wx-helper-registry.mjs';
 
 export const WX_MP_SESSION_DIR = path.join(os.homedir(), '.config', 'luckygua-release-runner', 'wx-mp-sessions');
 
+export const DEFAULT_MAC_CHROME_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+export function normalizeChromeUserAgent(ua) {
+  const s = String(ua || '').trim();
+  if (!s) return DEFAULT_MAC_CHROME_UA;
+  return s.replace(/HeadlessChrome\//gi, 'Chrome/');
+}
+
+/**
+ * 统计微信 MP 核心会话 Cookie（slave_sid / data_ticket / rand_info / bizuin）的到期时间，
+ * 便于在日志中直观验证微信服务端是否持续滑动续期。
+ */
+export function summarizeWxCookieTtl(storageState, nowMs = Date.now()) {
+  const cookies = Array.isArray(storageState?.cookies) ? storageState.cookies : [];
+  const keyNames = ['slave_sid', 'data_ticket', 'rand_info', 'bizuin', 'slave_user'];
+  const found = {};
+  let earliestSec = Infinity;
+  let sessionOnlyCount = 0;
+
+  for (const c of cookies) {
+    if (!c || !keyNames.includes(c.name)) continue;
+    const exp = Number(c.expires);
+    if (!Number.isFinite(exp) || exp <= 0) {
+      found[c.name] = 'session';
+      sessionOnlyCount++;
+    } else {
+      const remHours = Math.max(0, Math.round(((exp * 1000 - nowMs) / 3_600_000) * 10) / 10);
+      found[c.name] = `${remHours}h`;
+      if (exp < earliestSec) earliestSec = exp;
+    }
+  }
+
+  const earliestHours =
+    earliestSec < Infinity ? Math.max(0, Math.round(((earliestSec * 1000 - nowMs) / 3_600_000) * 10) / 10) : null;
+  const summary = Object.entries(found)
+    .map(([k, v]) => `${k}=${v}`)
+    .join(', ');
+  return {
+    hasCoreCookies: Boolean(found.slave_sid || found.data_ticket),
+    earliestHours,
+    sessionOnlyCount,
+    summary: summary || '无核心MP Cookie',
+  };
+}
+
 function ensureSessionDir() {
   fs.mkdirSync(WX_MP_SESSION_DIR, { recursive: true, mode: 0o700 });
 }
@@ -141,8 +187,8 @@ export async function detectLoggedInWxGame(page) {
  * 判断当前页面是否已处于有效登录态（非登录页 / 非超时页）。
  */
 export async function isMpSessionLoggedIn(page) {
-  const token = extractMpToken(page.url());
-  if (!token) return { ok: false, token: '', reason: 'URL 中无有效 token（可能已跳回登录页）' };
+  const curUrl = page.url();
+  const token = extractMpToken(curUrl);
   const check = await page
     .evaluate(() => {
       const txt = (document.body?.innerText || '').slice(0, 2500);
@@ -152,12 +198,26 @@ export async function isMpSessionLoggedIn(page) {
       const hasExpiredText = /登录超时|请重新登录|你的登录状态已失效|帐号或密码登录/.test(txt);
       return { hasLoginForm, hasExpiredText, bodyLen: txt.trim().length };
     })
-    .catch(() => ({ hasLoginForm: true, hasExpiredText: true, bodyLen: 0 }));
+    .catch(() => ({ hasLoginForm: false, hasExpiredText: false, bodyLen: 0 }));
 
   if (check.hasLoginForm || check.hasExpiredText) {
-    return { ok: false, token: '', reason: '微信公众平台提示登录态已过期，请重新扫码一次' };
+    return {
+      ok: false,
+      definiteExpired: true,
+      token: '',
+      reason: '微信公众平台提示登录态已过期，请重新扫码一次',
+    };
   }
-  return { ok: true, token, reason: '' };
+  if (!token) {
+    const isRootLoginUrl = /^https:\/\/mp\.weixin\.qq\.com\/?(\?.*)?$/i.test(curUrl);
+    return {
+      ok: false,
+      definiteExpired: isRootLoginUrl && check.bodyLen > 40,
+      token: '',
+      reason: isRootLoginUrl ? '已跳回微信公众平台登录页（登录态已失效）' : 'URL 中无有效 token（可能是临时跳转或网络抖动）',
+    };
+  }
+  return { ok: true, definiteExpired: false, token, reason: '' };
 }
 
 /**
@@ -312,21 +372,48 @@ export async function probeWechatMpSessionHeadless(browser, gameKey, expectedDis
   if (!saved || !saved.token || !saved.storageState) {
     return { ok: false, alive: false, reason: '本地尚未保存该游戏的微信 MP 登录会话' };
   }
+  // 严格复用登录时的同一 Chrome User-Agent，避免 HeadlessChrome UA 与微信 ua_id Cookie 冲突触发风控踢下线！
+  const ua = normalizeChromeUserAgent(saved.userAgent);
   const ctx = await browser.newContext({
     storageState: saved.storageState,
+    userAgent: ua,
     viewport: { width: 1360, height: 900 },
     locale: 'zh-CN',
   });
+  let setCookieCount = 0;
   try {
     const page = await ctx.newPage();
+    page.on('response', (resp) => {
+      try {
+        if (resp.url().includes('mp.weixin.qq.com') && resp.headers()['set-cookie']) {
+          setCookieCount++;
+        }
+      } catch {}
+    });
+
     const targetUrl = buildWechatVersionPageUrl(saved.token);
     await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-    await page.waitForTimeout(2400);
+    await page.waitForLoadState('networkidle', { timeout: 7_000 }).catch(() => {});
+    await page.waitForTimeout(1500);
 
-    const auth = await isMpSessionLoggedIn(page);
+    let auth = await isMpSessionLoggedIn(page);
+    // 遇到一次非明确登录页的临时抖动时，原地重试一次避免误杀仍有效的 Cookie
+    if (!auth.ok && !auth.definiteExpired) {
+      await page.waitForTimeout(2000);
+      await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      await page.waitForLoadState('networkidle', { timeout: 6_000 }).catch(() => {});
+      await page.waitForTimeout(1500);
+      auth = await isMpSessionLoggedIn(page);
+    }
+
     if (!auth.ok) {
-      markMpSessionExpired(gameKey, auth.reason);
-      return { ok: false, alive: false, reason: auth.reason };
+      const fails = Number(saved.consecutiveAuthFails || 0) + 1;
+      if (auth.definiteExpired || fails >= 2) {
+        markMpSessionExpired(gameKey, auth.reason);
+        return { ok: false, alive: false, reason: auth.reason };
+      }
+      saveMpSession(gameKey, { consecutiveAuthFails: fails, lastError: auth.reason });
+      return { ok: false, alive: true, transient: true, reason: `疑似临时抖动(${fails}/2): ${auth.reason}` };
     }
 
     // 校验防串号：确认页面确实是目标游戏
@@ -339,12 +426,18 @@ export async function probeWechatMpSessionHeadless(browser, gameKey, expectedDis
 
     const snapshot = await scrapeWechatMpVersionPage(page);
     const freshState = await ctx.storageState();
+    const cookieTtl = summarizeWxCookieTtl(freshState);
+
     saveMpSession(gameKey, {
       displayName: expectedDisplayName || detected.accountName || saved.displayName,
       token: auth.token,
+      userAgent: ua,
       storageState: freshState,
       alive: true,
+      consecutiveAuthFails: 0,
       lastAliveAt: Date.now(),
+      lastSetCookieRefreshes: setCookieCount,
+      cookieTtlSummary: cookieTtl.summary,
       lastError: '',
       lastSnapshot: snapshot,
     });
@@ -353,6 +446,8 @@ export async function probeWechatMpSessionHeadless(browser, gameKey, expectedDis
       ok: true,
       alive: true,
       token: auth.token,
+      setCookieCount,
+      cookieTtl,
       snapshot,
     };
   } catch (err) {
