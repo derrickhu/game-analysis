@@ -397,12 +397,36 @@ async function waitForScanCompletion(page, jobId, opts) {
 }
 
 async function clickFirstVisible(page, selectors, timeout = 3000) {
+  const deadline = Date.now() + Math.max(400, timeout);
   for (const sel of selectors) {
     try {
-      const loc = page.locator(sel).first();
-      if (await loc.isVisible({ timeout }).catch(() => false)) {
-        await loc.click();
-        return true;
+      const rem = Math.max(250, Math.min(timeout, deadline - Date.now()));
+      const base = page.locator(sel);
+      const vis = base.locator('visible=true');
+      const cnt = await vis.count().catch(() => 0);
+      if (cnt > 0) {
+        for (let i = 0; i < Math.min(cnt, 10); i++) {
+          const cand = vis.nth(i);
+          const isDis = await cand
+            .evaluate((el) => el.hasAttribute('disabled') || (el.className || '').toString().includes('disabled'))
+            .catch(() => false);
+          if (isDis) continue;
+          if (await cand.isVisible().catch(() => false)) {
+            await cand.click({ timeout: rem });
+            return true;
+          }
+        }
+      } else {
+        const first = base.first();
+        if (await first.isVisible({ timeout: Math.min(rem, 900) }).catch(() => false)) {
+          const isDis = await first
+            .evaluate((el) => el.hasAttribute('disabled') || (el.className || '').toString().includes('disabled'))
+            .catch(() => false);
+          if (!isDis) {
+            await first.click({ timeout: rem });
+            return true;
+          }
+        }
       }
     } catch {}
   }
@@ -1239,62 +1263,114 @@ async function executeWechatJob(job) {
     };
 
     if (job.action === 'submit_audit') {
+      // 1. 优先精准点击目标版本号（如 1.3.1）所属卡片里的可见「提交审核」按钮
       let clicked = false;
       if (job.version) {
-        const rowBtn = page
-          .locator(
-            `xpath=//*[normalize-space(.)="${job.version}"]/ancestor::*[.//*[normalize-space(.)="提交审核"]][1]//*[self::button or self::a or self::span][normalize-space(.)="提交审核"]`,
-          )
-          .locator('visible=true')
-          .first();
-        if (await rowBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
-          await rowBtn.click();
-          clicked = true;
-        }
-      }
-      if (!clicked) {
-        const exactBtn = page.getByText('提交审核', { exact: true }).locator('visible=true').first();
-        if (await exactBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
-          await exactBtn.click();
-          clicked = true;
-        }
+        const clickedByDom = await page
+          .evaluate((targetVer) => {
+            const btns = [...document.querySelectorAll('button, a.weui-desktop-btn')].filter((el) => {
+              const r = el.getBoundingClientRect();
+              const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+              return r.width > 0 && r.height > 0 && txt === '提交审核';
+            });
+            for (const btn of btns) {
+              let p = btn.parentElement;
+              for (let depth = 0; depth < 8 && p; depth++, p = p.parentElement) {
+                const t = p.innerText || '';
+                if (t.length > 1200) break;
+                if (t.includes(targetVer)) {
+                  btn.click();
+                  return true;
+                }
+              }
+            }
+            return false;
+          }, job.version)
+          .catch(() => false);
+        if (clickedByDom) clicked = true;
       }
       if (!clicked) {
         clicked = await clickFirstVisible(page, [
-          'button:has-text("提交审核") >> visible=true',
-          'a.weui-desktop-btn:has-text("提交审核") >> visible=true',
-          '.weui-desktop-btn:has-text("提交审核") >> visible=true',
+          'button.weui-desktop-btn_primary:has-text("提交审核")',
+          'button:has-text("提交审核")',
+          'a.weui-desktop-btn:has-text("提交审核")',
         ]);
       }
       if (!clicked) throw new Error('微信版本管理页未找到「提交审核」按钮（请确认是否已有开发版本或已有版本在审核中）');
 
-      await page.waitForTimeout(1500);
-      await clickFirstVisible(page, ['label:has-text("我已阅读")', '.weui-desktop-dialog input[type="checkbox"]', 'input[type="checkbox"]'], 1200);
-      await clickFirstVisible(page, ['.weui-desktop-dialog button:has-text("继续提交")', '.weui-desktop-dialog button:has-text("下一步")', 'button:has-text("下一步")', 'button:has-text("继续提交")', 'button:has-text("确定")'], 2000);
-      await page.waitForTimeout(1800);
+      await page.waitForTimeout(1200);
+      // 2. 处理「提交审核的相关须知」弹窗：勾选真实文案「已阅读并了解平台审核规则」→ 等待下一步解除禁用 → 点击下一步/继续提审
+      await clickFirstVisible(
+        page,
+        [
+          '.weui-desktop-dialog label.weui-desktop-form__check-label:has-text("已阅读")',
+          '.weui-desktop-dialog label:has-text("已阅读")',
+          '.weui-desktop-dialog .weui-desktop-icon-checkbox',
+          'label:has-text("已阅读并了解平台审核规则")',
+          'label:has-text("我已阅读")',
+        ],
+        2000,
+      );
+      await page.waitForTimeout(500);
+      await clickFirstVisible(
+        page,
+        [
+          '.weui-desktop-dialog button:has-text("下一步")',
+          '.weui-desktop-dialog button:has-text("继续提审")',
+          '.weui-desktop-dialog button:has-text("继续提交")',
+          '.weui-desktop-dialog button:has-text("确定")',
+        ],
+        2500,
+      );
+      await page.waitForTimeout(1200);
+      // 若弹出「前往评测 / 继续提审」二次提醒窗，自动点「继续提审」
+      await clickFirstVisible(
+        page,
+        [
+          '.weui-desktop-dialog button:has-text("继续提审")',
+          '.weui-desktop-dialog button:has-text("继续提交")',
+          '.weui-desktop-dialog button:has-text("我知道了")',
+          '.weui-desktop-dialog button:has-text("下一步")',
+        ],
+        1500,
+      );
+      await page.waitForTimeout(1600);
 
       await waitForWechatConfirmQr(
         `微信提审 v${job.version} 需管理员扫码验证`,
         '请用该小游戏管理员微信扫描二维码，验证通过后自动填写并提交审核',
       );
 
+      // 3. 若跳入新页或打开提审表单，补全版本说明并点最终「提交审核」
+      await page.waitForLoadState('networkidle', { timeout: 6_000 }).catch(() => {});
       if (job.description) {
         try {
-          const ta = page.locator('textarea').first();
+          const ta = page.locator('textarea >> visible=true').first();
           if (await ta.isVisible({ timeout: 1500 }).catch(() => false)) {
-            await ta.fill(job.description.slice(0, 120));
+            const cur = await ta.inputValue().catch(() => '');
+            if (!cur.trim()) await ta.fill(job.description.slice(0, 120));
           }
         } catch {}
       }
 
-      await clickFirstVisible(page, ['button:has-text("提交审核")', 'button:has-text("确认提交")', 'button:has-text("提交")'], 2500);
+      await clickFirstVisible(
+        page,
+        [
+          'button.weui-desktop-btn_primary:has-text("提交审核")',
+          'button:has-text("确认提交")',
+          'button.weui-desktop-btn_primary:has-text("提交")',
+          'button:has-text("提交审核")',
+        ],
+        2500,
+      );
       await waitForWechatConfirmQr(
         `微信提审 v${job.version} 需管理员扫码确认`,
         '请用该小游戏管理员微信扫描确认二维码，扫码后立即提交审核',
       );
 
       await page.goto(versionPageUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
-      await page.waitForTimeout(2500);
+      await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => {});
+      await waitForWechatVersionPageReady(page, 12_000);
       const snapAfter = await scrapeWechatSnapshot(page);
       const bodyAfter = await page.locator('body').innerText().catch(() => '');
       const shot = await screenshotDataUrl(page, false);
@@ -1376,7 +1452,27 @@ async function executeWechatJob(job) {
           }
         } catch {}
       }
-      await clickFirstVisible(page, ['.weui-desktop-dialog button:has-text("确定")', 'button:has-text("确定")', 'button:has-text("提交发布")', 'button:has-text("确认发布")'], 2000);
+      await clickFirstVisible(
+        page,
+        [
+          '.weui-desktop-dialog button:has-text("我知道了，继续发布")',
+          '.weui-desktop-dialog button:has-text("继续发布")',
+          '.weui-desktop-dialog button:has-text("确定")',
+          '.weui-desktop-dialog button:has-text("提交发布")',
+          '.weui-desktop-dialog button:has-text("确认发布")',
+        ],
+        2200,
+      );
+      await page.waitForTimeout(800);
+      await clickFirstVisible(
+        page,
+        [
+          '.weui-desktop-dialog button:has-text("继续发布")',
+          '.weui-desktop-dialog button:has-text("确定")',
+          '.weui-desktop-dialog button:has-text("提交发布")',
+        ],
+        1500,
+      );
       await waitForWechatConfirmQr(
         `微信${isGray ? '灰度' : '全量'}发外网 v${job.version} 需管理员扫码`,
         '请用管理员微信扫描官方发布二维码，扫码确认后立即外网生效！',
