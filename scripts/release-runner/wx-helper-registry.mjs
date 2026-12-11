@@ -400,6 +400,30 @@ function mapVersionSubmitStateLabel(stateCode, hasFirstRelease) {
   }
 }
 
+function pickLatestDevItem(list) {
+  const arr = Array.isArray(list) ? list : [];
+  if (arr.length === 0) return null;
+  const parseSemver = (v) => {
+    const m = String(v || '').trim().match(/^v?(\d+\.\d+(?:\.\d+)*)/i);
+    return m ? m[1].split('.').map((n) => Number(n) || 0) : [];
+  };
+  const cmpVer = (a, b) => {
+    const pa = parseSemver(a?.user_version);
+    const pb = parseSemver(b?.user_version);
+    const len = Math.max(pa.length, pb.length);
+    for (let i = 0; i < len; i++) {
+      const d = (pa[i] || 0) - (pb[i] || 0);
+      if (d !== 0) return d;
+    }
+    return Number(a?.upload_time || a?.create_time || 0) - Number(b?.upload_time || b?.create_time || 0);
+  };
+  let best = arr[0];
+  for (let i = 1; i < arr.length; i++) {
+    if (cmpVer(arr[i], best) > 0) best = arr[i];
+  }
+  return best;
+}
+
 /**
  * 零扫码同步微信小游戏官方状态（通过腾讯官方 @weadmin/minigame-helper）。
  */
@@ -410,7 +434,7 @@ export async function syncWechatStatusViaHelper(job) {
       15_000,
     );
     const devList = Array.isArray(devRes.data?.list) ? devRes.data.list : [];
-    const latestDev = devList[0] || null;
+    const latestDev = pickLatestDevItem(devList);
     return {
       available: true,
       ok: true,
@@ -502,9 +526,20 @@ export async function submitWechatAuditViaHelper(job, { dryRun = false } = {}) {
     }
 
     const targetVer = String(job.version || '').trim().replace(/^v/i, '');
-    const matched =
-      (targetVer && devList.find((x) => String(x.user_version || '').trim().replace(/^v/i, '') === targetVer)) ||
-      devList[0];
+    let matched = null;
+    if (targetVer) {
+      matched = devList.find((x) => String(x.user_version || '').trim().replace(/^v/i, '') === targetVer) || null;
+      if (!matched) {
+        const avail = devList.map((x) => `v${String(x.user_version || '').replace(/^v/i, '')}`).filter(Boolean).join('、') || '无';
+        return {
+          available: true,
+          ok: false,
+          error: `微信开发版本列表中未找到目标 v${targetVer}（当前仅有：${avail}），已按「必发最新版」规则拦截，防止误提旧版本`,
+        };
+      }
+    } else {
+      matched = pickLatestDevItem(devList);
+    }
 
     // 3. 根据微信平台真实记录回填本地向导前置条件并进入版本提审步
     const account = appRes.data?.account || status?.account || {};

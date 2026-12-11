@@ -314,7 +314,8 @@ export function parseWechatMpVersionText(fullText, visibleButtons = []) {
       });
     }
     if (!expVer && draftVersions.length > 0) {
-      expVer = draftVersions[0].version;
+      const latestDraft = pickLatestVersionItem(draftVersions, (d) => d.version, (d) => d.submit_time);
+      expVer = latestDraft ? latestDraft.version : draftVersions[0].version;
     }
   }
 
@@ -337,10 +338,51 @@ function extractVersionToken(v) {
   return m ? m[1] : '';
 }
 
+/** 比较两个语义化版本号（a > b 返回正数），确保多开发者草稿并存时始终锁定最新版本。 */
+export function compareSemver(a, b) {
+  const pa = extractVersionToken(a).split('.').filter(Boolean).map((n) => Number(n) || 0);
+  const pb = extractVersionToken(b).split('.').filter(Boolean).map((n) => Number(n) || 0);
+  const len = Math.max(pa.length, pb.length);
+  if (len === 0) return 0;
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da !== db) return da - db;
+  }
+  return 0;
+}
+
+function parseTimeScore(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  const s = String(raw || '').trim();
+  if (!s) return 0;
+  const m = s.match(/(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)/);
+  const ts = Date.parse((m ? m[1] : s).replace(' ', 'T'));
+  return Number.isFinite(ts) ? ts : 0;
+}
+
+/** 从版本列表中严格按「SemVer 降序 → 上传时间降序」挑选最新版本项（绝不盲取第 0 项）。 */
+export function pickLatestVersionItem(items, getVer = (x) => x?.version || x?.user_version || '', getTime = (x) => x?.submit_time || x?.create_time || x?.upload_time || 0) {
+  const list = Array.isArray(items) ? items : [];
+  if (list.length === 0) return null;
+  let best = list[0];
+  for (let i = 1; i < list.length; i++) {
+    const cur = list[i];
+    const cmp = compareSemver(getVer(cur), getVer(best));
+    if (cmp > 0) {
+      best = cur;
+    } else if (cmp === 0 && parseTimeScore(getTime(cur)) > parseTimeScore(getTime(best))) {
+      best = cur;
+    }
+  }
+  return best;
+}
+
 /**
  * 从微信「开发版本」区块（.code_version_dev .code_version_log）的独立行卡片列表中精准挑选目标版本号对应的行索引：
  *   - 绝不匹配外层 .code_mod 容器，杜绝多开发者草稿并存时（如旧版 2.20.3 在第 1 行、目标 2.35.1 在第 2 行）误点第 1 行「提交审核」；
- *   - 传入 targetVersion 时严格 fail-closed：未命中绝不盲点第 1 行；按钮被置灰（已有版本在审核中）直接返回 disabled 状态。
+ *   - 传入 targetVersion 时严格 fail-closed：未命中绝不盲点第 1 行；按钮被置灰（已有版本在审核中）直接返回 disabled 状态；
+ *   - 未传入 targetVersion 时按「最新 SemVer → 最新提交时间」自动锁定最新版，绝不盲点旧草稿。
  *
  * @param {Array<{ versionText?: string, fullText?: string, hasSubmitBtn?: boolean, disabled?: boolean }>} cards
  * @param {string} targetVersion
@@ -348,18 +390,18 @@ function extractVersionToken(v) {
 export function pickWechatDevSubmitCard(cards, targetVersion = '') {
   const list = Array.isArray(cards) ? cards : [];
   const target = extractVersionToken(targetVersion) || String(targetVersion || '').trim().replace(/^v/i, '');
-  const availableVersions = list
-    .map((c) => {
-      const direct = extractVersionToken(c?.versionText || '');
-      if (direct) return direct;
-      const m = String(c?.fullText || '').match(/版本号[\s:：]*v?(\d+\.\d+(?:\.\d+)*)/i);
-      return m ? m[1] : '';
-    })
-    .filter(Boolean);
+  const resolvedCards = list.map((c, idx) => {
+    const direct = extractVersionToken(c?.versionText || '');
+    const ver =
+      direct ||
+      (String(c?.fullText || '').match(/版本号[\s:：]*v?(\d+\.\d+(?:\.\d+)*)/i)?.[1] || '');
+    return { card: c, idx, ver, timeScore: parseTimeScore(c?.submitTime || c?.fullText || '') };
+  });
+  const availableVersions = resolvedCards.map((x) => x.ver).filter(Boolean);
 
   if (target) {
     const exactWordRx = new RegExp(`(?:^|\\s|版本号\\s*)v?${escapeRegExp(target)}(?:\\s|$)`, 'i');
-    let matchedIdx = list.findIndex((c) => extractVersionToken(c?.versionText || '') === target);
+    let matchedIdx = resolvedCards.findIndex((x) => x.ver === target);
     if (matchedIdx < 0) {
       matchedIdx = list.findIndex((c) => exactWordRx.test(String(c?.fullText || '')));
     }
@@ -376,14 +418,16 @@ export function pickWechatDevSubmitCard(cards, targetVersion = '') {
     return { status: 'ok', index: matchedIdx, targetVersion: target, availableVersions };
   }
 
-  // 未指定版本号时，仅选首个可用（未置灰）的提交审核卡片
-  const firstEnabled = list.findIndex((c) => c?.hasSubmitBtn && !c?.disabled);
-  if (firstEnabled >= 0) {
-    return { status: 'ok', index: firstEnabled, targetVersion: '', availableVersions };
-  }
-  const firstDisabled = list.findIndex((c) => c?.hasSubmitBtn && c?.disabled);
-  if (firstDisabled >= 0) {
-    return { status: 'disabled', index: firstDisabled, targetVersion: '', availableVersions };
+  // 未指定版本号时，强制按「最新 SemVer → 最新提交时间」选最新开发版（绝不按 DOM 顺序盲选旧开发版！）
+  const withBtn = resolvedCards.filter((x) => x.card?.hasSubmitBtn);
+  const newest = pickLatestVersionItem(withBtn, (x) => x.ver, (x) => x.timeScore);
+  if (newest) {
+    return {
+      status: newest.card.disabled ? 'disabled' : 'ok',
+      index: newest.idx,
+      targetVersion: newest.ver,
+      availableVersions,
+    };
   }
   return { status: 'not_found', index: -1, targetVersion: '', availableVersions };
 }

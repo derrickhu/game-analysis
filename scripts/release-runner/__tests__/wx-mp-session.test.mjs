@@ -179,4 +179,28 @@ test('pickWechatDevSubmitCard selects exact multi-developer row and never falls 
   const dis = pickWechatDevSubmitCard(disabledCards, 'v2.35.1');
   assert.equal(dis.status, 'disabled');
   assert.equal(dis.index, 1);
+
+  // 未显式传版本号时也必须按最新 SemVer/时间选中 2.35.1（index=1），绝不盲选排在第 1 行的旧版 2.20.3
+  const latestAuto = pickWechatDevSubmitCard(twoDevCards, '');
+  assert.equal(latestAuto.status, 'ok');
+  assert.equal(latestAuto.index, 1);
+  assert.equal(latestAuto.targetVersion, '2.35.1');
+});
+
+test('parseWechatMpVersionText picks newest draft version when no 体验版 badge is present', () => {
+  const pageText = `
+    线上版本
+    版本号 2.31.8
+    审核版本
+    你暂无提交审核的版本
+    开发版本
+    版本号 2.20.3
+    提交时间 2026-04-29 21:27:25
+    项目备注 新手礼包加强
+    版本号 2.35.1
+    提交时间 2026-12-11 09:25:17
+    项目备注 最新修复版
+  `;
+  const res = parseWechatMpVersionText(pageText, ['提交审核']);
+  assert.equal(res.exp_version, '2.35.1');
 });
