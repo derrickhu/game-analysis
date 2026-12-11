@@ -414,7 +414,7 @@ async function waitForScanCompletion(page, jobId, opts) {
       });
       lastQrPush = Date.now();
     }
-    await page.waitForTimeout(1800);
+    await page.waitForTimeout(800);
   }
   throw new Error('等待手机扫码确认超时（4 分钟），请重新点击发起');
 }
@@ -1114,7 +1114,13 @@ async function ensureWechatLoginForGame(ctx, page, job, savedSession) {
           await clickFirstVisible(page, ['text=刷新', 'text=重新加载', 'text=点击刷新'], 800);
         },
       });
-      await page.waitForTimeout(1800);
+      await reportProgress(job.id, {
+        status: 'running',
+        step_text: `✅ 已扫码登录，正在核对「${job.display_name}」并进入版本管理…`,
+        scan_hint: '',
+        qr_image_data_url: null,
+      });
+      await page.waitForTimeout(1200);
       auth = await isMpSessionLoggedIn(page);
     }
 
@@ -1304,7 +1310,14 @@ async function executeWechatJob(job) {
             await clickFirstVisible(targetPage, ['.weui-desktop-dialog text=刷新', 'text=点击刷新', 'text=重新加载'], 600);
           },
         });
-        await targetPage.waitForTimeout(2000);
+        // 扫码确认通过的瞬间立刻清掉手机端二维码并切换为「处理中」，不等后续页面重载，让手机端秒级跳转！
+        await reportProgress(job.id, {
+          status: 'running',
+          step_text: '✅ 已收到手机扫码确认，正在完成微信后台操作并核验结果…',
+          scan_hint: '',
+          qr_image_data_url: null,
+        });
+        await targetPage.waitForTimeout(1200);
         return true;
       }
       return false;
@@ -1505,8 +1518,8 @@ async function executeWechatJob(job) {
         '请用该小游戏管理员微信扫描确认二维码，扫码后立即完成提交审核',
       );
 
-      await auditPage.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => {});
-      await auditPage.waitForTimeout(2500);
+      await auditPage.waitForLoadState('networkidle', { timeout: 3_500 }).catch(() => {});
+      await auditPage.waitForTimeout(1200);
       const formShotBeforeNav = await screenshotDataUrl(auditPage, false);
       const visibleFormErr = await formScope
         .evaluate(() => {
@@ -1523,9 +1536,8 @@ async function executeWechatJob(job) {
         .catch(() => '');
 
       // 6. 回到原版本管理页刷新并严格按版本号验真「审核版本」确实已变为本次提审的版本！
-      await page.goto(versionPageUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
-      await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => {});
-      await waitForWechatVersionPageReady(page, 12_000);
+      await page.goto(versionPageUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
+      await waitForWechatVersionPageReady(page, 10_000);
       const snapAfter = await scrapeWechatSnapshot(page);
       const versionShot = await screenshotDataUrl(page, false);
       const verMatches = !job.version || snapAfter?.audit_version === job.version;
@@ -1711,14 +1723,13 @@ async function executeWechatJob(job) {
         { initialWaitMs: 6000 },
       );
 
-      await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => {});
-      await page.waitForTimeout(2000);
+      await page.waitForLoadState('networkidle', { timeout: 3_500 }).catch(() => {});
+      await page.waitForTimeout(800);
       const modalShotBeforeReload = await screenshotDataUrl(page, false);
 
       // 5. 严格发布后验真！必须确认「过审待发布」已真正清空/上线，绝不报假成功！
-      await page.goto(versionPageUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
-      await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => {});
-      await waitForWechatVersionPageReady(page, 12_000);
+      await page.goto(versionPageUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
+      await waitForWechatVersionPageReady(page, 10_000);
       const snapAfter = await scrapeWechatSnapshot(page);
       const versionShot = await screenshotDataUrl(page, false);
       await persistWxContextSession(ctx, job.game_key, { displayName: job.display_name, token, snapshot: snapAfter });
