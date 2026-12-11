@@ -44,6 +44,7 @@ export function CommandPalette() {
       { id: 'nav-home', group: '核心模块', title: '总览工作台', subtitle: '全盘 15 游实时日活与趋势', keywords: '总览 home overview', run: () => { navigate('/'); close(); } },
       { id: 'nav-pub', group: '核心模块', title: '发行中心', subtitle: '七大渠道归因、创意基因与口令码染色', keywords: '发行 publishing roas attribution', run: () => { navigate('/publishing'); close(); } },
       { id: 'nav-biz', group: '核心模块', title: '业务分析 · 核心大盘', subtitle: '发行与运营核心指标（规模·留存·变现·回本）', keywords: '业务 大盘 business dashboard kpi roas ltv', run: () => { navigate('/business/dashboard'); close(); } },
+      { id: 'nav-fb', group: '核心模块', title: '玩家舆情 · 版本规划', subtitle: '微信游戏圈帖子/评论、用户异常反馈与 AI 版本规划', keywords: '玩家 反馈 舆情 游戏圈 评论 吐槽 规划 feedback community circle', run: () => { navigate('/feedback'); close(); } },
       { id: 'nav-mgr', group: '核心模块', title: '游戏管理', subtitle: '版本流水线、GM 与 15 游体验成员', keywords: '管理 版本 gm tester manage', run: () => { navigate('/manage'); close(); } },
       { id: 'nav-ops', group: '核心模块', title: '系统运维', subtitle: '数据质量雷达与采集调度', keywords: '运维 ops health', run: () => { navigate('/ops'); close(); } },
     ];

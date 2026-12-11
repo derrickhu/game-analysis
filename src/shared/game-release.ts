@@ -32,7 +32,8 @@ export type ReleaseAutomationAction =
   | 'publish_full'
   | 'publish_gray'
   | 'rollback'
-  | 'sync_status';
+  | 'sync_status'
+  | 'sync_feedback';
 
 export type ReleaseAutomationJobStatus =
   | 'pending'
@@ -111,6 +112,7 @@ export interface ReleaseAutomationJobRecord {
     gray_percent?: number;
     target_version?: string;
     reason?: string;
+    sync_all_games?: boolean;
   };
   status: ReleaseAutomationJobStatus;
   runner_id: string;

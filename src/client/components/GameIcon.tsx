@@ -12,10 +12,12 @@ export function GameIcon({
   gameKey,
   name,
   className = 'home-game-icon',
+  size,
 }: {
   gameKey: string;
   name: string;
   className?: string;
+  size?: number;
 }) {
   const [src, setSrc] = useState(gameIconSrc(gameKey));
 
@@ -29,6 +31,7 @@ export function GameIcon({
       src={src}
       alt=""
       title={name}
+      style={size ? { width: size, height: size, borderRadius: Math.max(4, Math.round(size * 0.22)), objectFit: 'cover' } : undefined}
       onError={() => {
         if (src !== DEFAULT_GAME_ICON) setSrc(DEFAULT_GAME_ICON);
       }}

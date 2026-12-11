@@ -4,6 +4,7 @@ const NAV_ITEMS = [
   { key: 'home', label: '总览', path: '/' },
   { key: 'publishing', label: '发行中心', path: '/publishing' },
   { key: 'business', label: '业务分析', path: '/business/dashboard' },
+  { key: 'feedback', label: '玩家舆情', path: '/feedback' },
   { key: 'manage', label: '游戏管理', path: '/manage' },
   { key: 'ops', label: '系统运维', path: '/ops' },
 ] as const;
@@ -18,11 +19,13 @@ export function TopLevelTabs() {
     ? 'ops'
     : location.pathname.startsWith('/manage')
       ? 'manage'
-      : location.pathname.startsWith('/publishing')
-        ? 'publishing'
-        : location.pathname.startsWith('/business')
-          ? 'business'
-          : 'home';
+      : location.pathname.startsWith('/feedback')
+        ? 'feedback'
+        : location.pathname.startsWith('/publishing')
+          ? 'publishing'
+          : location.pathname.startsWith('/business')
+            ? 'business'
+            : 'home';
 
   return (
     <nav className="app-top-nav" aria-label="主导航">

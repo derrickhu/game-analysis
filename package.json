@@ -27,7 +27,8 @@
     "runner:start": "node scripts/release-runner/runner.mjs",
     "runner:login": "node scripts/release-runner/runner.mjs --login --reset-douyin",
     "runner:wx-login": "node scripts/release-runner/runner.mjs --wx-login",
-    "runner:wx-status": "node scripts/release-runner/runner.mjs --wx-status"
+    "runner:wx-status": "node scripts/release-runner/runner.mjs --wx-status",
+    "runner:wx-feedback": "node scripts/release-runner/runner.mjs --wx-feedback"
   },
   "keywords": [],
   "author": "",

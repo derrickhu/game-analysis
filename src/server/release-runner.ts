@@ -248,6 +248,7 @@ export async function enqueueReleaseAutomationJob(input: {
     gray_percent?: number;
     target_version?: string;
     reason?: string;
+    sync_all_games?: boolean;
   };
   actor?: string;
   source?: ReleaseActionSource;

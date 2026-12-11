@@ -38,6 +38,7 @@ import {
   summarizeWxCookieTtl,
   waitForWechatVersionPageReady,
 } from './wx-mp-session.mjs';
+import { collectWechatFeedbackForSession } from './wx-feedback-collector.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER_VERSION = '1.0.0';
@@ -90,8 +91,10 @@ function resolveApiConfig() {
 
 const API = resolveApiConfig();
 const WX_MP_POLL_INTERVAL_MS = Math.max(60_000, Number(process.env.WX_MP_POLL_INTERVAL_MS || 3 * 60_000));
+const WX_FEEDBACK_POLL_INTERVAL_MS = Math.max(5 * 60_000, Number(process.env.WX_FEEDBACK_POLL_INTERVAL_MS || 30 * 60_000));
 let busyJobId = null;
 let wxMpPolling = false;
+let wxFeedbackPolling = false;
 let lastWakeWatchAt = Date.now();
 let sharedContext = null;
 let headlessBrowser = null;
@@ -1159,6 +1162,26 @@ async function ensureWechatLoginForGame(ctx, page, job, savedSession) {
 }
 
 async function executeWechatJob(job) {
+  // 0. sync_feedback：纯 HTTP 复用持久化 MP Cookie 极速拉取微信游戏圈帖子/评论 + 微信官方用户反馈
+  if (job.action === 'sync_feedback') {
+    const syncAll = Boolean(job.options?.sync_all_games);
+    await reportProgress(job.id, {
+      status: 'running',
+      step_text: syncAll
+        ? '正在用已保存的微信 MP 会话批量拉取全部游戏的微信游戏圈与用户反馈…'
+        : `正在拉取「${job.display_name}」微信游戏圈与用户反馈…`,
+    });
+    const summary = await syncFeedbackForSavedWechatGames({
+      targetGameKey: syncAll ? '' : job.game_key,
+      verbose: true,
+    });
+    await reportProgress(job.id, {
+      status: 'succeeded',
+      step_text: `✅ 玩家舆情同步完成：共扫描 ${summary.gamesScanned} 款游戏，拉取 ${summary.totalFetched} 条（新增 ${summary.totalInserted} 条）`,
+    });
+    return;
+  }
+
   // 1. sync_status：优先使用本游戏已保存的独立 MP Cookie 在后台无头秒查真实三态（线上/审核通过/驳回/草稿），零弹窗零扫码！
   if (job.action === 'sync_status') {
     await reportProgress(job.id, {
@@ -2053,6 +2076,60 @@ async function runInteractiveWechatMpLogin(targetArgs = []) {
   console.log('\n🎉 全部保存完成！常驻后台 Runner 将每 4 分钟自动无头保活并监控审核通过状态。\n');
 }
 
+async function syncFeedbackForSavedWechatGames({ targetGameKey = '', verbose = false } = {}) {
+  if (wxFeedbackPolling) return { gamesScanned: 0, totalFetched: 0, totalInserted: 0, results: [] };
+  wxFeedbackPolling = true;
+  const results = [];
+  let totalFetched = 0;
+  let totalInserted = 0;
+  try {
+    const allSaved = listSavedMpSessions();
+    const targets = targetGameKey
+      ? allSaved.filter((s) => s.gameKey === targetGameKey)
+      : allSaved.filter((s) => s.alive !== false && s.token);
+    if (!targets.length) {
+      if (verbose) console.log('[wx-feedback] 暂无已登录的微信 MP 会话可供拉取游戏圈与用户反馈');
+      return { gamesScanned: 0, totalFetched: 0, totalInserted: 0, results };
+    }
+    for (const meta of targets) {
+      const saved = loadMpSession(meta.gameKey);
+      if (!saved?.token) continue;
+      const gInfo = findStudioWxGame(meta.gameKey);
+      const name = saved.displayName || gInfo?.displayName || meta.gameKey;
+      try {
+        const collected = await collectWechatFeedbackForSession(saved, {
+          appId: gInfo?.appId || '',
+          maxPages: 3,
+          pageSize: 20,
+          maxDetailPosts: 15,
+        });
+        const ingestRes = await apiReq('POST', '/api/manage/feedback/ingest', {
+          game_key: meta.gameKey,
+          items: collected.items,
+          channels: collected.channels,
+          auto_ai_triage: true,
+        });
+        const fetched = collected.items.length;
+        const inserted = Number(ingestRes?.inserted || 0);
+        totalFetched += fetched;
+        totalInserted += inserted;
+        const chSummary = collected.channels
+          .map((c) => `${c.source === 'wechat_game_circle' ? '游戏圈' : '用户反馈'}:${c.status}(${c.fetched_count})`)
+          .join(' | ');
+        console.log(
+          `[wx-feedback] ✅ ${name}(${meta.gameKey}) 同步完成 | ${chSummary} | 新增=${inserted} 更新=${ingestRes?.updated || 0}`,
+        );
+        results.push({ gameKey: meta.gameKey, name, fetched, inserted, channels: collected.channels });
+      } catch (err) {
+        console.warn(`[wx-feedback] ⚠️ ${name}(${meta.gameKey}) 同步异常: ${err.message}`);
+      }
+    }
+    return { gamesScanned: results.length, totalFetched, totalInserted, results };
+  } finally {
+    wxFeedbackPolling = false;
+  }
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   if (argv.includes('--login')) {
@@ -2068,6 +2145,12 @@ async function main() {
     if (headlessBrowser) await headlessBrowser.close().catch(() => {});
     return;
   }
+  if (argv.includes('--wx-feedback')) {
+    const gameArg = argv.find((a) => a !== '--wx-feedback' && !a.startsWith('-')) || '';
+    const resolved = gameArg ? findStudioWxGame(gameArg)?.gameKey || gameArg : '';
+    await syncFeedbackForSavedWechatGames({ targetGameKey: resolved, verbose: true });
+    return;
+  }
 
   console.log('══════════════════════════════════════════════════════════════');
   console.log(`🚀 LuckyGua 双端发版执行器已启动 (runner_id=${RUNNER_ID})`);
@@ -2075,21 +2158,28 @@ async function main() {
   console.log(`   支持平台: ${PLATFORMS.join(', ')}`);
   console.log(`   Chrome:   ${fs.existsSync(CHROME_PATH) ? CHROME_PATH : 'Playwright default'}`);
   console.log(`   抖音 Profile: ${PROFILE_DIR}`);
-  console.log(`   微信会话仓:   ${WX_MP_SESSION_DIR} (每 ${Math.round(WX_MP_POLL_INTERVAL_MS / 60000)} 分钟自动保活巡检)`);
+  console.log(`   微信会话仓:   ${WX_MP_SESSION_DIR} (每 ${Math.round(WX_MP_POLL_INTERVAL_MS / 60000)} 分钟保活 · 每 ${Math.round(WX_FEEDBACK_POLL_INTERVAL_MS / 60000)} 分钟拉取游戏圈与用户反馈)`);
   console.log('══════════════════════════════════════════════════════════════');
 
   await sendHeartbeat();
   void keepaliveAllBoundGames().catch(() => {});
-  // 启动 15 秒后首轮静默保活并同步已登录的微信 MP 会话，之后每 4 分钟自动巡检
+  // 启动 15 秒后首轮静默保活并同步已登录的微信 MP 会话，之后每 3 分钟自动巡检
   setTimeout(() => {
     void pollSavedWechatMpSessions().catch(() => {});
   }, 15_000);
+  // 启动 45 秒后首轮静默拉取游戏圈与用户反馈，之后每 30 分钟自动拉取入库并触发 AI 价值筛选
+  setTimeout(() => {
+    void syncFeedbackForSavedWechatGames().catch(() => {});
+  }, 45_000);
   setInterval(() => {
     void sendHeartbeat();
   }, 10_000);
   setInterval(() => {
     void pollSavedWechatMpSessions().catch(() => {});
   }, WX_MP_POLL_INTERVAL_MS);
+  setInterval(() => {
+    void syncFeedbackForSavedWechatGames().catch(() => {});
+  }, WX_FEEDBACK_POLL_INTERVAL_MS);
   // 休眠唤醒立即抢救保活：若 macOS 休眠导致时钟跳变 > 90 秒，醒来第一时间立刻刷新所有微信 MP Cookie 与官方助手会话
   setInterval(() => {
     const now = Date.now();

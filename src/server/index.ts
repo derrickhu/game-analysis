@@ -26,6 +26,7 @@ import { registerGameManageRoutes } from './routes/game-manage';
 import { registerGameReleaseRoutes } from './routes/game-release';
 import { registerAiSemanticRoutes } from './routes/ai-semantic';
 import { registerPublishingRoutes } from './routes/publishing';
+import { registerPlayerFeedbackRoutes } from './routes/player-feedback';
 import { ensureAnalyticsSchema } from './analytics-db';
 import { ensureLtvTables } from './ltv-db';
 import { ensureGameManageTables } from './game-manage';
@@ -33,6 +34,7 @@ import { ensureGameReleaseTables } from './game-release';
 import { ensureFactTables } from './fact-tables';
 import { ensureGovernanceTables } from './data-governance';
 import { ensurePublishingTables } from './publishing-db';
+import { ensurePlayerFeedbackTables } from './player-feedback';
 import { findAnalyticsGame } from './config/analytics-games';
 import { initSnapshotStorage } from './snapshot-db';
 import { ensureAllGameIcons, resolveServedGameIconFile } from './game-icons';
@@ -182,6 +184,7 @@ async function start(): Promise<void> {
   await registerGameReleaseRoutes(app);
   await registerAiSemanticRoutes(app);
   await registerPublishingRoutes(app);
+  await registerPlayerFeedbackRoutes(app);
 
   const distDir = path.join(config.rootDir, 'dist');
   if (fs.existsSync(path.join(distDir, 'index.html'))) {
@@ -209,6 +212,7 @@ async function start(): Promise<void> {
     await ensureFactTables();
     await ensureGovernanceTables();
     await ensurePublishingTables();
+    await ensurePlayerFeedbackTables();
   } catch (error) {
     app.log.error(error, '存储初始化失败');
     process.exit(1);
