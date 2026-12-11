@@ -32,6 +32,7 @@ import {
   loadMpSession,
   markMpSessionExpired,
   normalizeChromeUserAgent,
+  pickWechatDevSubmitCard,
   probeWechatMpSessionHeadless,
   saveMpSession,
   scrapeWechatMpVersionPage,
@@ -1352,36 +1353,70 @@ async function executeWechatJob(job) {
         step_text: `正在定位开发版 v${job.version || ''} 并点击「提交审核」…`,
       });
 
-      // 1. 使用真实 Playwright 鼠标点击目标版本号对应的「提交审核」按钮（避免 synthetic click 漏触发）
-      let clicked = false;
-      if (job.version) {
-        const verCards = page.locator('.code_version_log, .code_mod');
-        const cardCnt = await verCards.count().catch(() => 0);
-        for (let i = 0; i < Math.min(cardCnt, 12); i++) {
-          const card = verCards.nth(i);
-          const txt = await card.innerText().catch(() => '');
-          if (!txt.includes(job.version)) continue;
-          const btn = card.locator('button.weui-desktop-btn_primary', { hasText: '提交审核' }).locator('visible=true').first();
-          if (await btn.isVisible({ timeout: 1500 }).catch(() => false)) {
-            await btn.scrollIntoViewIfNeeded().catch(() => {});
-            await btn.click();
-            clicked = true;
-            break;
-          }
-        }
+      // 1. 严格仅在「开发版本」区块的独立单行卡片（.code_version_dev .code_version_log）中按版本号精确匹配，
+      //    绝不选中外层 .code_mod 容器，也不盲点页面第 1 个按钮——彻底根治多开发者草稿并存时错提旧版本的 Bug！
+      const devCardsLoc = page.locator('.code_version_dev .code_version_log');
+      const cardMeta = await devCardsLoc
+        .evaluateAll((els) =>
+          els.map((el) => {
+            const verEl = el.querySelector('.code_version_log_hd .simple_preview_value');
+            const submitBtn = [...el.querySelectorAll('button, a.weui-desktop-btn')].find((b) => {
+              const r = b.getBoundingClientRect();
+              return r.width > 0 && r.height > 0 && /提交审核/.test(b.textContent || '');
+            });
+            const cls = submitBtn ? String(submitBtn.className || '') : '';
+            const disabled = Boolean(
+              submitBtn &&
+                (submitBtn.disabled ||
+                  submitBtn.getAttribute('aria-disabled') === 'true' ||
+                  /\bweui-desktop-btn_disabled\b/.test(cls)),
+            );
+            return {
+              versionText: (verEl?.textContent || '').trim(),
+              fullText: (el.innerText || '').replace(/\s+/g, ' ').trim(),
+              hasSubmitBtn: Boolean(submitBtn),
+              disabled,
+            };
+          }),
+        )
+        .catch(() => []);
+
+      const pick = pickWechatDevSubmitCard(cardMeta, job.version || '');
+      if (pick.status === 'disabled') {
+        const shot = await screenshotDataUrl(page, false);
+        const curAuditInfo = snapshotBefore?.audit_version
+          ? `当前审核区已有 v${snapshotBefore.audit_version}（${snapshotBefore.audit_status_label || '审核中'}）`
+          : '当前审核区已有版本在审核中';
+        throw Object.assign(
+          new Error(
+            `${curAuditInfo}，微信后台已将开发版 v${pick.targetVersion || job.version || ''} 的「提交审核」按钮置灰。请先在小程序点「撤回审核」撤回旧审核单后，再重新点击提审！`,
+          ),
+          { screenshot: shot },
+        );
       }
-      if (!clicked) {
-        const firstSubmit = page
-          .locator('button.weui-desktop-btn_primary', { hasText: '提交审核' })
-          .locator('visible=true')
-          .first();
-        if (await firstSubmit.isVisible({ timeout: 2500 }).catch(() => false)) {
-          await firstSubmit.scrollIntoViewIfNeeded().catch(() => {});
-          await firstSubmit.click();
-          clicked = true;
-        }
+      if (pick.status !== 'ok') {
+        const shot = await screenshotDataUrl(page, false);
+        const availStr = pick.availableVersions.length ? pick.availableVersions.map((v) => `v${v}`).join('、') : '无';
+        throw Object.assign(
+          new Error(
+            pick.targetVersion
+              ? `微信「开发版本」列表未找到目标 v${pick.targetVersion}（当前开发版仅有：${availStr}），已拦截防错提其他开发者版本，请先确认 v${pick.targetVersion} 已成功上传至微信后台`
+              : `微信版本管理页未找到可用的「提交审核」按钮（当前开发版：${availStr}）`,
+          ),
+          { screenshot: shot },
+        );
       }
-      if (!clicked) throw new Error('微信版本管理页未找到「提交审核」按钮（请确认是否已有开发版本或已有版本在审核中）');
+
+      const targetCard = devCardsLoc.nth(pick.index);
+      const submitBtn = targetCard
+        .locator('button.weui-desktop-btn_primary, button, a.weui-desktop-btn', { hasText: '提交审核' })
+        .locator('visible=true')
+        .first();
+      await submitBtn.scrollIntoViewIfNeeded().catch(() => {});
+      await submitBtn.click();
+      console.log(
+        `[wx-mp] 已精准定位开发版第 ${pick.index + 1}/${cardMeta.length} 行 (v${pick.targetVersion || cardMeta[pick.index]?.versionText || '?'}) 并点击「提交审核」`,
+      );
 
       // 2. 处理可能先弹出的《提审提醒》（覆盖已有过审/在审版本），再等待《提交审核的相关须知》弹窗（最多等 12 秒）
       await reportProgress(job.id, {
@@ -1592,31 +1627,86 @@ async function executeWechatJob(job) {
     }
 
     if (job.action === 'undo_audit') {
+      const undoTargetVer = snapshotBefore?.audit_version || job.version || '';
+      if (!snapshotBefore?.audit_version) {
+        const shot = await screenshotDataUrl(page, false);
+        throw Object.assign(new Error('微信审核区当前没有可撤回的审核版本（已自动同步最新状态）'), { screenshot: shot });
+      }
+
+      const testBox = page.locator('.code_version_test').first();
       let clicked = false;
-      const exactUndo = page.getByText('撤回审核', { exact: true }).locator('visible=true').first();
-      if (await exactUndo.isVisible({ timeout: 2500 }).catch(() => false)) {
-        await exactUndo.click();
+      const directUndo = testBox.getByText('撤回审核', { exact: true }).locator('visible=true').first();
+      if (await directUndo.isVisible({ timeout: 1200 }).catch(() => false)) {
+        await directUndo.click();
         clicked = true;
       }
+
+      // 微信 MP 审核中版本的「撤回审核」收纳在「详情」右侧向下箭头下拉菜单（.arrowBtn）中，先展开下拉再点菜单项
+      if (!clicked) {
+        const arrowBtn = testBox
+          .locator('.arrowBtn button, .weui-desktop-operation-group_default button, .icon_arrow_down_white')
+          .locator('visible=true')
+          .first();
+        if (await arrowBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
+          await arrowBtn.scrollIntoViewIfNeeded().catch(() => {});
+          await arrowBtn.click();
+          await page.waitForTimeout(450);
+          const menuUndo = testBox
+            .locator('.weui-desktop-dropdown__list-ele:has-text("撤回审核"), .weui-desktop-dropdown-menu :text-is("撤回审核")')
+            .locator('visible=true')
+            .first();
+          if (await menuUndo.isVisible({ timeout: 2500 }).catch(() => false)) {
+            await menuUndo.click();
+            clicked = true;
+          }
+        }
+      }
+
       if (!clicked) {
         clicked = await clickFirstVisible(page, [
+          '.code_version_test :text-is("撤回审核") >> visible=true',
           'button:has-text("撤回审核") >> visible=true',
           'a:has-text("撤回审核") >> visible=true',
         ]);
       }
-      if (!clicked) throw new Error('微信后台未找到「撤回审核」按钮');
-      await page.waitForTimeout(1000);
-      await clickFirstVisible(page, ['.weui-desktop-dialog button:has-text("确定")', 'button:has-text("确定")', 'button:has-text("确认撤回")'], 2000);
+      if (!clicked) {
+        const shot = await screenshotDataUrl(page, false);
+        throw Object.assign(new Error('微信审核区未找到「撤回审核」按钮（展开详情下拉菜单后仍不可见，请查看现场截图）'), { screenshot: shot });
+      }
+
+      await page.waitForTimeout(800);
+      await clickFirstVisible(
+        page,
+        [
+          '.weui-desktop-dialog button.weui-desktop-btn_primary:has-text("确定")',
+          '.weui-desktop-dialog button.weui-desktop-btn_primary:has-text("确认撤回")',
+          '.weui-desktop-dialog button:has-text("确定")',
+          'button:has-text("确认撤回")',
+          'button:has-text("确定")',
+        ],
+        2500,
+      );
       await waitForWechatConfirmQr(page, '撤回审核需管理员扫码确认', '请用管理员微信扫码确认撤回审核');
+      await page.waitForTimeout(1000);
+      const beforeReloadShot = await screenshotDataUrl(page, false);
+
       await page.goto(versionPageUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
       await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => {});
       await waitForWechatVersionPageReady(page, 12_000);
       const snapAfter = await scrapeWechatSnapshot(page);
       const shot = await screenshotDataUrl(page, false);
       await persistWxContextSession(ctx, job.game_key, { displayName: job.display_name, token, snapshot: snapAfter });
+
+      if (snapAfter?.audit_version && snapAfter.audit_version === undoTargetVer && /审核中/.test(snapAfter.audit_status_label || '')) {
+        throw Object.assign(
+          new Error(`已触发撤回操作，但刷新微信后台后 v${undoTargetVer} 仍处于「微信审核中」（可能触发微信每日/每月撤回次数上限或拦截弹窗，请查看现场截图）`),
+          { screenshot: beforeReloadShot || shot },
+        );
+      }
+
       await reportProgress(job.id, {
         status: 'succeeded',
-        step_text: `微信 v${job.version} 已撤回审核`,
+        step_text: `✅ 微信 v${undoTargetVer} 已撤回审核`,
         live_snapshot: snapAfter,
         result_screenshot_data_url: shot,
       });

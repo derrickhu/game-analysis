@@ -5,6 +5,7 @@ import {
   buildWechatVersionPageUrl,
   parseWechatMpVersionText,
   normalizeChromeUserAgent,
+  pickWechatDevSubmitCard,
   summarizeWxCookieTtl,
 } from '../wx-mp-session.mjs';
 
@@ -141,4 +142,41 @@ test('parseWechatMpVersionText handles empty audit section cleanly', () => {
   assert.equal(res.audit_status_label, undefined);
   assert.equal(res.exp_version, '2.24.0');
   assert.equal(res.draft_versions.length, 1);
+});
+
+test('pickWechatDevSubmitCard selects exact multi-developer row and never falls back to older row 0', () => {
+  const twoDevCards = [
+    {
+      versionText: '2.20.3\n                      线上版小程序使用的插件有更新，这个版本是自动生成使用新版插件的小程序版本',
+      fullText: '版本号 2.20.3 提交审核 开发者 艳 提交时间 2026-04-29 21:27:25 项目备注 新手礼包加强',
+      hasSubmitBtn: true,
+      disabled: false,
+    },
+    {
+      versionText: '2.35.1\n                      线上版小程序使用的插件有更新，这个版本是自动生成使用新版插件的小程序版本',
+      fullText: '版本号 2.35.1 体验版 提交审核 开发者 dk 提交时间 2026-12-11 09:25:17 项目备注 商店碎片连续购买优化',
+      hasSubmitBtn: true,
+      disabled: false,
+    },
+  ];
+
+  // 必须精准选中第 2 行（index=1）的 2.35.1，绝不误点第 1 行的 2.20.3
+  const ok = pickWechatDevSubmitCard(twoDevCards, '2.35.1');
+  assert.equal(ok.status, 'ok');
+  assert.equal(ok.index, 1);
+
+  // 目标版本不存在时必须 fail-closed（绝不盲点 index=0），且避免 "2.3" 前缀误匹配 "2.35.1"
+  const missing = pickWechatDevSubmitCard(twoDevCards, '2.36.0');
+  assert.equal(missing.status, 'not_found');
+  assert.equal(missing.index, -1);
+  assert.deepEqual(missing.availableVersions, ['2.20.3', '2.35.1']);
+
+  const prefixTrap = pickWechatDevSubmitCard(twoDevCards, '2.3');
+  assert.equal(prefixTrap.status, 'not_found');
+
+  // 审核中导致按钮置灰时必须返回 disabled 提示先撤回
+  const disabledCards = twoDevCards.map((c) => ({ ...c, disabled: true }));
+  const dis = pickWechatDevSubmitCard(disabledCards, 'v2.35.1');
+  assert.equal(dis.status, 'disabled');
+  assert.equal(dis.index, 1);
 });

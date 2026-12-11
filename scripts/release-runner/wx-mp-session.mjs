@@ -328,6 +328,66 @@ export function parseWechatMpVersionText(fullText, visibleButtons = []) {
   };
 }
 
+function escapeRegExp(s) {
+  return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractVersionToken(v) {
+  const m = String(v || '').trim().match(/^v?(\d+\.\d+(?:\.\d+)*)/i);
+  return m ? m[1] : '';
+}
+
+/**
+ * 从微信「开发版本」区块（.code_version_dev .code_version_log）的独立行卡片列表中精准挑选目标版本号对应的行索引：
+ *   - 绝不匹配外层 .code_mod 容器，杜绝多开发者草稿并存时（如旧版 2.20.3 在第 1 行、目标 2.35.1 在第 2 行）误点第 1 行「提交审核」；
+ *   - 传入 targetVersion 时严格 fail-closed：未命中绝不盲点第 1 行；按钮被置灰（已有版本在审核中）直接返回 disabled 状态。
+ *
+ * @param {Array<{ versionText?: string, fullText?: string, hasSubmitBtn?: boolean, disabled?: boolean }>} cards
+ * @param {string} targetVersion
+ */
+export function pickWechatDevSubmitCard(cards, targetVersion = '') {
+  const list = Array.isArray(cards) ? cards : [];
+  const target = extractVersionToken(targetVersion) || String(targetVersion || '').trim().replace(/^v/i, '');
+  const availableVersions = list
+    .map((c) => {
+      const direct = extractVersionToken(c?.versionText || '');
+      if (direct) return direct;
+      const m = String(c?.fullText || '').match(/版本号[\s:：]*v?(\d+\.\d+(?:\.\d+)*)/i);
+      return m ? m[1] : '';
+    })
+    .filter(Boolean);
+
+  if (target) {
+    const exactWordRx = new RegExp(`(?:^|\\s|版本号\\s*)v?${escapeRegExp(target)}(?:\\s|$)`, 'i');
+    let matchedIdx = list.findIndex((c) => extractVersionToken(c?.versionText || '') === target);
+    if (matchedIdx < 0) {
+      matchedIdx = list.findIndex((c) => exactWordRx.test(String(c?.fullText || '')));
+    }
+    if (matchedIdx < 0) {
+      return { status: 'not_found', index: -1, targetVersion: target, availableVersions };
+    }
+    const card = list[matchedIdx];
+    if (!card?.hasSubmitBtn) {
+      return { status: 'no_button', index: matchedIdx, targetVersion: target, availableVersions };
+    }
+    if (card.disabled) {
+      return { status: 'disabled', index: matchedIdx, targetVersion: target, availableVersions };
+    }
+    return { status: 'ok', index: matchedIdx, targetVersion: target, availableVersions };
+  }
+
+  // 未指定版本号时，仅选首个可用（未置灰）的提交审核卡片
+  const firstEnabled = list.findIndex((c) => c?.hasSubmitBtn && !c?.disabled);
+  if (firstEnabled >= 0) {
+    return { status: 'ok', index: firstEnabled, targetVersion: '', availableVersions };
+  }
+  const firstDisabled = list.findIndex((c) => c?.hasSubmitBtn && c?.disabled);
+  if (firstDisabled >= 0) {
+    return { status: 'disabled', index: firstDisabled, targetVersion: '', availableVersions };
+  }
+  return { status: 'not_found', index: -1, targetVersion: '', availableVersions };
+}
+
 /**
  * 精准解析微信公众平台「版本管理」（/wxamp/wacodepage/getcodepage）三态与开发/草稿列表：
  *   - 严格按「线上版本」「审核版本」「开发版本」分区块解析，避免跨区块关键词误判；
