@@ -14,6 +14,7 @@ import type {
   FeedbackDeviceInfo,
   FeedbackGameOverviewRow,
   FeedbackItemType,
+  FeedbackOverviewPayload,
   FeedbackPriority,
   FeedbackRoadmapBucketItem,
   FeedbackRoadmapDigest,
@@ -489,21 +490,33 @@ export async function ingestPlayerFeedbackBatch(input: {
   return { ok: true, game_key: gameKey, inserted, updated, total_processed: items.length };
 }
 
-export async function getPlayerFeedbackOverview(): Promise<{
-  games: FeedbackGameOverviewRow[];
-  summary: {
-    total_items: number;
-    player_items: number;
-    valuable_count: number;
-    p0_bug_count: number;
-    planned_count: number;
-    connected_games: number;
-  };
-}> {
+export async function getPlayerFeedbackOverview(opts?: {
+  days?: number;
+  game_key?: string;
+}): Promise<FeedbackOverviewPayload> {
   await ensurePlayerFeedbackTables();
   const pool = await getMysqlPool();
+  const windowDays = opts?.days !== undefined ? Math.max(0, Math.min(3650, Number(opts.days) || 0)) : 30;
+  const sinceTs = windowDays > 0 ? Date.now() - windowDays * 86_400_000 : 0;
+  const filterGameKey =
+    opts?.game_key && opts.game_key !== 'all' ? resolveCanonicalGameKey(opts.game_key) || opts.game_key : '';
 
-  const [[aggRows], [syncRows], mpSessionMap] = await Promise.all([
+  const winWhere = sinceTs > 0 ? 'WHERE published_at >= ?' : '';
+  const winParams = sinceTs > 0 ? [sinceTs] : [];
+
+  const breakdownWhereParts: string[] = ['is_official = 0'];
+  const breakdownParams: unknown[] = [];
+  if (sinceTs > 0) {
+    breakdownWhereParts.push('published_at >= ?');
+    breakdownParams.push(sinceTs);
+  }
+  if (filterGameKey) {
+    breakdownWhereParts.push('game_key = ?');
+    breakdownParams.push(filterGameKey);
+  }
+  const breakdownWhereSql = `WHERE ${breakdownWhereParts.join(' AND ')}`;
+
+  const [[aggRows], [archiveRows], [catRows], [srcRows], [syncRows], mpSessionMap] = await Promise.all([
     pool.query(
       `SELECT game_key,
               COUNT(*) AS total_items,
@@ -514,7 +527,31 @@ export async function getPlayerFeedbackOverview(): Promise<{
               SUM(CASE WHEN is_official = 0 AND ai_is_valuable = 1 AND triage_status = 'new' THEN 1 ELSE 0 END) AS unread_valuable_count,
               MAX(published_at) AS last_feedback_at
          FROM player_feedback_items
+         ${winWhere}
         GROUP BY game_key`,
+      winParams,
+    ),
+    pool.query(
+      `SELECT game_key,
+              SUM(CASE WHEN is_official = 0 THEN 1 ELSE 0 END) AS archive_player_items,
+              SUM(CASE WHEN is_official = 0 AND ai_is_valuable = 1 THEN 1 ELSE 0 END) AS archive_valuable_count,
+              MAX(published_at) AS all_last_feedback_at
+         FROM player_feedback_items
+        GROUP BY game_key`,
+    ),
+    pool.query(
+      `SELECT ai_category, COUNT(*) AS cnt
+         FROM player_feedback_items
+         ${breakdownWhereSql}
+        GROUP BY ai_category`,
+      breakdownParams,
+    ),
+    pool.query(
+      `SELECT source, COUNT(*) AS cnt
+         FROM player_feedback_items
+         ${breakdownWhereSql}
+        GROUP BY source`,
+      breakdownParams,
     ),
     pool.query(`SELECT * FROM player_feedback_sync_runs ORDER BY synced_at DESC`),
     listWechatMpSessionSnapshots().catch(() => new Map()),
@@ -523,6 +560,35 @@ export async function getPlayerFeedbackOverview(): Promise<{
   const aggMap = new Map<string, Record<string, unknown>>();
   for (const r of aggRows as Array<Record<string, unknown>>) {
     aggMap.set(String(r.game_key), r);
+  }
+  const archiveMap = new Map<string, Record<string, unknown>>();
+  for (const r of archiveRows as Array<Record<string, unknown>>) {
+    archiveMap.set(String(r.game_key), r);
+  }
+
+  const categoryCounts: Record<FeedbackCategory, number> = {
+    bug_crash: 0,
+    save_ad_issue: 0,
+    balance_monetization: 0,
+    expectation_gap: 0,
+    feature_praise: 0,
+    noise_spam: 0,
+  };
+  for (const r of catRows as Array<{ ai_category?: string; cnt?: number }>) {
+    const k = String(r.ai_category || '') as FeedbackCategory;
+    if (k in categoryCounts) categoryCounts[k] = Number(r.cnt || 0);
+  }
+
+  const sourceCounts: Record<FeedbackSource, number> = {
+    wechat_game_circle: 0,
+    wechat_mp_feedback: 0,
+    douyin_comment: 0,
+    taptap_review: 0,
+    in_game_feedback: 0,
+  };
+  for (const r of srcRows as Array<{ source?: string; cnt?: number }>) {
+    const k = String(r.source || '') as FeedbackSource;
+    if (k in sourceCounts) sourceCounts[k] = Number(r.cnt || 0);
   }
 
   const syncByGame = new Map<string, FeedbackSyncStatusRecord[]>();
@@ -548,9 +614,12 @@ export async function getPlayerFeedbackOverview(): Promise<{
   let p0BugCount = 0;
   let plannedCount = 0;
   let connectedGames = 0;
+  let archivePlayerItems = 0;
+  let archiveValuableCount = 0;
 
   const games: FeedbackGameOverviewRow[] = ALL_GAMES.map((g) => {
     const a = aggMap.get(g.gameKey) || {};
+    const ar = archiveMap.get(g.gameKey) || {};
     const channels = syncByGame.get(g.gameKey) || [];
     const mpSnap = mpSessionMap.get(g.gameKey);
     const mpAlive = Boolean(mpSnap && mpSnap.session_alive);
@@ -560,12 +629,16 @@ export async function getPlayerFeedbackOverview(): Promise<{
     const p0 = Number(a.p0_bug_count || 0);
     const pl = Number(a.planned_count || 0);
     const uv = Number(a.unread_valuable_count || 0);
+    const apiCnt = Number(ar.archive_player_items || 0);
+    const avcCnt = Number(ar.archive_valuable_count || 0);
 
     totalItems += ti;
     playerItems += pi;
     valuableCount += vc;
     p0BugCount += p0;
     plannedCount += pl;
+    archivePlayerItems += apiCnt;
+    archiveValuableCount += avcCnt;
     if (mpAlive || channels.some((c) => c.status === 'ok')) connectedGames += 1;
 
     return {
@@ -577,21 +650,29 @@ export async function getPlayerFeedbackOverview(): Promise<{
       p0_bug_count: p0,
       planned_count: pl,
       unread_valuable_count: uv,
-      last_feedback_at: a.last_feedback_at != null ? Number(a.last_feedback_at) : null,
+      archive_player_items: apiCnt,
+      last_feedback_at:
+        a.last_feedback_at != null
+          ? Number(a.last_feedback_at)
+          : ar.all_last_feedback_at != null
+            ? Number(ar.all_last_feedback_at)
+            : null,
       channels,
       mp_session_alive: mpAlive,
     };
   });
 
-  // 排序：有 P0/高价值反馈或已同步的游戏优先排前面
+  // 排序：有近期 P0/高价值反馈或已同步的游戏优先排前面
   games.sort((a, b) => {
     if (b.p0_bug_count !== a.p0_bug_count) return b.p0_bug_count - a.p0_bug_count;
     if (b.valuable_count !== a.valuable_count) return b.valuable_count - a.valuable_count;
+    if (b.archive_player_items !== a.archive_player_items) return b.archive_player_items - a.archive_player_items;
     if (Number(b.mp_session_alive) !== Number(a.mp_session_alive)) return Number(b.mp_session_alive) - Number(a.mp_session_alive);
     return b.total_items - a.total_items;
   });
 
   return {
+    window_days: windowDays,
     games,
     summary: {
       total_items: totalItems,
@@ -600,7 +681,11 @@ export async function getPlayerFeedbackOverview(): Promise<{
       p0_bug_count: p0BugCount,
       planned_count: plannedCount,
       connected_games: connectedGames,
+      archive_player_items: archivePlayerItems,
+      archive_valuable_count: archiveValuableCount,
     },
+    category_counts: categoryCounts,
+    source_counts: sourceCounts,
   };
 }
 
@@ -609,17 +694,24 @@ export async function listPlayerFeedbackItems(filters: {
   source?: string;
   category?: string;
   triage_status?: string;
+  days?: number;
+  sort?: 'latest' | 'value';
   valuable_only?: boolean;
   include_official?: boolean;
   search?: string;
   limit?: number;
-}): Promise<{ items: PlayerFeedbackItemRecord[]; total: number }> {
+}): Promise<{ items: PlayerFeedbackItemRecord[]; total: number; window_days: number }> {
   await ensurePlayerFeedbackTables();
   const pool = await getMysqlPool();
 
   const where: string[] = [];
   const params: unknown[] = [];
+  const windowDays = filters.days !== undefined ? Math.max(0, Math.min(3650, Number(filters.days) || 0)) : 0;
 
+  if (windowDays > 0) {
+    where.push('published_at >= ?');
+    params.push(Date.now() - windowDays * 86_400_000);
+  }
   if (filters.game_key && filters.game_key !== 'all') {
     const gk = resolveCanonicalGameKey(filters.game_key);
     if (gk) {
@@ -653,23 +745,24 @@ export async function listPlayerFeedbackItems(filters: {
 
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
   const limit = Math.max(1, Math.min(200, Number(filters.limit || 80)));
+  const recentCutoff = Date.now() - 30 * 86_400_000;
+  const orderSql =
+    filters.sort === 'value'
+      ? `ORDER BY CASE WHEN published_at >= ${recentCutoff} THEN 0 ELSE 1 END ASC,
+                  CASE WHEN ai_priority = 'P0' AND triage_status IN ('new', 'planned') THEN 0 ELSE 1 END ASC,
+                  ai_value_score DESC,
+                  published_at DESC`
+      : `ORDER BY published_at DESC, ai_value_score DESC`;
 
   const [[countRows], [rows]] = await Promise.all([
     pool.query(`SELECT COUNT(*) AS cnt FROM player_feedback_items ${whereSql}`, params),
-    pool.query(
-      `SELECT * FROM player_feedback_items ${whereSql}
-        ORDER BY
-          CASE WHEN ai_priority = 'P0' AND triage_status IN ('new', 'planned') THEN 0 ELSE 1 END ASC,
-          ai_value_score DESC,
-          published_at DESC
-        LIMIT ?`,
-      [...params, limit],
-    ),
+    pool.query(`SELECT * FROM player_feedback_items ${whereSql} ${orderSql} LIMIT ?`, [...params, limit]),
   ]);
 
   return {
     items: (rows as Array<Record<string, unknown>>).map(mapFeedbackRow),
     total: Number((countRows as Array<{ cnt: number }>)[0]?.cnt || 0),
+    window_days: windowDays,
   };
 }
 
@@ -956,15 +1049,20 @@ export async function generateFeedbackRoadmapPlan(opts: {
 }): Promise<FeedbackRoadmapDigest> {
   await ensurePlayerFeedbackTables();
   const gameKey = !opts.game_key || opts.game_key === 'all' ? 'all' : resolveCanonicalGameKey(opts.game_key) || opts.game_key;
-  const windowDays = Math.max(7, Math.min(365, Number(opts.window_days || 180)));
-  const sinceTs = Date.now() - windowDays * 86_400_000;
+  const rawWin = opts.window_days !== undefined ? Number(opts.window_days) : 30;
+  const windowDays = rawWin <= 0 ? 0 : Math.max(7, Math.min(3650, rawWin));
+  const sinceTs = windowDays > 0 ? Date.now() - windowDays * 86_400_000 : 0;
 
   // 先确保未分诊的反馈已过一遍 AI 分诊
   await runAiTriageForFeedback({ game_key: gameKey, force_recheck: false, limit: 40 }).catch(() => {});
 
   const pool = await getMysqlPool();
-  const where = ['is_official = 0', 'published_at >= ?'];
-  const params: unknown[] = [sinceTs];
+  const where = ['is_official = 0'];
+  const params: unknown[] = [];
+  if (sinceTs > 0) {
+    where.push('published_at >= ?');
+    params.push(sinceTs);
+  }
   if (gameKey !== 'all') {
     where.push('game_key = ?');
     params.push(gameKey);
@@ -972,7 +1070,7 @@ export async function generateFeedbackRoadmapPlan(opts: {
   const [rows] = await pool.query(
     `SELECT * FROM player_feedback_items
       WHERE ${where.join(' AND ')}
-      ORDER BY ai_value_score DESC, published_at DESC
+      ORDER BY published_at DESC, ai_value_score DESC
       LIMIT 80`,
     params,
   );

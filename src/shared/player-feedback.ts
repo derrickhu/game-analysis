@@ -97,9 +97,27 @@ export interface FeedbackGameOverviewRow {
   p0_bug_count: number;
   planned_count: number;
   unread_valuable_count: number;
+  archive_player_items: number;
   last_feedback_at: number | null;
   channels: FeedbackSyncStatusRecord[];
   mp_session_alive: boolean;
+}
+
+export interface FeedbackOverviewPayload {
+  window_days: number;
+  games: FeedbackGameOverviewRow[];
+  summary: {
+    total_items: number;
+    player_items: number;
+    valuable_count: number;
+    p0_bug_count: number;
+    planned_count: number;
+    connected_games: number;
+    archive_player_items: number;
+    archive_valuable_count: number;
+  };
+  category_counts: Record<FeedbackCategory, number>;
+  source_counts: Record<FeedbackSource, number>;
 }
 
 export interface FeedbackRoadmapBucketItem {

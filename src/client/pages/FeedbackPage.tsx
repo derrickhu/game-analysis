@@ -47,7 +47,7 @@ import {
   FEEDBACK_SOURCE_META,
   FEEDBACK_STATUS_META,
   type FeedbackCategory,
-  type FeedbackGameOverviewRow,
+  type FeedbackOverviewPayload,
   type FeedbackPriority,
   type FeedbackRoadmapBucketItem,
   type FeedbackRoadmapDigest,
@@ -60,17 +60,23 @@ import { fetchJson } from '../fetchJson';
 
 const { Title, Text, Paragraph } = Typography;
 
-interface OverviewResp {
+interface OverviewResp extends FeedbackOverviewPayload {
   ok: boolean;
-  games: FeedbackGameOverviewRow[];
-  summary: {
-    total_items: number;
-    player_items: number;
-    valuable_count: number;
-    p0_bug_count: number;
-    planned_count: number;
-    connected_games: number;
-  };
+}
+
+const WINDOW_OPTIONS = [
+  { value: 7, label: '近7天' },
+  { value: 30, label: '近30天（推荐）' },
+  { value: 90, label: '近90天' },
+  { value: 0, label: '全部历史' },
+];
+
+function ageTagText(ts?: number | null): string {
+  if (!ts) return '';
+  const days = Math.floor((Date.now() - ts) / 86_400_000);
+  if (days <= 30) return '';
+  if (days >= 60) return `早期历史·${Math.floor(days / 30)}个月前`;
+  return `早期历史·${days}天前`;
 }
 
 interface ItemsResp {
@@ -132,6 +138,7 @@ function buildRoadmapMarkdown(gameName: string, digest: FeedbackRoadmapDigest): 
 export function FeedbackPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [selectedGame, setSelectedGame] = useState<string>(searchParams.get('game') || 'all');
+  const [windowDays, setWindowDays] = useState<number>(30);
   const [sourceFilter, setSourceFilter] = useState<string>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
@@ -158,6 +165,7 @@ export function FeedbackPage() {
     setLoading(true);
     try {
       const qs = new URLSearchParams();
+      qs.set('days', String(windowDays));
       if (selectedGame && selectedGame !== 'all') qs.set('game', selectedGame);
       if (sourceFilter !== 'all') qs.set('source', sourceFilter);
       if (categoryFilter !== 'all') qs.set('category', categoryFilter);
@@ -168,7 +176,7 @@ export function FeedbackPage() {
       qs.set('limit', '100');
 
       const [ov, list, rm] = await Promise.all([
-        fetchJson<OverviewResp>('/api/manage/feedback/overview'),
+        fetchJson<OverviewResp>(`/api/manage/feedback/overview?days=${windowDays}&game=${encodeURIComponent(selectedGame)}`),
         fetchJson<ItemsResp>(`/api/manage/feedback/items?${qs.toString()}`),
         fetchJson<RoadmapResp>(`/api/manage/feedback/roadmap?game=${encodeURIComponent(selectedGame)}`),
       ]);
@@ -181,7 +189,7 @@ export function FeedbackPage() {
     } finally {
       setLoading(false);
     }
-  }, [selectedGame, sourceFilter, categoryFilter, statusFilter, valuableOnly, includeOfficial, searchText]);
+  }, [windowDays, selectedGame, sourceFilter, categoryFilter, statusFilter, valuableOnly, includeOfficial, searchText]);
 
   useEffect(() => {
     void loadAll();
@@ -271,7 +279,7 @@ export function FeedbackPage() {
       const res = await fetchJson<RoadmapResp>('/api/manage/feedback/roadmap', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ game_key: selectedGame, window_days: 180 }),
+        body: JSON.stringify({ game_key: selectedGame, window_days: windowDays }),
       });
       setRoadmap(res.digest || null);
       message.success('已基于高价值玩家反馈生成最新「下版本规划建议」！');
@@ -338,8 +346,9 @@ export function FeedbackPage() {
   }, [overview, selectedGame]);
 
   const summary = overview?.summary;
+  const windowLabel = windowDays === 0 ? '全部历史' : `近${windowDays}天`;
   const connectedGames = useMemo(
-    () => (overview?.games || []).filter((g) => g.mp_session_alive || g.channels.length > 0 || g.total_items > 0),
+    () => (overview?.games || []).filter((g) => g.mp_session_alive || g.channels.length > 0 || g.archive_player_items > 0),
     [overview],
   );
 
@@ -422,6 +431,12 @@ export function FeedbackPage() {
           </Text>
         </div>
         <Space wrap>
+          <Select
+            style={{ width: 140 }}
+            value={windowDays}
+            onChange={(v) => setWindowDays(Number(v))}
+            options={WINDOW_OPTIONS}
+          />
           <Button icon={<CloudSyncOutlined />} loading={syncing} onClick={() => void handleSyncNow()}>
             立即拉取最新反馈
           </Button>
@@ -434,7 +449,7 @@ export function FeedbackPage() {
             loading={generatingRoadmap}
             onClick={() => void handleGenerateRoadmap()}
           >
-            生成下版本规划建议
+            生成{windowLabel}版本规划
           </Button>
         </Space>
       </div>
@@ -512,6 +527,50 @@ export function FeedbackPage() {
           </Card>
         </Col>
       </Row>
+
+      {/* 分类汇总条：按渠道 + 按 5 大根因一键切换 */}
+      <Card size="small" styles={{ body: { padding: '10px 14px', display: 'flex', flexDirection: 'column', gap: 8 } }}>
+        <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+          <Text strong style={{ fontSize: 12, marginRight: 4 }}>
+            渠道分类（{windowLabel}）：
+          </Text>
+          <Button size="small" type={sourceFilter === 'all' ? 'primary' : 'default'} onClick={() => setSourceFilter('all')}>
+            全部渠道 ({summary?.player_items ?? 0})
+          </Button>
+          <Button
+            size="small"
+            type={sourceFilter === 'wechat_game_circle' ? 'primary' : 'default'}
+            onClick={() => setSourceFilter('wechat_game_circle')}
+          >
+            微信游戏圈 ({overview?.source_counts?.wechat_game_circle ?? 0})
+          </Button>
+          <Button
+            size="small"
+            type={sourceFilter === 'wechat_mp_feedback' ? 'primary' : 'default'}
+            onClick={() => setSourceFilter('wechat_mp_feedback')}
+          >
+            微信用户反馈工单 ({overview?.source_counts?.wechat_mp_feedback ?? 0})
+          </Button>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+          <Text strong style={{ fontSize: 12, marginRight: 4 }}>
+            问题分类：
+          </Text>
+          <Button size="small" type={categoryFilter === 'all' ? 'primary' : 'default'} onClick={() => setCategoryFilter('all')}>
+            全部分类
+          </Button>
+          {(['bug_crash', 'save_ad_issue', 'balance_monetization', 'expectation_gap', 'feature_praise'] as FeedbackCategory[]).map((cat) => (
+            <Button
+              key={cat}
+              size="small"
+              type={categoryFilter === cat ? 'primary' : 'default'}
+              onClick={() => setCategoryFilter(cat)}
+            >
+              {FEEDBACK_CATEGORY_META[cat].label} ({overview?.category_counts?.[cat] ?? 0})
+            </Button>
+          ))}
+        </div>
+      </Card>
 
       {/* 已接入游戏的渠道同步健康度快捷切换条 */}
       <Card size="small" styles={{ body: { padding: '10px 14px' } }}>
@@ -654,10 +713,21 @@ export function FeedbackPage() {
 
             <Spin spinning={loading}>
               {items.length === 0 ? (
-                <Empty
-                  image={Empty.PRESENTED_IMAGE_SIMPLE}
-                  description="当前筛选条件下暂无反馈记录（可关闭“仅看高价值”或点右上角“立即拉取最新反馈”）"
-                />
+                <div style={{ textAlign: 'center', padding: '18px 0' }}>
+                  <Empty
+                    image={Empty.PRESENTED_IMAGE_SIMPLE}
+                    description={
+                      windowDays > 0 && (summary?.archive_player_items || 0) > 0
+                        ? `${windowLabel}暂无新增玩家反馈（早期历史归档共 ${summary?.archive_player_items} 条，通常旧版问题已修复）`
+                        : '当前筛选条件下暂无反馈记录'
+                    }
+                  />
+                  {windowDays > 0 && (summary?.archive_player_items || 0) > 0 && (
+                    <Button size="small" onClick={() => setWindowDays(0)}>
+                      查看全部历史归档 ({summary?.archive_player_items})
+                    </Button>
+                  )}
+                </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                   {items.map((item) => {
@@ -747,6 +817,11 @@ export function FeedbackPage() {
                               {stMeta.label}
                               {item.target_version ? ` → ${item.target_version}` : ''}
                             </Tag>
+                            {ageTagText(item.published_at) && (
+                              <Tag style={{ margin: 0, color: '#64748B', background: '#F1F5F9', borderColor: '#E2E8F0' }}>
+                                {ageTagText(item.published_at)}
+                              </Tag>
+                            )}
                           </Space>
                           <Text type="secondary" style={{ fontSize: 12 }}>
                             {formatTime(item.published_at)}
