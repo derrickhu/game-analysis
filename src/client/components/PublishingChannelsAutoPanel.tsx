@@ -6,28 +6,35 @@ import {
   Card,
   Checkbox,
   Col,
+  Collapse,
   DatePicker,
+  Drawer,
   Empty,
   Form,
   Input,
   Modal,
   Row,
   Segmented,
+  Select,
   Space,
   Spin,
-  Statistic,
   Table,
   Tag,
+  Tooltip,
   Typography,
   message,
 } from 'antd';
 import {
+  AppstoreAddOutlined,
   CheckCircleOutlined,
   ClockCircleOutlined,
   CopyOutlined,
+  ExclamationCircleOutlined,
   ExportOutlined,
   EyeOutlined,
   LinkOutlined,
+  PictureOutlined,
+  PlayCircleOutlined,
   PlusOutlined,
   QrcodeOutlined,
   ReloadOutlined,
@@ -43,6 +50,8 @@ import { ALL_GAMES } from '../../shared/games';
 import {
   PUBLISHER_PLATFORM_META,
   PUBLISHER_PLATFORM_ORDER,
+  type PromoCreativeRecord,
+  type PublisherMediaType,
   type PublisherPlatform,
   type WxChannelsAccountRecord,
   type WxChannelsJobStatus,
@@ -56,20 +65,28 @@ import { fetchJson } from '../fetchJson';
 const { Text, Paragraph } = Typography;
 
 const JOB_STATUS_META: Record<WxChannelsJobStatus, { label: string; color: string }> = {
-  pending_review: { label: '待老板审核', color: 'gold' },
-  queued: { label: '已批准 · 排队中', color: 'processing' },
-  running: { label: '自动上传/发表中', color: 'blue' },
-  awaiting_scan: { label: '等待微信扫码确认', color: 'purple' },
+  pending_review: { label: '待老板批准', color: 'gold' },
+  queued: { label: '排队上传中', color: 'processing' },
+  running: { label: 'AI 上传中', color: 'blue' },
+  awaiting_scan: { label: '待扫码确认', color: 'purple' },
   succeeded: { label: '已自动完成', color: 'success' },
   failed: { label: '执行失败', color: 'error' },
   rejected: { label: '已退回重做', color: 'orange' },
   cancelled: { label: '已取消', color: 'default' },
 };
 
-const MODE_LABELS: Record<WxChannelsPublishMode, string> = {
-  draft: '📝 仅传草稿箱（首跑验通推荐）',
-  publish_now: '🚀 立即自动发表',
-  schedule: '🕒 定时自动发表',
+const PLATFORM_ACCENT: Record<PublisherPlatform, string> = {
+  wx_channels: '#22c55e',
+  douyin: '#a855f7',
+  xiaohongshu: '#fb7185',
+  bilibili: '#38bdf8',
+};
+
+const PLATFORM_TITLE_LIMIT: Record<PublisherPlatform, { max: number; label: string }> = {
+  wx_channels: { max: 16, label: '视频号短标题（6–16 字，自动去符号）' },
+  douyin: { max: 30, label: '抖音作品标题（≤ 30 字）' },
+  xiaohongshu: { max: 20, label: '小红书笔记标题（≤ 20 字）' },
+  bilibili: { max: 80, label: 'B 站稿件标题（≤ 80 字）' },
 };
 
 interface DraftEditState {
@@ -83,21 +100,131 @@ interface DraftEditState {
   declare_original: boolean;
 }
 
+interface ContentPieceRow {
+  piece_key: string;
+  creative_id: string;
+  title: string;
+  summary: string;
+  hook_type: string;
+  media_type: PublisherMediaType;
+  video_url: string;
+  cover_url: string;
+  image_urls: string[];
+  creative_status: string;
+  applicable_platforms: PublisherPlatform[];
+  jobs_by_platform: Partial<Record<PublisherPlatform, WxChannelsPublishJobRecord>>;
+  latest_updated_at: number;
+}
+
 interface Props {
   gameKey: string;
 }
 
+/** 根据母片和目标平台自动匹配已实装的客户端口令码与平台化文案，实现 1 键补齐未发平台 */
+function buildAutoPlatformDraft(
+  piece: ContentPieceRow,
+  platform: PublisherPlatform,
+  gameName: string,
+  gameKey: string,
+  wechatAppId: string,
+) {
+  const existingJobs = Object.values(piece.jobs_by_platform).filter(Boolean) as WxChannelsPublishJobRecord[];
+  const refJob = existingJobs[0];
+  const cid = (piece.creative_id || '').toLowerCase();
+  const slotNum = cid.includes('h4') || cid.includes('devlog')
+    ? '04'
+    : cid.includes('h3') || cid.includes('workplace') || cid.includes('desk')
+      ? '03'
+      : cid.includes('h2') || cid.includes('satisfy') || cid.includes('wxc02')
+        ? '02'
+        : '01';
+
+  let giftCode = '';
+  if (gameKey === 'biehuang') {
+    if (platform === 'wx_channels') giftCode = `WXC${slotNum}`;
+    else if (platform === 'xiaohongshu') giftCode = `XHS${slotNum}`;
+    else if (platform === 'bilibili') giftCode = `BILI${slotNum}`;
+    else giftCode = 'SONGJIANG666';
+  }
+
+  const rawTitle = (refJob?.short_title || piece.title || gameName)
+    .replace(/^【[^】]+】\s*/, '')
+    .trim();
+  const limit = PLATFORM_TITLE_LIMIT[platform].max;
+  const shortTitle = rawTitle.length <= limit ? rawTitle : rawTitle.slice(0, limit).trim();
+
+  const baseDesc =
+    refJob?.description ||
+    piece.summary ||
+    `免下载微信搜《${gameName}》即点即玩！单手二合升星、满屏暴击清屏，3 分钟一局超解压！`;
+
+  // 若引用了其他平台的文案，顺手把旧口令替换成当前平台归因码，防跨平台串账
+  const descWithCode = giftCode
+    ? baseDesc.replace(/【(WXC\d+|XHS\d+|BILI\d+|SONGJIANG666)】/g, `【${giftCode}】`)
+    : baseDesc;
+
+  const finalDesc =
+    giftCode && !descWithCode.includes(giftCode)
+      ? `${descWithCode}\n进游戏点左上角头像 → 口令兑换输【${giftCode}】领开局福利！`
+      : descWithCode;
+
+  const defaultTags =
+    refJob?.tags?.length
+      ? refJob.tags
+      : platform === 'xiaohongshu'
+        ? ['微信小游戏推荐', '打工人摸鱼', '解压小游戏', gameName]
+        : platform === 'bilibili'
+          ? ['独立游戏', '小游戏', '解压', gameName]
+          : ['微信小游戏', '解压小游戏', '摸鱼神器', gameName];
+
+  const pinnedComment = giftCode
+    ? `微信搜《${gameName}》免下载直接玩 → 左上角头像 → 口令兑换输【${giftCode}】领开局福利礼包！`
+    : refJob?.pinned_comment || '';
+
+  return {
+    platform,
+    media_type: piece.media_type,
+    game_key: gameKey,
+    account_key: PUBLISHER_PLATFORM_META[platform].defaultAccountKey,
+    creative_id: piece.creative_id,
+    action: 'publish_video' as const,
+    publish_mode: 'draft' as const,
+    video_url: piece.video_url,
+    image_urls: piece.image_urls,
+    cover_url: piece.cover_url,
+    short_title: shortTitle,
+    description: finalDesc,
+    tags: defaultTags,
+    gift_code: giftCode,
+    pinned_comment: pinnedComment,
+    mount_minigame_name: platform === 'wx_channels' ? gameName : '',
+    mount_minigame_appid: platform === 'wx_channels' ? wechatAppId : '',
+  };
+}
+
+/**
+ * 世界顶级发行视角：「按母片管理 × 四平台分发矩阵」AI 全自动发行工作台
+ * - 顶部：4 平台账号实时在线态 + 1 键高清 PNG 二维码绑定；
+ * - 主舞台：每一行 = 1 支母片（视频或 4 图精排），横向 4 列直观展示「视频号 / 抖音 / 小红书 / B 站」各自的发布态；
+ * - 点击任意平台格子 → 右侧抽出清爽单平台审核抽屉（只显示该平台相关字段），或一键补齐未发平台！
+ */
 export function PublishingChannelsAutoPanel({ gameKey }: Props) {
   const [overview, setOverview] = useState<WxChannelsOverviewResponse | null>(null);
+  const [creatives, setCreatives] = useState<PromoCreativeRecord[]>([]);
   const [loading, setLoading] = useState(false);
-  const [platformFilter, setPlatformFilter] = useState<'all' | PublisherPlatform>('all');
-  const [statusFilter, setStatusFilter] = useState<'pending_review' | 'active' | 'done' | 'all'>('pending_review');
+
+  const [pieceFilter, setPieceFilter] = useState<'all' | 'pending' | 'missing' | 'published'>('all');
   const [batchMode, setBatchMode] = useState<'draft' | 'publish_now'>('draft');
   const [batchSubmitting, setBatchSubmitting] = useState(false);
-  const [editsById, setEditsById] = useState<Record<number, DraftEditState>>({});
-  const [submittingId, setSubmittingId] = useState<number | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
 
-  // 实时执行 / 扫码弹窗
+  const [editsById, setEditsById] = useState<Record<number, DraftEditState>>({});
+
+  // 右侧清爽单平台编辑/审核抽屉
+  const [drawerJobId, setDrawerJobId] = useState<number | null>(null);
+  // 全屏视频/图集快速预览弹窗
+  const [previewPiece, setPreviewPiece] = useState<ContentPieceRow | null>(null);
+  // 实时执行 / 高清二维码扫码 / 回执截图弹窗
   const [activeModalJobId, setActiveModalJobId] = useState<number | null>(null);
   const [activeModalJob, setActiveModalJob] = useState<WxChannelsPublishJobRecord | null>(null);
   const [modalLoading, setModalLoading] = useState(false);
@@ -111,17 +238,24 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
     () => ALL_GAMES.find((g) => g.gameKey === gameKey),
     [gameKey],
   );
+  const gameDisplayName = currentGame?.displayName || gameKey;
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetchJson<WxChannelsOverviewResponse>(
-        `/api/publishing/channels/overview?game_key=${encodeURIComponent(gameKey)}`,
-      );
-      setOverview(res);
+      const [ovRes, crRes] = await Promise.all([
+        fetchJson<WxChannelsOverviewResponse>(
+          `/api/publishing/channels/overview?game_key=${encodeURIComponent(gameKey)}`,
+        ),
+        fetchJson<{ ok: boolean; creatives: PromoCreativeRecord[] }>(
+          `/api/publishing/creatives?game_key=${encodeURIComponent(gameKey)}&limit=100`,
+        ).catch(() => ({ ok: true, creatives: [] as PromoCreativeRecord[] })),
+      ]);
+      setOverview(ovRes);
+      setCreatives(crRes.creatives || []);
       setEditsById((prev) => {
         const next = { ...prev };
-        for (const j of res.jobs || []) {
+        for (const j of ovRes.jobs || []) {
           if (j.action !== 'publish_video') continue;
           if (!next[j.id]) {
             next[j.id] = {
@@ -139,7 +273,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
         return next;
       });
     } catch (err) {
-      message.error(err instanceof Error ? err.message : '加载视频号自动发行管线失败');
+      message.error(err instanceof Error ? err.message : '加载四平台自动发行台失败');
     } finally {
       setLoading(false);
     }
@@ -149,7 +283,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
     void loadOverview();
   }, [loadOverview]);
 
-  // 轮询弹窗中正在运行的任务（含实时二维码与步骤回执）
+  // 轮询弹窗中正在运行的任务（含实时无损 PNG 二维码与步骤回执）
   useEffect(() => {
     if (!activeModalJobId) {
       setActiveModalJob(null);
@@ -197,11 +331,11 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
     return map;
   }, [overview?.accounts]);
 
-  const primaryAccount = accountByPlatform.get('wx_channels') || overview?.accounts?.[0] || null;
   const videoJobs = useMemo(
     () => (overview?.jobs || []).filter((j) => j.action === 'publish_video'),
     [overview],
   );
+
   const activeSystemJob = useMemo(
     () =>
       (overview?.jobs || []).find(
@@ -212,37 +346,143 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
     [overview],
   );
 
-  const pendingJobs = useMemo(
-    () => videoJobs.filter((j) => j.status === 'pending_review'),
-    [videoJobs],
-  );
-  const pendingCount = pendingJobs.length;
-  const activeCount = useMemo(
-    () => videoJobs.filter((j) => ['queued', 'running', 'awaiting_scan'].includes(j.status)).length,
-    [videoJobs],
-  );
-  const doneCount = useMemo(
-    () => videoJobs.filter((j) => ['succeeded', 'failed', 'rejected', 'cancelled'].includes(j.status)).length,
-    [videoJobs],
-  );
+  // ── 核心：把散落任务 + 创意资产按「每一支母片」聚合成「母片 × 四平台矩阵」──────
+  const contentPieces = useMemo<ContentPieceRow[]>(() => {
+    const map = new Map<string, ContentPieceRow>();
 
-  const visibleVideoJobs = useMemo(() => {
-    return videoJobs.filter((j) => {
+    // 1) 先用 promo_creatives 中具备可预览直链的成片/图集初始化母片行
+    for (const c of creatives) {
+      if (!c.preview_url || !c.preview_url.trim()) continue;
+      const isImages = c.format === 'image_card';
+      const key = c.creative_id;
+      map.set(key, {
+        piece_key: key,
+        creative_id: c.creative_id,
+        title: c.title || c.creative_id,
+        summary: c.script_summary || '',
+        hook_type: c.hook_type || '',
+        media_type: isImages ? 'images' : 'video',
+        video_url: isImages ? '' : c.preview_url,
+        cover_url: isImages ? c.preview_url : '',
+        image_urls: isImages ? [c.preview_url] : [],
+        creative_status: c.status || 'fresh',
+        applicable_platforms: isImages ? ['xiaohongshu'] : PUBLISHER_PLATFORM_ORDER,
+        jobs_by_platform: {},
+        latest_updated_at: c.updated_at || c.created_at || 0,
+      });
+    }
+
+    // 2) 将所有发片单按 creative_id 合并挂载到对应母片的 4 个平台槽位（同平台保留最新任务）
+    const sortedJobs = [...videoJobs].sort((a, b) => b.id - a.id);
+    for (const j of sortedJobs) {
       const p = (j.platform || 'wx_channels') as PublisherPlatform;
-      if (platformFilter !== 'all' && p !== platformFilter) return false;
-      if (statusFilter === 'pending_review') return j.status === 'pending_review';
-      if (statusFilter === 'active') return ['queued', 'running', 'awaiting_scan'].includes(j.status);
-      if (statusFilter === 'done') return ['succeeded', 'failed', 'rejected', 'cancelled'].includes(j.status);
+      const key = j.creative_id || `job_${j.id}`;
+      let piece = map.get(key);
+      if (!piece) {
+        const isImages = j.media_type === 'images';
+        piece = {
+          piece_key: key,
+          creative_id: j.creative_id || key,
+          title: j.short_title || j.creative_id || `内容 #${j.id}`,
+          summary: j.description || '',
+          hook_type: '',
+          media_type: isImages ? 'images' : 'video',
+          video_url: j.video_url || '',
+          cover_url: j.cover_url || j.image_urls?.[0] || '',
+          image_urls: j.image_urls || [],
+          creative_status: 'fresh',
+          applicable_platforms: isImages ? ['xiaohongshu'] : PUBLISHER_PLATFORM_ORDER,
+          jobs_by_platform: {},
+          latest_updated_at: j.updated_at || j.created_at || 0,
+        };
+        map.set(key, piece);
+      } else {
+        if (!piece.video_url && j.video_url) piece.video_url = j.video_url;
+        if (!piece.cover_url && j.cover_url) piece.cover_url = j.cover_url;
+        if (j.image_urls?.length > piece.image_urls.length) piece.image_urls = j.image_urls;
+        if (j.updated_at > piece.latest_updated_at) piece.latest_updated_at = j.updated_at;
+      }
+
+      if (!piece.jobs_by_platform[p]) {
+        piece.jobs_by_platform[p] = j;
+      }
+    }
+
+    // 按优先级排序：赢家母片 / 视频优先 / 最新更新优先
+    return Array.from(map.values()).sort((a, b) => {
+      if (a.media_type !== b.media_type) return a.media_type === 'video' ? -1 : 1;
+      const aWin = a.creative_status === 'winning' ? 1 : 0;
+      const bWin = b.creative_status === 'winning' ? 1 : 0;
+      if (aWin !== bWin) return bWin - aWin;
+      return b.latest_updated_at - a.latest_updated_at;
+    });
+  }, [creatives, videoJobs]);
+
+  // 统计全局分发汇总数
+  const matrixStats = useMemo(() => {
+    let publishedSlots = 0;
+    let pendingSlots = 0;
+    let runningSlots = 0;
+    let missingSlots = 0;
+    const allPendingJobIds: number[] = [];
+
+    for (const piece of contentPieces) {
+      for (const plat of piece.applicable_platforms) {
+        const j = piece.jobs_by_platform[plat];
+        if (!j) {
+          missingSlots += 1;
+        } else if (j.status === 'succeeded') {
+          publishedSlots += 1;
+        } else if (j.status === 'pending_review') {
+          pendingSlots += 1;
+          allPendingJobIds.push(j.id);
+        } else if (['queued', 'running', 'awaiting_scan'].includes(j.status)) {
+          runningSlots += 1;
+        } else {
+          missingSlots += 1;
+        }
+      }
+    }
+    return {
+      totalPieces: contentPieces.length,
+      publishedSlots,
+      pendingSlots,
+      runningSlots,
+      missingSlots,
+      allPendingJobIds,
+    };
+  }, [contentPieces]);
+
+  const visiblePieces = useMemo(() => {
+    return contentPieces.filter((piece) => {
+      const jobs = piece.applicable_platforms.map((p) => piece.jobs_by_platform[p]);
+      if (pieceFilter === 'pending') return jobs.some((j) => j?.status === 'pending_review');
+      if (pieceFilter === 'missing') return jobs.some((j) => !j || j.status === 'failed' || j.status === 'cancelled');
+      if (pieceFilter === 'published') return jobs.some((j) => j?.status === 'succeeded');
       return true;
     });
-  }, [videoJobs, platformFilter, statusFilter]);
+  }, [contentPieces, pieceFilter]);
 
-  // 若待审核为空且存在其他任务，自动切到全部避免空白感
-  useEffect(() => {
-    if (statusFilter === 'pending_review' && pendingCount === 0 && videoJobs.length > 0) {
-      setStatusFilter('all');
+  const drawerJob = useMemo(
+    () => videoJobs.find((j) => j.id === drawerJobId) || null,
+    [videoJobs, drawerJobId],
+  );
+
+  const allRecentPosts = useMemo(() => {
+    const rows: Array<WxChannelsPostSummary & { platform: PublisherPlatform; account_name: string }> = [];
+    for (const acc of overview?.accounts || []) {
+      const p = (acc.platform || 'wx_channels') as PublisherPlatform;
+      for (const post of acc.recent_posts || []) {
+        rows.push({ ...post, platform: p, account_name: acc.nickname || acc.account_key });
+      }
     }
-  }, [statusFilter, pendingCount, videoJobs.length]);
+    return rows.sort((a, b) => (b.create_time || 0) - (a.create_time || 0));
+  }, [overview?.accounts]);
+
+  const activeModalPlatformMeta = useMemo(() => {
+    const p = (activeModalJob?.platform || 'wx_channels') as PublisherPlatform;
+    return PUBLISHER_PLATFORM_META[p] || PUBLISHER_PLATFORM_META.wx_channels;
+  }, [activeModalJob?.platform]);
 
   const handleTriggerAccountAction = async (
     platform: PublisherPlatform,
@@ -272,12 +512,72 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
     }
   };
 
-  const handleBatchApprovePending = async () => {
-    const targetJobs = pendingJobs.filter(
-      (j) => platformFilter === 'all' || (j.platform || 'wx_channels') === platformFilter,
-    );
-    if (!targetJobs.length) {
-      message.info('当前没有待审核的发片单');
+  /** 点击空白平台格子 → 1 秒按该平台规则创建发片单并打开右侧抽屉供微调/发射 */
+  const handleScheduleSinglePlatform = async (piece: ContentPieceRow, platform: PublisherPlatform) => {
+    const key = `${piece.piece_key}::${platform}`;
+    setBusyKey(key);
+    try {
+      const payload = buildAutoPlatformDraft(
+        piece,
+        platform,
+        gameDisplayName,
+        gameKey,
+        currentGame?.wechatAppId || '',
+      );
+      const res = await fetchJson<{ ok: boolean; job?: WxChannelsPublishJobRecord; error?: string }>(
+        '/api/publishing/channels/jobs',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+      );
+      if (!res.ok || !res.job) throw new Error(res.error || '排入平台失败');
+      message.success(`已为「${PUBLISHER_PLATFORM_META[platform].shortLabel}」备好专属标题、文案与归因口令！`);
+      await loadOverview();
+      setDrawerJobId(res.job.id);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '排入平台失败');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  /** 一键补齐某支母片所有尚未排期的平台（一鱼四吃秒铺全网） */
+  const handleFillMissingPlatformsForPiece = async (piece: ContentPieceRow) => {
+    const missingPlats = piece.applicable_platforms.filter((p) => !piece.jobs_by_platform[p]);
+    if (!missingPlats.length) return;
+    setBusyKey(`fill_${piece.piece_key}`);
+    try {
+      let created = 0;
+      for (const plat of missingPlats) {
+        const payload = buildAutoPlatformDraft(
+          piece,
+          plat,
+          gameDisplayName,
+          gameKey,
+          currentGame?.wechatAppId || '',
+        );
+        const res = await fetchJson<{ ok: boolean; error?: string }>('/api/publishing/channels/jobs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (res.ok) created += 1;
+      }
+      message.success(`已为本片自动生成 ${created} 个缺失平台的差异化发片单，点「一键批准」即可全平台自动发！`);
+      await loadOverview();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '批量补齐失败');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  /** 一键批准某支母片所有待审平台（或全局全部待审） */
+  const handleBatchApprove = async (jobIds: number[], label: string) => {
+    if (!jobIds.length) {
+      message.info('当前没有待批准的发片单');
       return;
     }
     setBatchSubmitting(true);
@@ -288,14 +588,14 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            job_ids: targetJobs.map((j) => j.id),
+            job_ids: jobIds,
             publish_mode: batchMode,
           }),
         },
       );
       if (!res.ok) throw new Error(res.error || '批量批准失败');
       message.success(
-        `已一键批准 ${res.approved ?? targetJobs.length} 条发片单！本机 Runner 将按队列自动上传并${batchMode === 'draft' ? '存入各平台草稿箱' : '全平台自动发表'}`,
+        `${label}已批准 ${res.approved ?? jobIds.length} 个平台任务！AI 执行器正在后台自动上传并${batchMode === 'draft' ? '存入草稿箱' : '发布'}`,
       );
       if (res.jobs?.[0]) setActiveModalJobId(res.jobs[0].id);
       await loadOverview();
@@ -311,7 +611,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
     decision: 'approve' | 'reject' | 'cancel' | 'retry',
   ) => {
     const edit = editsById[job.id];
-    setSubmittingId(job.id);
+    setBusyKey(`review_${job.id}`);
     try {
       const parsedTags = edit
         ? edit.tagsText
@@ -319,6 +619,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
             .map((s) => s.trim())
             .filter(Boolean)
         : job.tags;
+      const plat = (job.platform || 'wx_channels') as PublisherPlatform;
       const res = await fetchJson<{ ok: boolean; job?: WxChannelsPublishJobRecord; error?: string }>(
         `/api/publishing/channels/jobs/${job.id}/review`,
         {
@@ -335,19 +636,20 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
             require_minigame_mount: edit?.require_minigame_mount ?? job.require_minigame_mount,
             declare_original: edit?.declare_original ?? job.declare_original,
             account_key:
-              accountByPlatform.get((job.platform || 'wx_channels') as PublisherPlatform)?.account_key ||
+              accountByPlatform.get(plat)?.account_key ||
               job.account_key ||
-              PUBLISHER_PLATFORM_META[(job.platform || 'wx_channels') as PublisherPlatform]?.defaultAccountKey,
+              PUBLISHER_PLATFORM_META[plat].defaultAccountKey,
           }),
         },
       );
       if (!res.ok || !res.job) throw new Error(res.error || '操作失败');
       if (decision === 'approve' || decision === 'retry') {
-        const pMeta = PUBLISHER_PLATFORM_META[(job.platform || 'wx_channels') as PublisherPlatform];
-        message.success(`审核通过！已派发给本机 Runner 自动上传${pMeta?.label || '平台'}`);
+        message.success(`已派发给本机 AI 执行器自动上传${PUBLISHER_PLATFORM_META[plat].label}！`);
+        setDrawerJobId(null);
         setActiveModalJobId(res.job.id);
       } else if (decision === 'reject') {
         message.info('已退回该素材，待 AI 重做');
+        setDrawerJobId(null);
       } else {
         message.info('已取消任务');
       }
@@ -355,7 +657,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
     } catch (err) {
       message.error(err instanceof Error ? err.message : '操作失败');
     } finally {
-      setSubmittingId(null);
+      setBusyKey(null);
     }
   };
 
@@ -363,6 +665,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
     const vals = await createForm.validateFields();
     setCreateSaving(true);
     try {
+      const plat = (vals.platform || 'wx_channels') as PublisherPlatform;
       const tags = String(vals.tagsText || '')
         .split(/[\s,，#]+/)
         .map((s) => s.trim())
@@ -371,10 +674,12 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          platform: plat,
+          media_type: 'video',
           game_key: gameKey,
-          account_key: primaryAccount?.account_key || 'luckygua_official',
+          account_key: accountByPlatform.get(plat)?.account_key || PUBLISHER_PLATFORM_META[plat].defaultAccountKey,
           action: 'publish_video',
-          creative_id: vals.creative_id || '',
+          creative_id: vals.creative_id || `manual_${Date.now()}`,
           video_url: vals.video_url,
           cover_url: vals.cover_url || '',
           short_title: vals.short_title || '',
@@ -382,13 +687,13 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
           tags,
           gift_code: vals.gift_code || '',
           pinned_comment: vals.pinned_comment || '',
-          mount_minigame_name: vals.mount_minigame_name || currentGame?.displayName || '',
-          mount_minigame_appid: currentGame?.wechatAppId || '',
+          mount_minigame_name: plat === 'wx_channels' ? (vals.mount_minigame_name || gameDisplayName) : '',
+          mount_minigame_appid: plat === 'wx_channels' ? (currentGame?.wechatAppId || '') : '',
           publish_mode: vals.publish_mode || 'draft',
         }),
       });
       if (!res.ok) throw new Error(res.error || '入队失败');
-      message.success('已加入待审核发片队列');
+      message.success('已加入待批准矩阵');
       setCreateOpen(false);
       createForm.resetFields();
       await loadOverview();
@@ -407,7 +712,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
         tagsText: '',
         publish_mode: 'draft' as WxChannelsPublishMode,
         scheduled_at: dayjs().add(2, 'hour').startOf('hour').format('YYYY-MM-DD HH:mm'),
-        mount_minigame_name: currentGame?.displayName || '',
+        mount_minigame_name: gameDisplayName,
         require_minigame_mount: false,
         declare_original: false,
       };
@@ -424,27 +729,11 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
     }
   };
 
-  const allRecentPosts = useMemo(() => {
-    const rows: Array<WxChannelsPostSummary & { platform: PublisherPlatform; account_name: string }> = [];
-    for (const acc of overview?.accounts || []) {
-      const p = (acc.platform || 'wx_channels') as PublisherPlatform;
-      for (const post of acc.recent_posts || []) {
-        rows.push({ ...post, platform: p, account_name: acc.nickname || acc.account_key });
-      }
-    }
-    return rows.sort((a, b) => (b.create_time || 0) - (a.create_time || 0));
-  }, [overview?.accounts]);
-
-  const activeModalPlatformMeta = useMemo(() => {
-    const p = (activeModalJob?.platform || 'wx_channels') as PublisherPlatform;
-    return PUBLISHER_PLATFORM_META[p] || PUBLISHER_PLATFORM_META.wx_channels;
-  }, [activeModalJob?.platform]);
-
   const postCols: ColumnsType<WxChannelsPostSummary & { platform: PublisherPlatform; account_name: string }> = [
     {
       title: '平台',
       dataIndex: 'platform',
-      width: 105,
+      width: 96,
       render: (p: PublisherPlatform) => {
         const m = PUBLISHER_PLATFORM_META[p] || PUBLISHER_PLATFORM_META.wx_channels;
         return <Tag color={m.tagColor}>{m.shortLabel}</Tag>;
@@ -465,12 +754,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
         </Space>
       ),
     },
-    {
-      title: '状态',
-      dataIndex: 'status_label',
-      width: 90,
-      render: (v: string) => <Tag color="green">{v || '已发表'}</Tag>,
-    },
+    { title: '状态', dataIndex: 'status_label', width: 90, render: (v: string) => <Tag color="green">{v || '已发表'}</Tag> },
     { title: '播放', dataIndex: 'play_count', align: 'right', width: 85, render: (v: number) => <Text strong>{v.toLocaleString()}</Text> },
     { title: '点赞', dataIndex: 'like_count', align: 'right', width: 75 },
     { title: '评论', dataIndex: 'comment_count', align: 'right', width: 75 },
@@ -479,27 +763,27 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
     {
       title: '发表时间',
       dataIndex: 'create_time',
-      width: 155,
-      render: (ts: number) => (ts ? dayjs(ts).format('YYYY-MM-DD HH:mm') : '—'),
+      width: 145,
+      render: (ts: number) => (ts ? dayjs(ts).format('MM-DD HH:mm') : '—'),
     },
   ];
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      {/* 顶部：四平台 AI 原生全流程自动发片总控与账号绑定区 */}
+      {/* Layer 1: 顶部四平台 AI 账号连通控制台 */}
       <Card
         size="small"
         style={{
-          background: 'linear-gradient(145deg, rgba(15, 23, 42, 0.88), rgba(23, 33, 58, 0.86))',
+          background: 'linear-gradient(145deg, rgba(15, 23, 42, 0.90), rgba(22, 32, 56, 0.88))',
           borderColor: overview?.runner_online ? 'rgba(56, 189, 248, 0.35)' : 'rgba(248, 113, 113, 0.5)',
         }}
       >
-        <Space direction="vertical" size={14} style={{ width: '100%' }}>
-          <Row justify="space-between" align="middle" gutter={[12, 12]}>
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <Row justify="space-between" align="middle" gutter={[12, 8]}>
             <Col xs={24} lg={17}>
               <Space wrap size={10}>
                 <Tag color="geekblue" icon={<RocketOutlined />} style={{ fontSize: 12, padding: '2px 10px' }}>
-                  四平台 AI 全流程自动发行引擎
+                  AI 内容发行工作台 · {gameDisplayName}
                 </Tag>
                 {overview?.runner_online ? (
                   <Badge
@@ -513,114 +797,96 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
                 ) : (
                   <Badge
                     status="error"
-                    text={<Text type="danger">本机执行器离线（请检查 cn.luckygua.release-runner）</Text>}
+                    text={<Text type="danger">本机执行器离线（请启动 cn.luckygua.release-runner）</Text>}
                   />
                 )}
               </Space>
-              <div style={{ marginTop: 6, color: '#cbd5e1', fontSize: 13 }}>
-                第 1 步：下方 4 个平台<strong>各扫一次码绑定</strong>（后台每 10 分钟自动保活） → 第 2 步：点下面<strong>「一键批准全部待审」</strong>，AI 自动上传并发布！
-              </div>
             </Col>
             <Col xs={24} lg={7} style={{ textAlign: 'right' }}>
               <Space wrap>
                 <Button
+                  size="small"
                   icon={<PlusOutlined />}
                   onClick={() => {
                     createForm.setFieldsValue({
+                      platform: 'wx_channels',
                       publish_mode: 'draft',
-                      mount_minigame_name: currentGame?.displayName || '',
+                      mount_minigame_name: gameDisplayName,
                     });
                     setCreateOpen(true);
                   }}
                 >
-                  新建发片单
+                  手动加片
                 </Button>
-                <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void loadOverview()}>
+                <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={() => void loadOverview()}>
                   刷新
                 </Button>
               </Space>
             </Col>
           </Row>
 
-          {/* 四平台官方账号一键扫码授权卡片（深色高对比度玻璃态） */}
-          <Row gutter={[12, 12]}>
+          {/* 四平台官方账号紧凑横排卡 */}
+          <Row gutter={[10, 10]}>
             {PUBLISHER_PLATFORM_ORDER.map((plat) => {
               const meta = PUBLISHER_PLATFORM_META[plat];
               const acc = accountByPlatform.get(plat);
               const alive = Boolean(acc?.session_alive);
+              const accent = PLATFORM_ACCENT[plat];
               const totalPlays = (acc?.recent_posts || []).reduce((s, p) => s + (p.play_count || 0), 0);
-              const accentColor =
-                plat === 'wx_channels'
-                  ? '#22c55e'
-                  : plat === 'douyin'
-                    ? '#a855f7'
-                    : plat === 'xiaohongshu'
-                      ? '#fb7185'
-                      : '#38bdf8';
               return (
                 <Col xs={24} sm={12} lg={6} key={plat}>
                   <div
                     style={{
                       height: '100%',
-                      padding: '14px 16px',
+                      padding: '12px 14px',
                       borderRadius: 12,
-                      background: 'linear-gradient(155deg, rgba(22, 32, 56, 0.96), rgba(13, 20, 38, 0.96))',
-                      border: `1px solid ${alive ? 'rgba(52, 211, 153, 0.45)' : 'rgba(148, 163, 184, 0.24)'}`,
-                      borderTop: `3px solid ${accentColor}`,
+                      background: 'linear-gradient(155deg, rgba(20, 30, 52, 0.96), rgba(12, 18, 34, 0.98))',
+                      border: `1px solid ${alive ? 'rgba(52, 211, 153, 0.45)' : 'rgba(148, 163, 184, 0.22)'}`,
+                      borderTop: `3px solid ${accent}`,
                       display: 'flex',
                       flexDirection: 'column',
                       justifyContent: 'space-between',
-                      gap: 10,
+                      gap: 8,
                     }}
                   >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                      <span
-                        style={{
-                          fontSize: 13,
-                          fontWeight: 700,
-                          color: accentColor,
-                          letterSpacing: 0.3,
-                        }}
-                      >
-                        {meta.label}
-                      </span>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span style={{ fontSize: 13, fontWeight: 700, color: accent }}>{meta.label}</span>
                       <span
                         style={{
                           fontSize: 11,
                           fontWeight: 600,
-                          padding: '2px 8px',
+                          padding: '1px 8px',
                           borderRadius: 999,
                           background: alive ? 'rgba(16, 185, 129, 0.18)' : 'rgba(251, 191, 36, 0.16)',
                           color: alive ? '#34d399' : '#fbbf24',
                           border: `1px solid ${alive ? 'rgba(52, 211, 153, 0.4)' : 'rgba(251, 191, 36, 0.35)'}`,
                         }}
                       >
-                        {alive ? '● 在线保活' : acc ? '● 需扫码续期' : '○ 未绑定'}
+                        {alive ? '● 在线保活' : acc ? '● 需续期' : '○ 未绑定'}
                       </span>
                     </div>
 
                     <div>
                       <div
                         style={{
-                          fontSize: 15,
+                          fontSize: 14,
                           fontWeight: 700,
                           color: '#f8fafc',
                           whiteSpace: 'nowrap',
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
                         }}
-                        title={acc?.nickname || `待绑定（用${meta.scanAppName}扫码）`}
                       >
                         {acc?.nickname || `待绑定（${meta.scanAppName}扫码）`}
                       </div>
-                      <div style={{ marginTop: 4, fontSize: 12, color: '#94a3b8' }}>
+                      <div style={{ marginTop: 2, fontSize: 12, color: '#94a3b8' }}>
                         粉丝 <strong style={{ color: '#e2e8f0' }}>{acc?.fans_count ?? 0}</strong> · 作品{' '}
                         <strong style={{ color: '#e2e8f0' }}>{acc?.feeds_count ?? 0}</strong> · 播放{' '}
                         <strong style={{ color: '#e2e8f0' }}>{totalPlays.toLocaleString()}</strong>
                       </div>
                     </div>
 
-                    <div style={{ display: 'flex', gap: 8 }}>
+                    <div style={{ display: 'flex', gap: 6 }}>
                       <Button
                         size="small"
                         type={alive ? 'default' : 'primary'}
@@ -629,7 +895,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
                         onClick={() => void handleTriggerAccountAction(plat, 'bind_login')}
                         style={{ flex: 1, fontWeight: 600 }}
                       >
-                        {alive ? '重绑账号' : '扫码绑定'}
+                        {alive ? '重绑' : '扫码绑定'}
                       </Button>
                       <Button
                         size="small"
@@ -652,468 +918,789 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
         <Alert
           type={activeSystemJob.status === 'awaiting_scan' ? 'warning' : 'info'}
           showIcon
-          message={`当前有账号操作正在执行：${activeSystemJob.step_text}`}
+          message={`账号操作执行中：${activeSystemJob.step_text}`}
           action={
             <Button size="small" type="primary" onClick={() => setActiveModalJobId(activeSystemJob.id)}>
-              {activeSystemJob.status === 'awaiting_scan' ? '打开二维码扫码' : '查看实时进度'}
+              {activeSystemJob.status === 'awaiting_scan' ? '打开高清二维码扫码' : '查看进度'}
             </Button>
           }
         />
       )}
 
-      {/* 队列筛选栏 + 一键批量全平台自动发布 */}
-      <Row justify="space-between" align="middle" gutter={[12, 12]}>
-        <Col>
-          <Space wrap size={10}>
-            <Segmented
-              value={platformFilter}
-              onChange={(v) => setPlatformFilter(v as typeof platformFilter)}
-              options={[
-                { label: `全部平台 (${videoJobs.length})`, value: 'all' },
-                ...PUBLISHER_PLATFORM_ORDER.map((p) => ({
-                  label: `${PUBLISHER_PLATFORM_META[p].shortLabel} (${videoJobs.filter((j) => (j.platform || 'wx_channels') === p).length})`,
-                  value: p,
-                })),
-              ]}
-            />
-            <Segmented
-              value={statusFilter}
-              onChange={(v) => setStatusFilter(v as typeof statusFilter)}
-              options={[
-                { label: `待审核 (${pendingCount})`, value: 'pending_review' },
-                { label: `自动执行中 (${activeCount})`, value: 'active' },
-                { label: `已完结 (${doneCount})`, value: 'done' },
-                { label: `全部 (${videoJobs.length})`, value: 'all' },
-              ]}
-            />
+      {/* Layer 2: 世界顶级发行视角 —「按母片管理 × 四平台分发总控台」 */}
+      <Card
+        size="small"
+        style={{
+          background: 'rgba(13, 20, 38, 0.85)',
+          borderColor: 'rgba(148, 163, 184, 0.22)',
+        }}
+        title={
+          <Space wrap size={12}>
+            <span style={{ fontSize: 15, fontWeight: 700, color: '#f8fafc' }}>
+              🎬 内容母片 × 四平台分发总览（按片子管理）
+            </span>
+            <Tag color="blue" style={{ margin: 0 }}>共 {matrixStats.totalPieces} 支母片</Tag>
+            <Tag color="green" style={{ margin: 0 }}>🟢 已完成 {matrixStats.publishedSlots}</Tag>
+            <Tag color="gold" style={{ margin: 0 }}>🟡 待批准 {matrixStats.pendingSlots}</Tag>
+            <Tag color="default" style={{ margin: 0 }}>⚪ 未发缺口 {matrixStats.missingSlots}</Tag>
           </Space>
-        </Col>
-        <Col>
-          {pendingCount > 0 && (
-            <Space wrap>
+        }
+        extra={
+          <Space wrap size={8}>
+            <Segmented
+              size="small"
+              value={batchMode}
+              onChange={(v) => setBatchMode(v as 'draft' | 'publish_now')}
+              options={[
+                { label: '📝 先存草稿', value: 'draft' },
+                { label: '🚀 直接发表', value: 'publish_now' },
+              ]}
+            />
+            <Button
+              size="small"
+              type="primary"
+              icon={<RocketOutlined />}
+              loading={batchSubmitting}
+              disabled={!overview?.runner_online || matrixStats.allPendingJobIds.length === 0}
+              onClick={() => void handleBatchApprove(matrixStats.allPendingJobIds, '全部待审')}
+            >
+              一键批准全部待审 ({matrixStats.allPendingJobIds.length})
+            </Button>
+          </Space>
+        }
+      >
+        <Space direction="vertical" size={14} style={{ width: '100%' }}>
+          <Row justify="space-between" align="middle" gutter={[12, 8]}>
+            <Col>
               <Segmented
-                size="small"
-                value={batchMode}
-                onChange={(v) => setBatchMode(v as 'draft' | 'publish_now')}
+                value={pieceFilter}
+                onChange={(v) => setPieceFilter(v as typeof pieceFilter)}
                 options={[
-                  { label: '📝 先存草稿箱', value: 'draft' },
-                  { label: '🚀 直接全发表', value: 'publish_now' },
+                  { label: `全部片子 (${contentPieces.length})`, value: 'all' },
+                  { label: '🟡 有待批准', value: 'pending' },
+                  { label: '⚪ 有未发缺口', value: 'missing' },
+                  { label: '🟢 已发布', value: 'published' },
                 ]}
               />
-              <Button
-                type="primary"
-                icon={<RocketOutlined />}
-                loading={batchSubmitting}
-                disabled={!overview?.runner_online}
-                onClick={() => void handleBatchApprovePending()}
-              >
-                一键批准全部待审（{pendingCount} 条 · AI 自动发）
-              </Button>
+            </Col>
+            <Col>
+              <Text style={{ fontSize: 12, color: '#94a3b8' }}>
+                💡 每一行 = 1 支独立母片；点击任意平台格子即可审核/改文案/查看回执，点「+ 排入」秒补齐未发平台！
+              </Text>
+            </Col>
+          </Row>
+
+          {visiblePieces.length === 0 ? (
+            <Empty description="当前筛选下暂无内容母片" style={{ padding: '32px 0' }} />
+          ) : (
+            <Space direction="vertical" size={12} style={{ width: '100%' }}>
+              {visiblePieces.map((piece) => {
+                const doneCnt = piece.applicable_platforms.filter(
+                  (p) => piece.jobs_by_platform[p]?.status === 'succeeded',
+                ).length;
+                const pendingIdsForPiece = piece.applicable_platforms
+                  .map((p) => piece.jobs_by_platform[p])
+                  .filter((j): j is WxChannelsPublishJobRecord => j?.status === 'pending_review')
+                  .map((j) => j.id);
+                const missingPlats = piece.applicable_platforms.filter((p) => !piece.jobs_by_platform[p]);
+                const totalApp = piece.applicable_platforms.length;
+
+                return (
+                  <div
+                    key={piece.piece_key}
+                    style={{
+                      padding: 14,
+                      borderRadius: 14,
+                      background: 'linear-gradient(155deg, rgba(20, 30, 52, 0.94), rgba(12, 18, 34, 0.96))',
+                      border: '1px solid rgba(148, 163, 184, 0.22)',
+                    }}
+                  >
+                    <Row gutter={[14, 14]} align="middle">
+                      {/* 1. 左侧缩略图（点一下弹高清播放器/4图预览） */}
+                      <Col xs={24} sm={5} lg={3}>
+                        <div
+                          onClick={() => setPreviewPiece(piece)}
+                          style={{
+                            position: 'relative',
+                            width: '100%',
+                            maxWidth: 112,
+                            aspectRatio: '3 / 4',
+                            borderRadius: 10,
+                            overflow: 'hidden',
+                            background: '#050814',
+                            border: '1px solid rgba(148, 163, 184, 0.25)',
+                            cursor: 'pointer',
+                            margin: '0 auto',
+                          }}
+                        >
+                          {piece.cover_url ? (
+                            <img
+                              src={piece.cover_url}
+                              alt={piece.title}
+                              style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                            />
+                          ) : piece.video_url ? (
+                            <video
+                              src={piece.video_url}
+                              preload="metadata"
+                              muted
+                              style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                            />
+                          ) : null}
+                          <div
+                            style={{
+                              position: 'absolute',
+                              inset: 0,
+                              background: 'linear-gradient(to top, rgba(0,0,0,0.72) 0%, rgba(0,0,0,0.1) 50%)',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              justifyContent: 'space-between',
+                              padding: 6,
+                            }}
+                          >
+                            <span
+                              style={{
+                                alignSelf: 'flex-start',
+                                fontSize: 10,
+                                fontWeight: 700,
+                                padding: '1px 6px',
+                                borderRadius: 6,
+                                background: piece.media_type === 'images' ? 'rgba(244,114,182,0.9)' : 'rgba(56,189,248,0.9)',
+                                color: '#09101f',
+                              }}
+                            >
+                              {piece.media_type === 'images' ? `🖼️ ${piece.image_urls.length || 4}图` : '🎬 1080p'}
+                            </span>
+                            <span
+                              style={{
+                                alignSelf: 'center',
+                                fontSize: 11,
+                                fontWeight: 600,
+                                color: '#f8fafc',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 3,
+                              }}
+                            >
+                              {piece.media_type === 'images' ? <PictureOutlined /> : <PlayCircleOutlined />} 预览
+                            </span>
+                          </div>
+                        </div>
+                      </Col>
+
+                      {/* 2. 中左：母片信息与覆盖率进度 */}
+                      <Col xs={24} sm={19} lg={7}>
+                        <Space direction="vertical" size={6} style={{ width: '100%' }}>
+                          <Space wrap size={6}>
+                            {piece.creative_status === 'winning' && (
+                              <Tag color="gold" style={{ margin: 0, fontWeight: 700 }}>
+                                🏆 主推赢家片
+                              </Tag>
+                            )}
+                            <Tag
+                              color={doneCnt === totalApp ? 'success' : doneCnt > 0 ? 'processing' : 'default'}
+                              style={{ margin: 0 }}
+                            >
+                              已发 {doneCnt} / {totalApp} 平台
+                            </Tag>
+                          </Space>
+                          <div
+                            style={{
+                              fontSize: 14,
+                              fontWeight: 700,
+                              color: '#f8fafc',
+                              lineHeight: 1.4,
+                            }}
+                          >
+                            {piece.title}
+                          </div>
+                          {piece.summary && (
+                            <Paragraph
+                              style={{ margin: 0, fontSize: 12, color: '#94a3b8' }}
+                              ellipsis={{ rows: 2 }}
+                            >
+                              {piece.summary}
+                            </Paragraph>
+                          )}
+                          <Text style={{ fontSize: 11, color: '#64748b', fontFamily: 'monospace' }}>
+                            {piece.creative_id}
+                          </Text>
+                        </Space>
+                      </Col>
+
+                      {/* 3. 中右：四平台分发矩阵状态格子（一眼看清哪发了、哪没发！） */}
+                      <Col xs={24} lg={11}>
+                        <Row gutter={[8, 8]}>
+                          {PUBLISHER_PLATFORM_ORDER.map((plat) => {
+                            const meta = PUBLISHER_PLATFORM_META[plat];
+                            const accent = PLATFORM_ACCENT[plat];
+                            const applicable = piece.applicable_platforms.includes(plat);
+                            const job = piece.jobs_by_platform[plat];
+                            const isCreating = busyKey === `${piece.piece_key}::${plat}`;
+
+                            if (!applicable) {
+                              return (
+                                <Col xs={12} sm={6} key={plat}>
+                                  <div
+                                    style={{
+                                      padding: '10px 8px',
+                                      borderRadius: 10,
+                                      background: 'rgba(15, 23, 42, 0.38)',
+                                      border: '1px dashed rgba(100, 116, 139, 0.25)',
+                                      textAlign: 'center',
+                                      minHeight: 88,
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      justifyContent: 'center',
+                                      gap: 4,
+                                      opacity: 0.55,
+                                    }}
+                                  >
+                                    <span style={{ fontSize: 11, fontWeight: 600, color: '#94a3b8' }}>
+                                      {meta.shortLabel}
+                                    </span>
+                                    <span style={{ fontSize: 11, color: '#64748b' }}>仅图文不适用</span>
+                                  </div>
+                                </Col>
+                              );
+                            }
+
+                            // 尚未排期 -> 可点击「+ 排入」
+                            if (!job) {
+                              return (
+                                <Col xs={12} sm={6} key={plat}>
+                                  <Tooltip title={`点击自动生成 ${meta.label} 专属标题、文案与口令码并排入队列`}>
+                                    <button
+                                      type="button"
+                                      disabled={isCreating}
+                                      onClick={() => void handleScheduleSinglePlatform(piece, plat)}
+                                      style={{
+                                        width: '100%',
+                                        minHeight: 88,
+                                        padding: '10px 8px',
+                                        borderRadius: 10,
+                                        background: 'rgba(15, 23, 42, 0.55)',
+                                        border: '1px dashed rgba(148, 163, 184, 0.38)',
+                                        cursor: isCreating ? 'wait' : 'pointer',
+                                        display: 'flex',
+                                        flexDirection: 'column',
+                                        alignItems: 'center',
+                                        justifyContent: 'center',
+                                        gap: 5,
+                                        color: '#cbd5e1',
+                                      }}
+                                    >
+                                      <span style={{ fontSize: 12, fontWeight: 700, color: accent }}>
+                                        {meta.shortLabel}
+                                      </span>
+                                      <span style={{ fontSize: 11, color: '#94a3b8' }}>
+                                        {isCreating ? '生成中…' : '⚪ 未排期'}
+                                      </span>
+                                      <span
+                                        style={{
+                                          fontSize: 11,
+                                          fontWeight: 600,
+                                          color: '#38bdf8',
+                                        }}
+                                      >
+                                        + 一键排入
+                                      </span>
+                                    </button>
+                                  </Tooltip>
+                                </Col>
+                              );
+                            }
+
+                            // 已有任务 -> 按状态呈现高对比度交互格子
+                            const isDone = job.status === 'succeeded';
+                            const isRunning = ['queued', 'running', 'awaiting_scan'].includes(job.status);
+                            const isFailed = job.status === 'failed';
+                            const isPending = job.status === 'pending_review';
+
+                            const tileBg = isDone
+                              ? 'rgba(16, 185, 129, 0.16)'
+                              : isRunning
+                                ? 'rgba(56, 189, 248, 0.16)'
+                                : isFailed
+                                  ? 'rgba(239, 68, 68, 0.16)'
+                                  : isPending
+                                    ? 'rgba(245, 158, 11, 0.16)'
+                                    : 'rgba(100, 116, 139, 0.14)';
+                            const tileBorder = isDone
+                              ? 'rgba(52, 211, 153, 0.5)'
+                              : isRunning
+                                ? 'rgba(56, 189, 248, 0.5)'
+                                : isFailed
+                                  ? 'rgba(248, 113, 113, 0.55)'
+                                  : isPending
+                                    ? 'rgba(251, 191, 36, 0.5)'
+                                    : 'rgba(148, 163, 184, 0.3)';
+                            const statusText = isDone
+                              ? job.publish_mode === 'draft'
+                                ? '🟢 已存草稿'
+                                : '🟢 已发表'
+                              : job.status === 'awaiting_scan'
+                                ? '📱 待扫码'
+                                : isRunning
+                                  ? '🔵 上传中…'
+                                  : isFailed
+                                    ? '🔴 失败·重试'
+                                    : isPending
+                                      ? '🟡 待批准'
+                                      : JOB_STATUS_META[job.status]?.label || job.status;
+                            const statusColor = isDone
+                              ? '#34d399'
+                              : isRunning
+                                ? '#38bdf8'
+                                : isFailed
+                                  ? '#f87171'
+                                  : '#fbbf24';
+
+                            return (
+                              <Col xs={12} sm={6} key={plat}>
+                                <Tooltip
+                                  title={
+                                    isFailed
+                                      ? `失败原因：${job.error_message || job.step_text}`
+                                      : `单号 #${job.id} · 点击查看/编辑文案或查看回执`
+                                  }
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (isRunning) setActiveModalJobId(job.id);
+                                      else setDrawerJobId(job.id);
+                                    }}
+                                    style={{
+                                      width: '100%',
+                                      minHeight: 88,
+                                      padding: '9px 8px',
+                                      borderRadius: 10,
+                                      background: tileBg,
+                                      border: `1px solid ${tileBorder}`,
+                                      cursor: 'pointer',
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      gap: 4,
+                                      textAlign: 'center',
+                                    }}
+                                  >
+                                    <span style={{ fontSize: 12, fontWeight: 700, color: accent }}>
+                                      {meta.shortLabel}
+                                    </span>
+                                    <span style={{ fontSize: 12, fontWeight: 700, color: statusColor }}>
+                                      {statusText}
+                                    </span>
+                                    <span style={{ fontSize: 11, color: '#cbd5e1' }}>
+                                      {job.gift_code ? `码 ${job.gift_code}` : `#${job.id}`}
+                                    </span>
+                                  </button>
+                                </Tooltip>
+                              </Col>
+                            );
+                          })}
+                        </Row>
+                      </Col>
+
+                      {/* 4. 远右侧：整支母片的一键快捷操作 */}
+                      <Col xs={24} lg={3} style={{ textAlign: 'right' }}>
+                        <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                          {missingPlats.length > 0 && (
+                            <Button
+                              size="small"
+                              block
+                              icon={<AppstoreAddOutlined />}
+                              loading={busyKey === `fill_${piece.piece_key}`}
+                              onClick={() => void handleFillMissingPlatformsForPiece(piece)}
+                            >
+                              补齐 {missingPlats.length} 平台
+                            </Button>
+                          )}
+                          {pendingIdsForPiece.length > 0 && (
+                            <Button
+                              size="small"
+                              type="primary"
+                              block
+                              icon={<RocketOutlined />}
+                              loading={batchSubmitting}
+                              disabled={!overview?.runner_online}
+                              onClick={() => void handleBatchApprove(pendingIdsForPiece, `本片 (${pendingIdsForPiece.length}平台)`)}
+                            >
+                              发本片 ({pendingIdsForPiece.length})
+                            </Button>
+                          )}
+                          {missingPlats.length === 0 && pendingIdsForPiece.length === 0 && doneCnt === totalApp && (
+                            <Tag color="success" style={{ margin: 0, textAlign: 'center', padding: '4px 8px' }}>
+                              ✅ 全平台已覆盖
+                            </Tag>
+                          )}
+                        </Space>
+                      </Col>
+                    </Row>
+                  </div>
+                );
+              })}
             </Space>
           )}
-        </Col>
-      </Row>
+        </Space>
+      </Card>
 
-      {/* 待审核 & 自动发片卡片列表 */}
-      {visibleVideoJobs.length === 0 ? (
-        <Card>
-          <Empty description="当前筛选条件下暂无视频号发布单（可在「🎬 素材审阅台」点「送入视频号队列」或由 AI 工坊自动推送）" />
-        </Card>
-      ) : (
-        <Space direction="vertical" size={14} style={{ width: '100%' }}>
-          {visibleVideoJobs.map((job) => {
-            const st = JOB_STATUS_META[job.status] || JOB_STATUS_META.pending_review;
-            const edit = editsById[job.id];
-            const isEditable = ['pending_review', 'failed', 'rejected', 'cancelled'].includes(job.status);
-            const isActive = ['queued', 'running', 'awaiting_scan'].includes(job.status);
-            const busy = submittingId === job.id;
-
-            return (
-              <Card
-                key={job.id}
+      {/* Layer 3: 可折叠底部明细（已发作品播放回流 + 原始任务日志，不干扰主工作台） */}
+      <Collapse
+        items={[
+          {
+            key: 'recent_posts',
+            label: `📈 四平台已发作品实时数据回流（共 ${allRecentPosts.length} 条 · 每 10 分钟自动更新）`,
+            children:
+              allRecentPosts.length > 0 ? (
+                <Table
+                  rowKey={(r) => `${r.platform}_${r.feed_id || r.title}_${r.create_time}`}
+                  columns={postCols}
+                  dataSource={allRecentPosts}
+                  pagination={{ pageSize: 8 }}
+                  size="small"
+                  scroll={{ x: 880 }}
+                />
+              ) : (
+                <Empty description="暂无已发作品回流数据（绑定账号并发布后每 10 分钟自动拉取）" />
+              ),
+          },
+          {
+            key: 'raw_jobs',
+            label: `📋 全部底层执行任务日志（共 ${overview?.jobs?.length ?? 0} 条 · 含扫码/同步/失败排查）`,
+            children: (
+              <Table
+                rowKey="id"
                 size="small"
-                style={{
-                  borderColor:
-                    job.status === 'pending_review'
-                      ? '#fcd34d'
-                      : job.status === 'succeeded'
-                        ? '#86efac'
-                        : job.status === 'failed'
-                          ? '#fca5a5'
-                          : undefined,
-                }}
-                title={
-                  <Space wrap size={8}>
-                    <Tag
-                      color={PUBLISHER_PLATFORM_META[(job.platform || 'wx_channels') as PublisherPlatform]?.tagColor || 'green'}
-                      style={{ margin: 0, fontWeight: 600 }}
-                    >
-                      {PUBLISHER_PLATFORM_META[(job.platform || 'wx_channels') as PublisherPlatform]?.label || '微信视频号'}
-                      {job.media_type === 'images' ? ` · ${job.image_urls?.length || 0}图` : ''}
-                    </Tag>
-                    <Tag color={st.color} style={{ margin: 0 }}>
-                      {st.label}
-                    </Tag>
-                    <Text strong>
-                      #{job.id} · {job.short_title || job.creative_id || '待发单'}
-                    </Text>
-                    {job.gift_code && <Tag color="volcano">口令：{job.gift_code}</Tag>}
-                    {job.creative_id && (
-                      <Text code style={{ fontSize: 11 }}>
-                        {job.creative_id}
+                pagination={{ pageSize: 10 }}
+                dataSource={overview?.jobs || []}
+                columns={[
+                  { title: '单号', dataIndex: 'id', width: 70, render: (id: number) => `#${id}` },
+                  {
+                    title: '平台',
+                    dataIndex: 'platform',
+                    width: 100,
+                    render: (p: PublisherPlatform) => {
+                      const m = PUBLISHER_PLATFORM_META[p || 'wx_channels'];
+                      return <Tag color={m.tagColor}>{m.shortLabel}</Tag>;
+                    },
+                  },
+                  { title: '类型', dataIndex: 'action', width: 105 },
+                  {
+                    title: '状态',
+                    dataIndex: 'status',
+                    width: 110,
+                    render: (st: WxChannelsJobStatus) => {
+                      const m = JOB_STATUS_META[st] || JOB_STATUS_META.pending_review;
+                      return <Tag color={m.color}>{m.label}</Tag>;
+                    },
+                  },
+                  { title: '说明 / 报错', dataIndex: 'step_text', ellipsis: true },
+                  {
+                    title: '更新时间',
+                    dataIndex: 'updated_at',
+                    width: 130,
+                    render: (ts: number) => dayjs(ts).format('MM-DD HH:mm'),
+                  },
+                  {
+                    title: '操作',
+                    width: 110,
+                    render: (_, r) => (
+                      <Button size="small" type="link" onClick={() => setActiveModalJobId(r.id)}>
+                        查看实况
+                      </Button>
+                    ),
+                  },
+                ]}
+              />
+            ),
+          },
+        ]}
+      />
+
+      {/* 右侧单平台清爽审核/编辑抽屉（点击任意平台格子弹出） */}
+      <Drawer
+        open={drawerJob !== null}
+        onClose={() => setDrawerJobId(null)}
+        width={580}
+        title={
+          drawerJob && (
+            <Space wrap>
+              <Tag color={PUBLISHER_PLATFORM_META[(drawerJob.platform || 'wx_channels') as PublisherPlatform]?.tagColor}>
+                {PUBLISHER_PLATFORM_META[(drawerJob.platform || 'wx_channels') as PublisherPlatform]?.label}
+              </Tag>
+              <span>发片单 #{drawerJob.id}</span>
+              <Tag color={(JOB_STATUS_META[drawerJob.status] || JOB_STATUS_META.pending_review).color}>
+                {(JOB_STATUS_META[drawerJob.status] || JOB_STATUS_META.pending_review).label}
+              </Tag>
+            </Space>
+          )
+        }
+      >
+        {drawerJob && (() => {
+          const plat = (drawerJob.platform || 'wx_channels') as PublisherPlatform;
+          const edit = editsById[drawerJob.id];
+          const isEditable = ['pending_review', 'failed', 'rejected', 'cancelled'].includes(drawerJob.status);
+          const busy = busyKey === `review_${drawerJob.id}`;
+          const titleCfg = PLATFORM_TITLE_LIMIT[plat];
+
+          return (
+            <Space direction="vertical" size={14} style={{ width: '100%' }}>
+              {drawerJob.step_text && (
+                <Alert
+                  type={
+                    drawerJob.status === 'succeeded'
+                      ? 'success'
+                      : drawerJob.status === 'failed'
+                        ? 'error'
+                        : 'info'
+                  }
+                  showIcon
+                  message={drawerJob.step_text}
+                  description={drawerJob.error_message || undefined}
+                />
+              )}
+
+              {/* 媒体预览 */}
+              {drawerJob.media_type === 'images' && (drawerJob.image_urls?.length || 0) > 0 ? (
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(4, 1fr)',
+                    gap: 8,
+                    background: '#050814',
+                    padding: 8,
+                    borderRadius: 10,
+                  }}
+                >
+                  {drawerJob.image_urls.slice(0, 4).map((u, idx) => (
+                    <a key={idx} href={u} target="_blank" rel="noreferrer">
+                      <img
+                        src={u}
+                        alt={`图${idx + 1}`}
+                        style={{ width: '100%', aspectRatio: '3 / 4', objectFit: 'cover', borderRadius: 6, display: 'block' }}
+                      />
+                    </a>
+                  ))}
+                </div>
+              ) : drawerJob.video_url ? (
+                <div style={{ background: '#050814', borderRadius: 10, overflow: 'hidden', textAlign: 'center' }}>
+                  <video
+                    controls
+                    playsInline
+                    preload="metadata"
+                    poster={drawerJob.cover_url || undefined}
+                    src={drawerJob.video_url}
+                    style={{ maxHeight: 280, maxWidth: '100%' }}
+                  />
+                </div>
+              ) : null}
+
+              <div>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  {titleCfg.label}
+                </Text>
+                <Input
+                  value={edit?.short_title ?? drawerJob.short_title}
+                  disabled={!isEditable}
+                  maxLength={titleCfg.max + 10}
+                  onChange={(e) => updateEdit(drawerJob.id, { short_title: e.target.value })}
+                />
+              </div>
+
+              <div>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  {drawerJob.media_type === 'images' ? '图文正文描述' : '视频描述正文'}
+                </Text>
+                <Input.TextArea
+                  rows={4}
+                  value={edit?.description ?? drawerJob.description}
+                  disabled={!isEditable}
+                  onChange={(e) => updateEdit(drawerJob.id, { description: e.target.value })}
+                />
+              </div>
+
+              <div>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  #话题标签（空格分隔）
+                </Text>
+                <Input
+                  value={edit?.tagsText ?? drawerJob.tags.join(' ')}
+                  disabled={!isEditable}
+                  onChange={(e) => updateEdit(drawerJob.id, { tagsText: e.target.value })}
+                />
+              </div>
+
+              {plat === 'wx_channels' && (
+                <Card size="small" style={{ background: 'rgba(15, 23, 42, 0.55)', borderColor: 'rgba(34, 197, 94, 0.3)' }}>
+                  <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                    <div>
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        视频号自动挂载小游戏名称（留空则不挂载）
                       </Text>
-                    )}
-                  </Space>
-                }
-                extra={
-                  <Space size={8}>
-                    <Text type="secondary" style={{ fontSize: 12 }}>
-                      {dayjs(job.updated_at).format('MM-DD HH:mm')}
-                    </Text>
-                    {job.video_url && (
-                      <Button
-                        size="small"
-                        type="link"
-                        icon={<ExportOutlined />}
-                        href={job.video_url}
-                        target="_blank"
+                      <Input
+                        prefix={<LinkOutlined />}
+                        value={edit?.mount_minigame_name ?? drawerJob.mount_minigame_name}
+                        disabled={!isEditable}
+                        onChange={(e) => updateEdit(drawerJob.id, { mount_minigame_name: e.target.value })}
+                      />
+                    </div>
+                    <Space wrap>
+                      <Checkbox
+                        checked={edit?.require_minigame_mount ?? drawerJob.require_minigame_mount}
+                        disabled={!isEditable}
+                        onChange={(e) => updateEdit(drawerJob.id, { require_minigame_mount: e.target.checked })}
                       >
-                        1080p 直链
+                        未挂上小游戏时强拦截报错
+                      </Checkbox>
+                      <Checkbox
+                        checked={edit?.declare_original ?? drawerJob.declare_original}
+                        disabled={!isEditable}
+                        onChange={(e) => updateEdit(drawerJob.id, { declare_original: e.target.checked })}
+                      >
+                        勾选「声明原创」
+                      </Checkbox>
+                    </Space>
+                  </Space>
+                </Card>
+              )}
+
+              {drawerJob.pinned_comment && (
+                <div
+                  style={{
+                    padding: '10px 12px',
+                    background: 'rgba(15, 23, 42, 0.72)',
+                    border: '1px dashed rgba(148, 163, 184, 0.36)',
+                    borderRadius: 10,
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 10,
+                  }}
+                >
+                  <Paragraph style={{ margin: 0, fontSize: 12, color: '#e2e8f0' }}>
+                    <span style={{ color: '#fbbf24', fontWeight: 700 }}>📌 置顶口令首评：</span>
+                    {drawerJob.pinned_comment}
+                  </Paragraph>
+                  <Button
+                    size="small"
+                    icon={<CopyOutlined />}
+                    onClick={() => void copyText(drawerJob.pinned_comment, '置顶口令评论')}
+                  >
+                    复制
+                  </Button>
+                </div>
+              )}
+
+              {isEditable && (
+                <Space direction="vertical" size={10} style={{ width: '100%' }}>
+                  <Segmented
+                    block
+                    value={edit?.publish_mode ?? drawerJob.publish_mode}
+                    onChange={(v) => updateEdit(drawerJob.id, { publish_mode: v as WxChannelsPublishMode })}
+                    options={[
+                      { label: '📝 仅传草稿箱', value: 'draft' },
+                      { label: '🚀 立即自动发表', value: 'publish_now' },
+                      { label: '🕒 定时发表', value: 'schedule' },
+                    ]}
+                  />
+                  {(edit?.publish_mode ?? drawerJob.publish_mode) === 'schedule' && (
+                    <DatePicker
+                      showTime={{ format: 'HH:mm' }}
+                      format="YYYY-MM-DD HH:mm"
+                      style={{ width: '100%' }}
+                      value={
+                        (edit?.scheduled_at || drawerJob.scheduled_at)
+                          ? dayjs(edit?.scheduled_at || drawerJob.scheduled_at)
+                          : null
+                      }
+                      onChange={(d: Dayjs | null) =>
+                        updateEdit(drawerJob.id, { scheduled_at: d ? d.format('YYYY-MM-DD HH:mm') : '' })
+                      }
+                    />
+                  )}
+                  <Space style={{ width: '100%' }}>
+                    <Button
+                      type="primary"
+                      icon={<CheckCircleOutlined />}
+                      loading={busy}
+                      disabled={!overview?.runner_online}
+                      onClick={() =>
+                        void handleReviewJob(drawerJob, drawerJob.status === 'failed' ? 'retry' : 'approve')
+                      }
+                    >
+                      {drawerJob.status === 'failed'
+                        ? `🔁 重试自动发${PUBLISHER_PLATFORM_META[plat].shortLabel}`
+                        : (edit?.publish_mode ?? drawerJob.publish_mode) === 'draft'
+                          ? '✅ 批准 · 自动传草稿箱'
+                          : '✅ 批准 · 立即自动发表'}
+                    </Button>
+                    {drawerJob.status === 'pending_review' && (
+                      <Button danger icon={<RollbackOutlined />} onClick={() => void handleReviewJob(drawerJob, 'reject')}>
+                        退回重做
                       </Button>
                     )}
                   </Space>
-                }
-              >
-                <Row gutter={[18, 16]}>
-                  {/* 左侧 9:16 成片播放器 或 4图精排预览 */}
-                  <Col xs={24} md={8} lg={6}>
-                    {job.media_type === 'images' && (job.image_urls?.length || 0) > 0 ? (
-                      <div
-                        style={{
-                          display: 'grid',
-                          gridTemplateColumns: 'repeat(2, 1fr)',
-                          gap: 6,
-                          background: '#0b0c10',
-                          padding: 6,
-                          borderRadius: 12,
-                        }}
-                      >
-                        {job.image_urls.slice(0, 4).map((u, idx) => (
-                          <a key={idx} href={u} target="_blank" rel="noreferrer">
-                            <img
-                              src={u}
-                              alt={`图${idx + 1}`}
-                              style={{
-                                width: '100%',
-                                aspectRatio: '3 / 4',
-                                objectFit: 'cover',
-                                borderRadius: 6,
-                                display: 'block',
-                              }}
-                            />
-                          </a>
-                        ))}
-                      </div>
-                    ) : (
-                      <div
-                        style={{
-                          width: '100%',
-                          background: '#0b0c10',
-                          borderRadius: 12,
-                          overflow: 'hidden',
-                          display: 'flex',
-                          justifyContent: 'center',
-                          alignItems: 'center',
-                          aspectRatio: '9 / 16',
-                          maxHeight: 420,
-                        }}
-                      >
-                        <video
-                          controls
-                          playsInline
-                          preload="metadata"
-                          poster={job.cover_url || undefined}
-                          src={job.video_url}
-                          style={{ width: '100%', height: '100%', objectFit: 'contain' }}
-                        />
-                      </div>
-                    )}
-                  </Col>
+                </Space>
+              )}
 
-                  {/* 右侧：文案微调 + 发布模式 + 老板一键拍板 */}
-                  <Col xs={24} md={16} lg={18}>
-                    <Space direction="vertical" size={10} style={{ width: '100%' }}>
-                      {job.step_text && (
-                        <Alert
-                          type={
-                            job.status === 'succeeded'
-                              ? 'success'
-                              : job.status === 'failed'
-                                ? 'error'
-                                : job.status === 'awaiting_scan'
-                                  ? 'warning'
-                                  : 'info'
-                          }
-                          showIcon
-                          message={job.step_text}
-                          description={job.error_message || undefined}
-                        />
-                      )}
+              {drawerJob.status === 'succeeded' && (
+                <Space>
+                  <Button type="primary" icon={<EyeOutlined />} onClick={() => setActiveModalJobId(drawerJob.id)}>
+                    查看后台回执截图
+                  </Button>
+                  <Button
+                    disabled={!overview?.runner_online}
+                    onClick={() => void handleReviewJob(drawerJob, 'retry')}
+                  >
+                    重新发一版
+                  </Button>
+                </Space>
+              )}
+            </Space>
+          );
+        })()}
+      </Drawer>
 
-                      <Row gutter={[12, 8]}>
-                        <Col xs={24} sm={(job.platform || 'wx_channels') === 'wx_channels' ? 12 : 24}>
-                          <Text type="secondary" style={{ fontSize: 12 }}>
-                            {(job.platform || 'wx_channels') === 'wx_channels'
-                              ? '视频号短标题（6–16 字，自动过滤非法符号）'
-                              : job.platform === 'xiaohongshu'
-                                ? '小红书笔记标题（≤ 20 字）'
-                                : job.platform === 'douyin'
-                                  ? '抖音作品标题（≤ 30 字）'
-                                  : 'B 站稿件标题（≤ 80 字）'}
-                          </Text>
-                          <Input
-                            value={edit?.short_title ?? job.short_title}
-                            disabled={!isEditable}
-                            maxLength={
-                              (job.platform || 'wx_channels') === 'wx_channels'
-                                ? 20
-                                : job.platform === 'xiaohongshu'
-                                  ? 24
-                                  : job.platform === 'douyin'
-                                    ? 36
-                                    : 80
-                            }
-                            onChange={(e) => updateEdit(job.id, { short_title: e.target.value })}
-                            placeholder="输入作品标题"
-                          />
-                        </Col>
-                        {(job.platform || 'wx_channels') === 'wx_channels' && (
-                          <Col xs={24} sm={12}>
-                            <Text type="secondary" style={{ fontSize: 12 }}>
-                              自动挂载小游戏名称（留空则不挂载）
-                            </Text>
-                            <Input
-                              prefix={<LinkOutlined />}
-                              value={edit?.mount_minigame_name ?? job.mount_minigame_name}
-                              disabled={!isEditable}
-                              onChange={(e) => updateEdit(job.id, { mount_minigame_name: e.target.value })}
-                              placeholder="例如：宋江别慌张"
-                            />
-                          </Col>
-                        )}
-                      </Row>
+      {/* 母片全屏快速看片 / 看4图预览弹窗 */}
+      <Modal
+        open={previewPiece !== null}
+        title={previewPiece ? `${previewPiece.title}` : ''}
+        footer={
+          previewPiece?.video_url ? (
+            <Button type="primary" icon={<ExportOutlined />} href={previewPiece.video_url} target="_blank">
+              新窗口打开 1080p 原片
+            </Button>
+          ) : null
+        }
+        onCancel={() => setPreviewPiece(null)}
+        width={620}
+      >
+        {previewPiece && (
+          previewPiece.media_type === 'images' ? (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 10 }}>
+              {previewPiece.image_urls.map((u, i) => (
+                <img key={i} src={u} alt={`图${i + 1}`} style={{ width: '100%', borderRadius: 8 }} />
+              ))}
+            </div>
+          ) : (
+            <div style={{ background: '#050814', borderRadius: 10, overflow: 'hidden', textAlign: 'center' }}>
+              <video
+                controls
+                autoPlay
+                playsInline
+                src={previewPiece.video_url}
+                poster={previewPiece.cover_url || undefined}
+                style={{ maxHeight: 520, maxWidth: '100%' }}
+              />
+            </div>
+          )
+        )}
+      </Modal>
 
-                      <div>
-                        <Text type="secondary" style={{ fontSize: 12 }}>
-                          {job.media_type === 'images' ? '图文正文描述' : '视频描述正文'}
-                        </Text>
-                        <Input.TextArea
-                          rows={3}
-                          value={edit?.description ?? job.description}
-                          disabled={!isEditable}
-                          onChange={(e) => updateEdit(job.id, { description: e.target.value })}
-                        />
-                      </div>
-
-                      <Row gutter={[12, 8]} align="middle">
-                        <Col xs={24} sm={(job.platform || 'wx_channels') === 'wx_channels' ? 14 : 24}>
-                          <Text type="secondary" style={{ fontSize: 12 }}>
-                            #话题标签（空格分隔）
-                          </Text>
-                          <Input
-                            value={edit?.tagsText ?? job.tags.join(' ')}
-                            disabled={!isEditable}
-                            onChange={(e) => updateEdit(job.id, { tagsText: e.target.value })}
-                            placeholder="微信小游戏 宋江别慌张 水浒塔防 解压小游戏"
-                          />
-                        </Col>
-                        {(job.platform || 'wx_channels') === 'wx_channels' && (
-                          <Col xs={24} sm={10}>
-                            <Space direction="vertical" size={4} style={{ marginTop: 14 }}>
-                              <Checkbox
-                                checked={edit?.require_minigame_mount ?? job.require_minigame_mount}
-                                disabled={!isEditable}
-                                onChange={(e) => updateEdit(job.id, { require_minigame_mount: e.target.checked })}
-                              >
-                                未挂上小游戏时强拦截报错
-                              </Checkbox>
-                              <Checkbox
-                                checked={edit?.declare_original ?? job.declare_original}
-                                disabled={!isEditable}
-                                onChange={(e) => updateEdit(job.id, { declare_original: e.target.checked })}
-                              >
-                                勾选「声明原创」
-                              </Checkbox>
-                            </Space>
-                          </Col>
-                        )}
-                      </Row>
-
-                      {job.pinned_comment && (
-                        <div
-                          style={{
-                            padding: '10px 14px',
-                            background: 'rgba(15, 23, 42, 0.72)',
-                            border: '1px dashed rgba(148, 163, 184, 0.36)',
-                            borderRadius: 10,
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            alignItems: 'center',
-                            gap: 12,
-                          }}
-                        >
-                          <Paragraph
-                            style={{ margin: 0, fontSize: 12, color: '#e2e8f0' }}
-                            ellipsis={{ rows: 2 }}
-                          >
-                            <span style={{ color: '#fbbf24', fontWeight: 700 }}>📌 置顶口令首评：</span>
-                            {job.pinned_comment}
-                          </Paragraph>
-                          <Button
-                            size="small"
-                            icon={<CopyOutlined />}
-                            onClick={() => void copyText(job.pinned_comment, '置顶口令评论')}
-                          >
-                            复制
-                          </Button>
-                        </div>
-                      )}
-
-                      {/* 发布模式选择 + 一键拍板按钮 */}
-                      <Row justify="space-between" align="middle" gutter={[12, 12]} style={{ paddingTop: 4 }}>
-                        <Col>
-                          <Space wrap>
-                            <Segmented
-                              disabled={!isEditable}
-                              value={edit?.publish_mode ?? job.publish_mode}
-                              onChange={(v) => updateEdit(job.id, { publish_mode: v as WxChannelsPublishMode })}
-                              options={[
-                                { label: '📝 仅传草稿箱', value: 'draft' },
-                                { label: '🚀 立即自动发表', value: 'publish_now' },
-                                { label: '🕒 定时发表', value: 'schedule' },
-                              ]}
-                            />
-                            {(edit?.publish_mode ?? job.publish_mode) === 'schedule' && (
-                              <DatePicker
-                                showTime={{ format: 'HH:mm' }}
-                                format="YYYY-MM-DD HH:mm"
-                                disabled={!isEditable}
-                                value={
-                                  (edit?.scheduled_at || job.scheduled_at)
-                                    ? dayjs(edit?.scheduled_at || job.scheduled_at)
-                                    : null
-                                }
-                                onChange={(d: Dayjs | null) =>
-                                  updateEdit(job.id, {
-                                    scheduled_at: d ? d.format('YYYY-MM-DD HH:mm') : '',
-                                  })
-                                }
-                              />
-                            )}
-                          </Space>
-                        </Col>
-
-                        <Col>
-                          <Space wrap>
-                            {isEditable && (
-                              <>
-                                <Button
-                                  type="primary"
-                                  icon={<CheckCircleOutlined />}
-                                  loading={busy}
-                                  disabled={!overview?.runner_online}
-                                  onClick={() =>
-                                    void handleReviewJob(
-                                      job,
-                                      job.status === 'failed' ? 'retry' : 'approve',
-                                    )
-                                  }
-                                >
-                                  {job.status === 'failed'
-                                    ? `🔁 重试自动发${PUBLISHER_PLATFORM_META[(job.platform || 'wx_channels') as PublisherPlatform]?.shortLabel || ''}`
-                                    : (edit?.publish_mode ?? job.publish_mode) === 'draft'
-                                      ? '✅ 审核通过 · 自动传草稿箱'
-                                      : (edit?.publish_mode ?? job.publish_mode) === 'schedule'
-                                        ? '✅ 审核通过 · 定时自动发表'
-                                        : '✅ 审核通过 · 立即自动发表'}
-                                </Button>
-                                {job.status === 'pending_review' && (
-                                  <Button
-                                    danger
-                                    icon={<RollbackOutlined />}
-                                    loading={busy}
-                                    onClick={() => void handleReviewJob(job, 'reject')}
-                                  >
-                                    退回重做
-                                  </Button>
-                                )}
-                              </>
-                            )}
-
-                            {isActive && (
-                              <>
-                                <Button
-                                  type="primary"
-                                  icon={job.status === 'awaiting_scan' ? <QrcodeOutlined /> : <ClockCircleOutlined />}
-                                  onClick={() => setActiveModalJobId(job.id)}
-                                >
-                                  {job.status === 'awaiting_scan' ? '立即扫码确认' : '查看实时进度'}
-                                </Button>
-                                <Button
-                                  danger
-                                  icon={<StopOutlined />}
-                                  loading={busy}
-                                  onClick={() => void handleReviewJob(job, 'cancel')}
-                                >
-                                  取消
-                                </Button>
-                              </>
-                            )}
-
-                            {job.status === 'succeeded' && (
-                              <>
-                                <Button icon={<EyeOutlined />} onClick={() => setActiveModalJobId(job.id)}>
-                                  查看回执截图
-                                </Button>
-                                <Button
-                                  size="small"
-                                  onClick={() => void handleReviewJob(job, 'retry')}
-                                  disabled={!overview?.runner_online}
-                                >
-                                  重新发一版
-                                </Button>
-                              </>
-                            )}
-                          </Space>
-                        </Col>
-                      </Row>
-                    </Space>
-                  </Col>
-                </Row>
-              </Card>
-            );
-          })}
-        </Space>
-      )}
-
-      {/* 最近已发作品与播放/互动数据回流（四平台合并） */}
-      {allRecentPosts.length > 0 && (
-        <Card
-          size="small"
-          title={`📈 四平台已发作品实时数据（共 ${allRecentPosts.length} 条 · 每 10 分钟自动回流）`}
-        >
-          <Table
-            rowKey={(r) => `${r.platform}_${r.feed_id || r.title}_${r.create_time}`}
-            columns={postCols}
-            dataSource={allRecentPosts}
-            pagination={{ pageSize: 8 }}
-            size="small"
-            scroll={{ x: 920 }}
-          />
-        </Card>
-      )}
-
-      {/* 实时执行进度 + 官方扫码中继 + 完成回执截图弹窗 */}
+      {/* 实时执行进度 + 原生高清 PNG 二维码扫码 + 回执截图弹窗 */}
       <Modal
         open={activeModalJobId !== null}
         title={
@@ -1129,13 +1716,14 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
             )}
           </Space>
         }
-        width={680}
+        width={620}
         onCancel={() => setActiveModalJobId(null)}
         footer={[
           activeModalJob && ['queued', 'running', 'awaiting_scan'].includes(activeModalJob.status) ? (
             <Button
               key="cancel-job"
               danger
+              icon={<StopOutlined />}
               onClick={() => void handleReviewJob(activeModalJob, 'cancel')}
             >
               中止任务
@@ -1148,7 +1736,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
       >
         {modalLoading && !activeModalJob ? (
           <div style={{ textAlign: 'center', padding: 40 }}>
-            <Spin tip="正在连接本机 Runner…" />
+            <Spin tip="正在连接本机 AI 执行器…" />
           </div>
         ) : activeModalJob ? (
           <Space direction="vertical" size={14} style={{ width: '100%' }}>
@@ -1163,6 +1751,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
                       : 'info'
               }
               showIcon
+              icon={activeModalJob.status === 'failed' ? <ExclamationCircleOutlined /> : undefined}
               message={activeModalJob.step_text || '正在执行…'}
               description={activeModalJob.error_message || activeModalJob.scan_hint || undefined}
             />
@@ -1171,29 +1760,30 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
               <div
                 style={{
                   textAlign: 'center',
-                  padding: 20,
-                  background: 'rgba(15, 23, 42, 0.85)',
+                  padding: 24,
+                  background: 'rgba(15, 23, 42, 0.88)',
                   borderRadius: 14,
-                  border: '1px solid rgba(148, 163, 184, 0.32)',
+                  border: '1px solid rgba(148, 163, 184, 0.35)',
                 }}
               >
-                <div style={{ marginBottom: 12, fontWeight: 700, fontSize: 15, color: '#f8fafc' }}>
-                  📱 请用【{activeModalPlatformMeta.scanAppName}】扫一扫下方官方二维码
+                <div style={{ marginBottom: 14, fontWeight: 700, fontSize: 16, color: '#f8fafc' }}>
+                  📱 请用【{activeModalPlatformMeta.scanAppName}】扫一扫下方高清官方二维码
                 </div>
                 <img
                   src={activeModalJob.qr_image_data_url}
                   alt={`${activeModalPlatformMeta.label}官方二维码`}
                   style={{
-                    maxWidth: 420,
-                    maxHeight: 360,
-                    borderRadius: 10,
-                    padding: 6,
-                    border: '1px solid rgba(148, 163, 184, 0.4)',
+                    width: 260,
+                    height: 260,
+                    objectFit: 'contain',
+                    borderRadius: 12,
+                    padding: 12,
                     background: '#fff',
+                    boxShadow: '0 8px 24px rgba(0, 0, 0, 0.35)',
                   }}
                 />
-                <div style={{ marginTop: 12, color: '#94a3b8', fontSize: 12 }}>
-                  手机扫码并点确认后，本页自动保存登录态并继续全流程（无需刷新）
+                <div style={{ marginTop: 14, color: '#cbd5e1', fontSize: 12 }}>
+                  手机扫码并在 App 内点「确认登录」后，本页自动保存登录态并每 10 分钟保活（无需手动刷新）
                 </div>
               </div>
             )}
@@ -1217,67 +1807,66 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
 
             {['queued', 'running'].includes(activeModalJob.status) && (
               <div style={{ textAlign: 'center', padding: '12px 0' }}>
-                <Spin /> <Text type="secondary" style={{ marginLeft: 8 }}>本机 Runner 正在全自动执行中，每 2 秒自动同步状态…</Text>
+                <Spin />{' '}
+                <Text style={{ marginLeft: 8, color: '#cbd5e1' }}>
+                  本机 AI 执行器正在全自动执行中，每 2 秒同步最新进度…
+                </Text>
               </div>
             )}
           </Space>
         ) : null}
       </Modal>
 
-      {/* 手动新建视频号发布单 Modal */}
+      {/* 手动新增发片单弹窗 */}
       <Modal
-        title="新建微信视频号自动发片单（进入待审核队列）"
+        title="手动新增发片单"
         open={createOpen}
         confirmLoading={createSaving}
         onCancel={() => setCreateOpen(false)}
         onOk={() => void handleCreateManualJob()}
-        width={620}
+        width={600}
       >
         <Form form={createForm} layout="vertical">
-          <Form.Item
-            name="video_url"
-            label="1080p MP4 视频 HTTPS 直链"
-            rules={[{ required: true, message: '请粘贴 COS MP4 直链' }]}
-          >
-            <Input placeholder="https://...tcb.qcloud.la/publishing/review/.../video.mp4" />
-          </Form.Item>
           <Row gutter={12}>
             <Col span={12}>
-              <Form.Item name="short_title" label="短标题（6–16 字）" rules={[{ required: true }]}>
-                <Input placeholder="满星武松一拳清屏 宋江别慌张" />
+              <Form.Item name="platform" label="目标平台" rules={[{ required: true }]}>
+                <Select
+                  options={PUBLISHER_PLATFORM_ORDER.map((p) => ({
+                    value: p,
+                    label: PUBLISHER_PLATFORM_META[p].label,
+                  }))}
+                />
               </Form.Item>
             </Col>
             <Col span={12}>
-              <Form.Item name="gift_code" label="归因口令码（如 WXC01）">
-                <Input placeholder="WXC01" />
+              <Form.Item name="creative_id" label="母片 ID（同 ID 自动归入同一行）">
+                <Input placeholder="例如：biehuang_cinema_h3_workplace_v3" />
               </Form.Item>
             </Col>
           </Row>
-          <Form.Item name="description" label="视频描述文案" rules={[{ required: true }]}>
-            <Input.TextArea rows={3} placeholder="免下载微信秒开！点左下角直接进游戏…" />
+          <Form.Item name="video_url" label="1080p MP4 直链（CloudBase COS）" rules={[{ required: true }]}>
+            <Input placeholder="https://...tcb.qcloud.la/publishing/review/.../xxx.mp4" />
           </Form.Item>
           <Row gutter={12}>
             <Col span={12}>
-              <Form.Item name="tagsText" label="#话题标签（空格分隔）">
-                <Input placeholder="微信小游戏 宋江别慌张 水浒塔防" />
+              <Form.Item name="short_title" label="作品标题" rules={[{ required: true }]}>
+                <Input placeholder="输入吸引人的短标题" />
               </Form.Item>
             </Col>
             <Col span={12}>
-              <Form.Item name="mount_minigame_name" label="自动挂载小游戏名称">
-                <Input placeholder="宋江别慌张" />
+              <Form.Item name="gift_code" label="归因口令码">
+                <Input placeholder="例如：WXC03 / SONGJIANG666 / BILI04" />
               </Form.Item>
             </Col>
           </Row>
-          <Form.Item name="pinned_comment" label="置顶口令首评（备忘）">
-            <Input placeholder="左下角进游戏 → 左上角头像 → 口令兑换输 WXC01" />
+          <Form.Item name="description" label="正文描述">
+            <Input.TextArea rows={3} />
           </Form.Item>
-          <Form.Item name="publish_mode" label="默认发布模式">
-            <Segmented
-              options={[
-                { label: MODE_LABELS.draft, value: 'draft' },
-                { label: MODE_LABELS.publish_now, value: 'publish_now' },
-              ]}
-            />
+          <Form.Item name="tagsText" label="#话题标签（空格分隔）">
+            <Input placeholder="微信小游戏 宋江别慌张 解压小游戏" />
+          </Form.Item>
+          <Form.Item name="pinned_comment" label="置顶口令首评">
+            <Input.TextArea rows={2} />
           </Form.Item>
         </Form>
       </Modal>

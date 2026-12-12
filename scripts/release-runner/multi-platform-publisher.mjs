@@ -204,14 +204,117 @@ async function createSocialContext(browser, session) {
 async function screenshotDataUrl(page, opts = {}) {
   try {
     const buf = await page.screenshot({
-      type: 'jpeg',
-      quality: opts.quality || 68,
+      type: opts.type || 'jpeg',
+      quality: opts.type === 'png' ? undefined : (opts.quality || 72),
       fullPage: Boolean(opts.fullPage),
+      clip: opts.clip,
     });
-    return `data:image/jpeg;base64,${buf.toString('base64')}`;
+    const mime = opts.type === 'png' ? 'image/png' : 'image/jpeg';
+    return `data:${mime};base64,${buf.toString('base64')}`;
   } catch {
     return '';
   }
+}
+
+/**
+ * 精准提取官方高清无损二维码（优先直取 512×512 原生 base64 PNG <img> 或 <canvas>，
+ * 其次紧包围裁切二维码区域输出无损 PNG），彻底杜绝全屏缩略图模糊扫不出的问题。
+ */
+export async function capturePlatformQrDataUrl(platform, page) {
+  const frames = [page.mainFrame(), ...page.frames()];
+
+  // 1) 优先直接提取原生高清 PNG/JPEG dataURL <img>（抖音 512×512 PNG / B站 Scan me! PNG / 小红书 PNG）
+  for (const frame of frames) {
+    try {
+      const nativeQr = await frame.evaluate((plat) => {
+        const candidates = [];
+        for (const el of document.querySelectorAll('img')) {
+          const r = el.getBoundingClientRect();
+          if (r.width < 110 || r.width > 380 || r.height < 110 || r.height > 380) continue;
+          if (Math.abs(r.width - r.height) > 22) continue;
+          const src = el.getAttribute('src') || '';
+          const alt = el.getAttribute('alt') || '';
+          const cls = (el.className || '').toString();
+          const isDataImg = src.startsWith('data:image/png') || src.startsWith('data:image/jpeg');
+          const looksLikeQr =
+            isDataImg ||
+            /scan me/i.test(alt) ||
+            /qr/i.test(alt) ||
+            /qr/i.test(cls) ||
+            /qr/i.test(src);
+          if (!looksLikeQr) continue;
+          // 跳过装饰球/背景图（抖音左侧装饰球 x < 300 且 src 是 cdn 静态图）
+          if (plat === 'douyin' && !isDataImg && r.x < 350) continue;
+          candidates.push({
+            src,
+            isDataImg,
+            score: (isDataImg ? 100 : 0) + (/qr|scan/i.test(alt + cls) ? 50 : 0) + (r.x > 300 ? 20 : 0),
+            x: r.x,
+            y: r.y,
+            w: r.width,
+            h: r.height,
+          });
+        }
+        candidates.sort((a, b) => b.score - a.score);
+        return candidates[0] || null;
+      }, platform);
+
+      if (nativeQr?.isDataImg && nativeQr.src) {
+        return nativeQr.src;
+      }
+      if (nativeQr && nativeQr.w >= 110) {
+        const pad = 18;
+        const shot = await screenshotDataUrl(page, {
+          type: 'png',
+          clip: {
+            x: Math.max(0, nativeQr.x - pad),
+            y: Math.max(0, nativeQr.y - pad),
+            width: Math.min(1366, nativeQr.w + pad * 2),
+            height: Math.min(900, nativeQr.h + pad * 2),
+          },
+        });
+        if (shot) return shot;
+      }
+    } catch {
+      // ignore detached/cross-origin frames
+    }
+  }
+
+  // 2) 其次尝试正方形 <canvas> 二维码直出 PNG
+  for (const frame of frames) {
+    try {
+      const canvasQr = await frame.evaluate(() => {
+        for (const c of document.querySelectorAll('canvas')) {
+          const r = c.getBoundingClientRect();
+          if (r.width >= 110 && r.width <= 360 && r.height >= 110 && r.height <= 360 && Math.abs(r.width - r.height) <= 20) {
+            try {
+              const url = c.toDataURL('image/png');
+              if (url && url.length > 500) return url;
+            } catch {}
+          }
+        }
+        return '';
+      });
+      if (canvasQr) return canvasQr;
+    } catch {
+      // ignore
+    }
+  }
+
+  // 3) 兜底：裁切登录弹窗居中区域输出无损 PNG
+  const cardBox = await page
+    .evaluate(() => {
+      const el = document.querySelector('[class*="login-card"], [class*="login-box"], [class*="qrcode"], .login-container');
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      if (r.width >= 200 && r.height >= 200) {
+        return { x: Math.max(0, r.x), y: Math.max(0, r.y), width: Math.min(900, r.width), height: Math.min(700, r.height) };
+      }
+      return null;
+    })
+    .catch(() => null);
+
+  return screenshotDataUrl(page, { type: 'png', clip: cardBox || undefined });
 }
 
 async function downloadMediaToTemp(url, dir, filename) {
@@ -232,12 +335,22 @@ async function checkPlatformLoggedIn(platform, page, context) {
   const ttl = summarizeSocialCookieTtl(platform, { cookies });
 
   if (platform === 'douyin') {
-    const onCreator = url.includes('creator.douyin.com/creator-micro/') && !url.includes('/login');
-    return { loggedIn: onCreator && ttl.hasAuthCookie, ttl, url };
+    const onCreator = url.includes('creator.douyin.com/creator-micro') && !url.includes('/login');
+    const hasAnyDouyinCookie =
+      ttl.hasAuthCookie ||
+      cookies.some(
+        (c) =>
+          c.domain.includes('douyin.com') &&
+          Boolean(c.value) &&
+          /session|uid|ttwid|passport|sid_guard|sid_tt/i.test(c.name),
+      );
+    return { loggedIn: onCreator && hasAnyDouyinCookie, ttl, url };
   }
   if (platform === 'xiaohongshu') {
     const onCreator = url.includes('creator.xiaohongshu.com') && !url.includes('/login');
-    const hasCookie = ttl.hasAuthCookie || cookies.some((c) => c.domain.includes('xiaohongshu.com') && c.name.includes('session'));
+    const hasCookie =
+      ttl.hasAuthCookie ||
+      cookies.some((c) => c.domain.includes('xiaohongshu.com') && Boolean(c.value) && /session|token|sid|a1/i.test(c.name));
     return { loggedIn: onCreator && hasCookie, ttl, url };
   }
   if (platform === 'bilibili') {
@@ -449,32 +562,43 @@ export async function runSocialAccountJob(browser, job, helpers) {
       return;
     }
 
-    // ── bind_login：拉起官方二维码并推送至 GameOS 扫码弹窗 ───────────────────────
+    // ── bind_login：拉起官方无损高清二维码并推送至 GameOS 扫码弹窗 ────────────────
     await helpers.reportProgress({
       status: 'running',
-      step_text: `正在打开${meta.label}官方登录页拉取二维码…`,
+      step_text: `正在打开${meta.label}官方登录页拉取高清二维码…`,
     });
     await page.goto(meta.loginUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
-    await sleep(2500);
+    await sleep(3200);
 
-    // 抖音 / 小红书 / B站若默认显示短信登录，尝试切到「扫码登录」
-    if (platform === 'douyin') {
-      const loginBtn = page.locator('text=我是创作者, text=登录, button:has-text("登录")').first();
-      if (await loginBtn.isVisible().catch(() => false)) {
-        await loginBtn.click().catch(() => {});
-        await sleep(1800);
-      }
-      const qrTab = page.locator('text=扫码登录, [class*="qrcode-tab"], [class*="scan"]').first();
-      if (await qrTab.isVisible().catch(() => false)) {
-        await qrTab.click().catch(() => {});
-        await sleep(1200);
-      }
-    } else if (platform === 'xiaohongshu') {
-      // 小红书登录框右上角二维码切换按钮
-      const qrToggle = page.locator('img[src*="qr"], [class*="qr-icon"], [class*="qrcode"], .css-1v5z18m, text=扫码登录').first();
+    // 仅当二维码尚未直接展示时，才点击切换「扫码登录」（避免抖音首页已显示 QR 时误点）
+    if (platform === 'xiaohongshu') {
+      // 小红书登录框右上角 64×64 二维码切换图标
+      const qrToggle = page.locator('img.css-wemwzq, img[src^="data:image/png"], [class*="qr-icon"], text=扫码登录').first();
       if (await qrToggle.isVisible().catch(() => false)) {
         await qrToggle.click().catch(() => {});
-        await sleep(1200);
+        await sleep(1800);
+      }
+    } else if (platform === 'douyin') {
+      const hasQrAlready = await page
+        .evaluate(() =>
+          Array.from(document.querySelectorAll('img')).some((el) => {
+            const r = el.getBoundingClientRect();
+            const src = el.getAttribute('src') || '';
+            return src.startsWith('data:image/png') && r.width >= 110 && r.height >= 110 && Math.abs(r.width - r.height) <= 20;
+          }),
+        )
+        .catch(() => false);
+      if (!hasQrAlready) {
+        const loginBtn = page.locator('text=我是创作者, button:has-text("登录")').first();
+        if (await loginBtn.isVisible().catch(() => false)) {
+          await loginBtn.click().catch(() => {});
+          await sleep(2000);
+        }
+        const qrTab = page.locator('text=扫码登录, [class*="qrcode-tab"]').first();
+        if (await qrTab.isVisible().catch(() => false)) {
+          await qrTab.click().catch(() => {});
+          await sleep(1500);
+        }
       }
     }
 
@@ -527,14 +651,22 @@ export async function runSocialAccountJob(browser, job, helpers) {
         return;
       }
 
-      // 每 7 秒刷新一次二维码截图推送到 GameOS 弹窗
-      if (Date.now() - lastShotAt >= 7000) {
-        const qrShot = await screenshotDataUrl(page, { quality: 75 });
+      // 抖音/小红书若二维码过期出现「点击刷新」，自动帮点刷新
+      const refreshBtn = page.locator('text=刷新二维码, text=点击刷新, text=二维码已失效').first();
+      if (await refreshBtn.isVisible().catch(() => false)) {
+        await refreshBtn.click().catch(() => {});
+        await sleep(1200);
+        lastShotAt = 0;
+      }
+
+      // 每 6 秒刷新一次原生无损高清二维码推到 GameOS 弹窗
+      if (Date.now() - lastShotAt >= 6000) {
+        const qrShot = await capturePlatformQrDataUrl(platform, page);
         lastShotAt = Date.now();
         await helpers.reportProgress({
           status: 'awaiting_scan',
           step_text: `等待手机【${meta.scanAppName}】扫码登录${meta.label}…`,
-          scan_hint: `请打开手机【${meta.scanAppName}】扫一扫下方官方登录二维码（若未显示二维码，请稍等 3 秒自动刷新）`,
+          scan_hint: `请打开手机【${meta.scanAppName}】扫一扫下方官方高清二维码（扫完请在手机上点「确认登录」）`,
           qr_image_data_url: qrShot,
         });
       }

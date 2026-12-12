@@ -154,7 +154,7 @@ async function ensureHeadlessBrowser() {
   if (headlessBrowser && headlessBrowser.isConnected()) return headlessBrowser;
   const opts = {
     headless: true,
-    args: ['--disable-blink-features=AutomationControlled', '--no-first-run', '--no-default-browser-check'],
+    args: ['--headless=new', '--disable-blink-features=AutomationControlled', '--no-first-run', '--no-default-browser-check'],
   };
   if (fs.existsSync(CHROME_PATH)) opts.executablePath = CHROME_PATH;
   headlessBrowser = await chromium.launch(opts);
