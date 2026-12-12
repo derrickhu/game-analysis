@@ -11,6 +11,7 @@
  *      发完强制截回执图并同步各平台最新播放/点赞/粉丝回经分大盘，临时文件在 finally 彻底清理。
  */
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1643,7 +1644,7 @@ async function executeSmsVerifyCommand(frame, page, cmd, apiEvents = []) {
     const post = await detectSecurityAcrossFrames(page);
     const recentApi = apiEvents.slice(beforeLen);
     const apiErr = recentApi.find((e) => typeof e.code === 'number' && e.code !== 0);
-    const apiOk = recentApi.find((e) => e.code === 0 && /sms|send|tel|code/i.test(e.url));
+    const apiOk = recentApi.find((e) => e.code === 0 && /sms|send|tel|code|sendmsg/i.test(e.url));
 
     if (post.hasGraphicCaptcha) {
       return {
@@ -1771,17 +1772,21 @@ async function waitIfSecurityPrompt(platform, page, helpers) {
   const apiEvents = [];
   const onVerifyResp = async (res) => {
     const u = res.url();
-    if (!/(sms|verify|captcha|risk|safecenter|geetest|tel\/send|check_code|vu\/web\/add)/i.test(u)) return;
+    if (!/(sms|verify|captcha|risk|safecenter|geetest|gaia-vgate|tel\/send|check_code|vu\/web\/add)/i.test(u)) return;
     if (res.status() !== 200) return;
     try {
       const ct = (res.headers()?.['content-type'] || '').toLowerCase();
       if (!ct.includes('json')) return;
       const j = await res.json();
       if (j && typeof j === 'object' && ('code' in j || 'status_code' in j)) {
-        const code = typeof j.code === 'number' ? j.code : Number(j.status_code ?? 0);
-        const msg = String(j.message || j.msg || j.status_msg || '').trim();
-        apiEvents.push({ url: u, code, message: msg, ts: Date.now() });
-        console.log(`[sms-verify-api] ${platform} code=${code} msg="${msg}" url=${u.split('?')[0]}`);
+        const parsed = /gaia-vgate/i.test(u)
+          ? parseBilibiliVerifyResponse(u, j)
+          : {
+              code: typeof j.code === 'number' ? j.code : Number(j.status_code ?? 0),
+              message: String(j.message || j.msg || j.status_msg || '').trim(),
+            };
+        apiEvents.push({ url: u, code: parsed.code, message: parsed.message, ts: Date.now() });
+        console.log(`[sms-verify-api] ${platform} code=${parsed.code} msg="${parsed.message}" url=${u.split('?')[0]}`);
       }
     } catch {
       // ignore non-JSON
@@ -2105,6 +2110,160 @@ export function findMatchingDouyinWork(rawItems = [], { titleText = '', bodyText
 }
 
 /**
+ * 纯函数：解析 B 站官方风险控制 SDK（`api.bilibili.com/x/gaia-vgate/v1|v2/*`）的 JSON 回执。
+ * 注意：B 站 `/validate` 在短信验证码错误时仍返回外层 `code: 0`，但 `data.is_valid === 0`，必须识别为校验失败。
+ */
+export function parseBilibiliVerifyResponse(url = '', json = null) {
+  const u = String(url || '');
+  const code = typeof json?.code === 'number' ? json.code : Number(json?.status_code ?? 0);
+  const msg = String(json?.message || json?.msg || json?.status_msg || '').trim();
+  if (code !== 0) {
+    return { code, message: msg || `风控接口错误码 ${code}`, isValid: false, cooldownSec: 0 };
+  }
+  if (/\/gaia-vgate\/v[12]\/validate(?:$|\?)/i.test(u)) {
+    const valid = Number(json?.data?.is_valid ?? 1) === 1;
+    if (!valid) {
+      const meaningfulMsg = msg && !/^(0|ok|success)$/i.test(msg) ? msg : '短信验证码错误或已失效';
+      return { code: -1, message: meaningfulMsg, isValid: false, cooldownSec: 0 };
+    }
+    return { code: 0, message: '验证成功', isValid: true, cooldownSec: 0 };
+  }
+  if (/\/gaia-vgate\/v[12]\/sendMsg(?:$|\?)/i.test(u)) {
+    const cooldownSec = Number(json?.data?.cooldown_time || 60);
+    return { code: 0, message: `短信已发送（冷却 ${cooldownSec}s）`, isValid: true, cooldownSec };
+  }
+  return { code: 0, message: msg, isValid: true, cooldownSec: 0 };
+}
+
+/**
+ * 纯函数：判定 B 站点击「立即投稿」或「存草稿」后的真实回执（Fail-Closed）。
+ * 覆盖：
+ *   - `POST /x/vu/web/add/v3` 与 `POST /x/vupre/web/draft/add` 真实 JSON 状态码（0=成功，601=触发风控验证，其余=明确错误）
+ *   - 前端 `checkArchive()` 必填项拦截 Toast（封面缺失、创作声明未选、标题/分区/标签校验、风控弹窗等）
+ *   - 掉线回跳登录页（严禁误判为成功）
+ */
+export function evaluateBilibiliPostSubmit(state, { isDraft = false } = {}) {
+  const url = String(state?.url || '');
+  const bodyText = String(state?.bodyText || '');
+  const toasts = Array.isArray(state?.toasts) ? state.toasts.map((t) => String(t || '').trim()).filter(Boolean) : [];
+  const combined = `${toasts.join('\n')}\n${bodyText}`;
+
+  if (state?.hasSecurityModal || Number(state?.apiCode) === 601 || SECURITY_PROMPT_REGEX.test(bodyText)) {
+    return { done: false, failed: false, needsSecurity: true, error: '' };
+  }
+
+  if (state?.apiError) {
+    return { done: false, failed: true, needsSecurity: false, error: String(state.apiError).slice(0, 140) };
+  }
+
+  if (
+    url.includes('passport.bilibili.com') ||
+    (/扫码登录|密码登录/.test(bodyText) && !/立即投稿|稿件投递成功|存草稿/.test(bodyText))
+  ) {
+    return { done: false, failed: true, needsSecurity: false, error: 'B 站投稿过程中登录态失效，请重试' };
+  }
+
+  const toastJoined = toasts.join('\n');
+  const errMatch =
+    combined.match(
+      /(请先上传封面[^。\n]{0,12}|请添加主封面[^。\n]{0,12}|请上传首页推荐4:3封面[^。\n]{0,12}|请上传个人空间16:9封面[^。\n]{0,12}|封面体积过大[^。\n]{0,18}|图片解析失败[^。\n]{0,24}|请添加创作声明|请输入稿件标题|请填写标题|至少选择一个分区吧|至少填写一个标签吧[^。\n]{0,10}|请添加标签|转载稿件[^。\n]{0,24}|分P稿件不允许[^。\n]{0,20}|账号存在异常[^。\n]{0,24}|存在多次异常投稿行为[^。\n]{0,24}|存在批量作弊投稿[^。\n]{0,24}|触发风控|风控凭据错误|检测到提交内容存在安全风险[^。\n]{0,20}|验证码校验失败[^。\n]{0,16}|验证码过期[^。\n]{0,16}|验证码已关闭|请求过于频繁[^。\n]{0,16}|投稿失败[^。\n]{0,28}|标题不能超过[^。\n]{0,16}|自动提交失败)/,
+    ) || toastJoined.match(/(请选择[^。\n]{0,18})/);
+  if (errMatch) {
+    return { done: false, failed: true, needsSecurity: false, error: errMatch[1].trim() };
+  }
+
+  const isSuccessText = isDraft
+    ? /已存入草稿箱|草稿已保存|保存草稿成功/.test(combined)
+    : /稿件投递成功|投稿成功/.test(combined);
+  const leftToManage = isDraft
+    ? url.includes('member.bilibili.com/platform/upload-manager/article') && url.includes('group=draft')
+    : url.includes('member.bilibili.com/platform/upload-manager/article') && !url.includes('group=draft');
+
+  if (state?.apiOk === true || isSuccessText || leftToManage) {
+    return { done: true, failed: false, needsSecurity: false, error: '' };
+  }
+  return { done: false, failed: false, needsSecurity: false, error: '' };
+}
+
+/**
+ * 为 B 站准备符合官方最低分辨率要求（>= 960x600）的本地封面图：
+ *   1. 优先下载 job.cover_url；
+ *   2. 若任务未提供封面图或下载失败，自动用 ffmpeg 从本地视频第 1 秒抽高画质首帧兜底；
+ *   3. 自动检测像素尺寸，若宽 < 960 或高 < 600 则无损等比放大/居中补黑边至 1200x900（4:3），杜绝 B 站封面编辑器拒收。
+ */
+async function prepareBilibiliCoverFile(coverUrl, localVideoFile, tmpDir) {
+  let coverPath = path.join(tmpDir, 'bili_cover_raw.jpg');
+  let gotFile = false;
+
+  if (coverUrl) {
+    try {
+      const ext = String(coverUrl).toLowerCase().includes('.png') ? 'png' : 'jpg';
+      coverPath = await downloadMediaToTemp(coverUrl, tmpDir, `bili_cover_raw.${ext}`);
+      gotFile = fs.existsSync(coverPath) && fs.statSync(coverPath).size > 1024;
+    } catch (err) {
+      console.warn(`[bilibili-cover] 下载 cover_url 失败，改用视频首帧抽帧兜底: ${err.message}`);
+    }
+  }
+
+  if (!gotFile && localVideoFile && fs.existsSync(localVideoFile)) {
+    const extracted = path.join(tmpDir, 'bili_cover_frame.jpg');
+    for (const seek of ['1', '0']) {
+      try {
+        execFileSync(
+          'ffmpeg',
+          ['-y', '-loglevel', 'error', '-ss', seek, '-i', localVideoFile, '-frames:v', '1', '-q:v', '2', extracted],
+          { timeout: 15_000 },
+        );
+        if (fs.existsSync(extracted) && fs.statSync(extracted).size > 1024) {
+          coverPath = extracted;
+          gotFile = true;
+          break;
+        }
+      } catch {
+        // try next seek
+      }
+    }
+  }
+
+  if (!gotFile) return '';
+
+  // 检测尺寸并确保 >= 960x600（B 站官方硬校验下限）
+  try {
+    const out = execFileSync('sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', coverPath], {
+      encoding: 'utf8',
+      timeout: 8000,
+    });
+    const w = Number((out.match(/pixelWidth:\s*(\d+)/) || [])[1] || 0);
+    const h = Number((out.match(/pixelHeight:\s*(\d+)/) || [])[1] || 0);
+    if (w > 0 && h > 0 && (w < 960 || h < 600)) {
+      const normalized = path.join(tmpDir, 'bili_cover_1200x900.jpg');
+      execFileSync(
+        'ffmpeg',
+        [
+          '-y',
+          '-loglevel',
+          'error',
+          '-i',
+          coverPath,
+          '-vf',
+          'scale=1200:900:force_original_aspect_ratio=decrease,pad=1200:900:(ow-iw)/2:(oh-ih)/2:black',
+          '-q:v',
+          '2',
+          normalized,
+        ],
+        { timeout: 15_000 },
+      );
+      if (fs.existsSync(normalized) && fs.statSync(normalized).size > 1024) {
+        coverPath = normalized;
+      }
+    }
+  } catch {
+    // non-fatal; proceed with downloaded/extracted cover
+  }
+  return coverPath;
+}
+
+/**
  * 在主文档和 iframe 中等待 `<input type="file">` 挂载完成（彻底消除 SPA 首屏异步渲染慢导致的偶发找不到控件报错）。
  */
 async function waitForFileInputAcrossFrames(page, preferAccept = '', { timeoutMs = 20_000, onRetry } = {}) {
@@ -2333,10 +2492,12 @@ export async function runSocialPublishJob(browser, job, helpers) {
     if (platform === 'douyin') {
       const found = await waitUploadInputOrRecover('video', { timeoutMs: 20_000 });
 
+      stage = 'upload_video';
       await helpers.reportProgress({ status: 'running', step_text: '正在向抖音上传 1080p 视频…' });
       await found.input.setInputFiles(localFiles[0]);
 
       // 1) 多信号等待抖音跳转编辑页并完成上传（剥离页底常驻静态提示语，杜绝 3 分钟假超时）
+      stage = 'upload_wait';
       const editorDeadline = Date.now() + 180_000;
       let editorReady = false;
       let lastWaitReason = '等待抖音视频上传转码';
@@ -2404,6 +2565,7 @@ export async function runSocialPublishJob(browser, job, helpers) {
       }
 
       // 3) 填写标题 + 简介 + 原生 #话题 标签，并回读验真（绝不静默发空文案）
+      stage = 'fill_form';
       await helpers.reportProgress({ status: 'running', step_text: '视频上传完成，正在自动填写抖音标题与原生话题标签…' });
       const titleInput = page.locator('input[placeholder*="填写作品标题"], input[placeholder*="标题"]').first();
       if (!(await titleInput.isVisible().catch(() => false))) {
@@ -2512,6 +2674,7 @@ export async function runSocialPublishJob(browser, job, helpers) {
         }
         await actionBtn.scrollIntoViewIfNeeded().catch(() => {});
         await sleep(300);
+        stage = 'submit_click';
         await helpers.reportProgress({
           status: 'running',
           step_text: isDraft ? '正在保存抖音草稿并核验回执…' : '正在提交抖音作品发布并核验结果…',
@@ -2536,9 +2699,11 @@ export async function runSocialPublishJob(browser, job, helpers) {
         }
 
         // 若触发抖音安全验证（含短信验证弹窗），自动切「使用原设备扫码」推送高清二维码，超时必 Fail-Closed
+        stage = 'security_verify';
         await waitIfSecurityPrompt(platform, page, helpers);
 
         // 6) 严格发布/存草稿后验真（最多 25 秒）：只认 API 成功回执、真实进入 /content/manage 或显式成功 Toast
+        stage = 'submit_verify';
         const submitDeadline = Date.now() + 25_000;
         let confirmed = false;
         while (Date.now() < submitDeadline) {
@@ -2669,6 +2834,7 @@ export async function runSocialPublishJob(browser, job, helpers) {
         onRetry: switchXhsTab,
       });
 
+      stage = 'upload_video';
       await helpers.reportProgress({
         status: 'running',
         step_text: mediaType === 'images' ? `正在向小红书上传 ${localFiles.length} 张高清精排图…` : '正在向小红书上传 1080p 视频…',
@@ -2677,6 +2843,7 @@ export async function runSocialPublishJob(browser, job, helpers) {
 
       // 等待小红书完成素材上传并真正转码就绪：
       // 注意！视频上传时标题框和 submit-disabled="false" 会提前出现，必须同时等到「上传成功 / 重新上传 / 替换视频 / 封面编辑」出现才算真正传完！
+      stage = 'upload_wait';
       const editorDeadline = Date.now() + 180_000;
       let ready = false;
       while (Date.now() < editorDeadline) {
@@ -2708,6 +2875,7 @@ export async function runSocialPublishJob(browser, job, helpers) {
       await clickInViewportExactText(page, '我知道了', 'button, span, div');
       await sleep(400);
 
+      stage = 'fill_form';
       await helpers.reportProgress({ status: 'running', step_text: '素材就绪，正在自动填写小红书标题、正文与话题…' });
       const titleInput = page.locator('input[placeholder*="填写标题"], input.d-text').first();
       if (await titleInput.isVisible().catch(() => false)) {
@@ -2797,8 +2965,11 @@ export async function runSocialPublishJob(browser, job, helpers) {
           return false;
         };
 
+        stage = 'submit_click';
         const clicked = await clickXhsPublishBar();
         if (!clicked) throw new Error(`未找到小红书「${isDraft ? '暂存离开' : '发布'}」按钮`);
+
+        stage = 'submit_verify';
 
         if (!isDraft) {
           // 最多等待 18 秒确认真实发出（若 6 秒后仍停在编辑页且无报错，可能视频刚结束后台校验，补点一次）
@@ -2840,18 +3011,44 @@ export async function runSocialPublishJob(browser, job, helpers) {
       }
     }
 
-    // ── 平台 3：B 站创作中心 ──────────────────────────────────────────────────
+    // ── 平台 3：B 站创作中心（双比例封面上传 + 必填创作声明 + 全量接口/Toast 闭环验真）──────
     if (platform === 'bilibili') {
+      // 预先屏蔽 B 站「信息填完后，就可投稿！」引导气泡并清理陈旧本地未提交提醒，防止遮挡交互
+      await page
+        .evaluate(() => {
+          try {
+            localStorage.setItem('bili_videoup_submit_auto_tips', '1');
+          } catch {
+            // ignore
+          }
+        })
+        .catch(() => {});
+      await clickFirstVisible(page, [
+        '.entrance-tip :text("不用了")',
+        'button:has-text("不用了")',
+        'span:has-text("不用了")',
+      ]).catch(() => {});
+
       const found = await waitUploadInputOrRecover('video', { timeoutMs: 20_000 });
       const targetFrame = found.frame;
 
+      stage = 'upload_video';
       await helpers.reportProgress({ status: 'running', step_text: '正在向 B 站创作中心上传 1080p 视频…' });
       await found.input.setInputFiles(localFiles[0]);
 
+      stage = 'upload_wait';
       const editorDeadline = Date.now() + 210_000;
       let ready = false;
       while (Date.now() < editorDeadline) {
         if (await helpers.isCancelled()) throw new Error('任务已取消');
+        // 若 preupload 阶段触发 B 站 601 短信风控验证，立即交由老板放行而非死等超时
+        const midSec = await detectSecurityAcrossFrames(page);
+        if (midSec.matched) {
+          stage = 'security_verify';
+          await waitIfSecurityPrompt(platform, page, helpers);
+          stage = 'upload_wait';
+          continue;
+        }
         const hasTitle = await targetFrame.locator('input[placeholder*="标题"]').first().isVisible().catch(() => false);
         const doneUpload = await targetFrame
           .evaluate(() => /上传完成|更换视频|100%/.test(document.body?.innerText || ''))
@@ -2860,17 +3057,156 @@ export async function runSocialPublishJob(browser, job, helpers) {
           ready = true;
           break;
         }
-        await sleep(3000);
+        await sleep(2500);
       }
       if (!ready) throw new Error('等待 B 站视频上传完成超时');
+      await sleep(2000);
 
-      await helpers.reportProgress({ status: 'running', step_text: '上传完成，正在填写 B 站标题、标签与简介…' });
-      const titleInput = targetFrame.locator('input[placeholder*="标题"]').first();
-      if (await titleInput.isVisible().catch(() => false)) {
-        await titleInput.fill(titleText).catch(() => {});
+      // 1) 封面必填门禁：若系统未自动生成主封面（.cover-empty / 添加封面），自动打开双比例封面编辑器上传 4:3 + 16:9 封面
+      stage = 'fill_cover';
+      const needsCover = await targetFrame
+        .evaluate(() => Boolean(document.querySelector('.cover-empty')))
+        .catch(() => false);
+      if (needsCover) {
+        await helpers.reportProgress({
+          status: 'running',
+          step_text: '正在为 B 站稿件上传 4:3 与 16:9 双比例高清封面…',
+        });
+        const coverFile = await prepareBilibiliCoverFile(job.cover_url, localFiles[0], tmpDir);
+        if (!coverFile) {
+          throw new Error('B 站主封面为空且无法获取/提取封面图，已中止提交');
+        }
+        const addCoverBtn = targetFrame.locator('.cover-empty-pill, .cover-empty, span:has-text("添加封面")').first();
+        await addCoverBtn.scrollIntoViewIfNeeded().catch(() => {});
+        await addCoverBtn.click({ timeout: 8000 });
+        await sleep(1200);
+
+        const imgInput43 = targetFrame
+          .locator('.cover-editor input[type="file"][accept*="image"], input[type="file"][accept*="image"]')
+          .first();
+        if ((await imgInput43.count().catch(() => 0)) === 0) {
+          throw new Error('已打开 B 站封面制作弹窗，但未找到图片上传控件');
+        }
+        await imgInput43.setInputFiles(coverFile);
+        await sleep(2000);
+
+        // 切到「个人空间封面（16:9）」确认双比例均已装载（B 站 handleSubmit 强校验 4:3 与 16:9 两个编辑器均非空）
+        const tab169 = targetFrame
+          .locator('.cover-editor :text("个人空间封面（16:9）"), .cover-editor :text("16:9")')
+          .first();
+        if (await tab169.isVisible().catch(() => false)) {
+          await tab169.click().catch(() => {});
+          await sleep(1000);
+          const imgInputs169 = targetFrame.locator('.cover-editor input[type="file"][accept*="image"]');
+          const cnt169 = await imgInputs169.count().catch(() => 0);
+          if (cnt169 > 0) {
+            await imgInputs169.last().setInputFiles(coverFile).catch(() => {});
+            await sleep(2000);
+          }
+        }
+
+        const coverDoneBtn = targetFrame.locator('.cover-editor .button.submit').first();
+        if (!(await coverDoneBtn.isVisible().catch(() => false))) {
+          throw new Error('未找到 B 站封面制作弹窗的「完成」按钮');
+        }
+        await coverDoneBtn.click({ timeout: 8000 });
+        await sleep(1500);
+
+        // 若弹出「检测到 16:9 封面未修改」确认弹窗，点击「确认同步」后再点一次「完成」
+        const syncConfirmBtn = page
+          .locator('button:has-text("确认同步"), .bcc-button:has-text("确认同步")')
+          .first();
+        if (await syncConfirmBtn.isVisible().catch(() => false)) {
+          await syncConfirmBtn.click({ timeout: 5000 }).catch(() => {});
+          await sleep(1500);
+          if (await coverDoneBtn.isVisible().catch(() => false)) {
+            await coverDoneBtn.click({ timeout: 8000 }).catch(() => {});
+          }
+        }
+
+        // 等待封面编辑器上传至 archive.biliimg.com 并关闭弹窗
+        const coverCloseDeadline = Date.now() + 15_000;
+        while (Date.now() < coverCloseDeadline) {
+          const dlgVisible = await targetFrame.locator('.cover-editor').isVisible().catch(() => false);
+          if (!dlgVisible) break;
+          await sleep(500);
+        }
+        await sleep(600);
+        const stillEmptyCover = await targetFrame
+          .evaluate(() => Boolean(document.querySelector('.cover-empty')))
+          .catch(() => false);
+        if (stillEmptyCover) {
+          throw new Error('B 站封面上传未生效（仍显示「添加封面」），请检查封面分辨率（须 >= 960x600）或现场截图');
+        }
       }
+
+      // 2) 填写必填项：标题 + 创作声明 + 分区兜底 + 标签 + 简介
+      stage = 'fill_form';
+      await helpers.reportProgress({ status: 'running', step_text: '上传与封面就绪，正在填写 B 站标题、创作声明、标签与简介…' });
+      const titleInput = targetFrame.locator('input[placeholder*="标题"]').first();
+      if (!(await titleInput.isVisible().catch(() => false))) {
+        throw new Error('B 站投稿页未找到标题输入框');
+      }
+      await titleInput.scrollIntoViewIfNeeded().catch(() => {});
+      await titleInput.fill(titleText);
+      const actualTitle = await titleInput.inputValue().catch(() => '');
+      if (!actualTitle.trim()) {
+        throw new Error('B 站稿件标题写入失败（回读为空）');
+      }
+
+      // B 站 2026 新增必填项「* 创作声明」（首次投稿无本地缓存时默认空，直接导致 checkArchive 拒收不发请求！）
+      const csContainer = targetFrame.locator('.creation-statement-container').first();
+      if (await csContainer.isVisible().catch(() => false)) {
+        const csInput = csContainer.locator('input.bcc-select-input-inner').first();
+        const curCs = (await csInput.inputValue().catch(() => '')).trim();
+        if (!curCs) {
+          const csWrap = csContainer.locator('.bcc-select-input-wrap').first();
+          await csWrap.scrollIntoViewIfNeeded().catch(() => {});
+          await csWrap.click({ timeout: 6000 });
+          await sleep(500);
+          const optNoMark = csContainer.locator('.bcc-option:has-text("内容无需标注")').first();
+          const optFirst = csContainer.locator('.bcc-option').first();
+          if (await optNoMark.isVisible().catch(() => false)) {
+            await optNoMark.click({ timeout: 5000 });
+          } else if (await optFirst.isVisible().catch(() => false)) {
+            await optFirst.click({ timeout: 5000 });
+          }
+          await sleep(400);
+          const afterCs = (await csInput.inputValue().catch(() => '')).trim();
+          if (!afterCs) {
+            throw new Error('B 站必填项「创作声明」选择失败（下拉仍为空）');
+          }
+        }
+      }
+
+      // 若「* 分区」为空或显示「请选择」，兜底选择「游戏」分区
+      const emptyCategory = await targetFrame
+        .evaluate(() => {
+          const el = document.querySelector('.select-controller, .human-type-container .bcc-select-input-inner');
+          if (!el) return false;
+          const v = (el.value || el.innerText || '').trim();
+          return !v || /请选择/.test(v);
+        })
+        .catch(() => false);
+      if (emptyCategory) {
+        const catTrigger = targetFrame
+          .locator('.human-type-container .bcc-select-input-wrap, .select-controller')
+          .first();
+        if (await catTrigger.isVisible().catch(() => false)) {
+          await catTrigger.click({ timeout: 5000 }).catch(() => {});
+          await sleep(400);
+          await targetFrame
+            .locator('.bcc-option:has-text("游戏"), .drop-list-v2-item:has-text("游戏"), [class*="type-item"]:has-text("游戏")')
+            .first()
+            .click({ timeout: 5000 })
+            .catch(() => {});
+          await sleep(300);
+        }
+      }
+
       const tagInput = targetFrame.locator('input[placeholder*="按回车键Enter创建标签"], input[placeholder*="标签"]').first();
       if (await tagInput.isVisible().catch(() => false)) {
+        await tagInput.scrollIntoViewIfNeeded().catch(() => {});
         for (const t of cleanTags.slice(0, 6)) {
           await tagInput.fill(t).catch(() => {});
           await targetFrame.page().keyboard.press('Enter').catch(() => {});
@@ -2895,60 +3231,295 @@ export async function runSocialPublishJob(browser, job, helpers) {
         await sleep(200);
         await targetFrame.page().keyboard.insertText(fullBody).catch(() => {});
       }
-      await sleep(1200);
+      await sleep(1000);
+
+      // 关掉可能悬在「立即投稿」正上方的蓝色新手提示气泡（.submit-auto-tips）
+      const dismissBiliTips = async () => {
+        await targetFrame
+          .evaluate(() => {
+            const closeBtn = document.querySelector(
+              '.submit-auto-tips .close, .submit-auto-tips [class*="close"], .submit-auto-tips svg',
+            );
+            if (closeBtn && typeof closeBtn.click === 'function') closeBtn.click();
+          })
+          .catch(() => {});
+      };
+      await dismissBiliTips();
 
       // 若此时已经弹出 B 站短信安全验证（.base-verify.sms-verify），先移交老板完成短信验证放行
+      stage = 'security_verify';
       await waitIfSecurityPrompt(platform, page, helpers);
 
-      const actionBtn = isDraft
-        ? targetFrame.locator('span:has-text("存草稿"), button:has-text("存草稿")').first()
-        : targetFrame.locator('span.submit-add, span:has-text("立即投稿"), button:has-text("立即投稿")').first();
-      if (!(await actionBtn.isVisible().catch(() => false))) {
-        throw new Error(`未找到 B 站「${isDraft ? '存草稿' : '立即投稿'}」按钮`);
-      }
-      await actionBtn.scrollIntoViewIfNeeded().catch(() => {});
-      await sleep(300);
-      try {
-        await actionBtn.click({ timeout: 10_000 });
-      } catch (clickErr) {
-        // 若点击瞬间被 B 站官方「请完成短信验证」遮罩拦住，立即切入人机短信验证放行（绝不 30s 死等报错）
-        const sec = await detectSecurityAcrossFrames(page);
-        if (!sec.matched) throw clickErr;
-      }
-      await sleep(2200);
-      const passedSecurity = await waitIfSecurityPrompt(platform, page, helpers);
-      if (passedSecurity) {
-        await sleep(2000);
-        // 短信验证通过后，若 B 站未自动完成投稿且仍停在投稿页，补点一次「立即投稿」
-        const stillOnForm = await targetFrame
-          .evaluate(() => /立即投稿/.test(document.body?.innerText || '') && !/稿件投递成功|投稿成功/.test(document.body?.innerText || ''))
-          .catch(() => false);
-        if (stillOnForm && (await actionBtn.isVisible().catch(() => false))) {
-          await actionBtn.click({ timeout: 8000 }).catch(() => {});
-          await sleep(2000);
+      // 3) 监听 B 站真实投稿 / 存草稿接口（POST /x/vu/web/add/v3 & /x/vupre/web/draft/add）+ 页面级 Toast 捕获器
+      let biliApiOk = false;
+      let biliApiCode = null;
+      let biliApiError = '';
+      let biliBvid = '';
+      let biliAid = '';
+      const onBiliResp = async (res) => {
+        const u = res.url();
+        const isSubmitApi = /\/x\/vu\/web\/add(?:\/v3)?(?:$|\?)/i.test(u);
+        const isDraftApi = /\/x\/vupre\/web\/draft\/(?:add|update)(?:$|\?)/i.test(u);
+        if ((!isSubmitApi && !isDraftApi) || res.request().method() !== 'POST') return;
+        const httpStatus = res.status();
+        try {
+          const j = await res.json();
+          const code = typeof j?.code === 'number' ? j.code : Number(j?.code ?? -1);
+          const msg = String(j?.message || j?.msg || '').trim();
+          biliApiCode = code;
+          console.log(
+            `[bili-submit-api] http=${httpStatus} code=${code} msg="${msg}" bvid=${j?.data?.bvid || ''} url=${u.split('?')[0]}`,
+          );
+          if (code === 0) {
+            biliApiOk = true;
+            biliApiError = '';
+            biliBvid = String(j?.data?.bvid || '').trim();
+            biliAid = String(j?.data?.aid || '').trim();
+          } else if (code === 601) {
+            // 601 = B 站官方风控验证触发（CaptchaLoader 会弹短信/图形验证，通过后前端自动重提 submitVideoAPI）
+            biliApiError = '';
+          } else {
+            biliApiError = `[code=${code}] ${msg || 'B 站投稿接口返回拒绝'}`;
+          }
+        } catch {
+          if (httpStatus === 412) {
+            biliApiError = '[http=412] 检测到提交内容存在安全风险，请修改后重试';
+          } else if (httpStatus >= 400) {
+            biliApiError = `[http=${httpStatus}] B 站投稿接口异常`;
+          }
         }
+      };
+      page.on('response', onBiliResp);
+
+      // 在主文档和目标帧注入轻量 Toast 捕获器，确保 5 秒闪现的 $toastError 绝不漏掉
+      for (const f of new Set([page.mainFrame(), targetFrame])) {
+        await f
+          .evaluate(() => {
+            if (window.__lgBiliToastInstalled) return;
+            window.__lgBiliToastInstalled = true;
+            window.__lgBiliToasts = [];
+            const record = (node) => {
+              if (!node || node.nodeType !== 1) return;
+              const cls = String(node.className || '');
+              if (/(bcc-message|bili-message|bcc-notify|toast|error-tip|risk-captcha-toast)/i.test(cls)) {
+                const t = (node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
+                if (t && t.length <= 160 && !window.__lgBiliToasts.includes(t)) {
+                  window.__lgBiliToasts.push(t);
+                }
+              }
+            };
+            const obs = new MutationObserver((muts) => {
+              for (const m of muts) {
+                for (const n of m.addedNodes || []) {
+                  record(n);
+                  if (n?.querySelectorAll) {
+                    n.querySelectorAll('[class*="message"], [class*="toast"], [class*="notify"]').forEach(record);
+                  }
+                }
+              }
+            });
+            obs.observe(document.body || document.documentElement, { childList: true, subtree: true });
+          })
+          .catch(() => {});
       }
 
-      // B 站投稿后回执验真（防缺分区/缺标签/标题超限被静默忽略）
-      const biliDeadline = Date.now() + 20_000;
-      let biliDone = false;
-      while (Date.now() < biliDeadline) {
-        const st = await targetFrame
-          .evaluate(() => ({ url: location.href, txt: document.body?.innerText || '' }))
-          .catch(() => ({ url: page.url(), txt: '' }));
-        const errM = st.txt.match(/(请选择[^。\n]{0,16}|请填写标题|请添加标签|投稿失败[^。\n]{0,24}|标题不能超过[^。\n]{0,16})/);
-        if (errM) throw new Error(`B 站投稿页校验拦阻：${errM[1]}`);
-        if (
-          /稿件投递成功|投稿成功|草稿已保存|保存草稿成功/.test(st.txt) ||
-          (st.url.includes('member.bilibili.com') && !st.url.includes('/upload/video'))
-        ) {
-          biliDone = true;
-          break;
+      const collectBiliState = async () => {
+        const frames = [...new Set([page.mainFrame(), targetFrame])];
+        let mergedText = '';
+        const mergedToasts = [];
+        let curUrl = page.url();
+        for (const f of frames) {
+          const snap = await f
+            .evaluate(() => {
+              const liveToasts = [
+                ...document.querySelectorAll('.bcc-message, .bili-message, .bcc-notify, [class*="toast"]'),
+              ]
+                .map((el) => (el.innerText || '').replace(/\s+/g, ' ').trim())
+                .filter((t) => t && t.length <= 160);
+              const recorded = Array.isArray(window.__lgBiliToasts) ? window.__lgBiliToasts : [];
+              return {
+                url: location.href,
+                txt: document.body?.innerText || '',
+                toasts: [...new Set([...recorded, ...liveToasts])],
+              };
+            })
+            .catch(() => ({ url: '', txt: '', toasts: [] }));
+          if (snap.url) curUrl = snap.url;
+          if (snap.txt) mergedText += `\n${snap.txt}`;
+          for (const t of snap.toasts) {
+            if (!mergedToasts.includes(t)) mergedToasts.push(t);
+          }
         }
-        await sleep(1500);
-      }
-      if (!biliDone) {
-        throw new Error(`已点击 B 站「${isDraft ? '存草稿' : '立即投稿'}」，但未检测到投稿成功回执，请查看现场截图`);
+        return { url: curUrl, bodyText: mergedText, toasts: mergedToasts };
+      };
+
+      try {
+        stage = 'submit_click';
+        const actionBtn = isDraft
+          ? targetFrame.locator('span.submit-draft, span:has-text("存草稿"), button:has-text("存草稿")').first()
+          : targetFrame.locator('span.submit-add, span:has-text("立即投稿"), button:has-text("立即投稿")').first();
+        if (!(await actionBtn.isVisible().catch(() => false))) {
+          throw new Error(`未找到 B 站「${isDraft ? '存草稿' : '立即投稿'}」按钮`);
+        }
+        await dismissBiliTips();
+        await actionBtn.scrollIntoViewIfNeeded().catch(() => {});
+        await sleep(300);
+        await helpers.reportProgress({
+          status: 'running',
+          step_text: isDraft ? '正在保存 B 站稿件草稿并核验回执…' : '正在提交 B 站投稿并核验接口回执…',
+        });
+        try {
+          await actionBtn.click({ timeout: 10_000 });
+        } catch (clickErr) {
+          // 若点击瞬间被 B 站官方「请完成短信验证」遮罩拦住，立即切入人机短信验证放行（绝不 30s 死等报错）
+          const sec = await detectSecurityAcrossFrames(page);
+          if (!sec.matched) throw clickErr;
+        }
+        await sleep(2200);
+
+        stage = 'security_verify';
+        const passedSecurity = await waitIfSecurityPrompt(platform, page, helpers);
+        if (passedSecurity) {
+          // B 站 submitVideoAPI 在 601 短信通过后会自动携带 captcha_token 重发 POST /x/vu/web/add/v3，
+          // 先等 4.5 秒让官方自动重提落地，避免盲目二次点击产生竞态！
+          const autoRetryDeadline = Date.now() + 4500;
+          while (Date.now() < autoRetryDeadline) {
+            if (biliApiOk || biliApiError) break;
+            const snap = await collectBiliState();
+            const preCheck = evaluateBilibiliPostSubmit(
+              { ...snap, apiOk: biliApiOk, apiCode: biliApiCode, apiError: biliApiError },
+              { isDraft },
+            );
+            if (preCheck.done || preCheck.failed) break;
+            await sleep(500);
+          }
+
+          // 若等待后仍停在编辑页、未收到成功/错误回执且按钮非「提交中...」，安全补点一次
+          const stillIdleOnForm = await targetFrame
+            .evaluate(() => {
+              const btn = document.querySelector('span.submit-add');
+              const txt = document.body?.innerText || '';
+              const loading = Boolean(btn?.classList?.contains('btn-loading')) || /提交中/.test(btn?.innerText || '');
+              return !loading && /立即投稿/.test(txt) && !/稿件投递成功|投稿成功/.test(txt);
+            })
+            .catch(() => false);
+          if (!biliApiOk && !biliApiError && stillIdleOnForm && (await actionBtn.isVisible().catch(() => false))) {
+            await dismissBiliTips();
+            await actionBtn.scrollIntoViewIfNeeded().catch(() => {});
+            try {
+              await actionBtn.click({ timeout: 8000 });
+              console.log('[bili-submit] 短信通过后未见自动重提，已补点一次「立即投稿」');
+            } catch (reClickErr) {
+              console.warn(`[bili-submit] 短信通过后补点「立即投稿」失败: ${reClickErr.message}`);
+            }
+            await sleep(2000);
+          }
+        }
+
+        // 4) B 站投稿后闭环回执验真（全帧文本 + Toast 捕获 + 真实 POST API 状态码 + 二次风控自动接管）
+        stage = 'submit_verify';
+        let biliDeadline = Date.now() + 25_000;
+        let biliDone = false;
+        while (Date.now() < biliDeadline) {
+          if (await helpers.isCancelled()) throw new Error('任务已取消');
+          const secNow = await detectSecurityAcrossFrames(page);
+          if (secNow.matched) {
+            stage = 'security_verify';
+            await waitIfSecurityPrompt(platform, page, helpers);
+            stage = 'submit_verify';
+            biliApiCode = null;
+            biliDeadline = Date.now() + 25_000;
+            continue;
+          }
+          const snap = await collectBiliState();
+          const check = evaluateBilibiliPostSubmit(
+            {
+              ...snap,
+              apiOk: biliApiOk,
+              apiCode: biliApiCode,
+              apiError: biliApiError,
+              hasSecurityModal: secNow.matched,
+            },
+            { isDraft },
+          );
+          if (check.needsSecurity) {
+            await sleep(1000);
+            continue;
+          }
+          if (check.failed) {
+            throw new Error(`B 站投稿页校验拦阻：${check.error}`);
+          }
+          if (check.done) {
+            biliDone = true;
+            break;
+          }
+          await sleep(1500);
+        }
+        if (!biliDone) {
+          const lastSnap = await collectBiliState().catch(() => ({ toasts: [] }));
+          const toastHint = lastSnap.toasts?.length ? `（页面提示：${lastSnap.toasts.slice(-2).join(' / ')}）` : '';
+          throw new Error(
+            `已点击 B 站「${isDraft ? '存草稿' : '立即投稿'}」，但 25 秒内未收到投稿接口回执或成功页${toastHint}，请查看现场截图`,
+          );
+        }
+
+        // 5) 实证核验稿件 BV 号并立刻回流 B 站最新作品列表到经分大盘
+        if (!isDraft) {
+          stage = 'verify_bilibili_archive';
+          if (biliBvid) {
+            verifiedFeedId = biliBvid;
+          }
+          try {
+            const arch = await page.evaluate(async () => {
+              const r = await fetch(
+                'https://member.bilibili.com/x/web/archives?status=is_pubing,pubed,not_pubed&pn=1&ps=10',
+                { credentials: 'include' },
+              );
+              return r.json();
+            });
+            const list = Array.isArray(arch?.data?.arc_audits) ? arch.data.arc_audits : [];
+            if (!verifiedFeedId && list.length > 0) {
+              const firstBvid = String(list[0]?.Archive?.bvid || '').trim();
+              if (firstBvid) verifiedFeedId = firstBvid;
+            }
+            if (list.length > 0 && typeof helpers.pushAccountSync === 'function') {
+              const freshPosts = list.slice(0, 15).map((item) => {
+                const a = item?.Archive || {};
+                const s = item?.stat || {};
+                return {
+                  feed_id: String(a.bvid || a.aid || ''),
+                  title: String(a.title || '').trim(),
+                  description: String(a.desc || '').trim(),
+                  create_time: Number(a.ctime || 0) * 1000,
+                  status_label: String(a.state_desc || '审核中'),
+                  play_count: Number(s.view || 0),
+                  like_count: Number(s.like || 0),
+                  comment_count: Number(s.reply || 0),
+                  forward_count: Number(s.share || 0),
+                  fav_count: Number(s.favorite || 0),
+                  cover_url: String(a.cover || ''),
+                };
+              });
+              await helpers
+                .pushAccountSync({
+                  platform: 'bilibili',
+                  account_key: accountKey,
+                  nickname: saved?.nickname || 'B 站 UP 主',
+                  feeds_count: Number(arch?.data?.page?.count || freshPosts.length),
+                  session_alive: true,
+                  recent_posts: freshPosts,
+                })
+                .catch(() => {});
+            }
+          } catch {
+            // non-fatal; biliApiOk / success page already confirmed submission
+          }
+          if (!verifiedFeedId && biliAid) {
+            verifiedFeedId = `av${biliAid}`;
+          }
+        }
+      } finally {
+        page.off('response', onBiliResp);
       }
     }
 

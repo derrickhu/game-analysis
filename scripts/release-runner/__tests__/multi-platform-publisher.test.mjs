@@ -12,6 +12,7 @@ import {
   computeVerifyModalClip,
   computeXhsPublishBtnClickPoint,
   dedupeStorageCookies,
+  evaluateBilibiliPostSubmit,
   evaluateDouyinEditorReadiness,
   evaluateDouyinPostSubmit,
   evaluatePlatformAuthTruth,
@@ -20,6 +21,7 @@ import {
   inspectVerifyModalText,
   matchesFileInputAccept,
   normalizePublisherPlatform,
+  parseBilibiliVerifyResponse,
   pickVerifyLeafCandidate,
   sanitizePlatformTitle,
   splitDouyinCaptionAndTags,
@@ -459,4 +461,98 @@ test('findMatchingDouyinWork confirms real newly published aweme_id and ignores 
     },
   );
   assert.equal(missing, null);
+});
+
+test('parseBilibiliVerifyResponse parses gaia-vgate sendMsg, validate is_valid=0, and error codes', () => {
+  const sent = parseBilibiliVerifyResponse('https://api.bilibili.com/x/gaia-vgate/v1/sendMsg?csrf=abc', {
+    code: 0,
+    message: '0',
+    data: { cooldown_time: 60 },
+  });
+  assert.equal(sent.code, 0);
+  assert.equal(sent.isValid, true);
+  assert.equal(sent.cooldownSec, 60);
+
+  // B 站短信校验失败时外层仍返 code=0，但 data.is_valid=0，必须判定为失败！
+  const wrongCode = parseBilibiliVerifyResponse('https://api.bilibili.com/x/gaia-vgate/v2/validate', {
+    code: 0,
+    message: '0',
+    data: { is_valid: 0 },
+  });
+  assert.equal(wrongCode.code, -1);
+  assert.equal(wrongCode.isValid, false);
+  assert.match(wrongCode.message, /验证码/);
+
+  const validCode = parseBilibiliVerifyResponse('https://api.bilibili.com/x/gaia-vgate/v2/validate', {
+    code: 0,
+    message: '0',
+    data: { is_valid: 1 },
+  });
+  assert.equal(validCode.code, 0);
+  assert.equal(validCode.isValid, true);
+
+  const rateLimited = parseBilibiliVerifyResponse('https://api.bilibili.com/x/gaia-vgate/v1/sendMsg', {
+    code: 140002,
+    message: '短信发送已达今日上限',
+  });
+  assert.equal(rateLimited.code, 140002);
+  assert.equal(rateLimited.isValid, false);
+  assert.match(rateLimited.message, /今日上限/);
+});
+
+test('evaluateBilibiliPostSubmit catches cover/statement blockers, 601 captcha, API success, and avoids benign copy false positives', () => {
+  // 真实复现 Job #22 根因 1 & 2：缺封面 / 缺创作声明的瞬时 Toast 拦截
+  const missingCover = evaluateBilibiliPostSubmit({
+    url: 'https://member.bilibili.com/platform/upload/video/frame',
+    bodyText: '基本设置 分区 游戏 标签 水浒 立即投稿',
+    toasts: ['请先上传封面'],
+  });
+  assert.equal(missingCover.done, false);
+  assert.equal(missingCover.failed, true);
+  assert.match(missingCover.error, /请先上传封面/);
+
+  const missingStatement = evaluateBilibiliPostSubmit({
+    url: 'https://member.bilibili.com/platform/upload/video/frame',
+    bodyText: '基本设置 创作声明 分区 游戏 立即投稿',
+    toasts: ['请添加创作声明'],
+  });
+  assert.equal(missingStatement.done, false);
+  assert.equal(missingStatement.failed, true);
+  assert.match(missingStatement.error, /请添加创作声明/);
+
+  // 601 风控验证触发时必须走 needsSecurity 而非误报失败
+  const needSms = evaluateBilibiliPostSubmit({
+    url: 'https://member.bilibili.com/platform/upload/video/frame',
+    bodyText: '基本设置 立即投稿',
+    apiCode: 601,
+  });
+  assert.equal(needSms.needsSecurity, true);
+  assert.equal(needSms.failed, false);
+  assert.equal(needSms.done, false);
+
+  // 正常编辑页静态文案（含「可选择距离当前最早≥5分钟…」）不得误判报错
+  const idleForm = evaluateBilibiliPostSubmit({
+    url: 'https://member.bilibili.com/platform/upload/video/frame',
+    bodyText: '定时发布 (可选择距离当前最早≥5分钟/最晚≤15天的时间) 信息填完后，就可投稿！ 存草稿 立即投稿',
+    toasts: [],
+  });
+  assert.equal(idleForm.failed, false);
+  assert.equal(idleForm.done, false);
+
+  // 真实接口返回 code=0 或成功页判定为成功
+  const apiSucceeded = evaluateBilibiliPostSubmit({
+    url: 'https://member.bilibili.com/platform/upload/video/frame',
+    bodyText: '提交中...',
+    apiOk: true,
+  });
+  assert.equal(apiSucceeded.done, true);
+  assert.equal(apiSucceeded.failed, false);
+
+  // 掉线跳登录页必须 Fail-Closed
+  const bounced = evaluateBilibiliPostSubmit({
+    url: 'https://passport.bilibili.com/login',
+    bodyText: '扫码登录 密码登录',
+  });
+  assert.equal(bounced.done, false);
+  assert.equal(bounced.failed, true);
 });
