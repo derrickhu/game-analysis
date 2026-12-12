@@ -22,6 +22,15 @@ import {
 } from '../player-feedback';
 import { enqueueReleaseAutomationJob, isRunnerOnlineForPlatform } from '../release-runner';
 import { syncTapTapFeedbackForStudio } from '../taptap-feedback';
+import { syncWechatFeedbackForStudio, wechatFeedbackApiEnabled } from '../wechat-feedback';
+
+const syncServices = {
+  wechat: syncWechatFeedbackForStudio,
+  taptap: syncTapTapFeedbackForStudio,
+  online: isRunnerOnlineForPlatform,
+  enqueue: enqueueReleaseAutomationJob,
+  ingest: ingestPlayerFeedbackBatch,
+};
 
 // 游戏内直达反馈公开接口防刷限流（每 IP + 游戏 60 秒最多 5 条）
 const clientFeedbackRateMap = new Map<string, number[]>();
@@ -46,7 +55,7 @@ function checkClientFeedbackRateLimit(key: string): boolean {
  *   - /api/client/feedback    全 15 游客户端直达意见反馈上报接口（免 BasicAuth，带防刷限流）
  *   - /api/ai/v1/feedback     AI Agent 只读语义接口，方便策划/研发 Agent 直接读取已筛选玩家反馈
  */
-export async function registerPlayerFeedbackRoutes(app: FastifyInstance): Promise<void> {
+export async function registerPlayerFeedbackRoutes(app: FastifyInstance, sync = syncServices): Promise<void> {
   // 1. 本机执行器推送采集到的多渠道玩家反馈（微信游戏圈 + 微信官方用户反馈 + 视频号评论等）
   app.post('/api/manage/feedback/ingest', async (request, reply) => {
     const body = (request.body || {}) as {
@@ -58,10 +67,13 @@ export async function registerPlayerFeedbackRoutes(app: FastifyInstance): Promis
     if (!body.game_key) {
       return reply.code(400).send({ ok: false, error: '缺少 game_key' });
     }
-    const res = await ingestPlayerFeedbackBatch({
+    // 旧执行器仍会捎带工单。保留去重入库，但不能让网页会话状态覆盖官方接口结果。
+    const res = await sync.ingest({
       game_key: body.game_key,
       items: body.items,
-      channels: body.channels,
+      channels: wechatFeedbackApiEnabled() && Array.isArray(body.channels)
+        ? body.channels.filter(channel => channel.source !== 'wechat_mp_feedback')
+        : body.channels,
     });
     if (res.inserted > 0 && body.auto_ai_triage !== false) {
       void runAiTriageForFeedback({ game_key: res.game_key, force_recheck: false, limit: 60 }).catch(() => {});
@@ -163,64 +175,59 @@ export async function registerPlayerFeedbackRoutes(app: FastifyInstance): Promis
     return { ok: true, digest };
   });
 
-  // 7. 一键同步全渠道舆情：云端直连拉取 TapTap 评价 + 派发本机执行器跨全游拉取微信游戏圈/用户反馈/视频号
+  // 7. 单独同步微信用户反馈不检查执行器；旧版全渠道按钮也优先调用同一官方接口。
   app.post('/api/manage/feedback/sync-now', async (request, reply) => {
-    const body = (request.body || {}) as { game_key?: string; actor?: string };
+    const body = (request.body || {}) as { game_key?: string; actor?: string; source?: string };
     const rawKey = String(body.game_key || 'all').trim();
     const isAll = !rawKey || rawKey === 'all';
-    const canonical = isAll ? 'all' : resolveCanonicalGameKey(rawKey) || rawKey;
+    const canonical = isAll ? 'all' : resolveCanonicalGameKey(rawKey);
     const desc = isAll ? null : getGameDescriptor(canonical);
-
-    // 7a) 云端直接拉取 TapTap 公网评价（不依赖本机 Mac）
-    const taptapRes = await syncTapTapFeedbackForStudio(isAll ? 'all' : canonical).catch(() => ({
-      ok: false,
-      games_scanned: 0,
-      total_fetched: 0,
-      total_inserted: 0,
-      details: [],
-    }));
-
-    // 7b) 派发 Mac 本机执行器跨全部 15 款游戏拉取微信游戏圈 + 官方用户反馈 + 视频号评论
-    const online = await isRunnerOnlineForPlatform('wechat');
-    if (!online) {
-      if (taptapRes.games_scanned > 0) {
-        return {
-          ok: true,
-          job: null,
-          taptap: taptapRes,
-          message: `已完成 TapTap 云端同步（扫描 ${taptapRes.games_scanned} 款，新增 ${taptapRes.total_inserted} 条）；本机微信执行器当前离线，上线后将自动补齐微信游戏圈。`,
-        };
-      }
-      return reply.code(503).send({
-        ok: false,
-        error: '本机受托执行器当前离线，请在 Mac 保持 cn.luckygua.release-runner 运行后重试',
-      });
+    if (!isAll && !desc) return reply.code(400).send({ ok: false, error: '无效游戏标识' });
+    if (body.source && body.source !== 'all' && body.source !== 'wechat_mp_feedback') {
+      return reply.code(400).send({ ok: false, error: '不支持该同步渠道' });
     }
 
-    const job = await enqueueReleaseAutomationJob({
-      game_key: isAll ? 'petTower' : canonical,
-      platform: 'wechat',
-      app_id: desc?.wechatAppId || '',
-      version: isAll ? 'ALL' : '',
-      action: 'sync_feedback',
-      options: { sync_all_games: isAll },
-      actor: String(body.actor || '管理员'),
-      source: 'web',
-    });
+    const official = sync.wechat(canonical).catch(() => ({
+      ok: false, partial: false, enabled: true, message: '微信官方反馈同步异常',
+      games_scanned: 0, total_fetched: 0, total_inserted: 0, details: [],
+    }));
+    if (body.source === 'wechat_mp_feedback') {
+      const wechat_feedback = await official;
+      const { ok, partial, message } = wechat_feedback;
+      const result = { ok, partial, message, wechat_feedback, job: null };
+      return ok || partial ? result : reply.code(503).send({ ...result, error: message });
+    }
 
-    const tapNote =
-      taptapRes.games_scanned > 0
-        ? `（TapTap 已同步 ${taptapRes.games_scanned} 款 / ${taptapRes.total_fetched} 条）`
-        : '';
-
-    return {
-      ok: true,
-      job,
-      taptap: taptapRes,
-      message: isAll
-        ? `已派发全工作室 15 游微信游戏圈与用户反馈全量同步${tapNote}，预计 10-25 秒完成`
-        : `已派发「${desc?.displayName || canonical}」最新舆情同步${tapNote}`,
+    const dispatch = async () => {
+      if (!await sync.online('wechat')) return { job: null, runner: 'offline', note: '执行器离线，游戏圈未同步' };
+      const job = await sync.enqueue({
+        game_key: isAll ? 'petTower' : canonical,
+        platform: 'wechat',
+        app_id: desc?.wechatAppId || '',
+        version: isAll ? 'ALL' : '',
+        action: 'sync_feedback',
+        options: { sync_all_games: isAll },
+        actor: String(body.actor || '管理员'),
+        source: 'web',
+      });
+      return { job: { id: job.id }, runner: 'queued', note: '游戏圈同步已排队' };
     };
+    const [wechat_feedback, taptap, { job, runner, note }] = await Promise.all([
+      official,
+      sync.taptap(canonical).catch(() => ({
+        ok: false, games_scanned: 0, total_fetched: 0, total_inserted: 0, details: [],
+      })),
+      dispatch().catch(() => ({ job: null, runner: 'error', note: '游戏圈同步派发失败' })),
+    ]);
+    const tapOk = taptap.details.filter(d => d.status === 'ok').length;
+    const tapFailed = !taptap.ok || tapOk < taptap.games_scanned;
+    const tapNote = tapFailed ? `TapTap 部分或全部失败（成功 ${tapOk} 款）`
+      : tapOk ? `TapTap 新增 ${taptap.total_inserted} 条` : '';
+    const ok = wechat_feedback.ok || wechat_feedback.partial || tapOk > 0 || !!job;
+    const partial = ok && (!wechat_feedback.ok || tapFailed || !job);
+    const message = [wechat_feedback.message, tapNote, note].filter(Boolean).join('；');
+    const result = { ok, partial, job, runner, taptap, wechat_feedback, message };
+    return ok ? result : reply.code(503).send({ ...result, error: message });
   });
 
   // 8. 管理员快速录入外部渠道舆情（抖音评论 / 小红书 / B站 / 玩家群 / 客服反馈统一汇入 AI 规划闭环）

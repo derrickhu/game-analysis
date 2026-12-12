@@ -27,6 +27,7 @@ import type {
 } from '../shared/player-feedback';
 import { getMysqlPool } from './db';
 import { listWechatMpSessionSnapshots } from './release-runner';
+import { feedbackDeviceInfo, redactFeedbackText } from './wechat-feedback-privacy';
 
 let feedbackTablesEnsured = false;
 
@@ -122,7 +123,7 @@ function safeJsonParse<T>(raw: unknown, fallback: T): T {
 }
 
 function mapFeedbackRow(r: Record<string, unknown>): PlayerFeedbackItemRecord {
-  return {
+  const item: PlayerFeedbackItemRecord = {
     id: Number(r.id),
     game_key: String(r.game_key || ''),
     source: (String(r.source || 'wechat_game_circle') as FeedbackSource),
@@ -156,6 +157,31 @@ function mapFeedbackRow(r: Record<string, unknown>): PlayerFeedbackItemRecord {
     synced_at: Number(r.synced_at || 0),
     created_at: Number(r.created_at || 0),
     updated_at: Number(r.updated_at || 0),
+  };
+  // 兼容旧执行器已入库的工单：不回传身份、附件或可能带联系方式的历史分诊原文。
+  if (!isWechatTicket(item.source, item.external_id)) return item;
+  return {
+    ...item,
+    ...redactedTicketFields(item),
+    ai_summary: redactFeedbackText(item.ai_summary),
+    ai_action_suggestion: redactFeedbackText(item.ai_action_suggestion),
+  };
+}
+
+function isWechatTicket(source: FeedbackSource, id: string): boolean {
+  return source === 'wechat_mp_feedback' && id.startsWith('mp_fb_');
+}
+
+function redactedTicketFields(item: IngestFeedbackItemInput) {
+  return {
+    title: redactFeedbackText(item.title),
+    content: redactFeedbackText(item.content),
+    author_name: '微信玩家',
+    author_openid: '',
+    author_avatar: '',
+    author_tags: [],
+    media_urls: [],
+    device_info: feedbackDeviceInfo(item.device_info),
   };
 }
 
@@ -323,27 +349,52 @@ export interface IngestFeedbackChannelStatusInput {
   message?: string;
 }
 
-export async function ingestPlayerFeedbackBatch(input: {
+interface FeedbackBatch {
   game_key: string;
   items?: IngestFeedbackItemInput[];
   channels?: IngestFeedbackChannelStatusInput[];
-}): Promise<{ ok: boolean; game_key: string; inserted: number; updated: number; total_processed: number }> {
+}
+
+export async function ingestPlayerFeedbackBatch(input: FeedbackBatch, options?: { atomic?: boolean }) {
   await ensurePlayerFeedbackTables();
   const gameKey = resolveCanonicalGameKey(input.game_key);
   if (!gameKey) throw new Error(`无效游戏标识: ${input.game_key}`);
 
   const pool = await getMysqlPool();
+  if (!options?.atomic) return writeFeedbackBatch(pool, gameKey, input);
+
+  // 官方接口按游戏提交：后续页失败仍保存已拉取页，写库失败则回滚该游戏，避免虚报新增数。
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const result = await writeFeedbackBatch(connection, gameKey, input);
+    await connection.commit();
+    return result;
+  } catch (error) {
+    await connection.rollback().catch(() => {});
+    throw error;
+  } finally {
+    connection.release();
+  }
+}
+
+async function writeFeedbackBatch(
+  pool: Pick<Awaited<ReturnType<typeof getMysqlPool>>, 'query'>,
+  gameKey: string,
+  input: FeedbackBatch,
+) {
   const now = Date.now();
   const items = Array.isArray(input.items) ? input.items : [];
   let inserted = 0;
   let updated = 0;
   const insertedBySource = new Map<string, number>();
 
-  for (const raw of items) {
-    const extId = String(raw.external_id || '').trim().slice(0, 128);
-    const source = (String(raw.source || 'wechat_game_circle').trim() as FeedbackSource);
+  for (const item of items) {
+    const extId = String(item.external_id || '').trim().slice(0, 128);
+    const source = (String(item.source || 'wechat_game_circle').trim() as FeedbackSource);
     if (!extId) continue;
 
+    const raw = isWechatTicket(source, extId) ? { ...item, ...redactedTicketFields(item) } : item;
     const itemType = (String(raw.item_type || 'post').trim() as FeedbackItemType);
     const title = String(raw.title || '').trim().slice(0, 250);
     const content = String(raw.content || '').trim().slice(0, 12000);

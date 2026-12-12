@@ -24,7 +24,9 @@ import {
 } from '../shared/game-release';
 import { getGameDescriptor, resolveCanonicalGameKey } from '../shared/games';
 import { getMysqlPool } from './db';
-import { fetchWechatLiveVersionSnapshot } from './wechat-open-platform';
+import type { PoolConnection } from 'mysql2/promise';
+import { existingIntent, isRead, verifiedReceipt } from './wechat-capabilities';
+import { auditState, normalizeWechatVersion } from './wechat-release-policy';
 
 const RUNNER_ONLINE_TTL_MS = 45_000;
 const JOB_STALE_TIMEOUT_MS = 12 * 60_000;
@@ -96,6 +98,16 @@ export async function ensureReleaseRunnerTables(): Promise<void> {
         updated_at BIGINT NOT NULL
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
+    // 以游戏为粒度串行入队。与实际发版任务分开，空队列也有可锁定的行。
+    await pool.query(`CREATE TABLE IF NOT EXISTS release_job_lanes (
+      game_key VARCHAR(64) NOT NULL, platform VARCHAR(24) NOT NULL,
+      PRIMARY KEY(game_key,platform)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS wx_helper_observations (
+      game_key VARCHAR(64) NOT NULL PRIMARY KEY, helper_runner_id VARCHAR(96) NOT NULL,
+      helper_checked_at BIGINT NOT NULL, helper_error VARCHAR(512) NOT NULL DEFAULT '',
+      helper_drafts TEXT, helper_version VARCHAR(32) NOT NULL DEFAULT ''
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
     runnerTablesReady = true;
   })().finally(() => {
     runnerTablesPromise = null;
@@ -142,14 +154,29 @@ function mapJobRow(row: Record<string, unknown>, opts?: { omitLargeImages?: bool
   };
 }
 
+async function transaction<T>(work: (conn: PoolConnection) => Promise<T>): Promise<T> {
+  const conn = await (await getMysqlPool()).getConnection();
+  try {
+    await conn.beginTransaction();
+    const value = await work(conn);
+    await conn.commit();
+    return value;
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally { conn.release(); }
+}
+
 async function expireStaleJobs(): Promise<void> {
   const pool = await getMysqlPool();
   const now = Date.now();
   const cutoff = now - JOB_STALE_TIMEOUT_MS;
   await pool.query(
     `UPDATE release_automation_jobs
-        SET status = 'failed',
-            error_message = IF(error_message = '', '执行器超时未响应（超过 12 分钟），请确认本机 Runner 运行正常后重试', error_message),
+        SET status = IF(platform='wechat' AND action NOT IN ('sync_status','sync_feedback')
+              AND status <> 'pending', 'needs_review', 'failed'),
+            step_text = IF(status='needs_review','结果待核实，请勿重复执行','任务已超时'),
+            error_message = IF(status='needs_review','执行中断，请先核对微信实际结果','等待执行器超时，未取得结果'),
             qr_image_data_url = NULL,
             finished_at = ?,
             updated_at = ?
@@ -244,6 +271,7 @@ export async function enqueueReleaseAutomationJob(input: {
   test_channel?: string;
   action: ReleaseAutomationAction;
   options?: {
+    build_id?: string;
     auto_publish?: boolean;
     gray_percent?: number;
     target_version?: string;
@@ -269,45 +297,47 @@ export async function enqueueReleaseAutomationJob(input: {
   const actor = String(input.actor || '管理员').trim().slice(0, 64);
   const source = input.source || 'miniprogram';
   const now = Date.now();
-  const pool = await getMysqlPool();
-
-  // 取消同一游戏+同平台残留的旧未完成任务，避免重复并发点击冲突
-  await pool.query(
-    `UPDATE release_automation_jobs
-        SET status = 'cancelled',
-            error_message = '已被新的发版指令替代',
-            qr_image_data_url = NULL,
-            finished_at = ?,
-            updated_at = ?
-      WHERE game_key = ? AND platform = ? AND status IN ('pending', 'awaiting_scan')`,
-    [now, now, gameKey, platform],
-  );
-
-  const platLabel = platform === 'douyin' ? '抖音开放平台' : '微信公众平台';
-  const [ins] = await pool.query(
-    `INSERT INTO release_automation_jobs (
-       release_id, game_key, display_name, platform, app_id, version, description, test_channel,
-       action, options_json, status, step_text, actor, source, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
-    [
-      input.release_id ?? null,
-      gameKey,
-      displayName,
-      platform,
-      appId,
-      version,
-      description,
-      testChannel,
-      input.action,
-      JSON.stringify(input.options || {}),
-      `指令已入队，等待本机发版执行器连接${platLabel}…`,
-      actor,
-      source,
-      now,
-      now,
-    ],
-  );
-  const jobId = Number((ins as { insertId: number }).insertId);
+  const jobId = await transaction(async pool => {
+    await pool.query(`INSERT INTO release_job_lanes (game_key,platform) VALUES (?,?)
+      ON DUPLICATE KEY UPDATE game_key=VALUES(game_key)`, [gameKey, platform]);
+    const [rows] = await pool.query(
+      `SELECT * FROM release_automation_jobs WHERE game_key=? AND platform=?
+         AND status IN ('pending','running','awaiting_scan','needs_review') ORDER BY created_at FOR UPDATE`,
+      [gameKey, platform]);
+    const prior = existingIntent((rows as Record<string, unknown>[]).map(r => mapJobRow(r)), {
+      release_id: input.release_id ?? null, action: input.action, version, app_id: appId,
+      description, test_channel: testChannel, options: input.options || {},
+    });
+    if (prior) return prior.id;
+    if (platform === 'wechat' && !isRead(input.action) && process.env.WECHAT_RELEASE_WRITES === '0') {
+      throw new Error('微信版本操作已暂停，请在官方入口核实');
+    }
+    const platLabel = platform === 'douyin' ? '抖音开放平台' : '微信公众平台';
+    const [ins] = await pool.query(
+      `INSERT INTO release_automation_jobs (
+         release_id, game_key, display_name, platform, app_id, version, description, test_channel,
+         action, options_json, status, step_text, actor, source, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+      [
+        input.release_id ?? null,
+        gameKey,
+        displayName,
+        platform,
+        appId,
+        version,
+        description,
+        testChannel,
+        input.action,
+        JSON.stringify(input.options || {}),
+        `指令已入队，等待本机发版执行器连接${platLabel}…`,
+        actor,
+        source,
+        now,
+        now,
+      ],
+    );
+    return Number((ins as { insertId: number }).insertId);
+  });
   return (await getAutomationJobById(jobId))!;
 }
 
@@ -317,6 +347,15 @@ export async function getAutomationJobById(jobId: number): Promise<ReleaseAutoma
   const [rows] = await pool.query(`SELECT * FROM release_automation_jobs WHERE id = ? LIMIT 1`, [jobId]);
   const first = (rows as Array<Record<string, unknown>>)[0];
   return first ? mapJobRow(first) : null;
+}
+
+export async function listActiveReleaseJobs() {
+  await ensureReleaseRunnerTables();
+  const [rows] = await (await getMysqlPool()).query(`SELECT id,game_key,display_name,platform,version,
+    action,status,step_text,release_id,updated_at,created_at FROM release_automation_jobs
+    WHERE status IN ('pending','running','awaiting_scan','needs_review')
+    AND action NOT IN ('sync_status','sync_feedback') ORDER BY created_at DESC`);
+  return (rows as Record<string,unknown>[]).map(r => mapJobRow(r, { omitLargeImages: true }));
 }
 
 export async function listAutomationJobsForGame(
@@ -333,13 +372,15 @@ export async function listAutomationJobsForGame(
     ? await pool.query(
         `SELECT * FROM release_automation_jobs
           WHERE game_key = ? AND platform = ?
-          ORDER BY created_at DESC LIMIT ?`,
+          ORDER BY (status IN ('pending','running','awaiting_scan','needs_review')) DESC,
+            (action NOT IN ('sync_status','sync_feedback')) DESC, created_at DESC LIMIT ?`,
         [gameKey, platform, safeLimit],
       )
     : await pool.query(
         `SELECT * FROM release_automation_jobs
           WHERE game_key = ?
-          ORDER BY created_at DESC LIMIT ?`,
+          ORDER BY (status IN ('pending','running','awaiting_scan','needs_review')) DESC,
+            (action NOT IN ('sync_status','sync_feedback')) DESC, created_at DESC LIMIT ?`,
         [gameKey, safeLimit],
       );
   return (rows as Array<Record<string, unknown>>).map((r) => {
@@ -362,10 +403,12 @@ export async function claimNextAutomationJob(input: {
   const pool = await getMysqlPool();
   const placeholders = plats.map(() => '?').join(', ');
   const [rows] = await pool.query(
-    `SELECT id FROM release_automation_jobs
+    `SELECT id FROM release_automation_jobs j
       WHERE status = 'pending' AND platform IN (${placeholders})
+      AND (platform <> 'wechat' OR action IN ('sync_status','sync_feedback') OR
+        (? = 1 AND EXISTS (SELECT 1 FROM release_runner_hosts h WHERE h.runner_id=? AND h.version='2.0.0')))
       ORDER BY created_at ASC LIMIT 1`,
-    plats,
+    [...plats, process.env.WECHAT_RELEASE_WRITES === '0' ? 0 : 1, runnerId],
   );
   const first = (rows as Array<Record<string, unknown>>)[0];
   if (!first) return null;
@@ -380,6 +423,15 @@ export async function claimNextAutomationJob(input: {
   if (Number((upd as { affectedRows?: number }).affectedRows || 0) === 0) {
     return null;
   }
+  const claimed = await getAutomationJobById(jobId);
+  if (claimed?.platform === 'wechat' && !isRead(claimed.action)) {
+    if (!(await validTarget(claimed, pool))) {
+      await updateAutomationJobProgress(jobId, {
+        runner_id: runnerId, status: 'failed', error_message: '版本、验收或构建已变化，未执行，请重新核对',
+      });
+      return null;
+    }
+  }
   await pool.query(
     `UPDATE release_runner_hosts SET busy_job_id = ?, last_heartbeat_at = ?, updated_at = ? WHERE runner_id = ?`,
     [jobId, now, now, runnerId],
@@ -387,10 +439,29 @@ export async function claimNextAutomationJob(input: {
   return getAutomationJobById(jobId);
 }
 
-export async function cancelAutomationJob(jobId: number, actor = '管理员'): Promise<ReleaseAutomationJobRecord> {
+async function validTarget(job: ReleaseAutomationJobRecord, db: Pick<PoolConnection, 'query'>, lock = false) {
+  if (!job.app_id || job.app_id !== getGameDescriptor(job.game_key)?.wechatAppId ||
+    !normalizeWechatVersion(job.version)) return false;
+  if (job.action === 'rollback') return job.options.target_version === job.version;
+  if (!job.release_id || !job.options.build_id) return false;
+  const stage = job.action === 'submit_audit' ? 'trial_verified' : job.action === 'undo_audit' ? 'audit_submitted' : 'audit_approved';
+  const [r] = await db.query(
+    `SELECT id FROM game_releases WHERE id=? AND game_key=? AND platform='wechat' AND version=?
+      AND BINARY COALESCE(NULLIF(build_id,''),CONCAT('legacy:',id))=? AND wx_build_conflict=0 AND stage=?
+      AND ((qa_status='approved' AND qa_checked_at>=created_at AND qa_reviewer<>'' AND qa_notes<>'提审时自动确认验收')
+        OR ?='undo_audit') ${lock ? 'FOR UPDATE' : ''}`,
+    [job.release_id, job.game_key, job.version, job.options.build_id, stage, job.action]);
+  return Array.isArray(r) && r.length === 1;
+}
+
+export async function cancelAutomationJob(jobId: number, actor = '管理员', confirmedNotExecuted = false): Promise<ReleaseAutomationJobRecord> {
   await ensureReleaseRunnerTables();
   const job = await getAutomationJobById(jobId);
   if (!job) throw new Error(`未找到发版任务 #${jobId}`);
+  if (job.status === 'needs_review' && !confirmedNotExecuted) throw new Error('请先确认微信侧未执行');
+  if (job.platform === 'wechat' && !isRead(job.action) && ['running','awaiting_scan'].includes(job.status)) {
+    throw new Error('操作已交给微信，请在官方入口取消或等待结果，不能仅在本地解除');
+  }
   const now = Date.now();
   const pool = await getMysqlPool();
   await pool.query(
@@ -401,8 +472,8 @@ export async function cancelAutomationJob(jobId: number, actor = '管理员'): P
             qr_image_data_url = NULL,
             finished_at = ?,
             updated_at = ?
-      WHERE id = ? AND status IN ('pending', 'running', 'awaiting_scan')`,
-    [`由 ${actor} 在移动端取消`, now, now, jobId],
+      WHERE id = ? AND status = ? AND status IN ('pending','running','awaiting_scan','needs_review')`,
+    [`${actor} ${job.status === 'needs_review' ? '已确认微信未执行并解除' : '已取消'}`, now, now, jobId, job.status],
   );
   return (await getAutomationJobById(jobId))!;
 }
@@ -421,83 +492,92 @@ export async function updateAutomationJobProgress(
   },
 ): Promise<ReleaseAutomationJobRecord> {
   await ensureReleaseRunnerTables();
-  const existing = await getAutomationJobById(jobId);
-  if (!existing) throw new Error(`未找到发版任务 #${jobId}`);
-  if (existing.status === 'cancelled') return existing;
+  await transaction(async pool => {
+    const [rows] = await pool.query(`SELECT * FROM release_automation_jobs WHERE id=? FOR UPDATE`, [jobId]);
+    const row = (rows as Record<string,unknown>[])[0];
+    if (!row) throw new Error(`未找到发版任务 #${jobId}`);
+    const existing = mapJobRow(row);
+    if (!input.runner_id || input.runner_id !== existing.runner_id) throw new Error('任务执行器不匹配');
+    if (!['running','awaiting_scan'].includes(existing.status)) return;
+    const now = Date.now();
+    let nextStatus = input.status || existing.status;
+    if (!['running','awaiting_scan','succeeded','failed','needs_review'].includes(nextStatus)) {
+      throw new Error('无效的执行状态');
+    }
+    if (existing.platform === 'wechat' && nextStatus === 'succeeded' && !isRead(existing.action)
+      && (!verifiedReceipt(existing, input.live_snapshot ?? null) || !await validTarget(existing, pool, true))) {
+      nextStatus = 'needs_review';
+      input = { ...input, step_text: '结果待核实', error_message: '回执或目标构建不匹配，请核对微信实际结果' };
+    }
+    const isFinal = nextStatus !== 'running' && nextStatus !== 'awaiting_scan';
 
-  const pool = await getMysqlPool();
-  const now = Date.now();
-  const nextStatus = input.status || existing.status;
-  const isFinal = nextStatus === 'succeeded' || nextStatus === 'failed' || nextStatus === 'cancelled';
+    const nextQr =
+      nextStatus === 'awaiting_scan'
+        ? input.qr_image_data_url !== undefined
+          ? String(input.qr_image_data_url || '')
+          : existing.qr_image_data_url
+        : '';
+    const nextShot =
+      input.result_screenshot_data_url !== undefined
+        ? String(input.result_screenshot_data_url || '')
+        : existing.result_screenshot_data_url;
+    const nextSnapshot =
+      input.live_snapshot !== undefined ? input.live_snapshot : existing.live_snapshot;
 
-  const nextQr =
-    nextStatus === 'awaiting_scan'
-      ? input.qr_image_data_url !== undefined
-        ? String(input.qr_image_data_url || '')
-        : existing.qr_image_data_url
-      : '';
-  const nextShot =
-    input.result_screenshot_data_url !== undefined
-      ? String(input.result_screenshot_data_url || '')
-      : existing.result_screenshot_data_url;
-  const nextSnapshot =
-    input.live_snapshot !== undefined ? input.live_snapshot : existing.live_snapshot;
-
-  await pool.query(
-    `UPDATE release_automation_jobs
-        SET status = ?,
-            step_text = ?,
-            scan_hint = ?,
-            qr_image_data_url = ?,
-            result_screenshot_data_url = ?,
-            live_snapshot_json = ?,
-            error_message = ?,
-            finished_at = CASE WHEN ? = 1 THEN COALESCE(finished_at, ?) ELSE finished_at END,
-            updated_at = ?
-      WHERE id = ?`,
-    [
-      nextStatus,
-      String(input.step_text ?? existing.step_text).slice(0, 255),
-      String(input.scan_hint ?? (nextStatus === 'awaiting_scan' ? existing.scan_hint : '')).slice(0, 255),
-      nextQr || null,
-      nextShot || null,
-      nextSnapshot ? JSON.stringify(nextSnapshot) : null,
-      String(input.error_message ?? existing.error_message).slice(0, 990),
-      isFinal ? 1 : 0,
-      now,
-      now,
-      jobId,
-    ],
-  );
-
-  if (isFinal && (input.runner_id || existing.runner_id)) {
     await pool.query(
-      `UPDATE release_runner_hosts SET busy_job_id = NULL, last_heartbeat_at = ?, updated_at = ? WHERE runner_id = ?`,
-      [now, now, input.runner_id || existing.runner_id],
+      `UPDATE release_automation_jobs
+          SET status = ?,
+              step_text = ?,
+              scan_hint = ?,
+              qr_image_data_url = ?,
+              result_screenshot_data_url = ?,
+              live_snapshot_json = ?,
+              error_message = ?,
+              finished_at = CASE WHEN ? = 1 THEN COALESCE(finished_at, ?) ELSE finished_at END,
+              updated_at = ?
+        WHERE id = ?`,
+      [
+        nextStatus,
+        String(input.step_text ?? existing.step_text).slice(0, 255),
+        String(input.scan_hint ?? (nextStatus === 'awaiting_scan' ? existing.scan_hint : '')).slice(0, 255),
+        nextQr || null,
+        nextShot || null,
+        nextSnapshot ? JSON.stringify(nextSnapshot) : null,
+        String(input.error_message ?? existing.error_message).slice(0, 990),
+        isFinal ? 1 : 0,
+        now,
+        now,
+        jobId,
+      ],
     );
-  }
 
-  // 任务成功完成时，自动同步推进 game_releases 台账与审计日志，做到真正端到端闭环
-  if (nextStatus === 'succeeded') {
-    await syncLedgerOnRunnerSuccess(existing, nextSnapshot, now).catch(() => {});
-  } else if (nextStatus === 'failed' && existing.release_id) {
-    await pool
-      .query(
-        `INSERT INTO game_release_logs (game_key, release_id, version, action, actor, source, result, detail, created_at)
-         VALUES (?, ?, ?, ?, ?, 'runner', 'failed', ?, ?)`,
-        [
-          existing.game_key,
-          existing.release_id,
-          existing.version,
-          `runner_${existing.platform}_${existing.action}`,
-          existing.actor,
-          String(input.error_message || '执行失败').slice(0, 950),
-          now,
-        ],
-      )
-      .catch(() => {});
-  }
+    if (isFinal && (input.runner_id || existing.runner_id)) {
+      await pool.query(
+        `UPDATE release_runner_hosts SET busy_job_id = NULL, last_heartbeat_at = ?, updated_at = ? WHERE runner_id = ? AND busy_job_id = ?`,
+        [now, now, existing.runner_id, jobId],
+      );
+    }
 
+    // 任务成功完成时，自动同步推进 game_releases 台账与审计日志，做到真正端到端闭环
+    if (nextStatus === 'succeeded') {
+      await syncLedgerOnRunnerSuccess(existing, nextSnapshot, now, pool);
+    } else if (isFinal && existing.release_id) {
+      await pool
+        .query(
+          `INSERT INTO game_release_logs (game_key, release_id, version, action, actor, source, result, detail, created_at)
+           VALUES (?, ?, ?, ?, ?, 'runner', 'failed', ?, ?)`,
+          [
+            existing.game_key,
+            existing.release_id,
+            existing.version,
+            `runner_${existing.platform}_${existing.action}`,
+            existing.actor,
+            String(input.error_message || '执行失败').slice(0, 950),
+            now,
+          ],
+        );
+    }
+  });
   return (await getAutomationJobById(jobId))!;
 }
 
@@ -505,32 +585,20 @@ async function syncLedgerOnRunnerSuccess(
   job: ReleaseAutomationJobRecord,
   snapshot: ReleaseAutomationLiveSnapshot | null,
   now: number,
+  pool: PoolConnection,
 ): Promise<void> {
-  const pool = await getMysqlPool();
   const relId = job.release_id;
 
   if (job.action === 'submit_audit' && relId) {
     const autoPub = Boolean(job.options?.auto_publish);
-    // 微信提审成功瞬间记录当前微信回滚历史顶部 app_version 基准，用于后续 0 玩家自动感知「已发外网」
-    let baselineAppVer: number | null = null;
-    if (job.platform === 'wechat') {
-      try {
-        const snap = await fetchWechatLiveVersionSnapshot(job.game_key, { forceRefresh: true });
-        const topAppVer = Number(snap.history_versions?.[0]?.app_version || 0);
-        if (topAppVer > 0) baselineAppVer = topAppVer;
-      } catch {
-        // ignore transient fetch failure; next overview/detail refresh backfills baseline
-      }
-    }
     await pool.query(
       `UPDATE game_releases
           SET stage = 'audit_submitted',
               wx_audit_status = ?,
               wx_audit_reason = '',
-              wx_baseline_app_version = COALESCE(?, wx_baseline_app_version),
               updated_at = ?
         WHERE id = ?`,
-      [autoPub ? 'submitted_auto_publish' : 'submitted', baselineAppVer, now, relId],
+      [autoPub ? 'submitted_auto_publish' : 'submitted', now, relId],
     );
   } else if (job.action === 'undo_audit' && relId) {
     await pool.query(
@@ -542,7 +610,7 @@ async function syncLedgerOnRunnerSuccess(
       [now, relId],
     );
   } else if (job.action === 'publish_full' && relId) {
-    const publishedVer = String(snapshot?.online_version || job.version || '').trim().replace(/^v/i, '');
+    const publishedVer = String(snapshot?.online_version || (job.platform === 'douyin' ? job.version : '')).trim().replace(/^v/i, '');
     await pool.query(
       `UPDATE game_releases
           SET stage = 'released',
@@ -553,7 +621,8 @@ async function syncLedgerOnRunnerSuccess(
         WHERE id = ?`,
       [now, now, relId],
     );
-    if (publishedVer) {
+    // 微信发布只更新版本台账，运行时强更/灰度策略由独立入口管理。
+    if (publishedVer && job.platform === 'douyin') {
       await pool.query(
         `INSERT INTO game_release_controls (
            game_key, latest_version, gray_percent, channel, updated_by, updated_at
@@ -585,24 +654,7 @@ async function syncLedgerOnRunnerSuccess(
       [now, job.game_key, job.platform],
     );
   } else if (job.action === 'sync_status' && snapshot) {
-    if (job.platform === 'wechat') {
-      const syncSource = snapshot.sync_source || (snapshot.session_alive === false ? 'wx_helper' : 'mp_session');
-      await recordWechatMpSessionSync({
-        runner_id: job.runner_id || 'runner',
-        game_key: job.game_key,
-        sync_source: syncSource,
-        session_alive: syncSource === 'wx_helper' ? false : snapshot.session_alive !== false,
-        account_name: snapshot.account_name || job.display_name || '',
-        online_version: snapshot.online_version || '',
-        audit_version: snapshot.audit_version || '',
-        audit_status_label: snapshot.audit_status_label || '',
-        audit_reject_reason: snapshot.audit_reject_reason || '',
-        exp_version: snapshot.exp_version || '',
-        draft_versions: snapshot.draft_versions,
-        actor: job.actor,
-        source: 'runner',
-      }).catch(() => {});
-    } else {
+    if (job.platform === 'douyin') {
       if (snapshot.online_version) {
         await pool.query(
           `UPDATE game_releases
@@ -649,23 +701,11 @@ async function syncLedgerOnRunnerSuccess(
     }
   }
 
-  // 微信其它成功操作（发外网/撤审/提审/回滚）若带回了实时 MP 快照，一并更新持久化会话快照
-  if (job.platform === 'wechat' && job.action !== 'sync_status' && snapshot) {
-    await recordWechatMpSessionSync({
-      runner_id: job.runner_id || 'runner',
-      game_key: job.game_key,
-      session_alive: snapshot.session_alive !== false,
-      account_name: snapshot.account_name || job.display_name || '',
-      online_version: snapshot.online_version || '',
-      audit_version: snapshot.audit_version || '',
-      audit_status_label: snapshot.audit_status_label || '',
-      audit_reject_reason: snapshot.audit_reject_reason || '',
-      exp_version: snapshot.exp_version || '',
-      draft_versions: snapshot.draft_versions,
-      skipLedgerReconcile: true,
-      actor: job.actor,
-      source: 'runner',
-    }).catch(() => {});
+  if (job.platform === 'wechat' && snapshot && !['submit_audit','sync_feedback'].includes(job.action)) {
+    await saveObservation({
+      ...snapshot, session_alive: snapshot.session_alive === true, runner_id: job.runner_id,
+      game_key: job.game_key, skipLedgerReconcile: job.action !== 'sync_status',
+    }, pool);
   }
 
   const snapSummary = snapshot
@@ -711,50 +751,43 @@ function mapMpSessionRow(row: Record<string, unknown>): WechatMpSessionSnapshot 
   };
 }
 
-export async function listWechatMpSessionSnapshots(): Promise<Map<string, WechatMpSessionSnapshot>> {
-  await ensureReleaseRunnerTables();
-  const pool = await getMysqlPool();
-  const [rows] = await pool.query(`SELECT * FROM wx_mp_session_snapshots`);
+async function observations(db: Pick<PoolConnection,'query'>, key?: string) {
   const map = new Map<string, WechatMpSessionSnapshot>();
-  for (const r of rows as Array<Record<string, unknown>>) {
-    const snap = mapMpSessionRow(r);
-    if (snap.game_key) map.set(snap.game_key, snap);
+  const where = key ? ' WHERE game_key=?' : '';
+  const args = key ? [key] : [];
+  const [rows] = await db.query('SELECT * FROM wx_mp_session_snapshots' + where, args);
+  for (const row of rows as Record<string,unknown>[]) {
+    const mp = mapMpSessionRow(row);
+    map.set(mp.game_key, mp);
+  }
+  const [helpers] = await db.query('SELECT * FROM wx_helper_observations' + where, args);
+  for (const row of helpers as Record<string,unknown>[]) {
+    const id = String(row.game_key);
+    const mp = map.get(id) || mapMpSessionRow({ game_key: id });
+    mp.helper_checked_at = Number(row.helper_checked_at);
+    mp.helper_error = String(row.helper_error || '');
+    mp.helper_runner_id = String(row.helper_runner_id);
+    if (!mp.helper_error && mp.helper_checked_at >= (mp.last_alive_at || 0)) {
+      mp.draft_versions = safeJsonParse(row.helper_drafts, []);
+      mp.exp_version = String(row.helper_version || '');
+    }
+    map.set(id, mp);
   }
   return map;
 }
 
-export async function getWechatMpSessionSnapshot(gameKeyInput: string): Promise<WechatMpSessionSnapshot | null> {
+export async function listWechatMpSessionSnapshots() {
   await ensureReleaseRunnerTables();
-  const gameKey = resolveCanonicalGameKey(gameKeyInput);
-  const pool = await getMysqlPool();
-  const [rows] = await pool.query(`SELECT * FROM wx_mp_session_snapshots WHERE game_key = ? LIMIT 1`, [gameKey]);
-  const first = (rows as Array<Record<string, unknown>>)[0];
-  return first ? mapMpSessionRow(first) : null;
+  return observations(await getMysqlPool());
 }
 
-/**
- * 接收本机受托 Runner 定期保活/自动巡检推回的微信公众平台（mp.weixin.qq.com）实时三态：
- *   - 线上版本 / 审核版本（审核中 · 过审待发外网 · 审核被驳回 + 原因） / 开发版草稿列表；
- *   - 当 session_alive=true 时，自动与 game_releases 台账对账：
- *       1) 过审（审核通过 / 待发外网）→ 自动把审核中版本翻为 audit_approved；
- *       2) 驳回（审核不通过 / 驳回）→ 自动翻为 rejected 并记录驳回原因；
- *       3) 已上线（online_version 命中）→ 自动翻为 released 并同步运行时 latest_version；
- *       4) 审核中 → 若对应版本还在 trial_uploaded/trial_verified，自动校准为 audit_submitted。
- *   - 当 session_alive=false（会话被微信服务端超时回收）时，仅标记会话已过期，保留上次已知快照且绝不误改台账。
- */
-function compareSemverStr(a: string, b: string): number {
-  const pa = String(a || '').replace(/^v/i, '').split('.').map((x) => Number.parseInt(x, 10) || 0);
-  const pb = String(b || '').replace(/^v/i, '').split('.').map((x) => Number.parseInt(x, 10) || 0);
-  const len = Math.max(pa.length, pb.length);
-  for (let i = 0; i < len; i++) {
-    const da = pa[i] || 0;
-    const db = pb[i] || 0;
-    if (da !== db) return da > db ? 1 : -1;
-  }
-  return 0;
+export async function getWechatMpSessionSnapshot(gameKeyInput: string) {
+  await ensureReleaseRunnerTables();
+  const key = resolveCanonicalGameKey(gameKeyInput);
+  return (await observations(await getMysqlPool(), key)).get(key) || null;
 }
 
-export async function recordWechatMpSessionSync(input: {
+type Observation = {
   runner_id?: string;
   game_key: string;
   sync_source?: 'mp_session' | 'wx_helper';
@@ -764,24 +797,30 @@ export async function recordWechatMpSessionSync(input: {
   audit_version?: string;
   audit_status_label?: string;
   audit_reject_reason?: string;
+  audit_empty?: boolean;
+  gray_version?: string;
+  gray_percent?: number;
   exp_version?: string;
   draft_versions?: WechatMpDraftItem[];
   error?: string;
   skipLedgerReconcile?: boolean;
   actor?: string;
   source?: ReleaseActionSource;
-}): Promise<{ ok: true; snapshot: WechatMpSessionSnapshot; transitions: string[] }> {
+};
+
+export async function recordWechatMpSessionSync(input: Observation) {
   await ensureReleaseRunnerTables();
+  return transaction(pool => saveObservation(input, pool));
+}
+
+async function saveObservation(input: Observation, pool: PoolConnection) {
   const gameKey = resolveCanonicalGameKey(input.game_key);
-  if (!gameKey) throw new Error('缺少 game_key');
-  const pool = await getMysqlPool();
+  if (!gameKey || !getGameDescriptor(gameKey)?.wechatAppId) throw new Error('未配置的微信游戏');
   const now = Date.now();
   const runnerId = String(input.runner_id || 'runner').trim().slice(0, 96);
   const isHelperOnly = input.sync_source === 'wx_helper';
-  const prev = await getWechatMpSessionSnapshot(gameKey);
-  const alive = isHelperOnly ? Boolean(prev?.session_alive) : Boolean(input.session_alive);
-
-  const cleanVer = (v?: string) => String(v || '').trim().replace(/^v/i, '').slice(0, 32);
+  const alive = input.session_alive === true && !input.error && !isHelperOnly;
+  const cleanVer = (v?: string) => normalizeWechatVersion(String(v || ''));
   const incomingDrafts: WechatMpDraftItem[] = Array.isArray(input.draft_versions)
     ? input.draft_versions
         .filter((d) => d && d.version)
@@ -794,44 +833,29 @@ export async function recordWechatMpSessionSync(input: {
         }))
     : [];
 
-  let onlineVer: string;
-  let auditVer: string;
-  let auditLabel: string;
-  let auditReason: string;
-  let expVer: string;
-  let drafts: WechatMpDraftItem[];
-  let lastError: string;
-  let lastAliveAt: number | null;
-  const accountName = String(input.account_name || prev?.account_name || '').trim().slice(0, 128);
-
+  const transitions: string[] = [];
   if (isHelperOnly) {
-    // 全局 1 登免扫码通道（minigame-helper）：仅补充更新开发版与草稿列表，绝不覆盖/破坏独立 MP 会话状态与线上/审核态
-    onlineVer = prev?.online_version || '';
-    auditVer = prev?.audit_version || '';
-    auditLabel = prev?.audit_status_label || '';
-    auditReason = prev?.audit_reject_reason || '';
-    const incomingExp = cleanVer(input.exp_version);
-    const prevExp = prev?.exp_version || '';
-    expVer =
-      incomingExp && (!prev?.session_alive || !prevExp || compareSemverStr(incomingExp, prevExp) > 0)
-        ? incomingExp
-        : prevExp;
-    drafts =
-      incomingDrafts.length > 0 && (!prev?.session_alive || !(prev?.draft_versions?.length))
-        ? incomingDrafts
-        : prev?.draft_versions || [];
-    lastError = prev?.last_error || '';
-    lastAliveAt = prev?.last_alive_at ?? null;
-  } else {
-    onlineVer = alive ? cleanVer(input.online_version) : prev?.online_version || '';
-    auditVer = alive ? cleanVer(input.audit_version) : prev?.audit_version || '';
-    auditLabel = alive ? String(input.audit_status_label || '').trim().slice(0, 64) : prev?.audit_status_label || '';
-    auditReason = alive ? String(input.audit_reject_reason || '').trim().slice(0, 500) : prev?.audit_reject_reason || '';
-    expVer = alive ? cleanVer(input.exp_version) : prev?.exp_version || '';
-    drafts = alive && Array.isArray(input.draft_versions) ? incomingDrafts : prev?.draft_versions || [];
-    lastError = alive ? '' : String(input.error || '微信公众平台会话已过期，请重新扫码登录一次').trim().slice(0, 500);
-    lastAliveAt = alive ? now : prev?.last_alive_at ?? null;
+    const version = cleanVer(input.exp_version);
+    const valid = !input.error && version && incomingDrafts.some(d => d.version === version);
+    await pool.query(`INSERT INTO wx_helper_observations
+      (game_key,helper_runner_id,helper_checked_at,helper_error,helper_drafts,helper_version)
+      VALUES (?,?,?,?,?,?) ON DUPLICATE KEY UPDATE helper_runner_id=VALUES(helper_runner_id),
+      helper_checked_at=VALUES(helper_checked_at), helper_error=VALUES(helper_error),
+      helper_drafts=VALUES(helper_drafts), helper_version=VALUES(helper_version)`,
+      [gameKey,runnerId,now,valid ? '' : '助手查询未成功，请核对游戏授权',JSON.stringify(incomingDrafts),version]);
+    return { ok: true, snapshot: (await observations(pool,gameKey)).get(gameKey)!, transitions };
   }
+  const [rows] = await pool.query('SELECT * FROM wx_mp_session_snapshots WHERE game_key=? FOR UPDATE', [gameKey]);
+  const prev = mapMpSessionRow((rows as Record<string,unknown>[])[0] || {});
+  const accountName = String(input.account_name || prev.account_name).trim().slice(0, 128);
+  const onlineVer = alive ? cleanVer(input.online_version) : prev.online_version;
+  const auditVer = alive ? cleanVer(input.audit_version) : prev.audit_version;
+  const auditLabel = alive ? String(input.audit_status_label || '').trim().slice(0, 64) : prev.audit_status_label;
+  const auditReason = alive ? String(input.audit_reject_reason || '').trim().slice(0, 500) : prev.audit_reject_reason;
+  const expVer = alive ? cleanVer(input.exp_version) : prev.exp_version;
+  const drafts = alive && Array.isArray(input.draft_versions) ? incomingDrafts : prev.draft_versions;
+  const lastError = alive ? '' : '微信版本管理查询失败，请核对授权';
+  const lastAliveAt = alive ? now : prev.last_alive_at;
 
   await pool.query(
     `INSERT INTO wx_mp_session_snapshots (
@@ -871,184 +895,47 @@ export async function recordWechatMpSessionSync(input: {
     ],
   );
 
-  const transitions: string[] = [];
-  if (!isHelperOnly && alive && !input.skipLedgerReconcile) {
-    const actor = String(input.actor || 'MP自动巡检').trim().slice(0, 64);
-    const src = input.source || 'runner';
-
-    const isApproved = /通过|待发布|待发外网/.test(auditLabel);
-    const isRejected = /驳回|不通过|拒绝/.test(auditLabel);
-    const isInAudit = /审核中|审中/.test(auditLabel) && !isApproved && !isRejected;
-    const sameVerReauditedApproved = Boolean(isApproved && auditVer && onlineVer && auditVer === onlineVer);
-
-    // 1. 线上版本已更新 → 自动推进对应版本为 released（若同一版本号恰好再次过审待发布，则优先保持 audit_approved 便于继续点发布）
-    if (onlineVer && !sameVerReauditedApproved) {
-      const [rUpd] = await pool.query(
-        `UPDATE game_releases
-            SET stage = 'released',
-                qa_status = CASE WHEN qa_status = 'pending' THEN 'approved' ELSE qa_status END,
-                wx_audit_status = 'released',
-                wx_audit_reason = '',
-                gray_percent = 0,
-                released_at = COALESCE(released_at, ?),
-                updated_at = ?
-          WHERE game_key = ? AND platform = 'wechat' AND version = ?
-            AND stage IN ('trial_uploaded', 'trial_verified', 'audit_submitted', 'audit_approved', 'gray_releasing')`,
-        [now, now, gameKey, onlineVer],
-      );
-      if (Number((rUpd as { affectedRows?: number }).affectedRows || 0) > 0) {
+  // 缺失的审核区、开发版或线上号均不是撤回、过审或发版凭据。
+  if (alive && !input.skipLedgerReconcile) {
+    const audit = auditState(auditLabel);
+    const liveEvidence = { ...input, session_alive: true, sync_source: 'mp_session' as const };
+    const [pending] = await pool.query(`SELECT * FROM release_automation_jobs WHERE game_key=?
+      AND platform='wechat' AND status='needs_review'
+      AND action IN ('submit_audit','publish_full','publish_gray','undo_audit','rollback') FOR UPDATE`, [gameKey]);
+    for (const row of pending as Record<string,unknown>[]) {
+      const job = mapJobRow(row);
+      const confirmed = job.action === 'submit_audit' ? audit && auditVer === job.version
+        : verifiedReceipt(job, liveEvidence);
+      if (!confirmed || !await validTarget(job, pool, true)) continue;
+      await syncLedgerOnRunnerSuccess(job, null, now, pool);
+      await pool.query(`UPDATE release_automation_jobs SET status='succeeded', step_text='微信回读已核实',
+        error_message='', updated_at=?,finished_at=? WHERE id=?`, [now, now, job.id]);
+      transitions.push(`confirmed:${job.id}`);
+    }
+    if (audit && auditVer && !(audit === 'approved' && auditReason)) {
+      const stage = audit === 'approved' ? 'audit_approved' : audit === 'rejected' ? 'rejected' : 'audit_submitted';
+      const [res] = await pool.query(`UPDATE game_releases SET stage=?,wx_audit_status=?,wx_audit_reason=?,updated_at=?
+        WHERE game_key=? AND platform='wechat' AND version=? AND wx_build_conflict=0 AND qa_status='approved'
+        AND qa_checked_at>=created_at AND qa_reviewer<>'' AND stage=?`,
+        [stage,audit,auditReason,now,gameKey,auditVer,audit === 'submitted' ? 'trial_verified' : 'audit_submitted']);
+      if ((res as {affectedRows:number}).affectedRows) {
+        transitions.push(`${stage}:v${auditVer}`);
+        await pool.query(`INSERT INTO game_release_logs (game_key,version,action,actor,source,result,detail,created_at)
+          VALUES (?,?,?,'微信版本核验','runner','ok',?,?)`, [gameKey,auditVer,`mp_${stage}`,auditLabel,now]);
+      }
+    } else if (onlineVer && input.audit_empty === true && !auditVer && !auditLabel && !input.gray_version && !input.gray_percent) {
+      // 仅当 MP 明确回读到目标版本已全量上线且审核区明确为空时，将已过审/灰度中的记录推进为 released（不改动运行时强更配置）
+      const [res] = await pool.query(`UPDATE game_releases SET stage='released',wx_audit_status='released',gray_percent=0,
+        released_at=COALESCE(released_at,?),updated_at=?
+        WHERE game_key=? AND platform='wechat' AND version=? AND wx_build_conflict=0 AND qa_status='approved'
+        AND qa_checked_at>=created_at AND qa_reviewer<>'' AND stage IN ('audit_approved','gray_releasing')`,
+        [now,now,gameKey,onlineVer]);
+      if ((res as {affectedRows:number}).affectedRows) {
         transitions.push(`released:v${onlineVer}`);
-        await pool.query(
-          `INSERT INTO game_release_controls (
-             game_key, latest_version, gray_percent, channel, updated_by, updated_at
-           ) VALUES (?, ?, 0, 'release', ?, ?)
-           ON DUPLICATE KEY UPDATE
-             latest_version = VALUES(latest_version),
-             gray_percent = 0,
-             channel = 'release',
-             updated_by = VALUES(updated_by),
-             updated_at = VALUES(updated_at)`,
-          [gameKey, onlineVer, actor, now],
-        ).catch(() => {});
-        await pool.query(
-          `INSERT INTO game_release_logs (game_key, release_id, version, action, actor, source, result, detail, created_at)
-           VALUES (?, NULL, ?, 'mp_auto_sync_released', ?, ?, 'ok', ?, ?)`,
-          [gameKey, onlineVer, actor, src, `微信 MP 自动巡检确认 v${onlineVer} 已上线外网`, now],
-        ).catch(() => {});
-      }
-    }
-
-    // 2. 严格按微信 MP 真实 auditVer 对齐「审核中 / 过审待发外网 / 审核驳回」，严禁跨版本号串改！
-    const ensureAuditRowStage = async (
-      targetStage: 'audit_submitted' | 'audit_approved' | 'rejected',
-      wxStatus: string,
-      reason: string,
-      allowFromReleased: boolean,
-    ): Promise<boolean> => {
-      if (!auditVer) return false;
-      const fromStages = allowFromReleased
-        ? `('trial_uploaded', 'trial_verified', 'audit_submitted', 'audit_approved', 'rejected', 'released')`
-        : `('trial_uploaded', 'trial_verified', 'audit_submitted', 'audit_approved', 'rejected')`;
-      const [u1] = await pool.query(
-        `UPDATE game_releases
-            SET stage = ?,
-                qa_status = CASE WHEN qa_status = 'pending' THEN 'approved' ELSE qa_status END,
-                wx_audit_status = ?,
-                wx_audit_reason = ?,
-                updated_at = ?
-          WHERE game_key = ? AND platform = 'wechat' AND version = ?
-            AND stage IN ${fromStages}
-            AND stage <> ?`,
-        [targetStage, wxStatus, reason, now, gameKey, auditVer, targetStage],
-      );
-      if (Number((u1 as { affectedRows?: number }).affectedRows || 0) > 0) {
-        return true;
-      }
-      // 检查该版本号是否已在库里（已处于目标状态则无需重复插入）
-      const [existingRows] = await pool.query(
-        `SELECT id, stage FROM game_releases WHERE game_key = ? AND platform = 'wechat' AND version = ? LIMIT 1`,
-        [gameKey, auditVer],
-      );
-      if (Array.isArray(existingRows) && existingRows.length > 0) {
-        return false;
-      }
-      // 库里尚无该版本号记录（如人工在开发者工具上传提审），自动补建一条以精确匹配微信 MP 真实状态
-      await pool.query(
-        `INSERT INTO game_releases (
-           game_key, platform, version, description, stage, qa_status, wx_audit_status, wx_audit_reason,
-           uploaded_by, created_at, updated_at
-         ) VALUES (?, 'wechat', ?, ?, ?, 'approved', ?, ?, 'wx-mp-sync', ?, ?)`,
-        [gameKey, auditVer, `从微信公众平台同步的审核版本 v${auditVer}`, targetStage, wxStatus, reason, now, now],
-      );
-      return true;
-    };
-
-    if (isApproved && auditVer) {
-      const changed = await ensureAuditRowStage('audit_approved', 'approved', '', true);
-      if (changed) {
-        transitions.push(`audit_approved:v${auditVer}`);
-        await pool.query(
-          `INSERT INTO game_release_logs (game_key, release_id, version, action, actor, source, result, detail, created_at)
-           VALUES (?, NULL, ?, 'mp_auto_sync_approved', ?, ?, 'ok', ?, ?)`,
-          [gameKey, auditVer, actor, src, `🎉 微信 MP 自动巡检检测到 v${auditVer} 已审核通过，待发外网！`, now],
-        ).catch(() => {});
-      }
-    } else if (isRejected && auditVer) {
-      const reasonText = auditReason || '微信审核未通过，请查看驳回原因';
-      const changed = await ensureAuditRowStage('rejected', 'rejected', reasonText, false);
-      if (changed) {
-        transitions.push(`rejected:v${auditVer}`);
-        await pool.query(
-          `INSERT INTO game_release_logs (game_key, release_id, version, action, actor, source, result, detail, created_at)
-           VALUES (?, NULL, ?, 'mp_auto_sync_rejected', ?, ?, 'failed', ?, ?)`,
-          [gameKey, auditVer, actor, src, `微信 MP 自动巡检检测到 v${auditVer} 审核未通过：${reasonText}`, now],
-        ).catch(() => {});
-      }
-    } else if (isInAudit && auditVer) {
-      const changed = await ensureAuditRowStage('audit_submitted', 'submitted', '', true);
-      if (changed) {
-        transitions.push(`audit_submitted:v${auditVer}`);
-      }
-    }
-
-    // 3. 以真实微信 MP 页面为准自动纠偏历史脏台账（消除版本错位，如 v2.32.2 仍在开发版却错标成待发外网/已发布）
-    const [staleAuditRows] = await pool.query(
-      `SELECT id, version, stage FROM game_releases
-        WHERE game_key = ? AND platform = 'wechat'
-          AND stage IN ('audit_submitted', 'audit_approved', 'gray_releasing')`,
-      [gameKey],
-    );
-    for (const r of (staleAuditRows as Array<{ id: number; version: string; stage: string }>) || []) {
-      const ver = cleanVer(r.version);
-      if (auditVer && ver === auditVer) continue;
-      if (onlineVer && ver === onlineVer && !sameVerReauditedApproved) {
-        await pool.query(
-          `UPDATE game_releases SET stage = 'released', wx_audit_status = 'released', gray_percent = 0, released_at = COALESCE(released_at, ?), updated_at = ? WHERE id = ?`,
-          [now, now, r.id],
-        );
-        transitions.push(`reconciled_released:v${ver}`);
-      } else {
-        await pool.query(
-          `UPDATE game_releases SET stage = 'trial_uploaded', wx_audit_id = '', wx_audit_status = '', gray_percent = 0, updated_at = ? WHERE id = ?`,
-          [now, r.id],
-        );
-        transitions.push(`reconciled_draft:v${ver}`);
-      }
-    }
-
-    // 若某版本严格高于当前微信公众平台真实「线上版本」（非审核中/非线上版），却被旧台账误标为 released，自动纠偏回 trial_uploaded
-    if (onlineVer) {
-      const [relRows] = await pool.query(
-        `SELECT id, version FROM game_releases
-          WHERE game_key = ? AND platform = 'wechat' AND stage = 'released'`,
-        [gameKey],
-      );
-      for (const r of (relRows as Array<{ id: number; version: string }>) || []) {
-        const ver = cleanVer(r.version);
-        if (ver !== onlineVer && ver !== auditVer && compareSemverStr(ver, onlineVer) > 0) {
-          await pool.query(
-            `UPDATE game_releases SET stage = 'trial_uploaded', wx_audit_id = '', wx_audit_status = '', released_at = NULL, updated_at = ? WHERE id = ?`,
-            [now, r.id],
-          );
-          transitions.push(`reconciled_unreleased_draft:v${ver}`);
-        }
-      }
-      // 同时纠偏被历史误操作推高的 game_release_controls.latest_version，使其不高于真实微信线上版
-      const [ctrlRows] = await pool.query(
-        `SELECT latest_version FROM game_release_controls WHERE game_key = ? LIMIT 1`,
-        [gameKey],
-      );
-      const ctrlVer = cleanVer(String((ctrlRows as Array<{ latest_version?: string }>)[0]?.latest_version || ''));
-      if (ctrlVer && compareSemverStr(ctrlVer, onlineVer) > 0) {
-        await pool.query(
-          `UPDATE game_release_controls SET latest_version = ?, updated_by = ?, updated_at = ? WHERE game_key = ?`,
-          [onlineVer, actor, now, gameKey],
-        ).catch(() => {});
-        transitions.push(`reconciled_control:v${ctrlVer}->v${onlineVer}`);
+        await pool.query(`INSERT INTO game_release_logs (game_key,version,action,actor,source,result,detail,created_at)
+          VALUES (?,?,?,'微信版本核验','runner','ok',?,?)`, [gameKey,onlineVer,'mp_released',`微信 MP 确认 v${onlineVer} 已全量上线`,now]);
       }
     }
   }
-
-  const snapshot = (await getWechatMpSessionSnapshot(gameKey))!;
-  return { ok: true, snapshot, transitions };
+  return { ok: true, snapshot: (await observations(pool,gameKey)).get(gameKey)!, transitions };
 }

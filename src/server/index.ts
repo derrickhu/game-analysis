@@ -114,6 +114,7 @@ app.get('/api/health', async () => {
   const cfg = getConfig();
   return {
     ok: true,
+    releaseProtocol: 2,
     ts: Date.now(),
     icons: {
       total: icons.total,

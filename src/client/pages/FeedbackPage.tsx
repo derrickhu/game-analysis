@@ -250,19 +250,20 @@ export function FeedbackPage() {
     setSearchParams(searchParams, { replace: true });
   };
 
-  const handleSyncNow = async () => {
+  const handleSyncNow = async (wechatOnly = false) => {
     setSyncing(true);
     try {
-      const res = await fetchJson<{ ok: boolean; job?: { id: number } | null; message?: string; error?: string }>(
+      const res = await fetchJson<{ ok: boolean; partial?: boolean; job?: { id: number } | null; message?: string; error?: string }>(
         '/api/manage/feedback/sync-now',
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ game_key: selectedGame, actor: 'GameOS管理员' }),
+          body: JSON.stringify({ game_key: selectedGame, source: wechatOnly ? 'wechat_mp_feedback' : 'all' }),
         },
       );
-      if (!res.ok) throw new Error(res.error || '触发同步失败');
-      message.success(res.message || '已派发全渠道同步任务…');
+      if (res.partial) message.warning(res.message || '部分渠道未同步，已保留原记录');
+      else if (!res.ok) throw new Error(res.error || '触发同步失败');
+      else message.success(res.message || '已同步');
       const jobId = res.job?.id;
       if (jobId) {
         for (let i = 0; i < 20; i++) {
@@ -681,7 +682,7 @@ export function FeedbackPage() {
               </span>
             </div>
             <div className="fb-hero-sub">
-              单会话跨全游打通微信游戏圈 + 微信官方故障工单 + TapTap 评价 + 视频号/抖音/游戏内直达反馈，AI 自动过滤水帖并提炼下版本规划
+              微信用户反馈可单独从官方接口同步，不依赖本机执行器。游戏圈和其他渠道按各自授权同步。
             </div>
           </div>
 
@@ -691,8 +692,11 @@ export function FeedbackPage() {
               onChange={(v) => setWindowDays(Number(v))}
               options={WINDOW_SEGMENTS}
             />
-            <Button icon={<CloudSyncOutlined />} loading={syncing} onClick={() => void handleSyncNow()}>
-              拉取全游最新舆情
+            <Button icon={<CloudSyncOutlined />} loading={syncing} onClick={() => void handleSyncNow(true)}>
+              同步微信用户反馈
+            </Button>
+            <Button loading={syncing} onClick={() => void handleSyncNow()}>
+              同步全部渠道
             </Button>
             <Button icon={<RobotOutlined />} loading={triagingAi} onClick={() => void handleRunAiTriage(false)}>
               AI 补评未打分

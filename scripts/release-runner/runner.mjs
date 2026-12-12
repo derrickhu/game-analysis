@@ -17,11 +17,15 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import {
   STUDIO_WX_GAMES,
+  exactWxVersion,
   findStudioWxGame,
   keepaliveAllBoundGames,
   submitWechatAuditViaHelper,
   syncAllStudioGamesViaHelper,
   syncWechatStatusViaHelper,
+  wxHelperFailureSnapshot,
+  wxJobTarget,
+  wxWriteProgress,
 } from './wx-helper-registry.mjs';
 import {
   DEFAULT_MAC_CHROME_UA,
@@ -36,7 +40,6 @@ import {
   markMpSessionExpired,
   normalizeChromeUserAgent,
   parseWechatMpCodeDataJson,
-  pickWechatDevSubmitCard,
   probeWechatMpFilingHeadless,
   probeWechatMpSessionHeadless,
   probeWechatMpSessionHttp,
@@ -70,7 +73,7 @@ import {
 import { collectAllGamesWxCps } from './wx-cps-collector.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const RUNNER_VERSION = '1.0.0';
+const RUNNER_VERSION = '2.0.0';
 const RUNNER_ID = process.env.RUNNER_ID || `mac-${os.hostname().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40)}`;
 const HOSTNAME = os.hostname();
 const PLATFORMS = (process.env.RUNNER_PLATFORMS || 'wechat,douyin')
@@ -1232,12 +1235,9 @@ async function executeWechatJob(job) {
     return;
   }
 
-  // 1. sync_status：
-  //   - 有已保存 MP 会话：优先走纯后台 HTTP 秒查三态（~300ms、零无头浏览器、零扫码）；
-  //   - 无 MP 会话且未要求强制绑定 MP（!force_mp_login）：直接走全局 1 次登录的 minigame-helper 查开发版（覆盖全 16 款、零弹窗零扫码！）；
-  //   - 仅在用户显式点击「扫码接入 MP 盯审」(force_mp_login=true) 或全局助手离线时，才弹出 MP 登录二维码。
+  // 普通刷新只用已有 MP 快照或助手；仅显式绑定任务允许进入交互登录。
   if (job.action === 'sync_status') {
-    const forceMpLogin = Boolean(job.options?.force_mp_login);
+    const forceMpLogin = job.options?.force_mp_login === true;
     await reportProgress(job.id, {
       status: 'running',
       step_text: forceMpLogin
@@ -1246,8 +1246,8 @@ async function executeWechatJob(job) {
     });
     const saved = loadMpSession(job.game_key);
     if (saved?.token && saved?.storageState?.cookies?.length) {
-      const probed = await probeWechatMpSessionSmart(job.game_key, job.display_name);
-      if (probed.ok && probed.alive && probed.snapshot) {
+      const probed = await probeWechatMpSessionSmart(job.game_key, job.display_name).catch(() => null);
+      if (probed?.ok && probed.alive && probed.snapshot) {
         const s = probed.snapshot;
         const modeTag = probed.mode === 'http' ? '后台HTTP' : '无头页';
         const summary = [
@@ -1264,59 +1264,50 @@ async function executeWechatJob(job) {
         });
         return;
       }
-      console.log(`[wx-mp] ${job.display_name} 本地会话已过期 (${probed.reason})${forceMpLogin ? '，切换扫码续期' : '，尝试全局免扫码通道同步开发版'}`);
+      console.log(`[wx-mp] ${job.display_name} 未取得实时快照${forceMpLogin ? '，切换扫码续期' : '，尝试助手同步开发版'}`);
     }
 
     if (!forceMpLogin) {
-      const helperRes = await syncWechatStatusViaHelper(job, { keepRunning: job.game_key === 'petTower' }).catch((err) => ({
-        available: false,
-        ok: false,
-        reason: err?.message || String(err),
-      }));
-      if (helperRes?.available && helperRes?.ok) {
-        const snap = {
-          ...(helperRes.live_snapshot || {}),
-          session_alive: false,
-          sync_source: 'wx_helper',
-        };
-        await reportProgress(job.id, {
+      const helperRes = await syncWechatStatusViaHelper(job).catch(() => null);
+      if (helperRes?.available && helperRes.ok) {
+        return reportProgress(job.id, {
           status: 'succeeded',
           step_text: helperRes.step_text,
-          live_snapshot: snap,
+          live_snapshot: helperRes.live_snapshot,
         });
-        return;
       }
-      console.log(`[wx-helper] ${job.display_name} 全局免扫码通道不可用 (${helperRes?.reason || 'unknown'})，回退 MP 扫码同步`);
+      const failure = wxHelperFailureSnapshot(helperRes);
+      await pushWechatMpSyncToServer(job.game_key, failure);
+      return reportProgress(job.id, {
+        status: 'failed',
+        step_text: '本次未取得微信版本信息',
+        error_message: failure.error,
+        live_snapshot: failure,
+      });
     }
   }
 
-  // 2. submit_audit：优先走腾讯官方 minigame-helper 免扫码代理提审；未登录则平滑回落到本游戏独立 MP Cookie 通道
+  // 提审单通道、单次执行。未知回执也必须终结，不在网页重放。
   if (job.action === 'submit_audit') {
     await reportProgress(job.id, {
       status: 'running',
       step_text: `正在提交「${job.display_name}」v${job.version} 审核…`,
     });
-    const helperRes = await submitWechatAuditViaHelper(job).catch((err) => ({
-      available: false,
-      reason: err?.message || String(err),
-    }));
-    if (helperRes.available) {
-      if (helperRes.ok) {
-        await reportProgress(job.id, {
-          status: 'succeeded',
-          step_text: helperRes.step_text,
-          live_snapshot: helperRes.live_snapshot,
-        });
-        return;
-      }
-      throw new Error(helperRes.error || '腾讯官方代理提审失败');
+    const result = await submitWechatAuditViaHelper(job).catch(() => null);
+    if ((result?.available === false || result?.ok === false) && !result.needs_review) {
+      throw new Error(result.error || '微信官方助手不可用，未提审');
     }
-    console.log(`[runner] ${job.display_name} submit_audit 未命中官方助手 (${helperRes.reason})，切换该游戏独立 MP 会话通道`);
+    return reportProgress(job.id, wxWriteProgress(job, null, result?.live_snapshot, result));
   }
 
+  const target = wxJobTarget(job);
+  if (job.action !== 'sync_status' && !target) {
+    throw new Error('微信操作目标版本缺失或不一致，已停止');
+  }
   // 3. 打开该游戏专属隔离 BrowserContext（绝不影响其它 15 款游戏的 MP Cookie！）
   const { ctx, saved } = await openIsolatedWechatContext(job.game_key, { headless: false });
   const page = await ctx.newPage();
+  let writeAttempted = false;
   try {
     await reportProgress(job.id, {
       status: 'running',
@@ -1347,6 +1338,7 @@ async function executeWechatJob(job) {
     });
 
     if (job.action === 'sync_status') {
+      if (!snapshotBefore?.session_alive) throw new Error('未取得微信版本管理快照');
       const shot = await screenshotDataUrl(page, false);
       const s = snapshotBefore || {};
       const summary = [
@@ -1359,7 +1351,7 @@ async function executeWechatJob(job) {
       await reportProgress(job.id, {
         status: 'succeeded',
         step_text: `✅ 已同步微信后台三态并持久化 Cookie（${summary || '已就绪'}）`,
-        live_snapshot: snapshotBefore,
+        live_snapshot: { ...snapshotBefore, sync_source: 'mp_session' },
         result_screenshot_data_url: shot,
       });
       return;
@@ -1414,7 +1406,7 @@ async function executeWechatJob(job) {
         // 扫码确认通过的瞬间立刻清掉手机端二维码并切换为「处理中」，不等后续页面重载，让手机端秒级跳转！
         await reportProgress(job.id, {
           status: 'running',
-          step_text: '✅ 已收到手机扫码确认，正在完成微信后台操作并核验结果…',
+          step_text: '扫码提示已关闭，正在核验微信后台结果…',
           scan_hint: '',
           qr_image_data_url: null,
         });
@@ -1424,296 +1416,21 @@ async function executeWechatJob(job) {
       return false;
     };
 
-    if (job.action === 'submit_audit') {
-      await reportProgress(job.id, {
-        status: 'running',
-        step_text: `正在定位开发版 v${job.version || ''} 并点击「提交审核」…`,
-      });
-
-      // 1. 严格仅在「开发版本」区块的独立单行卡片（.code_version_dev .code_version_log）中按版本号精确匹配，
-      //    绝不选中外层 .code_mod 容器，也不盲点页面第 1 个按钮——彻底根治多开发者草稿并存时错提旧版本的 Bug！
-      const devCardsLoc = page.locator('.code_version_dev .code_version_log');
-      const cardMeta = await devCardsLoc
-        .evaluateAll((els) =>
-          els.map((el) => {
-            const verEl = el.querySelector('.code_version_log_hd .simple_preview_value');
-            const submitBtn = [...el.querySelectorAll('button, a.weui-desktop-btn')].find((b) => {
-              const r = b.getBoundingClientRect();
-              return r.width > 0 && r.height > 0 && /提交审核/.test(b.textContent || '');
-            });
-            const cls = submitBtn ? String(submitBtn.className || '') : '';
-            const disabled = Boolean(
-              submitBtn &&
-                (submitBtn.disabled ||
-                  submitBtn.getAttribute('aria-disabled') === 'true' ||
-                  /\bweui-desktop-btn_disabled\b/.test(cls)),
-            );
-            return {
-              versionText: (verEl?.textContent || '').trim(),
-              fullText: (el.innerText || '').replace(/\s+/g, ' ').trim(),
-              hasSubmitBtn: Boolean(submitBtn),
-              disabled,
-            };
-          }),
-        )
-        .catch(() => []);
-
-      const pick = pickWechatDevSubmitCard(cardMeta, job.version || '');
-      if (pick.status === 'disabled') {
-        const shot = await screenshotDataUrl(page, false);
-        const curAuditInfo = snapshotBefore?.audit_version
-          ? `当前审核区已有 v${snapshotBefore.audit_version}（${snapshotBefore.audit_status_label || '审核中'}）`
-          : '当前审核区已有版本在审核中';
-        throw Object.assign(
-          new Error(
-            `${curAuditInfo}，微信后台已将开发版 v${pick.targetVersion || job.version || ''} 的「提交审核」按钮置灰。请先在小程序点「撤回审核」撤回旧审核单后，再重新点击提审！`,
-          ),
-          { screenshot: shot },
-        );
-      }
-      if (pick.status !== 'ok') {
-        const shot = await screenshotDataUrl(page, false);
-        const availStr = pick.availableVersions.length ? pick.availableVersions.map((v) => `v${v}`).join('、') : '无';
-        throw Object.assign(
-          new Error(
-            pick.targetVersion
-              ? `微信「开发版本」列表未找到目标 v${pick.targetVersion}（当前开发版仅有：${availStr}），已拦截防错提其他开发者版本，请先确认 v${pick.targetVersion} 已成功上传至微信后台`
-              : `微信版本管理页未找到可用的「提交审核」按钮（当前开发版：${availStr}）`,
-          ),
-          { screenshot: shot },
-        );
-      }
-
-      const targetCard = devCardsLoc.nth(pick.index);
-      const submitBtn = targetCard
-        .locator('button.weui-desktop-btn_primary, button, a.weui-desktop-btn', { hasText: '提交审核' })
-        .locator('visible=true')
-        .first();
-      await submitBtn.scrollIntoViewIfNeeded().catch(() => {});
-      await submitBtn.click();
-      console.log(
-        `[wx-mp] 已精准定位开发版第 ${pick.index + 1}/${cardMeta.length} 行 (v${pick.targetVersion || cardMeta[pick.index]?.versionText || '?'}) 并点击「提交审核」`,
-      );
-
-      // 2. 处理可能先弹出的《提审提醒》（覆盖已有过审/在审版本），再等待《提交审核的相关须知》弹窗（最多等 12 秒）
-      await reportProgress(job.id, {
-        status: 'running',
-        step_text: `正在通过微信提审须知并进入小游戏提审表单…`,
-      });
-      const overwriteBtn = page
-        .locator('.weui-desktop-dialog__wrp:has-text("提审提醒") button:has-text("继续提交审核")')
-        .locator('visible=true')
-        .first();
-      const noticeModal = page
-        .locator('.weui-desktop-dialog__wrp:has-text("提交审核的相关须知"), .weui-desktop-dialog:has-text("提交审核的相关须知")')
-        .locator('visible=true')
-        .first();
-
-      let hasNotice = false;
-      const modalDeadline = Date.now() + 14_000;
-      while (Date.now() < modalDeadline) {
-        if (await overwriteBtn.isVisible({ timeout: 300 }).catch(() => false)) {
-          await overwriteBtn.click();
-          await page.waitForTimeout(800);
-          continue;
-        }
-        if (await noticeModal.isVisible({ timeout: 300 }).catch(() => false)) {
-          hasNotice = true;
-          break;
-        }
-        await page.waitForTimeout(400);
-      }
-
-      let popupPage = null;
-      if (hasNotice) {
-        const cbLabel = noticeModal.locator('label:has-text("已阅读")').first();
-        if (await cbLabel.isVisible({ timeout: 2000 }).catch(() => false)) {
-          await cbLabel.click();
-          await page.waitForTimeout(500);
-        }
-        const nextBtn = noticeModal
-          .locator('button:has-text("下一步"):not(.weui-desktop-btn_disabled), button:has-text("继续提审"):not(.weui-desktop-btn_disabled)')
-          .first();
-        await nextBtn.waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
-        const [popup] = await Promise.all([
-          ctx.waitForEvent('page', { timeout: 10_000 }).catch(() => null),
-          nextBtn.click().catch(() => {}),
-        ]);
-        popupPage = popup;
-      }
-
-      // 若点击下一步后先弹出「前往评测 / 继续提审」二次弹窗而非直接开新标签，自动点「继续提审」并接住新标签页
-      if (!popupPage) {
-        await page.waitForTimeout(1000);
-        const contBtn = page
-          .locator('.weui-desktop-dialog__wrp button:has-text("继续提审"), .weui-desktop-dialog__wrp button:has-text("继续提交")')
-          .locator('visible=true')
-          .first();
-        if (await contBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
-          const [popup2] = await Promise.all([
-            ctx.waitForEvent('page', { timeout: 10_000 }).catch(() => null),
-            contBtn.click().catch(() => {}),
-          ]);
-          popupPage = popup2;
-        }
-      }
-
-      // 3. 切换到微信小游戏新打开的提审表单标签页（plugin_uin=1032 → iframe submitVerify.html）
-      const auditPage = popupPage || ctx.pages().find((p) => p !== page && /pluginRedirect|submitVerify|minigame_verify/i.test(p.url())) || page;
-      await auditPage.bringToFront().catch(() => {});
-      await auditPage.waitForLoadState('domcontentloaded', { timeout: 20_000 }).catch(() => {});
-      await auditPage.waitForLoadState('networkidle', { timeout: 12_000 }).catch(() => {});
-
-      // 等待小游戏提审 iframe (submitVerify.html) 挂载并渲染出「提交」按钮
-      let submitFrame = null;
-      const frameDeadline = Date.now() + 18_000;
-      while (Date.now() < frameDeadline) {
-        submitFrame = auditPage.frames().find((f) => /submitVerify\.html|minigame_verify/i.test(f.url()));
-        if (submitFrame) {
-          const ready = await submitFrame
-            .locator('button:has-text("提交"), textarea')
-            .first()
-            .isVisible({ timeout: 1000 })
-            .catch(() => false);
-          if (ready) break;
-        }
-        await auditPage.waitForTimeout(600);
-      }
-
-      await waitForWechatConfirmQr(
-        auditPage,
-        `微信提审 v${job.version} 需管理员扫码验证`,
-        '请用该小游戏管理员微信扫描二维码，验证通过后自动填写并提交审核',
-      );
-
-      const formScope = submitFrame || auditPage;
-      await reportProgress(job.id, {
-        status: 'running',
-        step_text: `已进入微信小游戏提审表单，正在填写版本更新说明并提交…`,
-      });
-
-      // 4. 在 submitVerify.html 表单里填写必填的「版本更新说明」（textarea）
-      const rawDesc = String(job.description || '').trim();
-      const descText = (rawDesc.length >= 4 ? rawDesc : `v${job.version || ''} 优化游戏体验与界面交互，修复已知问题`).slice(0, 280);
-      try {
-        const ta = formScope.locator('textarea').locator('visible=true').first();
-        if (await ta.isVisible({ timeout: 3000 }).catch(() => false)) {
-          await ta.click();
-          await ta.fill(descText);
-          await auditPage.waitForTimeout(400);
-        }
-      } catch (e) {
-        console.warn(`[wx-mp] 填写提审说明告警: ${e.message}`);
-      }
-
-      // 5. 点击提审表单底部的「提交」主按钮
-      let formSubmitted = false;
-      const exactSubBtn = formScope.getByRole('button', { name: '提交', exact: true }).first();
-      if (await exactSubBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
-        await exactSubBtn.scrollIntoViewIfNeeded().catch(() => {});
-        await exactSubBtn.click();
-        formSubmitted = true;
-      }
-      if (!formSubmitted) {
-        formSubmitted = await clickFirstVisible(
-          formScope,
-          ['button:has-text("提交审核")', 'button:has-text("确认提交")', 'button:has-text("提交")'],
-          3000,
-        );
-      }
-
-      await auditPage.waitForTimeout(1500);
-      // 若表单内弹出隐私合规/二次确认弹窗（微信 submitVerify.html 使用 <a class="btn btn_primary">继续提交</a>！），连续最多处理 2 层确认弹窗
-      for (let round = 0; round < 2; round++) {
-        const confirmed = await clickFirstVisible(
-          formScope,
-          [
-            '.dialog_ft a.btn_primary:has-text("继续提交")',
-            '.dialog_ft a.btn_primary:has-text("确定")',
-            '.dialog_ft a.btn_primary:has-text("确认")',
-            'a.btn_primary:has-text("继续提交")',
-            'a.btn_primary:has-text("确认提交")',
-            'a.btn_primary:has-text("确定")',
-            'a:has-text("继续提交")',
-            'button:has-text("继续提交")',
-            'button:has-text("确认提交")',
-            'button:has-text("确定")',
-            'button:has-text("确认")',
-          ],
-          2200,
-        );
-        if (!confirmed) break;
-        await auditPage.waitForTimeout(1500);
-      }
-
-      // 若提交后触发管理员扫码安全验证（caas/qrcheck iframe），自动推送到手机小程序扫码确认
-      await waitForWechatConfirmQr(
-        auditPage,
-        `微信提审 v${job.version} 需管理员扫码确认`,
-        '请用该小游戏管理员微信扫描确认二维码，扫码后立即完成提交审核',
-      );
-
-      await auditPage.waitForLoadState('networkidle', { timeout: 3_500 }).catch(() => {});
-      await auditPage.waitForTimeout(1200);
-      const formShotBeforeNav = await screenshotDataUrl(auditPage, false);
-      const visibleFormErr = await formScope
-        .evaluate(() => {
-          const errs = [...document.querySelectorAll('.frm_msg.fail, .weui-desktop-form__msg.fail, .error, [class*="err"]')]
-            .filter((el) => {
-              const r = el.getBoundingClientRect();
-              const cs = getComputedStyle(el);
-              return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
-            })
-            .map((el) => (el.innerText || '').trim())
-            .filter((t) => t && t.length >= 2 && t.length <= 120);
-          return errs[0] || '';
-        })
-        .catch(() => '');
-
-      // 6. 回到原版本管理页刷新并严格按版本号验真「审核版本」确实已变为本次提审的版本！
-      await page.goto(versionPageUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
-      await waitForWechatVersionPageReady(page, 10_000);
-      const snapAfter = await scrapeWechatSnapshot(page);
-      const versionShot = await screenshotDataUrl(page, false);
-      const verMatches = !job.version || snapAfter?.audit_version === job.version;
-      const verified = Boolean(
-        snapAfter?.audit_version &&
-          verMatches &&
-          (!snapAfter.audit_status_label || /审核中/.test(snapAfter.audit_status_label)),
-      );
-      await persistWxContextSession(ctx, job.game_key, { displayName: job.display_name, token, snapshot: snapAfter });
-      if (!verified) {
-        throw Object.assign(
-          new Error(
-            visibleFormErr
-              ? `微信提审表单提示未通过校验：${visibleFormErr}（请查看表单现场截图）`
-              : snapAfter?.audit_version && job.version && snapAfter.audit_version !== job.version
-                ? `提审未覆盖成功：微信审核区仍是 v${snapAfter.audit_version}（${snapAfter.audit_status_label || '原状态'}），目标 v${job.version} 尚未进入审核中`
-                : '已操作微信提审表单，但刷新版本管理页仍未检测到「审核中」版本，请查看提审表单现场截图确认状态',
-          ),
-          { screenshot: formShotBeforeNav || versionShot },
-        );
-      }
-      await reportProgress(job.id, {
-        status: 'succeeded',
-        step_text: `✅ 微信 v${snapAfter?.audit_version || job.version} 已真实提交审核！`,
-        live_snapshot: snapAfter,
-        result_screenshot_data_url: versionShot,
-      });
-      return;
+    if (job.action !== 'rollback' && exactWxVersion(snapshotBefore?.audit_version) !== target) {
+      throw new Error(`微信审核区与目标 v${target} 不一致，未执行操作`);
     }
+    const finishWrite = async (after, shot) => {
+      const patch = wxWriteProgress(job, snapshotBefore, after);
+      return reportProgress(job.id, { ...patch, result_screenshot_data_url: shot });
+    };
 
     if (job.action === 'undo_audit') {
-      const undoTargetVer = snapshotBefore?.audit_version || job.version || '';
-      if (!snapshotBefore?.audit_version) {
-        const shot = await screenshotDataUrl(page, false);
-        throw Object.assign(new Error('微信审核区当前没有可撤回的审核版本（已自动同步最新状态）'), { screenshot: shot });
-      }
-
+      if (snapshotBefore.audit_status_label !== '微信审核中') throw new Error('目标版本不在审核中，未撤审');
       const testBox = page.locator('.code_version_test').first();
       let clicked = false;
       const directUndo = testBox.getByText('撤回审核', { exact: true }).locator('visible=true').first();
       if (await directUndo.isVisible({ timeout: 1200 }).catch(() => false)) {
+        writeAttempted = true;
         await directUndo.click();
         clicked = true;
       }
@@ -1733,6 +1450,7 @@ async function executeWechatJob(job) {
             .locator('visible=true')
             .first();
           if (await menuUndo.isVisible({ timeout: 2500 }).catch(() => false)) {
+            writeAttempted = true;
             await menuUndo.click();
             clicked = true;
           }
@@ -1740,17 +1458,11 @@ async function executeWechatJob(job) {
       }
 
       if (!clicked) {
-        clicked = await clickFirstVisible(page, [
-          '.code_version_test :text-is("撤回审核") >> visible=true',
-          'button:has-text("撤回审核") >> visible=true',
-          'a:has-text("撤回审核") >> visible=true',
-        ]);
-      }
-      if (!clicked) {
         const shot = await screenshotDataUrl(page, false);
         throw Object.assign(new Error('微信审核区未找到「撤回审核」按钮（展开详情下拉菜单后仍不可见，请查看现场截图）'), { screenshot: shot });
       }
 
+      // 微信 MP 点击「撤回审核」后会弹出确认框，需点击「确定/确认撤回」才进入扫码或提交撤审
       await page.waitForTimeout(800);
       await clickFirstVisible(
         page,
@@ -1759,7 +1471,6 @@ async function executeWechatJob(job) {
           '.weui-desktop-dialog button.weui-desktop-btn_primary:has-text("确认撤回")',
           '.weui-desktop-dialog button:has-text("确定")',
           'button:has-text("确认撤回")',
-          'button:has-text("确定")',
         ],
         2500,
       );
@@ -1767,32 +1478,23 @@ async function executeWechatJob(job) {
       await page.waitForTimeout(1000);
       const beforeReloadShot = await screenshotDataUrl(page, false);
 
-      await page.goto(versionPageUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
+      await page.goto(versionPageUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
       await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => {});
       await waitForWechatVersionPageReady(page, 12_000);
       const snapAfter = await scrapeWechatSnapshot(page);
       const shot = await screenshotDataUrl(page, false);
       await persistWxContextSession(ctx, job.game_key, { displayName: job.display_name, token, snapshot: snapAfter });
 
-      if (snapAfter?.audit_version && snapAfter.audit_version === undoTargetVer && /审核中/.test(snapAfter.audit_status_label || '')) {
-        throw Object.assign(
-          new Error(`已触发撤回操作，但刷新微信后台后 v${undoTargetVer} 仍处于「微信审核中」（可能触发微信每日/每月撤回次数上限或拦截弹窗，请查看现场截图）`),
-          { screenshot: beforeReloadShot || shot },
-        );
-      }
-
-      await reportProgress(job.id, {
-        status: 'succeeded',
-        step_text: `✅ 微信 v${undoTargetVer} 已撤回审核`,
-        live_snapshot: snapAfter,
-        result_screenshot_data_url: shot,
-      });
-      return;
+      return finishWrite(snapAfter ? { ...snapAfter, sync_source: 'mp_session' } : snapAfter, shot || beforeReloadShot);
     }
 
     if (job.action === 'publish_full' || job.action === 'publish_gray') {
       const isGray = job.action === 'publish_gray';
-      const targetPubVer = snapshotBefore?.audit_version || job.version || '';
+      const targetPubVer = target;
+      const pct = job.options?.gray_percent;
+      if (isGray && (!Number.isInteger(pct) || pct < 1 || pct > 99)) {
+        throw new Error('灰度比例无效，未执行发布');
+      }
 
       if (!snapshotBefore?.audit_version || snapshotBefore.audit_status_label !== '过审待发外网') {
         const shot = await screenshotDataUrl(page, false);
@@ -1809,37 +1511,37 @@ async function executeWechatJob(job) {
         step_text: `已定位过审版 v${targetPubVer}，正在点击「提交发布」打开微信发布确认弹窗…`,
       });
 
-      // 1. 真实 Playwright 鼠标点击审核区绿色的「提交发布」按钮
-      let clicked = false;
-      const pubBtn = page
+      // 1. 真实 Playwright 鼠标点击审核区绿色的「提交发布」按钮（灰度发布亦由此打开《发布线上版本》弹窗选择分阶段发布）
+      const testBox = page.locator('.code_version_test').first();
+      let pubBtn = testBox
         .locator('button.weui-desktop-btn_primary', { hasText: isGray ? '分阶段发布' : '提交发布' })
         .locator('visible=true')
         .first();
-      if (await pubBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
-        await pubBtn.scrollIntoViewIfNeeded().catch(() => {});
-        await pubBtn.click();
-        clicked = true;
-      }
-      if (!clicked) {
-        const fallbackBtn = page
+      if (!(await pubBtn.isVisible({ timeout: 2500 }).catch(() => false))) {
+        pubBtn = testBox
           .locator('button.weui-desktop-btn_primary', { hasText: '提交发布' })
           .locator('visible=true')
           .first();
-        if (await fallbackBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
-          await fallbackBtn.scrollIntoViewIfNeeded().catch(() => {});
-          await fallbackBtn.click();
-          clicked = true;
-        }
       }
-      if (!clicked) throw new Error(`微信后台未找到「${isGray ? '分阶段发布' : '提交发布'}」按钮（请确认审核是否已通过）`);
+      if (!(await pubBtn.isVisible({ timeout: 2500 }).catch(() => false))) {
+        pubBtn = page
+          .locator('button.weui-desktop-btn_primary', { hasText: isGray ? '分阶段发布' : '提交发布' })
+          .locator('visible=true')
+          .first();
+      }
+      if (!(await pubBtn.isVisible({ timeout: 1500 }).catch(() => false))) {
+        throw new Error(`微信未找到「${isGray ? '分阶段发布/提交发布' : '提交发布'}」按钮`);
+      }
+      await pubBtn.scrollIntoViewIfNeeded().catch(() => {});
+      await pubBtn.click();
 
-      // 2. 显式等待微信《发布线上版本》弹窗（或评测提醒弹窗）出现（最多等 10 秒）
+      // 2. 显式等待微信《发布线上版本》弹窗（若先弹出评测提醒则点「继续发布」，最终仍由管理员扫码确认）
       const pubModal = page
         .locator('.weui-desktop-dialog__wrp:has-text("发布线上版本"), .weui-desktop-dialog:has-text("发布线上版本")')
         .locator('visible=true')
         .first();
       const continueModalBtn = page
-        .locator('.weui-desktop-dialog__wrp button:has-text("继续发布"), .weui-desktop-dialog__wrp button:has-text("我知道了，继续发布")')
+        .locator('.weui-desktop-dialog__wrp button:has-text("我知道了，继续发布"), .weui-desktop-dialog__wrp button:has-text("继续发布")')
         .locator('visible=true')
         .first();
 
@@ -1860,46 +1562,33 @@ async function executeWechatJob(job) {
 
       if (pubModalVisible) {
         if (isGray) {
-          await clickFirstVisible(pubModal, ['label:has-text("分阶段发布")', 'text=分阶段发布'], 1500);
-          await page.waitForTimeout(400);
-          if (job.options?.gray_percent) {
-            try {
-              const inp = pubModal.locator('input[type="number"], input[placeholder*="比例"]').locator('visible=true').first();
-              if (await inp.isVisible({ timeout: 1500 }).catch(() => false)) {
-                await inp.fill(String(job.options.gray_percent));
-              }
-            } catch {}
+          if (!await clickFirstVisible(pubModal, ['label:has-text("分阶段发布")', 'text=分阶段发布'], 1500)) {
+            throw new Error('未确认灰度选项');
           }
+          await page.waitForTimeout(400);
+          const inp = pubModal.locator('input[type="number"], input[placeholder*="比例"]').locator('visible=true').first();
+          if (!await inp.isVisible({ timeout: 1500 }).catch(() => false)) throw new Error('未确认灰度比例输入框');
+          await inp.fill(String(pct));
         }
         // 精准点击《发布线上版本》弹窗里的绿色「提交」主按钮！
         const submitPubBtn = pubModal
-          .locator('button.weui-desktop-btn_primary:has-text("提交"), button:has-text("提交"), button:has-text("确定")')
+          .locator('button.weui-desktop-btn_primary:has-text("提交"), button:has-text("提交")')
           .locator('visible=true')
           .first();
-        if (await submitPubBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
-          await submitPubBtn.click();
-        }
+        if (!await submitPubBtn.isVisible({ timeout: 3000 }).catch(() => false)) throw new Error('无法确认发布提交按钮');
+        writeAttempted = true;
+        await submitPubBtn.click();
       } else {
-        await clickFirstVisible(
-          page,
-          [
-            '.weui-desktop-dialog button.weui-desktop-btn_primary:has-text("提交")',
-            '.weui-desktop-dialog button:has-text("我知道了，继续发布")',
-            '.weui-desktop-dialog button:has-text("继续发布")',
-            '.weui-desktop-dialog button:has-text("确定")',
-            '.weui-desktop-dialog button:has-text("确认发布")',
-          ],
-          2500,
-        );
+        throw new Error('未确认微信发布弹窗');
       }
 
-      // 3. 若点击「提交」后还有二次提示窗（「继续发布」/「确定」），自动点掉
-      await page.waitForTimeout(1000);
+      // 3. 若提交后仍有二次确认提示窗（「我知道了，继续发布」/「继续发布」），点过后进入管理员扫码确认
+      await page.waitForTimeout(900);
       await clickFirstVisible(
         page,
         [
-          '.weui-desktop-dialog__wrp button:has-text("继续发布")',
           '.weui-desktop-dialog__wrp button:has-text("我知道了，继续发布")',
+          '.weui-desktop-dialog__wrp button:has-text("继续发布")',
           '.weui-desktop-dialog__wrp button:has-text("确认发布")',
         ],
         1500,
@@ -1909,7 +1598,7 @@ async function executeWechatJob(job) {
       await waitForWechatConfirmQr(
         page,
         `微信${isGray ? '灰度' : '全量'}发外网 v${targetPubVer} 需管理员扫码确认`,
-        `请用「${job.display_name}」管理员微信扫描官方发布二维码，扫码确认后立即外网生效！`,
+        `请用「${job.display_name}」管理员微信扫描官方发布二维码，结果以平台回读为准`,
         { initialWaitMs: 6000 },
       );
 
@@ -1917,57 +1606,47 @@ async function executeWechatJob(job) {
       await page.waitForTimeout(800);
       const modalShotBeforeReload = await screenshotDataUrl(page, false);
 
-      // 5. 严格发布后验真！必须确认「过审待发布」已真正清空/上线，绝不报假成功！
-      await page.goto(versionPageUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
+      // 导航失败不能继续读取旧页面作为成功证据。
+      await page.goto(versionPageUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
       await waitForWechatVersionPageReady(page, 10_000);
       const snapAfter = await scrapeWechatSnapshot(page);
       const versionShot = await screenshotDataUrl(page, false);
       await persistWxContextSession(ctx, job.game_key, { displayName: job.display_name, token, snapshot: snapAfter });
 
-      const stillWaitingPublish = Boolean(
-        snapAfter?.audit_version &&
-          snapAfter.audit_status_label === '过审待发外网' &&
-          (!targetPubVer || snapAfter.audit_version === targetPubVer),
-      );
-      if (stillWaitingPublish) {
-        throw Object.assign(
-          new Error(
-            `已触发发布弹窗，但刷新微信版本管理页后 v${targetPubVer} 仍处于「审核通过待发布」，请查看现场截图确认是否未完成安全确认或有前置拦截`,
-          ),
-          { screenshot: modalShotBeforeReload || versionShot },
-        );
-      }
-
-      await reportProgress(job.id, {
-        status: 'succeeded',
-        step_text: isGray
-          ? `✅ 微信 v${targetPubVer} 已真实开启 ${job.options?.gray_percent || 10}% 灰度发布！`
-          : `✅ 微信 v${snapAfter?.online_version || targetPubVer} 已真实全量发布上线！`,
-        live_snapshot: snapAfter,
-        result_screenshot_data_url: versionShot,
-      });
-      return;
+      return finishWrite(snapAfter ? { ...snapAfter, sync_source: 'mp_session' } : snapAfter, versionShot || modalShotBeforeReload);
     }
 
     if (job.action === 'rollback') {
+      const old = exactWxVersion(snapshotBefore?.online_version);
+      if (!old || old === target) {
+        throw new Error('微信当前线上版本或回退目标不明确，未执行回退');
+      }
       const clicked = await clickFirstVisible(page, ['button:has-text("版本回退")', 'text=版本回退']);
       if (!clicked) throw new Error('微信后台未找到「版本回退」按钮');
       await page.waitForTimeout(1000);
-      await clickFirstVisible(page, ['.weui-desktop-dialog button:has-text("确定")', 'button:has-text("确定")', 'button:has-text("确认回退")'], 2000);
+      writeAttempted = true;
+      await clickFirstVisible(
+        page,
+        [
+          '.weui-desktop-dialog button.weui-desktop-btn_primary:has-text("确定")',
+          '.weui-desktop-dialog button.weui-desktop-btn_primary:has-text("确认回退")',
+          '.weui-desktop-dialog button:has-text("确定")',
+          'button:has-text("确认回退")',
+        ],
+        2500,
+      );
       await waitForWechatConfirmQr(page, '微信版本回退需管理员扫码确认', '请用管理员微信扫码完成回退');
-      await page.goto(versionPageUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
-      await page.waitForTimeout(2000);
+      await page.goto(versionPageUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+      await waitForWechatVersionPageReady(page, 10_000);
       const snapAfter = await scrapeWechatSnapshot(page);
       const shot = await screenshotDataUrl(page, false);
       await persistWxContextSession(ctx, job.game_key, { displayName: job.display_name, token, snapshot: snapAfter });
-      await reportProgress(job.id, {
-        status: 'succeeded',
-        step_text: '微信线上版本回退已完成',
-        live_snapshot: snapAfter,
-        result_screenshot_data_url: shot,
-      });
+      return finishWrite(snapAfter ? { ...snapAfter, sync_source: 'mp_session' } : snapAfter, shot);
     }
   } catch (err) {
+    if (writeAttempted) {
+      return reportProgress(job.id, wxWriteProgress(job, null, null));
+    }
     if (err && !err.screenshot) {
       err.screenshot = await screenshotDataUrl(page, false);
     }
@@ -1992,7 +1671,11 @@ async function processJob(job) {
     if (job.platform === 'douyin') {
       await executeDouyinJob(await ensurePage(), job);
     } else {
-      await executeWechatJob(job);
+      const result = await executeWechatJob(job);
+      if (result?.status === 'needs_review' || result?.status === 'failed' || result === null) {
+        console.warn(`[runner] Job #${job.id}: ${result?.status || '未收到进度回执'}`);
+        return;
+      }
     }
     console.log(`[runner] ✅ Job #${job.id} completed!`);
   } catch (err) {
@@ -2130,6 +1813,9 @@ async function pollSavedWechatMpSessions({ includeExpired = false, verbose = fal
           audit_version: snap.audit_version || '',
           audit_status_label: snap.audit_status_label || '',
           audit_reject_reason: snap.audit_reject_reason || '',
+          audit_empty: snap.audit_empty === true ? true : undefined,
+          gray_version: snap.gray_version || undefined,
+          gray_percent: typeof snap.gray_percent === 'number' ? snap.gray_percent : undefined,
           exp_version: snap.exp_version || '',
           draft_versions: snap.draft_versions || [],
         });
@@ -2154,42 +1840,29 @@ async function pollSavedWechatMpSessions({ includeExpired = false, verbose = fal
   }
 }
 
-/**
- * 复用 1 次全局 Keychain 登录（minigame-helper），无头批量同步全部 16 款微信小游戏的最新开发版/草稿列表到经分云端。
- * 彻底解决「不逐个扫码登 MP 就查不到其它游戏开发版本」的痛点！
- */
+// 逐游戏回传成功或失败快照；助手可用不代表云端已入库。
 async function pollAllGamesViaWxHelper({ targetGameKey = '', verbose = false } = {}) {
   if (wxHelperSyncing || busyJobId) return null;
   wxHelperSyncing = true;
   try {
     const t0 = Date.now();
+    const report = async (item) => {
+      const ack = await pushWechatMpSyncToServer(item.gameKey, item.live_snapshot);
+      if (verbose) {
+        const detail = item.ok ? `开发版 v${item.live_snapshot.exp_version}` : item.live_snapshot.error;
+        console.log(`[wx-helper-sync] ${item.displayName}：${detail}，${ack?.ok === true ? '已回传' : '回传失败'}`);
+      }
+      return ack;
+    };
     const res = await syncAllStudioGamesViaHelper({
       targetGameKey,
       shouldAbort: () => Boolean(busyJobId),
-      onGameSynced: async (item) => {
-        const snap = item.live_snapshot || {};
-        await pushWechatMpSyncToServer(item.gameKey, {
-          sync_source: 'wx_helper',
-          session_alive: false,
-          account_name: snap.account_name || item.displayName,
-          exp_version: snap.exp_version || '',
-          draft_versions: snap.draft_versions || [],
-          actor: '全局免扫码同步',
-        });
-        if (verbose) {
-          console.log(
-            `[wx-helper-sync] ✅ ${item.displayName}(${item.gameKey}) 最新开发版=${snap.exp_version || '无'} (草稿${(snap.draft_versions || []).length}个)`,
-          );
-        }
-      },
+      onGameSynced: report,
+      onGameFailed: report,
     });
-    if (!res.globalOnline) {
-      if (verbose) console.warn(`[wx-helper-sync] ⚠️ 全局登录态未激活：${res.reason}`);
-      return res;
-    }
     const sec = ((Date.now() - t0) / 1000).toFixed(1);
     console.log(
-      `[wx-helper-sync] ✅ 全局 1 登免扫码批量同步完成：${res.synced}/${res.synced + res.failed} 款微信小游戏开发版已入库（耗时 ${sec}s）`,
+      `[wx-helper-sync] 微信开发版已入库 ${res.synced}/${res.synced + res.failed}，查询成功 ${res.fetched}，回传失败 ${res.reportFailed}（耗时 ${sec}s）`,
     );
     return res;
   } finally {
@@ -2407,6 +2080,9 @@ async function runInteractiveWechatMpLogin(targetArgs = []) {
         audit_version: snapshot?.audit_version || '',
         audit_status_label: snapshot?.audit_status_label || '',
         audit_reject_reason: snapshot?.audit_reject_reason || '',
+        audit_empty: snapshot?.audit_empty === true ? true : undefined,
+        gray_version: snapshot?.gray_version || undefined,
+        gray_percent: typeof snapshot?.gray_percent === 'number' ? snapshot.gray_percent : undefined,
         exp_version: snapshot?.exp_version || '',
         draft_versions: snapshot?.draft_versions || [],
         actor: '电脑极速连扫登录',
@@ -2672,6 +2348,29 @@ async function processWxChannelsJob(job) {
 
 async function main() {
   const argv = process.argv.slice(2);
+  if (argv.includes('--queue-status')) {
+    const { runner_status: status } = await apiReq('GET', '/api/manage/releases/runner/status');
+    const host = status.runners.find(item => item.runner_id === RUNNER_ID);
+    console.log(JSON.stringify({ online: !!host?.online, version: host?.version, busy: !!host?.busy_job_id,
+      activeJobs: status.active_jobs_count }));
+    return;
+  }
+  if (argv.includes('--capability-status')) {
+    const res = await apiReq('GET', '/api/manage/releases/overview');
+    if (!res.ok || !res.games?.length || !res.games.every(g => g.wx_capabilities)) {
+      throw new Error('经分未返回新版微信能力状态');
+    }
+    const counts = {};
+    for (const key of ['draft', 'submit', 'audit', 'publish']) {
+      counts[key] = {};
+      for (const game of res.games) {
+        const state = game.wx_capabilities[key].state;
+        counts[key][state] = (counts[key][state] || 0) + 1;
+      }
+    }
+    console.log(JSON.stringify({ games: res.games.length, counts, activeWrites: res.active_jobs?.length }));
+    return;
+  }
   if (argv.includes('--login')) {
     await runInteractiveDouyinLogin(argv.includes('--reset-douyin'));
     return;

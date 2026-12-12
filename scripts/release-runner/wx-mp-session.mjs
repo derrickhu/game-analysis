@@ -297,9 +297,13 @@ export function parseWechatMpCodeDataJson(apiJson) {
   let auditVer = undefined;
   let auditLabel = undefined;
   let auditRejectReason = undefined;
+  let auditEmpty = undefined;
 
   if (!expAuditVer || expStatus === 0 || expStatus === 6) {
-    // 实证（biehuang/cunkou/songjiang）：status=6 表示上次审核版本已上线，当前审核区为空
+    // 实证（biehuang/cunkou/songjiang）：status=6 表示上次审核版本已上线，当前审核区明确为空；status=0/无 expAuditVer 亦为空
+    if (cd && typeof cd === 'object' && ('experience_info' in cd || 'online_info' in cd)) {
+      auditEmpty = true;
+    }
   } else if (failReason) {
     auditVer = expAuditVer;
     auditLabel = '审核被驳回';
@@ -329,6 +333,7 @@ export function parseWechatMpCodeDataJson(apiJson) {
       audit_version: auditVer,
       audit_status_label: auditLabel,
       audit_reject_reason: auditRejectReason,
+      audit_empty: auditEmpty,
       exp_version: experVer || undefined,
       draft_versions: draftVersions,
     },
@@ -520,7 +525,8 @@ export function parseWechatMpVersionText(fullText, visibleButtons = []) {
   // 审核状态精准判定（仅在审核版本区块内判定！）
   let auditLabel = '';
   let auditRejectReason = '';
-  const hasNoAudit = !auditSec || /暂无审核版本|暂无提交审核|你暂无提交审核/.test(auditSec);
+  const hasExplicitEmptyAudit = Boolean(auditSec) && /暂无审核版本|暂无提交审核|你暂无提交审核/.test(auditSec);
+  const hasNoAudit = !auditSec || hasExplicitEmptyAudit;
   if (!hasNoAudit) {
     const hasPublishBtn =
       /提交发布|全量发布|分阶段发布/.test(auditSec) ||
@@ -537,6 +543,23 @@ export function parseWechatMpVersionText(fullText, visibleButtons = []) {
       auditLabel = '微信审核中';
     }
   }
+
+  // 显式提取分阶段发布（灰度）版本与比例：仅当页面明确出现灰度/分阶段发布标识及 1–99 整数百分比时才输出（Fail-Closed）
+  const extractGrayInfo = (sec, secVer) => {
+    if (!sec || !secVer || !/分阶段发布中|灰度发布中|灰度中|灰度比例|当前发布比例/.test(sec)) return null;
+    const explicit = sec.match(/(?:灰度比例|发布比例|当前比例|分阶段发布中|灰度发布中|已发布|覆盖)[^\n%]{0,20}?(\d{1,2})\s*%/);
+    let pctStr = explicit ? explicit[1] : '';
+    if (!pctStr && /分阶段发布中|灰度发布中/.test(sec)) {
+      const allPcts = [...sec.matchAll(/(?:^|[^\d.])(\d{1,2})\s*%/g)].map((m) => m[1]);
+      const uniq = [...new Set(allPcts)];
+      if (uniq.length === 1) pctStr = uniq[0];
+    }
+    const pct = Number.parseInt(pctStr, 10);
+    if (!Number.isInteger(pct) || pct < 1 || pct > 99) return null;
+    return { gray_version: secVer, gray_percent: pct };
+  };
+  const grayInfo = extractGrayInfo(auditSec, auditVer) || extractGrayInfo(onlineSec, onlineVer);
+  const auditEmpty = hasExplicitEmptyAudit && !auditVer && !auditLabel ? true : undefined;
 
   // 解析开发版本 / 体验版（草稿列表）
   const draftVersions = [];
@@ -583,6 +606,9 @@ export function parseWechatMpVersionText(fullText, visibleButtons = []) {
     audit_version: auditVer || undefined,
     audit_status_label: auditLabel || undefined,
     audit_reject_reason: auditRejectReason || undefined,
+    audit_empty: auditEmpty,
+    gray_version: grayInfo?.gray_version,
+    gray_percent: grayInfo?.gray_percent,
     exp_version: expVer || undefined,
     draft_versions: draftVersions,
   };

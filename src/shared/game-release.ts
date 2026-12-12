@@ -39,6 +39,7 @@ export type ReleaseAutomationJobStatus =
   | 'pending'
   | 'running'
   | 'awaiting_scan'
+  | 'needs_review'
   | 'succeeded'
   | 'failed'
   | 'cancelled';
@@ -70,6 +71,10 @@ export interface WechatMpDraftItem {
 }
 
 export interface ReleaseAutomationLiveSnapshot {
+  error?: string;
+  gray_version?: string;
+  gray_percent?: number;
+  audit_empty?: boolean;
   online_version?: string;
   audit_status_label?: string;
   audit_version?: string;
@@ -82,6 +87,9 @@ export interface ReleaseAutomationLiveSnapshot {
 }
 
 export interface WechatMpSessionSnapshot {
+  helper_checked_at?: number | null;
+  helper_error?: string;
+  helper_runner_id?: string;
   game_key: string;
   runner_id: string;
   session_alive: boolean;
@@ -97,6 +105,14 @@ export interface WechatMpSessionSnapshot {
   last_error: string;
 }
 
+export interface WechatCapability {
+  state: 'available' | 'verify' | 'confirm' | 'offline' | 'unsupported';
+  checked_at: number | null;
+  label: string;
+  reason: string;
+}
+export type WechatCapabilities = Record<'draft' | 'submit' | 'audit' | 'publish', WechatCapability>;
+
 export interface ReleaseAutomationJobRecord {
   id: number;
   release_id: number | null;
@@ -109,6 +125,7 @@ export interface ReleaseAutomationJobRecord {
   test_channel: string;
   action: ReleaseAutomationAction;
   options: {
+    build_id?: string;
     auto_publish?: boolean;
     gray_percent?: number;
     target_version?: string;
@@ -158,6 +175,8 @@ export const RELEASE_STAGE_META: Record<ReleaseStage, ReleaseStageMeta> = {
 };
 
 export interface GameReleaseRecord {
+  build_id?: string;
+  wx_build_conflict?: boolean;
   id: number;
   game_key: string;
   platform: string;
@@ -378,6 +397,7 @@ export interface DouyinOpenPlatformStatusSummary {
 }
 
 export interface GameReleaseOverviewRow {
+  wx_capabilities?: WechatCapabilities;
   game_key: string;
   display_name: string;
   wechat_app_id: string;
@@ -401,6 +421,7 @@ export interface GameReleaseOverviewRow {
 }
 
 export interface GameReleaseDetailPayload {
+  wx_capabilities?: WechatCapabilities;
   ok: true;
   platform: ReleasePlatform;
   game: {

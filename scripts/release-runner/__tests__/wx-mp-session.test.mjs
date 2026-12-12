@@ -145,8 +145,36 @@ test('parseWechatMpVersionText handles empty audit section cleanly', () => {
   assert.equal(res.online_version, '2.23.0');
   assert.equal(res.audit_version, undefined);
   assert.equal(res.audit_status_label, undefined);
+  assert.equal(res.audit_empty, true);
   assert.equal(res.exp_version, '2.24.0');
   assert.equal(res.draft_versions.length, 1);
+
+  // 缺失审核区块本身不能误判 audit_empty=true（Fail-Closed）
+  const missingAuditSec = parseWechatMpVersionText('线上版本\n版本号 2.23.0\n开发版本\n暂无开发版本', []);
+  assert.equal(missingAuditSec.audit_empty, undefined);
+});
+
+test('parseWechatMpVersionText extracts explicit gray_version and gray_percent without guessing', () => {
+  const grayPage = `
+    线上版本
+    版本号 2.22.0
+    审核版本
+    版本号 2.23.0
+    分阶段发布中 当前发布比例 15%
+    全量发布
+    开发版本
+    版本号 2.23.0 体验版
+  `;
+  const r1 = parseWechatMpVersionText(grayPage, ['全量发布']);
+  assert.equal(r1.audit_version, '2.23.0');
+  assert.equal(r1.gray_version, '2.23.0');
+  assert.equal(r1.gray_percent, 15);
+  assert.equal(r1.audit_empty, undefined);
+
+  // 无明确百分比时不瞎猜灰度比例
+  const noPct = parseWechatMpVersionText('线上版本\n版本号 2.22.0\n审核版本\n版本号 2.23.0\n分阶段发布中\n开发版本\n暂无开发版本', []);
+  assert.equal(noPct.gray_version, undefined);
+  assert.equal(noPct.gray_percent, undefined);
 });
 
 test('pickWechatDevSubmitCard selects exact multi-developer row and never falls back to older row 0', () => {
@@ -273,6 +301,7 @@ test('parseWechatMpCodeDataJson parses pure HTTP getcodepage JSON accurately & f
   assert.equal(idleRes.snapshot.online_version, '1.5.0');
   assert.equal(idleRes.snapshot.audit_version, undefined);
   assert.equal(idleRes.snapshot.audit_status_label, undefined);
+  assert.equal(idleRes.snapshot.audit_empty, true);
   assert.equal(idleRes.snapshot.exp_version, '1.5.4');
   assert.equal(idleRes.snapshot.draft_versions.length, 2);
   assert.equal(idleRes.snapshot.draft_versions[0].version, '1.5.4');

@@ -55,6 +55,7 @@ import {
   getAutomationJobById,
   getRunnerStatusSummary,
   listAutomationJobsForGame,
+  listActiveReleaseJobs,
   listWechatMpSessionSnapshots,
   recordRunnerHeartbeat,
   recordWechatMpSessionSync,
@@ -81,7 +82,7 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
     const q = (request.query || {}) as { refresh?: string };
     const refreshWechat = q.refresh === '1' || q.refresh === 'true';
     const data = await getReleaseOverview({ refreshWechat });
-    return { ok: true, ...data };
+    return { ok: true, ...data, active_jobs: await listActiveReleaseJobs() };
   });
 
   app.get('/api/manage/releases/open-platform/status', async () => {
@@ -251,6 +252,7 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
 
   app.post('/api/manage/releases/report', async (request, reply) => {
     const b = (request.body || {}) as {
+      build_id?: string;
       game_key?: string;
       game?: string;
       app_id?: string;
@@ -282,6 +284,7 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
         : '');
     try {
       const { record, created } = await reportTrialRelease({
+        build_id: b.build_id,
         game_key: resolvedGame,
         platform: inferredPlatform,
         version: String(b.version || ''),
@@ -312,6 +315,7 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
       return reply.code(400).send({ ok: false, error: '无效的版本记录 ID' });
     }
     const b = (request.body || {}) as {
+      build_id?: string;
       decision?: 'approved' | 'rejected';
       reviewer?: string;
       notes?: string;
@@ -322,8 +326,9 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
     }
     try {
       return await reviewTrialRelease(releaseId, {
+        build_id: b.build_id,
         decision: b.decision,
-        reviewer: b.reviewer,
+        reviewer: '管理端（共享授权）',
         notes: b.notes,
         source: parseSource(b.source),
       });
@@ -342,6 +347,7 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
       return reply.code(400).send({ ok: false, error: '无效的版本记录 ID' });
     }
     const b = (request.body || {}) as {
+      build_id?: string;
       actor?: string;
       version_desc?: string;
       auto_publish?: boolean;
@@ -352,7 +358,8 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
     };
     try {
       return await submitReleaseForAudit(releaseId, {
-        actor: b.actor,
+        build_id: b.build_id,
+        actor: '管理端（共享授权）',
         version_desc: b.version_desc,
         auto_publish: b.auto_publish,
         feedback_info: b.feedback_info,
@@ -374,10 +381,12 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
     if (!Number.isInteger(releaseId) || releaseId <= 0) {
       return reply.code(400).send({ ok: false, error: '无效的版本记录 ID' });
     }
-    const b = (request.body || {}) as { actor?: string; source?: string; confirm_wx_recalled?: boolean };
+    const b = (request.body || {}) as {
+      build_id?: string; actor?: string; source?: string; confirm_wx_recalled?: boolean };
     try {
       return await undoReleaseAudit(releaseId, {
-        actor: b.actor,
+        build_id: b.build_id,
+        actor: '管理端（共享授权）',
         source: parseSource(b.source),
         confirm_wx_recalled: Boolean(b.confirm_wx_recalled),
       });
@@ -412,7 +421,7 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
       return await syncReleaseStageManually(releaseId, {
         stage: b.stage as 'trial_verified' | 'audit_submitted' | 'audit_approved' | 'released',
         note: b.note,
-        actor: b.actor,
+        actor: '管理端（共享授权）',
         source: parseSource(b.source),
       });
     } catch (error) {
@@ -430,7 +439,9 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
       return reply.code(400).send({ ok: false, error: '无效的版本记录 ID' });
     }
     const b = (request.body || {}) as {
+      build_id?: string;
       mode?: 'full' | 'gray';
+      confirm_publish?: boolean;
       gray_percent?: number;
       confirm_wx_released?: boolean;
       sync_runtime_control?: boolean;
@@ -442,14 +453,16 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
     };
     try {
       return await publishReleaseToExternal(releaseId, {
+        build_id: b.build_id,
         mode: b.mode === 'gray' ? 'gray' : 'full',
+        confirm_publish: b.confirm_publish === true,
         gray_percent: b.gray_percent,
         confirm_wx_released: b.confirm_wx_released,
         sync_runtime_control: b.sync_runtime_control,
         min_version: b.min_version,
         force_update: b.force_update,
         notice: b.notice,
-        actor: b.actor,
+        actor: '管理端（共享授权）',
         source: parseSource(b.source),
       });
     } catch (error) {
@@ -478,7 +491,7 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
         target_app_version: b.target_app_version,
         reason: b.reason,
         enable_maintenance: b.enable_maintenance,
-        actor: b.actor,
+        actor: '管理端（共享授权）',
         source: parseSource(b.source),
       });
     } catch (error) {
@@ -600,7 +613,7 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
     }
     const b = (request.body || {}) as {
       runner_id?: string;
-      status?: 'pending' | 'running' | 'awaiting_scan' | 'succeeded' | 'failed' | 'cancelled';
+      status?: 'pending' | 'running' | 'awaiting_scan' | 'needs_review' | 'succeeded' | 'failed' | 'cancelled';
       step_text?: string;
       scan_hint?: string;
       qr_image_data_url?: string | null;
@@ -650,9 +663,9 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
     if (!Number.isInteger(id) || id <= 0) {
       return reply.code(400).send({ ok: false, error: '无效的任务 ID' });
     }
-    const b = (request.body || {}) as { actor?: string };
+    const b = (request.body || {}) as { confirm_not_executed?: boolean };
     try {
-      const job = await cancelAutomationJob(id, b.actor || '管理员');
+      const job = await cancelAutomationJob(id, '管理端（共享授权）', b.confirm_not_executed === true);
       return { ok: true, job };
     } catch (error) {
       return reply.code(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
@@ -677,13 +690,13 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
           error: '本机双端发版执行器当前离线，请先在本机启动 luckygua-release-runner',
         });
       }
-      const forceMpLogin = Boolean(b.force_mp_login);
+      const forceMpLogin = b.force_mp_login === true;
       const job = await enqueueReleaseAutomationJob({
         game_key: gameKey,
         platform,
         action: 'sync_status',
         options: forceMpLogin ? { force_mp_login: true } : {},
-        actor: b.actor || '管理员',
+        actor: '管理端（共享授权）',
         source: parseSource(b.source),
       });
       return {
@@ -695,7 +708,7 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
             ? '已派发抖音后台实时状态同步指令'
             : forceMpLogin
               ? '已派发微信 MP 扫码盯审接入指令'
-              : '已派发微信版本状态免扫码极速同步指令',
+              : '微信版本核对任务已受理',
       };
     } catch (error) {
       return reply.code(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
@@ -714,6 +727,9 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
       audit_version?: string;
       audit_status_label?: string;
       audit_reject_reason?: string;
+      audit_empty?: boolean;
+      gray_version?: string;
+      gray_percent?: number;
       exp_version?: string;
       draft_versions?: Array<{ version: string; desc?: string; uploader?: string; submit_time?: string }>;
       error?: string;
@@ -727,12 +743,15 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
         runner_id: b.runner_id,
         game_key: b.game_key,
         sync_source: b.sync_source,
-        session_alive: Boolean(b.session_alive),
+        session_alive: b.session_alive === true,
         account_name: b.account_name,
         online_version: b.online_version,
         audit_version: b.audit_version,
         audit_status_label: b.audit_status_label,
         audit_reject_reason: b.audit_reject_reason,
+        audit_empty: b.audit_empty === true ? true : undefined,
+        gray_version: b.gray_version,
+        gray_percent: typeof b.gray_percent === 'number' ? b.gray_percent : undefined,
         exp_version: b.exp_version,
         draft_versions: b.draft_versions,
         error: b.error,
