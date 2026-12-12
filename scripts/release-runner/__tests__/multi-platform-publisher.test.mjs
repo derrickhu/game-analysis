@@ -6,12 +6,15 @@ import { fileURLToPath } from 'node:url';
 
 import {
   SOCIAL_PLATFORMS,
+  classifySocialPublishError,
   cleanSocialAccountKey,
   clickFirstVisible,
   computeVerifyModalClip,
   computeXhsPublishBtnClickPoint,
+  dedupeStorageCookies,
   evaluateDouyinEditorReadiness,
   evaluateDouyinPostSubmit,
+  evaluatePlatformAuthTruth,
   formatPlatformCaption,
   inspectVerifyModalText,
   matchesFileInputAccept,
@@ -290,4 +293,104 @@ test('computeVerifyModalClip ignores full-screen backdrop and crops tightly arou
   assert.equal(clip.y, 219);
   assert.equal(clip.width, 476);
   assert.equal(clip.height, 434);
+});
+
+test('evaluatePlatformAuthTruth catches Douyin in-place login QR screen at /creator-micro/content/upload (status_code=8)', () => {
+  // 真实复现 Job #23/#25：URL 仍停留在 /creator-micro/content/upload，Cookie 仍含旧 sessionid/ttwid，
+  // 但抖音服务端返回 status_code=8 且页面展示「我是创作者 / 扫码登录」——必须 Fail-Closed 判未登录！
+  const expired = evaluatePlatformAuthTruth('douyin', {
+    url: 'https://creator.douyin.com/creator-micro/content/upload',
+    bodyText: '抖音创作者的一站式创作与服务平台 我是创作者 我是MCN机构 扫码登录 如何扫码 验证码登录 密码登录',
+    apiJson: { status_code: 8, status_msg: '用户未登录' },
+    hasAuthCookie: true,
+  });
+  assert.equal(expired.loggedIn, false);
+  assert.match(expired.reason, /未登录|扫码/);
+
+  // 即使 DOM 尚未完全渲染出扫码卡，只要服务端 API 返回 status_code=8 也必须判未登录
+  const apiExpiredOnly = evaluatePlatformAuthTruth('douyin', {
+    url: 'https://creator.douyin.com/creator-micro/content/upload',
+    bodyText: '抖音创作者中心',
+    apiJson: { status_code: 8, status_msg: '用户未登录' },
+    hasAuthCookie: true,
+  });
+  assert.equal(apiExpiredOnly.loggedIn, false);
+  assert.match(apiExpiredOnly.reason, /用户未登录/);
+
+  // 服务端明确 status_code=0 且无登录卡才算真在线
+  const ok = evaluatePlatformAuthTruth('douyin', {
+    url: 'https://creator.douyin.com/creator-micro/content/upload',
+    bodyText: '高清发布 点击上传或直接将视频文件拖入此区域',
+    apiJson: { status_code: 0, user: { nickname: '游戏人生' } },
+    hasAuthCookie: true,
+  });
+  assert.equal(ok.loggedIn, true);
+});
+
+test('evaluatePlatformAuthTruth validates Bilibili and Xiaohongshu against official API truth', () => {
+  assert.equal(
+    evaluatePlatformAuthTruth('bilibili', {
+      url: 'https://member.bilibili.com/platform/home',
+      apiJson: { code: 0, data: { isLogin: true, uname: '树呆呆酱' } },
+      hasAuthCookie: true,
+    }).loggedIn,
+    true,
+  );
+  assert.equal(
+    evaluatePlatformAuthTruth('bilibili', {
+      url: 'https://member.bilibili.com/platform/home',
+      apiJson: { code: -101, message: '账号未登录', data: { isLogin: false } },
+      hasAuthCookie: true,
+    }).loggedIn,
+    false,
+  );
+
+  assert.equal(
+    evaluatePlatformAuthTruth('xiaohongshu', {
+      url: 'https://creator.xiaohongshu.com/new/home',
+      apiJson: { code: 0, success: true, data: { userId: '6352ca6e', userName: '树二' } },
+      hasAuthCookie: true,
+    }).loggedIn,
+    true,
+  );
+  assert.equal(
+    evaluatePlatformAuthTruth('xiaohongshu', {
+      url: 'https://creator.xiaohongshu.com/new/home',
+      apiJson: { code: -100, success: false, msg: '登录已过期' },
+      hasAuthCookie: true,
+    }).loggedIn,
+    false,
+  );
+});
+
+test('dedupeStorageCookies & summarizeSocialCookieTtl eliminate duplicate Bilibili cookies cleanly', () => {
+  const now = 1_700_000_000_000;
+  const duped = [
+    { name: 'SESSDATA', domain: '.bilibili.com', path: '/', value: 'v1', expires: now / 1000 + 3600 * 10 },
+    { name: 'SESSDATA', domain: '.bilibili.com', path: '/', value: 'v2', expires: now / 1000 + 3600 * 100 },
+    { name: 'SESSDATA', domain: '.bilibili.com', path: '/', value: 'v2', expires: now / 1000 + 3600 * 100 },
+    { name: 'DedeUserID', domain: '.bilibili.com', path: '/', value: '123', expires: now / 1000 + 3600 * 100 },
+  ];
+  const clean = dedupeStorageCookies(duped);
+  assert.equal(clean.length, 2);
+  assert.equal(clean.find((c) => c.name === 'SESSDATA')?.value, 'v2');
+
+  const ttl = summarizeSocialCookieTtl('bilibili', { cookies: duped }, now);
+  assert.equal(ttl.hasAuthCookie, true);
+  assert.equal((ttl.summary.match(/SESSDATA=/g) || []).length, 1);
+  assert.match(ttl.summary, /SESSDATA=100h/);
+});
+
+test('classifySocialPublishError separates auto-retryable transient faults from hard errors', () => {
+  assert.deepEqual(
+    {
+      c: classifySocialPublishError(new Error('page.waitForTimeout: Target page, context or browser has been closed')).category,
+      r: classifySocialPublishError(new Error('page.waitForTimeout: Target page, context or browser has been closed')).retryable,
+    },
+    { c: 'transient', r: true },
+  );
+  assert.equal(classifySocialPublishError(new Error('下载媒体失败 (HTTP 502): https://cos')).retryable, true);
+  assert.equal(classifySocialPublishError(new Error('任务已取消')).retryable, false);
+  assert.equal(classifySocialPublishError(new Error('等待B 站 UP 主发布安全验证超时（10 分钟）')).retryable, false);
+  assert.equal(classifySocialPublishError(new Error('抖音发布页校验拦阻：请先设置封面')).retryable, false);
 });

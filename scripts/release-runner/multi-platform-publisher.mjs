@@ -99,15 +99,52 @@ export function loadSocialSession(platform, accountKey) {
   }
 }
 
+/**
+ * 按 (name, domain, path) 去重 Cookie（保留较长有效期与非空值），
+ * 根治持久化 Profile 重复注入导致的 B 站 SESSDATA 4 份重复与多套会话串扰。
+ */
+export function dedupeStorageCookies(cookies) {
+  if (!Array.isArray(cookies)) return [];
+  const byKey = new Map();
+  for (const c of cookies) {
+    if (!c || !c.name) continue;
+    const key = `${c.name}|${c.domain || ''}|${c.path || '/'}`;
+    const prev = byKey.get(key);
+    if (!prev) {
+      byKey.set(key, c);
+      continue;
+    }
+    const prevHasVal = Boolean(prev.value);
+    const curHasVal = Boolean(c.value);
+    if (curHasVal && !prevHasVal) {
+      byKey.set(key, c);
+      continue;
+    }
+    const prevExp = Number(prev.expires || 0);
+    const curExp = Number(c.expires || 0);
+    if (curExp >= prevExp) {
+      byKey.set(key, c);
+    }
+  }
+  return Array.from(byKey.values());
+}
+
 export function saveSocialSession(platform, accountKey, patch) {
   ensureSessionDir();
   const p = normalizePublisherPlatform(platform);
   const k = cleanSocialAccountKey(p, accountKey);
   const file = getSocialSessionFilePath(p, k);
   const existing = loadSocialSession(p, k) || {};
+  const normalizedPatch = { ...patch };
+  if (normalizedPatch.storageState && Array.isArray(normalizedPatch.storageState.cookies)) {
+    normalizedPatch.storageState = {
+      ...normalizedPatch.storageState,
+      cookies: dedupeStorageCookies(normalizedPatch.storageState.cookies),
+    };
+  }
   const next = {
     ...existing,
-    ...patch,
+    ...normalizedPatch,
     platform: p,
     accountKey: k,
     updatedAt: Date.now(),
@@ -136,18 +173,27 @@ export function listSavedSocialSessions() {
 export function summarizeSocialCookieTtl(platform, storageState, nowMs = Date.now()) {
   const meta = SOCIAL_PLATFORMS[platform];
   const keyNames = meta?.keyCookies || [];
-  const cookies = Array.isArray(storageState?.cookies) ? storageState.cookies : [];
-  const parts = [];
+  const cookies = dedupeStorageCookies(storageState?.cookies || []);
+  const bestByName = new Map();
   let hasAuthCookie = false;
   for (const c of cookies) {
     if (!c || !keyNames.includes(c.name)) continue;
     if (c.value) hasAuthCookie = true;
     const exp = Number(c.expires);
-    if (!Number.isFinite(exp) || exp <= 0) {
-      parts.push(`${c.name}=session`);
+    const prev = bestByName.get(c.name);
+    if (!prev || (Number.isFinite(exp) && exp > prev.exp)) {
+      bestByName.set(c.name, { exp });
+    }
+  }
+  const parts = [];
+  for (const name of keyNames) {
+    const entry = bestByName.get(name);
+    if (!entry) continue;
+    if (!Number.isFinite(entry.exp) || entry.exp <= 0) {
+      parts.push(`${name}=session`);
     } else {
-      const remHours = Math.max(0, Math.round(((exp * 1000 - nowMs) / 3_600_000) * 10) / 10);
-      parts.push(`${c.name}=${remHours}h`);
+      const remHours = Math.max(0, Math.round(((entry.exp * 1000 - nowMs) / 3_600_000) * 10) / 10);
+      parts.push(`${name}=${remHours}h`);
     }
   }
   return {
@@ -193,8 +239,20 @@ export const SOCIAL_PROFILE_DIR = path.join(
 );
 
 const MAC_CHROME_PATH = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const HUMAN_CONFIRM_TIMEOUT_MS = Math.max(240_000, Number(process.env.SOCIAL_CONFIRM_TIMEOUT_MS || 600_000));
 
-async function createSocialContext(browser, session, { platform = '', accountKey = '', persistent = false, resetCookies = false } = {}) {
+/**
+ * 统一创建账号专属的「单一持久设备指纹」浏览器上下文：
+ * - 抖音 / 小红书 / B 站全部强制统一使用 `social-profiles/<platform>__<accountKey>` 持久化 Profile，
+ *   无论是发片、扫码绑定还是 10 分钟后台保活，均共享同一台物理设备指纹（s_v_web_id / buvid3 / IndexedDB / localStorage），
+ *   彻底根治此前「保活用临时设备、发片用持久设备」导致的指纹横跳与平台服务端踢下线；
+ * - 持久化 Profile 自身已持有有效认证 Cookie 时，绝不用旧 JSON 快照覆盖，仅在首次迁移时去重导入一次。
+ */
+async function createSocialContext(
+  browser,
+  session,
+  { platform = '', accountKey = '', persistent = true, resetCookies = false } = {},
+) {
   const ua = normalizeChromeUserAgent(session?.userAgent || DEFAULT_MAC_CHROME_UA);
   const opts = {
     viewport: { width: 1366, height: 900 },
@@ -203,11 +261,10 @@ async function createSocialContext(browser, session, { platform = '', accountKey
     userAgent: ua,
   };
 
-  // 抖音与 B 站创作者后台均依赖浏览器持久化设备指纹/IndexedDB/localStorage（如 s_v_web_id、buvid3/buvid4/b_nut）；
-  // 使用独立持久化 Profile 目录后，通过一次验证即可沉淀可信设备态，大幅降低反复短信/扫码风控
   if (
     persistent &&
-    (platform === 'douyin' || platform === 'bilibili') &&
+    platform &&
+    SOCIAL_PLATFORMS[platform] &&
     accountKey &&
     typeof browser?.browserType === 'function'
   ) {
@@ -226,16 +283,29 @@ async function createSocialContext(browser, session, { platform = '', accountKey
       });
       if (resetCookies) {
         await context.clearCookies().catch(() => {});
-      } else if (Array.isArray(session?.storageState?.cookies) && session.storageState.cookies.length > 0) {
-        await context.addCookies(session.storageState.cookies).catch(() => {});
+      } else {
+        // 仅当持久化 Profile 尚未拥有该平台关键登录 Cookie（如首次从旧 JSON 迁移）时，才去重导入一次，绝不覆盖 Profile 活态 Cookie
+        const currentCookies = await context.cookies().catch(() => []);
+        const currentTtl = summarizeSocialCookieTtl(platform, { cookies: currentCookies });
+        const savedCookies = dedupeStorageCookies(session?.storageState?.cookies || []);
+        if (!currentTtl.hasAuthCookie && savedCookies.length > 0) {
+          await context.addCookies(savedCookies).catch(() => {});
+        }
       }
       return context;
-    } catch {
-      // 若持久化 Profile 暂不可用，无缝降级为 storageState 上下文
+    } catch (err) {
+      console.warn(
+        `[social-profile] ${platform}/${accountKey} 启动持久化 Profile 降级为临时上下文: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
-  if (session?.storageState) opts.storageState = session.storageState;
+  if (session?.storageState) {
+    opts.storageState = {
+      ...session.storageState,
+      cookies: dedupeStorageCookies(session.storageState.cookies || []),
+    };
+  }
   const context = await browser.newContext(opts);
   await context.addInitScript(() => {
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
@@ -500,39 +570,187 @@ async function downloadMediaToTemp(url, dir, filename) {
 }
 
 /**
- * 检查当前页面是否已处于登录后的创作者后台态（各平台准确判据）。
+ * 纯函数：基于「官方服务端鉴权 API 返回 + 页面登录态 DOM 互斥信号」做 Fail-Closed 真登录判定。
+ * 彻底根治抖音在 /creator-micro/content/upload 原地渲染「我是创作者 / 扫码登录」且返回 status_code=8
+ * 时，旧代码仅凭 URL + ttwid 匿名 Cookie 误报 loggedIn=true 的「假在线」顽疾！
+ */
+export function evaluatePlatformAuthTruth(platform, probe = {}) {
+  const url = String(probe.url || '');
+  const bodyText = String(probe.bodyText || '');
+  const apiJson = probe.apiJson && typeof probe.apiJson === 'object' ? probe.apiJson : null;
+  const hasAuthCookie = Boolean(probe.hasAuthCookie);
+
+  if (platform === 'douyin') {
+    const hasLoginDom =
+      /我是创作者[\s\S]{0,120}(扫码登录|验证码登录|打开「抖音APP」)/.test(bodyText) ||
+      /扫码登录[\s\S]{0,120}验证码登录[\s\S]{0,120}密码登录/.test(bodyText);
+    if (url.includes('/login') || hasLoginDom) {
+      return { loggedIn: false, reason: '抖音页面处于未登录/扫码登录态' };
+    }
+    if (apiJson) {
+      const code = Number(apiJson.status_code ?? apiJson.code ?? -1);
+      if (code === 0 && apiJson.status_msg !== '用户未登录') {
+        return { loggedIn: true, reason: '' };
+      }
+      const msg = String(apiJson.status_msg || apiJson.message || apiJson.msg || '').trim();
+      return {
+        loggedIn: false,
+        reason: msg ? `抖音服务端鉴权未通过：${msg} (code=${code})` : `抖音服务端鉴权未通过 (code=${code})`,
+      };
+    }
+    const onCreator = url.includes('creator.douyin.com/creator-micro') && !url.includes('/login');
+    return {
+      loggedIn: onCreator && hasAuthCookie && !hasLoginDom,
+      reason: onCreator ? (hasAuthCookie ? '' : '缺少抖音登录 Cookie') : '未处于抖音创作者工作台',
+    };
+  }
+
+  if (platform === 'xiaohongshu') {
+    const hasLoginDom =
+      /APP扫一扫登录|打开小红书.*扫一扫|短信登录[\s\S]{0,80}获取验证码/.test(bodyText) &&
+      !/发布笔记|笔记管理|上传视频|上传图文/.test(bodyText);
+    if (url.includes('/login') || hasLoginDom) {
+      return { loggedIn: false, reason: '小红书页面处于未登录态' };
+    }
+    if (apiJson) {
+      const code = Number(apiJson.code ?? apiJson.result ?? -1);
+      const ok = (code === 0 || apiJson.success === true) && Boolean(apiJson.data?.userId || apiJson.data?.userName || apiJson.data?.redId);
+      if (ok) return { loggedIn: true, reason: '' };
+      const msg = String(apiJson.msg || apiJson.message || '').trim();
+      return {
+        loggedIn: false,
+        reason: msg ? `小红书服务端鉴权未通过：${msg} (code=${code})` : `小红书服务端鉴权未通过 (code=${code})`,
+      };
+    }
+    const onCreator = url.includes('creator.xiaohongshu.com') && !url.includes('/login');
+    return {
+      loggedIn: onCreator && hasAuthCookie && !hasLoginDom,
+      reason: onCreator ? (hasAuthCookie ? '' : '缺少小红书登录 Cookie') : '未处于小红书创作后台',
+    };
+  }
+
+  if (platform === 'bilibili') {
+    const onPassport = url.includes('passport.bilibili.com');
+    if (onPassport) {
+      return { loggedIn: false, reason: '页面已跳转至 B 站登录页' };
+    }
+    if (apiJson) {
+      const code = Number(apiJson.code ?? -1);
+      if (code === 0 && apiJson.data?.isLogin === true) {
+        return { loggedIn: true, reason: '' };
+      }
+      const msg = String(apiJson.message || apiJson.msg || '').trim();
+      return {
+        loggedIn: false,
+        reason: msg ? `B 站服务端鉴权未通过：${msg} (code=${code})` : `B 站服务端鉴权未通过 (code=${code})`,
+      };
+    }
+    return {
+      loggedIn: hasAuthCookie && !onPassport,
+      reason: hasAuthCookie ? '' : '缺少 B 站 SESSDATA 登录 Cookie',
+    };
+  }
+
+  return { loggedIn: false, reason: `不支持的平台: ${platform}` };
+}
+
+/**
+ * 统一错误分类器：精准区分可自动退避重试的瞬时故障（网络/浏览器闪断）与不可盲试的硬错误（校验拒稿/用户取消），
+ * 为 24/7 定时发片与无人值守稳定节奏提供 Fail-Closed + Self-Healing 底座。
+ */
+export function classifySocialPublishError(err) {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  if (/任务已取消|任务已被管理员取消/.test(msg)) {
+    return { category: 'cancelled', retryable: false, summary: msg };
+  }
+  if (
+    /Target page, context or browser has been closed|Browser has been closed|browser has disconnected|Execution context was destroyed|frame was detached|ERR_CONNECTION|ERR_TIMED_OUT|ERR_NETWORK|ERR_EMPTY_RESPONSE|ERR_HTTP2|ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|Navigation timeout|Timeout \d+ms exceeded.*goto|下载媒体失败 \(HTTP 5\d\d\)|下载素材失败 HTTP 5\d\d/i.test(
+      msg,
+    )
+  ) {
+    return { category: 'transient', retryable: true, summary: msg };
+  }
+  if (/安全验证超时|扫码超时|扫码登录超时/.test(msg)) {
+    return { category: 'security_timeout', retryable: false, summary: msg };
+  }
+  if (/校验拦阻|接口返回拒绝|上传校验未通过|标题不能超过|简介不能超过|字数超出限制|涉嫌违规|敏感词|操作过于频繁|必须挂载小游戏/.test(msg)) {
+    return { category: 'platform_reject', retryable: false, summary: msg };
+  }
+  if (/登录态已过期|用户未登录|尚未绑定|登录态已失效/.test(msg)) {
+    return { category: 'auth', retryable: false, summary: msg };
+  }
+  return { category: 'unknown', retryable: false, summary: msg };
+}
+
+/**
+ * 核验当前页面是否真正处于服务端认可的创作者登录态（官方同源接口真校验 + DOM 登录卡互斥检验）。
  */
 async function checkPlatformLoggedIn(platform, page, context) {
   const url = page.url();
-  const cookies = await context.cookies();
+  const cookies = dedupeStorageCookies(await context.cookies().catch(() => []));
   const ttl = summarizeSocialCookieTtl(platform, { cookies });
 
-  if (platform === 'douyin') {
-    const onCreator = url.includes('creator.douyin.com/creator-micro') && !url.includes('/login');
-    const hasAnyDouyinCookie =
-      ttl.hasAuthCookie ||
-      cookies.some(
-        (c) =>
-          c.domain.includes('douyin.com') &&
-          Boolean(c.value) &&
-          /session|uid|ttwid|passport|sid_guard|sid_tt/i.test(c.name),
-      );
-    return { loggedIn: onCreator && hasAnyDouyinCookie, ttl, url };
+  const bodyText = await page
+    .evaluate(() => (document.body?.innerText || '').slice(0, 2000))
+    .catch(() => '');
+
+  let apiJson = null;
+  const fetchAuthJson = async (apiUrl) => {
+    try {
+      return await page.evaluate(async (u) => {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 8000);
+        try {
+          const r = await fetch(u, { credentials: 'include', signal: ctrl.signal });
+          if (!r.ok) return null;
+          return await r.json();
+        } catch {
+          return null;
+        } finally {
+          clearTimeout(t);
+        }
+      }, apiUrl);
+    } catch {
+      return null;
+    }
+  };
+
+  if (platform === 'douyin' && url.includes('creator.douyin.com')) {
+    apiJson =
+      (await fetchAuthJson('https://creator.douyin.com/web/api/media/user/info/')) ||
+      (await fetchAuthJson('https://creator.douyin.com/aweme/v1/creator/pc/user/info/'));
+  } else if (platform === 'xiaohongshu' && url.includes('creator.xiaohongshu.com')) {
+    apiJson = await fetchAuthJson('https://creator.xiaohongshu.com/api/galaxy/user/info');
+  } else if (platform === 'bilibili' && url.includes('bilibili.com') && !url.includes('passport.bilibili.com')) {
+    apiJson = await fetchAuthJson('https://api.bilibili.com/x/web-interface/nav');
   }
-  if (platform === 'xiaohongshu') {
-    const onCreator = url.includes('creator.xiaohongshu.com') && !url.includes('/login');
-    const hasCookie =
-      ttl.hasAuthCookie ||
-      cookies.some((c) => c.domain.includes('xiaohongshu.com') && Boolean(c.value) && /session|token|sid|a1/i.test(c.name));
-    return { loggedIn: onCreator && hasCookie, ttl, url };
-  }
-  if (platform === 'bilibili') {
-    const hasSess = cookies.some((c) => c.name === 'SESSDATA' && Boolean(c.value));
-    const hasUid = cookies.some((c) => c.name === 'DedeUserID' && Boolean(c.value));
-    const notLoginPage = !url.includes('passport.bilibili.com');
-    return { loggedIn: hasSess && (notLoginPage || hasUid), ttl, url };
-  }
-  return { loggedIn: false, ttl, url };
+
+  const hasAuthCookie =
+    platform === 'douyin'
+      ? ttl.hasAuthCookie ||
+        cookies.some(
+          (c) =>
+            c.domain.includes('douyin.com') &&
+            Boolean(c.value) &&
+            /^(sessionid|sessionid_ss|sid_tt|uid_tt|sid_guard)$/i.test(c.name),
+        )
+      : platform === 'xiaohongshu'
+        ? ttl.hasAuthCookie ||
+          cookies.some(
+            (c) => c.domain.includes('xiaohongshu.com') && Boolean(c.value) && /session|token|sid/i.test(c.name),
+          )
+        : platform === 'bilibili'
+          ? cookies.some((c) => c.name === 'SESSDATA' && Boolean(c.value))
+          : false;
+
+  const verdict = evaluatePlatformAuthTruth(platform, {
+    url,
+    bodyText,
+    apiJson,
+    hasAuthCookie,
+  });
+
+  return { loggedIn: verdict.loggedIn, reason: verdict.reason, ttl, url, apiJson };
 }
 
 /**
@@ -770,6 +988,200 @@ async function scrapePlatformAccountStats(platform, page) {
 }
 
 /**
+ * 确保登录页切换到「扫码登录」模式并尽量拉取原生无损二维码。
+ */
+async function ensurePlatformQrMode(platform, page) {
+  const pre = await capturePlatformQrDetail(platform, page);
+  if (pre.isRealQr) return pre;
+
+  if (platform === 'xiaohongshu') {
+    const alreadyQrText = await page
+      .evaluate(() => /APP扫一扫登录|打开小红书.*扫一扫/i.test(document.body?.innerText || ''))
+      .catch(() => false);
+    if (!alreadyQrText) {
+      let toggled = await clickFirstVisible(page, [
+        '.login-box-container img.css-wemwzq',
+        '.sso-login-wrapper img.css-wemwzq',
+        'img.css-wemwzq',
+        '.login-box-container [class*="qr-icon"]',
+        { text: '扫码登录' },
+      ]);
+      if (!toggled) {
+        toggled = await page
+          .evaluate(() => {
+            const box = document.querySelector('.login-box-container, .sso-login-wrapper');
+            if (!box) return false;
+            const br = box.getBoundingClientRect();
+            for (const el of box.querySelectorAll('img, svg')) {
+              const r = el.getBoundingClientRect();
+              if (
+                r.width >= 28 &&
+                r.width <= 96 &&
+                r.height >= 28 &&
+                r.height <= 96 &&
+                r.x >= br.x + br.width * 0.55 &&
+                r.y <= br.y + 90
+              ) {
+                el.click();
+                return true;
+              }
+            }
+            return false;
+          })
+          .catch(() => false);
+      }
+      if (toggled) await sleep(1800);
+    }
+    for (let i = 0; i < 6; i += 1) {
+      const cur = await capturePlatformQrDetail(platform, page);
+      if (cur.isRealQr) return cur;
+      await sleep(1000);
+    }
+  } else if (platform === 'bilibili') {
+    await page.waitForSelector('img[alt="Scan me!"]', { timeout: 10_000 }).catch(() => {});
+    await sleep(600);
+  } else if (platform === 'douyin') {
+    const clickedLogin = await clickFirstVisible(page, [
+      { text: '我是创作者' },
+      'button:has-text("登录")',
+    ]);
+    if (clickedLogin) await sleep(2000);
+    const clickedQr = await clickFirstVisible(page, [
+      { text: '扫码登录' },
+      '[class*="qrcode-tab"]',
+    ]);
+    if (clickedQr) await sleep(1500);
+  }
+  return capturePlatformQrDetail(platform, page);
+}
+
+/**
+ * 统一扫码登录 / 断点续传式就地续签状态机（供 bind_login 与 publish_video 共享）：
+ * - 当发片途中发现登录态失效时，绝不直接判失败，而是原地推送高清官方二维码进异步确认队列；
+ * - 老板扫码确认后立即落盘持久化 Profile + 去重 Cookie 并同步账号在线状态，随后无缝续传当前发布任务！
+ */
+async function waitForPlatformQrLogin(
+  platform,
+  page,
+  context,
+  accountKey,
+  helpers,
+  { purpose = 'bind', timeoutMs = HUMAN_CONFIRM_TIMEOUT_MS, navigateToLoginIfNeeded = true } = {},
+) {
+  const meta = SOCIAL_PLATFORMS[platform];
+  const isRenew = purpose === 'publish_renew';
+
+  if (navigateToLoginIfNeeded) {
+    let curQr = await ensurePlatformQrMode(platform, page);
+    if (!curQr.isRealQr) {
+      await helpers.reportProgress({
+        status: 'running',
+        step_text: isRenew
+          ? `${meta.label}登录态已失效，正在打开官方扫码页准备就地续期…`
+          : `正在打开${meta.label}官方登录页拉取高清二维码…`,
+      });
+      await page.goto(meta.loginUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+      await sleep(3000);
+      await ensurePlatformQrMode(platform, page);
+    }
+  } else {
+    await ensurePlatformQrMode(platform, page);
+  }
+
+  const deadline = Date.now() + timeoutMs;
+  let lastShotAt = 0;
+  const timeoutMin = Math.round(timeoutMs / 60_000);
+
+  while (Date.now() < deadline) {
+    if (await helpers.isCancelled()) {
+      if (!isRenew) {
+        await helpers.reportProgress({ status: 'cancelled', step_text: '用户已取消扫码绑定' });
+        return { cancelled: true };
+      }
+      throw new Error('任务已取消');
+    }
+
+    const chk = await checkPlatformLoggedIn(platform, page, context);
+    if (chk.loggedIn) {
+      await helpers.reportProgress({
+        status: 'running',
+        step_text: isRenew
+          ? `${meta.label}扫码续期成功！正在保存持久化设备登录态并继续发布本视频…`
+          : `${meta.label}扫码成功！正在保存持久化登录态并拉取账号数据…`,
+        qr_image_data_url: '',
+        scan_hint: '',
+      });
+      const stats = isRenew ? null : await scrapePlatformAccountStats(platform, page);
+      const storageState = await context.storageState();
+      const ttl = summarizeSocialCookieTtl(platform, storageState);
+      const savedPrev = loadSocialSession(platform, accountKey);
+      saveSocialSession(platform, accountKey, {
+        storageState,
+        nickname: stats?.nickname || savedPrev?.nickname || meta.label,
+        finderUsername: stats?.finder_username || savedPrev?.finderUsername || '',
+        userAgent: DEFAULT_MAC_CHROME_UA,
+      });
+      await helpers.pushAccountSync({
+        platform,
+        account_key: accountKey,
+        nickname: stats?.nickname || savedPrev?.nickname || meta.label,
+        finder_username: stats?.finder_username || savedPrev?.finderUsername || '',
+        avatar_url: stats?.avatar_url || '',
+        fans_count: stats?.fans_count,
+        feeds_count: stats?.feeds_count,
+        session_alive: true,
+        cookie_ttl_summary: ttl.summary,
+        recent_posts: stats?.recent_posts,
+        last_error: '',
+      });
+      return { cancelled: false, stats, ttl };
+    }
+
+    // 二维码过期自动点刷新
+    const refreshed = await clickFirstVisible(page, [
+      { text: '刷新二维码' },
+      { text: '点击刷新' },
+      { text: '二维码已失效' },
+      { text: '二维码已过期' },
+      '.login-scan__qrcode [class*="refresh"]',
+      '.login-scan__qrcode [class*="mask"]',
+    ]);
+    if (refreshed) {
+      await sleep(1500);
+      lastShotAt = 0;
+    }
+
+    if (Date.now() - lastShotAt >= 5500) {
+      let detail = await capturePlatformQrDetail(platform, page);
+      if (!detail.isRealQr) {
+        detail = await ensurePlatformQrMode(platform, page);
+      }
+      const scannedWaitingConfirm = await page
+        .evaluate(() => /扫描成功|已扫码|请在手机上确认|手机确认登录/.test(document.body?.innerText || ''))
+        .catch(() => false);
+      lastShotAt = Date.now();
+      await helpers.reportProgress({
+        status: 'awaiting_scan',
+        step_text: scannedWaitingConfirm
+          ? `手机已扫码！请在【${meta.scanAppName}】上点击「确认登录」…`
+          : isRenew
+            ? `${meta.label}登录态已失效，请用【${meta.scanAppName}】扫码续期（扫码后将自动继续发布）`
+            : `等待手机【${meta.scanAppName}】扫码登录${meta.label}…`,
+        scan_hint: detail.isRealQr
+          ? isRenew
+            ? `请打开手机【${meta.scanAppName}】扫一扫下方高清二维码完成续期，扫码后当前视频与后续队列将自动继续发布（无需手动重试）`
+            : `请打开手机【${meta.scanAppName}】扫一扫下方官方高清二维码（扫完请在手机上点「确认登录」）`
+          : `正在加载${meta.label}官方二维码，如未清晰展示请稍候数秒自动刷新`,
+        qr_image_data_url: detail.dataUrl,
+      });
+    }
+    await sleep(2000);
+  }
+
+  throw new Error(`等待${meta.label}扫码超时（${timeoutMin} 分钟），请重试`);
+}
+
+/**
  * 执行账号绑定（bind_login）或数据同步（sync_account）。
  */
 export async function runSocialAccountJob(browser, job, helpers) {
@@ -782,42 +1194,29 @@ export async function runSocialAccountJob(browser, job, helpers) {
   const context = await createSocialContext(browser, job.action === 'sync_account' ? saved : null, {
     platform,
     accountKey,
-    persistent: platform === 'douyin' || platform === 'bilibili',
+    persistent: true,
     resetCookies: job.action === 'bind_login',
   });
   const page = context.pages()[0] || (await context.newPage());
 
   try {
     if (job.action === 'sync_account') {
-      if (!saved) {
-        await helpers.pushAccountSync({
-          platform,
-          account_key: accountKey,
-          session_alive: false,
-          last_error: `尚未绑定${meta.label}，请先点「扫码绑定」`,
-        });
-        await helpers.reportProgress({
-          status: 'failed',
-          step_text: `尚未绑定${meta.label}`,
-          error_message: `请先点击「扫码绑定${meta.label}」完成一次扫码授权`,
-        });
-        return;
-      }
-      await helpers.reportProgress({ status: 'running', step_text: `正在核验${meta.label}登录态并拉取播放数据…` });
+      await helpers.reportProgress({ status: 'running', step_text: `正在核验${meta.label}服务端登录态并拉取播放数据…` });
       await page.goto(meta.homeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
       await sleep(3000);
       const chk = await checkPlatformLoggedIn(platform, page, context);
       if (!chk.loggedIn) {
+        const reason = chk.reason || `${meta.label}会话已过期，请点击「扫码绑定」续期`;
         await helpers.pushAccountSync({
           platform,
           account_key: accountKey,
           session_alive: false,
-          last_error: `${meta.label}会话已过期，请点击「扫码绑定」续期`,
+          last_error: reason,
         });
         await helpers.reportProgress({
           status: 'failed',
           step_text: `${meta.label}会话已过期`,
-          error_message: `${meta.label}登录态已失效，请在经分点击「扫码绑定」重新扫码`,
+          error_message: `${reason}（下次发片也会自动弹码续期，或直接点「扫码绑定」）`,
         });
         return;
       }
@@ -826,21 +1225,22 @@ export async function runSocialAccountJob(browser, job, helpers) {
       const ttl = summarizeSocialCookieTtl(platform, storageState);
       saveSocialSession(platform, accountKey, {
         storageState,
-        nickname: stats.nickname,
-        finderUsername: stats.finder_username,
+        nickname: stats.nickname || saved?.nickname,
+        finderUsername: stats.finder_username || saved?.finderUsername,
         userAgent: DEFAULT_MAC_CHROME_UA,
       });
       await helpers.pushAccountSync({
         platform,
         account_key: accountKey,
-        nickname: stats.nickname || saved.nickname || meta.label,
-        finder_username: stats.finder_username || saved.finderUsername || '',
+        nickname: stats.nickname || saved?.nickname || meta.label,
+        finder_username: stats.finder_username || saved?.finderUsername || '',
         avatar_url: stats.avatar_url || '',
         fans_count: stats.fans_count,
         feeds_count: stats.feeds_count,
         session_alive: true,
         cookie_ttl_summary: ttl.summary,
         recent_posts: stats.recent_posts,
+        last_error: '',
       });
       const shot = await screenshotDataUrl(page);
       await helpers.reportProgress({
@@ -859,159 +1259,20 @@ export async function runSocialAccountJob(browser, job, helpers) {
     await page.goto(meta.loginUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
     await sleep(3200);
 
-    // 确保当前登录页处于「扫码登录」态（绝不把 CSS 与 text= 混写进同一个 locator，避免 Playwright 抛异常被吞）
-    async function ensurePlatformQrMode() {
-      const pre = await capturePlatformQrDetail(platform, page);
-      if (pre.isRealQr) return pre;
+    const loginRes = await waitForPlatformQrLogin(platform, page, context, accountKey, helpers, {
+      purpose: 'bind',
+      navigateToLoginIfNeeded: false,
+    });
+    if (loginRes.cancelled) return;
 
-      if (platform === 'xiaohongshu') {
-        // 小红书默认显示「短信登录」，需点击登录卡片右上角 64×64 二维码切换图标（严禁在已显示 QR 时误点切回短信登录）
-        const alreadyQrText = await page
-          .evaluate(() => /APP扫一扫登录|打开小红书.*扫一扫/i.test(document.body?.innerText || ''))
-          .catch(() => false);
-        if (!alreadyQrText) {
-          let toggled = await clickFirstVisible(page, [
-            '.login-box-container img.css-wemwzq',
-            '.sso-login-wrapper img.css-wemwzq',
-            'img.css-wemwzq',
-            '.login-box-container [class*="qr-icon"]',
-            { text: '扫码登录' },
-          ]);
-          // 兜底：按登录框右上角几何位置定位切换图标（防御小红书未来更换 CSS-in-JS 类名哈希）
-          if (!toggled) {
-            toggled = await page
-              .evaluate(() => {
-                const box = document.querySelector('.login-box-container, .sso-login-wrapper');
-                if (!box) return false;
-                const br = box.getBoundingClientRect();
-                for (const el of box.querySelectorAll('img, svg')) {
-                  const r = el.getBoundingClientRect();
-                  if (r.width >= 28 && r.width <= 96 && r.height >= 28 && r.height <= 96 && r.x >= br.x + br.width * 0.55 && r.y <= br.y + 90) {
-                    el.click();
-                    return true;
-                  }
-                }
-                return false;
-              })
-              .catch(() => false);
-          }
-          if (toggled) await sleep(1800);
-        }
-        // 等待小红书接口返回原生 244×244 二维码 <img>
-        for (let i = 0; i < 6; i += 1) {
-          const cur = await capturePlatformQrDetail(platform, page);
-          if (cur.isRealQr) return cur;
-          await sleep(1000);
-        }
-      } else if (platform === 'bilibili') {
-        // B 站 passport.bilibili.com/login 默认展示左侧官方二维码；若异步接口稍慢，主动等待 Scan me! 渲染
-        await page.waitForSelector('img[alt="Scan me!"]', { timeout: 10_000 }).catch(() => {});
-        await sleep(600);
-      } else if (platform === 'douyin') {
-        const clickedLogin = await clickFirstVisible(page, [
-          { text: '我是创作者' },
-          'button:has-text("登录")',
-        ]);
-        if (clickedLogin) await sleep(2000);
-        const clickedQr = await clickFirstVisible(page, [
-          { text: '扫码登录' },
-          '[class*="qrcode-tab"]',
-        ]);
-        if (clickedQr) await sleep(1500);
-      }
-      return capturePlatformQrDetail(platform, page);
-    }
-
-    await ensurePlatformQrMode();
-
-    const deadline = Date.now() + 240_000;
-    let lastShotAt = 0;
-
-    while (Date.now() < deadline) {
-      if (await helpers.isCancelled()) {
-        await helpers.reportProgress({ status: 'cancelled', step_text: '用户已取消扫码绑定' });
-        return;
-      }
-
-      const chk = await checkPlatformLoggedIn(platform, page, context);
-      if (chk.loggedIn) {
-        await helpers.reportProgress({
-          status: 'running',
-          step_text: `${meta.label}扫码成功！正在保存持久化登录态并拉取账号数据…`,
-          qr_image_data_url: '',
-          scan_hint: '',
-        });
-        const stats = await scrapePlatformAccountStats(platform, page);
-        const storageState = await context.storageState();
-        const ttl = summarizeSocialCookieTtl(platform, storageState);
-        saveSocialSession(platform, accountKey, {
-          storageState,
-          nickname: stats.nickname || meta.label,
-          finderUsername: stats.finder_username || '',
-          userAgent: DEFAULT_MAC_CHROME_UA,
-        });
-        await helpers.pushAccountSync({
-          platform,
-          account_key: accountKey,
-          nickname: stats.nickname || meta.label,
-          finder_username: stats.finder_username || '',
-          avatar_url: stats.avatar_url || '',
-          fans_count: stats.fans_count,
-          feeds_count: stats.feeds_count,
-          session_alive: true,
-          cookie_ttl_summary: ttl.summary,
-          recent_posts: stats.recent_posts,
-        });
-        const shot = await screenshotDataUrl(page);
-        await helpers.reportProgress({
-          status: 'succeeded',
-          step_text: `✅ ${meta.label}（${stats.nickname || accountKey}）绑定成功，后台每 10 分钟自动保活`,
-          result_screenshot_data_url: shot,
-          qr_image_data_url: '',
-          scan_hint: '',
-        });
-        return;
-      }
-
-      // 抖音 / 小红书 / B 站 若二维码过期出现「点击刷新 / 已失效」，自动点击刷新新码
-      const refreshed = await clickFirstVisible(page, [
-        { text: '刷新二维码' },
-        { text: '点击刷新' },
-        { text: '二维码已失效' },
-        { text: '二维码已过期' },
-        '.login-scan__qrcode [class*="refresh"]',
-        '.login-scan__qrcode [class*="mask"]',
-      ]);
-      if (refreshed) {
-        await sleep(1500);
-        lastShotAt = 0;
-      }
-
-      // 每 6 秒刷新一次原生无损高清二维码推到 GameOS 弹窗
-      if (Date.now() - lastShotAt >= 6000) {
-        let detail = await capturePlatformQrDetail(platform, page);
-        if (!detail.isRealQr) {
-          detail = await ensurePlatformQrMode();
-        }
-        const scannedWaitingConfirm = await page
-          .evaluate(() => /扫描成功|已扫码|请在手机上确认|手机确认登录/.test(document.body?.innerText || ''))
-          .catch(() => false);
-        lastShotAt = Date.now();
-        await helpers.reportProgress({
-          status: 'awaiting_scan',
-          step_text: scannedWaitingConfirm
-            ? `手机已扫码！请在【${meta.scanAppName}】上点击「确认登录」…`
-            : `等待手机【${meta.scanAppName}】扫码登录${meta.label}…`,
-          scan_hint: detail.isRealQr
-            ? `请打开手机【${meta.scanAppName}】扫一扫下方官方高清二维码（扫完请在手机上点「确认登录」）`
-            : `正在加载${meta.label}官方二维码，如未清晰展示请稍候数秒自动刷新`,
-          qr_image_data_url: detail.dataUrl,
-        });
-      }
-      await sleep(2000);
-    }
-
-    throw new Error(`等待${meta.label}扫码超时（4 分钟），请重试`);
+    const shot = await screenshotDataUrl(page);
+    await helpers.reportProgress({
+      status: 'succeeded',
+      step_text: `✅ ${meta.label}（${loginRes.stats?.nickname || accountKey}）绑定成功，后台每 10 分钟自动保活`,
+      result_screenshot_data_url: shot,
+      qr_image_data_url: '',
+      scan_hint: '',
+    });
   } finally {
     await context.close().catch(() => {});
   }
@@ -1550,7 +1811,8 @@ async function waitIfSecurityPrompt(platform, page, helpers) {
       await trySwitchToQr();
     }
 
-    const deadline = Date.now() + 240_000;
+    const deadline = Date.now() + HUMAN_CONFIRM_TIMEOUT_MS;
+    const timeoutMin = Math.round(HUMAN_CONFIRM_TIMEOUT_MS / 60_000);
     let lastShot = 0;
     let customNotice = '';
     let customNoticeUntil = 0;
@@ -1633,7 +1895,7 @@ async function waitIfSecurityPrompt(platform, page, helpers) {
       await sleep(1200);
     }
 
-    throw new Error(`等待${meta.label}发布安全验证超时（4 分钟），作品尚未发布，请重试并完成验证`);
+    throw new Error(`等待${meta.label}发布安全验证超时（${timeoutMin} 分钟），作品尚未发布，请重试并完成验证`);
   } finally {
     page.off('response', onVerifyResp);
   }
@@ -1856,7 +2118,9 @@ export function computeXhsPublishBtnClickPoint(rect, { isDraft = false, hasSaveD
 }
 
 /**
- * 执行抖音 / 小红书 / B 站自动上传与发布任务（支持视频 + 小红书多图图文）。
+ * 执行抖音 / 小红书 / B 站自动上传与发布任务（支持视频 + 小红书多图图文）：
+ * - 全平台统一单一持久化设备指纹 Profile（杜绝会话自毁）；
+ * - 服务端真鉴权 + 断点续传式就地扫码续期（登录过期不再炸任务，扫码后自动无缝继续上传发布！）。
  */
 export async function runSocialPublishJob(browser, job, helpers) {
   const platform = normalizePublisherPlatform(job.platform);
@@ -1865,17 +2129,71 @@ export async function runSocialPublishJob(browser, job, helpers) {
 
   const accountKey = cleanSocialAccountKey(platform, job.account_key);
   const saved = loadSocialSession(platform, accountKey);
-  if (!saved) {
-    throw new Error(`尚未绑定${meta.label}（${accountKey}），请先在经分点击「扫码绑定${meta.label}」`);
-  }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `luckygua_${platform}_${job.id}_`));
   const context = await createSocialContext(browser, saved, {
     platform,
     accountKey,
-    persistent: platform === 'douyin' || platform === 'bilibili',
+    persistent: true,
   });
   const page = context.pages()[0] || (await context.newPage());
+
+  let stage = 'init';
+  let authRecovered = false;
+
+  /** 若任意节点检测到服务端登录失效，原地走异步扫码续期并自动返回发布页继续执行 */
+  const ensureLoggedInAndReadyOnPublishPage = async () => {
+    stage = 'auth_check';
+    const chk = await checkPlatformLoggedIn(platform, page, context);
+    if (chk.loggedIn) return chk;
+
+    await helpers.pushAccountSync({
+      platform,
+      account_key: accountKey,
+      session_alive: false,
+      last_error: chk.reason || `${meta.label}登录态已失效，等待扫码续期`,
+    });
+
+    stage = 'in_flight_auth_recovery';
+    await waitForPlatformQrLogin(platform, page, context, accountKey, helpers, {
+      purpose: 'publish_renew',
+      navigateToLoginIfNeeded: true,
+    });
+    authRecovered = true;
+
+    stage = 'return_to_publish_page';
+    await helpers.reportProgress({
+      status: 'running',
+      step_text: `✅ ${meta.label}续期完成，正在重新打开发布台继续上传…`,
+    });
+    await page.goto(meta.publishUrl, { waitUntil: 'domcontentloaded', timeout: 35_000 });
+    await sleep(3500);
+
+    const recheck = await checkPlatformLoggedIn(platform, page, context);
+    if (!recheck.loggedIn) {
+      throw new Error(`${meta.label}扫码续期后仍未通过服务端鉴权：${recheck.reason || '请重试'}`);
+    }
+    return recheck;
+  };
+
+  /** 等待上传控件，并在未找到时自动复查服务端登录态（拦截 SPA 延迟跳登录导致的假「找不到控件」） */
+  const waitUploadInputOrRecover = async (preferAccept, opts = {}) => {
+    stage = 'locate_upload_input';
+    let found = await waitForFileInputAcrossFrames(page, preferAccept, opts);
+    if (found) return found;
+
+    const lateAuth = await checkPlatformLoggedIn(platform, page, context);
+    if (!lateAuth.loggedIn && !authRecovered) {
+      await ensureLoggedInAndReadyOnPublishPage();
+      if (opts.onRetry) await opts.onRetry().catch(() => {});
+      found = await waitForFileInputAcrossFrames(page, preferAccept, opts);
+      if (found) return found;
+    }
+
+    throw new Error(
+      `未在${meta.label}发布页找到上传控件（url=${page.url()} · 鉴权=${lateAuth.loggedIn ? '已登录' : lateAuth.reason || '未登录'}）`,
+    );
+  };
 
   try {
     const mediaType = job.media_type === 'images' ? 'images' : 'video';
@@ -1884,6 +2202,7 @@ export async function runSocialPublishJob(browser, job, helpers) {
     if (mediaType === 'images') {
       const urls = Array.isArray(job.image_urls) ? job.image_urls.filter(Boolean) : [];
       if (!urls.length) throw new Error('图文任务缺少 image_urls');
+      stage = 'download_images';
       await helpers.reportProgress({
         status: 'running',
         step_text: `正在从 CDN 下载 ${urls.length} 张高清精排图…`,
@@ -1899,6 +2218,7 @@ export async function runSocialPublishJob(browser, job, helpers) {
       }
     } else {
       if (!job.video_url) throw new Error('视频任务缺少 video_url');
+      stage = 'download_video';
       await helpers.reportProgress({
         status: 'running',
         step_text: `正在从 CDN 下载 1080p 成片准备上传至${meta.label}…`,
@@ -1911,23 +2231,15 @@ export async function runSocialPublishJob(browser, job, helpers) {
       localFiles.push(videoFile);
     }
 
+    stage = 'open_publish_page';
     await helpers.reportProgress({
       status: 'running',
-      step_text: `正在打开${meta.label}创作者发布台…`,
+      step_text: `正在打开${meta.label}创作者发布台并核验真实登录态…`,
     });
     await page.goto(meta.publishUrl, { waitUntil: 'domcontentloaded', timeout: 35_000 });
     await sleep(3500);
 
-    const chk = await checkPlatformLoggedIn(platform, page, context);
-    if (!chk.loggedIn) {
-      await helpers.pushAccountSync({
-        platform,
-        account_key: accountKey,
-        session_alive: false,
-        last_error: `${meta.label}登录态已过期，请重新扫码绑定`,
-      });
-      throw new Error(`${meta.label}登录态已过期，请先点击「扫码绑定${meta.label}」续期`);
-    }
+    await ensureLoggedInAndReadyOnPublishPage();
 
     const titleText = sanitizePlatformTitle(platform, job.short_title || job.description);
     const { body: fullBody, tags: cleanTags } = formatPlatformCaption(platform, job.description, job.tags);
@@ -1935,8 +2247,7 @@ export async function runSocialPublishJob(browser, job, helpers) {
 
     // ── 平台 1：抖音创作者平台（多信号上传门禁 + 原生 #话题 + 自动切原设备扫码 + API/URL 双重验真）───
     if (platform === 'douyin') {
-      const found = await waitForFileInputAcrossFrames(page, 'video', { timeoutMs: 20_000 });
-      if (!found) throw new Error('未在抖音发布页找到视频上传控件（页面可能改版或需重新登录）');
+      const found = await waitUploadInputOrRecover('video', { timeoutMs: 20_000 });
 
       await helpers.reportProgress({ status: 'running', step_text: '正在向抖音上传 1080p 视频…' });
       await found.input.setInputFiles(localFiles[0]);
@@ -2177,11 +2488,10 @@ export async function runSocialPublishJob(browser, job, helpers) {
         }
       };
       await switchXhsTab();
-      const found = await waitForFileInputAcrossFrames(page, mediaType === 'images' ? 'image' : 'video', {
+      const found = await waitUploadInputOrRecover(mediaType === 'images' ? 'image' : 'video', {
         timeoutMs: 20_000,
         onRetry: switchXhsTab,
       });
-      if (!found) throw new Error('未在小红书发布页找到上传控件（等待 20 秒未挂载，请检查登录态或页面改版）');
 
       await helpers.reportProgress({
         status: 'running',
@@ -2356,8 +2666,7 @@ export async function runSocialPublishJob(browser, job, helpers) {
 
     // ── 平台 3：B 站创作中心 ──────────────────────────────────────────────────
     if (platform === 'bilibili') {
-      const found = await waitForFileInputAcrossFrames(page, 'video', { timeoutMs: 20_000 });
-      if (!found) throw new Error('未在 B 站投稿页找到视频上传控件（等待 20 秒未挂载）');
+      const found = await waitUploadInputOrRecover('video', { timeoutMs: 20_000 });
       const targetFrame = found.frame;
 
       await helpers.reportProgress({ status: 'running', step_text: '正在向 B 站创作中心上传 1080p 视频…' });
@@ -2480,19 +2789,34 @@ export async function runSocialPublishJob(browser, job, helpers) {
       scan_hint: '',
     });
   } catch (err) {
-    // 任意步骤失败时自动附带现场截图，彻底杜绝黑盒报错
+    // 任意步骤失败时自动附带现场截图与阶段上下文（瞬时可重试错误由上层 runner 自动退避重试，避免提前标红）
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const cls = classifySocialPublishError(err);
+    const enrichedMsg =
+      cls.category === 'cancelled'
+        ? rawMsg
+        : rawMsg.includes('stage=')
+          ? rawMsg
+          : `${rawMsg} [stage=${stage}]`;
     const failShot = await screenshotDataUrl(page, { quality: 65 }).catch(() => '');
-    if (failShot) {
+    if (failShot && !cls.retryable && cls.category !== 'cancelled') {
       await helpers
         .reportProgress({
           status: 'failed',
-          step_text: `执行失败：${err instanceof Error ? err.message : String(err)}`,
-          error_message: err instanceof Error ? err.message : String(err),
+          step_text: `执行失败：${enrichedMsg.slice(0, 180)}`,
+          error_message: enrichedMsg,
           result_screenshot_data_url: failShot,
         })
         .catch(() => {});
     }
-    throw err;
+    if (err instanceof Error) {
+      err.message = enrichedMsg;
+      err.failScreenshot = failShot;
+      throw err;
+    }
+    const wrapped = new Error(enrichedMsg);
+    wrapped.failScreenshot = failShot;
+    throw wrapped;
   } finally {
     await context.close().catch(() => {});
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -2500,29 +2824,41 @@ export async function runSocialPublishJob(browser, job, helpers) {
 }
 
 /**
- * 后台每 10 分钟静默巡检所有已绑定的抖音/小红书/B站会话并回流最新粉丝与播放数据。
+ * 后台每 10 分钟静默巡检所有已绑定的抖音/小红书/B站会话并回流最新粉丝与播放数据：
+ * - 与发片任务共享完全相同的持久化 Profile 目录（杜绝设备指纹分裂导致服务端踢下线）；
+ * - 按车道感知 `isLaneBusy` 跳过正在发片的账号（不抢 Profile 锁，其余空闲平台照常保活）；
+ * - 使用官方服务端鉴权 API 真校验，彻底杜绝「假在线」。
  */
-export async function pollSavedSocialSessions(browser, { pushAccountSync, verbose = false } = {}) {
+export async function pollSavedSocialSessions(browser, { pushAccountSync, isLaneBusy, verbose = false } = {}) {
   const sessions = listSavedSocialSessions();
   const results = [];
   for (const s of sessions) {
     const meta = SOCIAL_PLATFORMS[s.platform];
     if (!meta) continue;
-    const context = await createSocialContext(browser, s);
-    const page = await context.newPage();
+    if (typeof isLaneBusy === 'function' && isLaneBusy(s.platform, s.accountKey)) {
+      if (verbose) console.log(`[social-poll] 跳过忙碌车道 ${s.platform}/${s.accountKey}`);
+      continue;
+    }
+    const context = await createSocialContext(browser, s, {
+      platform: s.platform,
+      accountKey: s.accountKey,
+      persistent: true,
+    });
+    const page = context.pages()[0] || (await context.newPage());
     try {
       await page.goto(meta.homeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
-      await sleep(2500);
+      await sleep(3000);
       const chk = await checkPlatformLoggedIn(s.platform, page, context);
       if (!chk.loggedIn) {
-        if (verbose) console.log(`[social-poll] ${meta.label}(${s.accountKey}) 会话已过期`);
+        const reason = chk.reason || `${meta.label}会话已过期，请在经分点击「扫码绑定」续期`;
+        console.warn(`[social-poll] ⚠️ ${meta.label}(${s.accountKey}) 真鉴权离线：${reason}`);
         await pushAccountSync?.({
           platform: s.platform,
           account_key: s.accountKey,
           session_alive: false,
-          last_error: `${meta.label}会话已过期，请在经分点击「扫码绑定」续期`,
+          last_error: reason,
         });
-        results.push({ platform: s.platform, accountKey: s.accountKey, alive: false });
+        results.push({ platform: s.platform, accountKey: s.accountKey, alive: false, reason });
         continue;
       }
       const stats = await scrapePlatformAccountStats(s.platform, page);
@@ -2544,9 +2880,10 @@ export async function pollSavedSocialSessions(browser, { pushAccountSync, verbos
         session_alive: true,
         cookie_ttl_summary: ttl.summary,
         recent_posts: stats.recent_posts,
+        last_error: '',
       });
       console.log(
-        `[social-poll] ✅ ${meta.label}(${stats.nickname || s.accountKey}) 保活成功 | 粉丝=${stats.fans_count} 作品=${stats.feeds_count} 近期同步=${(stats.recent_posts || []).length}条`,
+        `[social-poll] ✅ ${meta.label}(${stats.nickname || s.accountKey}) 保活成功 | 粉丝=${stats.fans_count} 作品=${stats.feeds_count} 近期同步=${(stats.recent_posts || []).length}条 | ${ttl.summary}`,
       );
       results.push({ platform: s.platform, accountKey: s.accountKey, alive: true, stats });
     } catch (err) {

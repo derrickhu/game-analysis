@@ -66,6 +66,7 @@ import {
   runWxChannelsPublishJob,
 } from './wx-channels-publisher.mjs';
 import {
+  classifySocialPublishError,
   pollSavedSocialSessions,
   runSocialAccountJob,
   runSocialPublishJob,
@@ -167,6 +168,14 @@ async function probeWechatMpSessionSmart(gameKey, expectedDisplayName = '') {
   console.log(`[wx-mp-http] ${expectedDisplayName || gameKey} ${httpRes.reason} -> 自动回退无头页面核验`);
   const browser = await ensureHeadlessBrowser();
   return probeWechatMpSessionHeadless(browser, gameKey, expectedDisplayName);
+}
+
+async function resetHeadlessBrowser() {
+  const old = headlessBrowser;
+  headlessBrowser = null;
+  if (old) {
+    await old.close().catch(() => {});
+  }
 }
 
 async function ensureHeadlessBrowser() {
@@ -2290,16 +2299,20 @@ async function consumeWxChannelsVerifyCommand(jobId) {
 }
 
 async function pollWxChannelsBackground({ verbose = false } = {}) {
-  if (wxChannelsPolling || activeSocialLanes.size > 0) return [];
+  if (wxChannelsPolling) return [];
   wxChannelsPolling = true;
   try {
     const browser = await ensureHeadlessBrowser();
+    const isLaneBusy = (platform, accountKey) =>
+      activeSocialLanes.has(makeSocialLaneKey(platform, accountKey));
     const wxRes = await pollSavedWxChannelsSessions(browser, {
       pushAccountSync: pushWxChannelsAccountSync,
+      isLaneBusy,
       verbose,
     });
     const socialRes = await pollSavedSocialSessions(browser, {
       pushAccountSync: pushWxChannelsAccountSync,
+      isLaneBusy,
       verbose,
     });
     return [...(wxRes || []), ...(socialRes || [])];
@@ -2355,32 +2368,60 @@ async function processWxChannelsJob(job, laneKey) {
     consumeVerifyCommand: () => consumeWxChannelsVerifyCommand(job.id),
     pushAccountSync: pushWxChannelsAccountSync,
   };
+  const maxAttempts = job.action === 'publish_video' ? 2 : 1;
   try {
-    // 全程使用无头浏览器在后台运行（零桌面弹窗干扰、不会误关窗口中断，扫码二维码直接推到 GameOS Web 弹窗）
-    const browser = await ensureHeadlessBrowser();
-    if (platform !== 'wx_channels') {
-      if (job.action === 'bind_login' || job.action === 'sync_account') {
-        await runSocialAccountJob(browser, job, helpers);
-      } else {
-        await runSocialPublishJob(browser, job, helpers);
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        // 全程使用无头浏览器在后台运行（零桌面弹窗干扰、不会误关窗口中断，扫码二维码直接推到 GameOS Web 弹窗）
+        const browser = await ensureHeadlessBrowser();
+        if (platform !== 'wx_channels') {
+          if (job.action === 'bind_login' || job.action === 'sync_account') {
+            await runSocialAccountJob(browser, job, helpers);
+          } else {
+            await runSocialPublishJob(browser, job, helpers);
+          }
+        } else if (job.action === 'bind_login' || job.action === 'sync_account') {
+          await runWxChannelsAccountJob(browser, job, helpers);
+        } else {
+          await runWxChannelsPublishJob(browser, job, helpers);
+        }
+        console.log(`[social-runner] ✅ Job #${job.id} (${platform}) completed!`);
+        return;
+      } catch (err) {
+        const cls = classifySocialPublishError(err);
+        const msg = err instanceof Error ? err.message : String(err);
+        const cancelled = cls.category === 'cancelled' || (await isWxChannelsJobCancelled(job.id));
+
+        if (!cancelled && cls.retryable && attempt < maxAttempts) {
+          console.warn(
+            `[social-runner] ↻ Job #${job.id} (${platform}) 命中可自愈瞬时异常（${cls.category}）：${msg} -> 3s 后自动重试 (${attempt + 1}/${maxAttempts})`,
+          );
+          if (/Target page, context or browser has been closed|Browser has been closed|disconnected/i.test(msg)) {
+            await resetHeadlessBrowser();
+          }
+          await reportWxChannelsProgress(job.id, {
+            status: 'running',
+            step_text: `检测到瞬时波动（${msg.slice(0, 70)}），正在自动重建通道重试 (${attempt + 1}/${maxAttempts})…`,
+            scan_hint: '',
+            qr_image_data_url: '',
+          });
+          await new Promise((r) => setTimeout(r, 3000));
+          continue;
+        }
+
+        console.error(`[wx-channels] ❌ Job #${job.id} (${platform}) failed [${cls.category}]: ${msg}`);
+        if (!cancelled) {
+          await reportWxChannelsProgress(job.id, {
+            status: 'failed',
+            step_text: `执行失败：${msg.slice(0, 180)}`,
+            scan_hint: '',
+            qr_image_data_url: '',
+            error_message: msg,
+            result_screenshot_data_url: err && err.failScreenshot ? err.failScreenshot : undefined,
+          });
+        }
+        return;
       }
-    } else if (job.action === 'bind_login' || job.action === 'sync_account') {
-      await runWxChannelsAccountJob(browser, job, helpers);
-    } else {
-      await runWxChannelsPublishJob(browser, job, helpers);
-    }
-    console.log(`[social-runner] ✅ Job #${job.id} (${platform}) completed!`);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error(`[wx-channels] ❌ Job #${job.id} (${platform}) failed: ${msg}`);
-    if (!(await isWxChannelsJobCancelled(job.id))) {
-      await reportWxChannelsProgress(job.id, {
-        status: 'failed',
-        step_text: `执行失败：${msg.slice(0, 180)}`,
-        scan_hint: '',
-        qr_image_data_url: '',
-        error_message: msg,
-      });
     }
   } finally {
     activeSocialLanes.delete(resolvedLane);

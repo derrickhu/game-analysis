@@ -513,7 +513,9 @@ async function ensureChannelsLoggedIn(page, ctx, job, helpers) {
   }
   await page.waitForTimeout(3500);
 
-  const deadline = Date.now() + 4 * 60_000;
+  const confirmTimeoutMs = Math.max(240_000, Number(process.env.SOCIAL_CONFIRM_TIMEOUT_MS || 600_000));
+  const deadline = Date.now() + confirmTimeoutMs;
+  const timeoutMin = Math.round(confirmTimeoutMs / 60_000);
   let lastQrPush = 0;
   let lastQrImage = '';
   let scannedNotified = false;
@@ -588,7 +590,7 @@ async function ensureChannelsLoggedIn(page, ctx, job, helpers) {
     await page.waitForTimeout(2000);
   }
 
-  throw new Error('等待微信视频号扫码登录超时（4 分钟），请点击「扫码绑定」重试');
+  throw new Error(`等待微信视频号扫码登录超时（${timeoutMin} 分钟），请点击「扫码绑定」重试`);
 }
 
 /**
@@ -1147,7 +1149,7 @@ export async function runWxChannelsPublishJob(browser, job, helpers) {
 /**
  * 后台定时无头保活 + 同步视频号账号粉丝与最新作品播放数据。
  */
-export async function pollSavedWxChannelsSessions(browser, { pushAccountSync, verbose = false } = {}) {
+export async function pollSavedWxChannelsSessions(browser, { pushAccountSync, isLaneBusy, verbose = false } = {}) {
   const sessions = listSavedChannelsSessions();
   if (!sessions.length) {
     if (verbose) console.log('[wx-channels] 暂无已绑定的视频号会话');
@@ -1157,6 +1159,10 @@ export async function pollSavedWxChannelsSessions(browser, { pushAccountSync, ve
   const results = [];
   for (const s of sessions) {
     const key = s.accountKey;
+    if (typeof isLaneBusy === 'function' && isLaneBusy('wx_channels', key)) {
+      if (verbose) console.log(`[wx-channels-poll] 跳过忙碌车道 wx_channels/${key}`);
+      continue;
+    }
     const ctx = await browser.newContext({
       userAgent: normalizeChromeUserAgent(s.userAgent || DEFAULT_MAC_CHROME_UA),
       viewport: { width: 1360, height: 900 },

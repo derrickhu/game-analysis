@@ -1495,19 +1495,29 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <span style={{ fontSize: 13, fontWeight: 700, color: accent }}>{meta.label}</span>
-                      <span
-                        style={{
-                          fontSize: 11,
-                          fontWeight: 600,
-                          padding: '1px 8px',
-                          borderRadius: 999,
-                          background: alive ? 'rgba(16, 185, 129, 0.18)' : 'rgba(251, 191, 36, 0.16)',
-                          color: alive ? '#34d399' : '#fbbf24',
-                          border: `1px solid ${alive ? 'rgba(52, 211, 153, 0.4)' : 'rgba(251, 191, 36, 0.35)'}`,
-                        }}
+                      <Tooltip
+                        title={
+                          alive
+                            ? `服务端真鉴权在线${acc?.cookie_ttl_summary ? ` · ${acc.cookie_ttl_summary}` : ''}`
+                            : acc?.last_error
+                              ? `${acc.last_error}（也可直接发片，系统将就地弹出扫码续期后自动继续上传）`
+                              : '未绑定或会话已失效（可点扫码绑定，或直接发片时自动弹码续期）'
+                        }
                       >
-                        {alive ? '● 在线保活' : acc ? '● 需续期' : '○ 未绑定'}
-                      </span>
+                        <span
+                          style={{
+                            fontSize: 11,
+                            fontWeight: 600,
+                            padding: '1px 8px',
+                            borderRadius: 999,
+                            background: alive ? 'rgba(16, 185, 129, 0.18)' : 'rgba(251, 191, 36, 0.16)',
+                            color: alive ? '#34d399' : '#fbbf24',
+                            border: `1px solid ${alive ? 'rgba(52, 211, 153, 0.4)' : 'rgba(251, 191, 36, 0.35)'}`,
+                          }}
+                        >
+                          {alive ? '● 在线保活' : acc ? '● 需续期' : '○ 未绑定'}
+                        </span>
+                      </Tooltip>
                     </div>
 
                     <div>
