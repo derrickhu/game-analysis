@@ -13,6 +13,7 @@ import {
   Form,
   Input,
   Modal,
+  Popconfirm,
   Row,
   Segmented,
   Select,
@@ -29,6 +30,7 @@ import {
   CheckCircleOutlined,
   ClockCircleOutlined,
   CopyOutlined,
+  DeleteOutlined,
   ExclamationCircleOutlined,
   ExportOutlined,
   EyeOutlined,
@@ -127,6 +129,8 @@ interface GeneratedCopyResponse {
 interface ContentPieceRow {
   piece_key: string;
   creative_id: string;
+  raw_creative_id: string;
+  has_creative_record: boolean;
   title: string;
   summary: string;
   hook_type: string;
@@ -137,11 +141,14 @@ interface ContentPieceRow {
   creative_status: string;
   applicable_platforms: PublisherPlatform[];
   jobs_by_platform: Partial<Record<PublisherPlatform, WxChannelsPublishJobRecord>>;
+  all_job_ids: number[];
+  active_job_ids: number[];
   latest_updated_at: number;
 }
 
 interface Props {
   gameKey: string;
+  onContentChanged?: () => Promise<void> | void;
 }
 
 /**
@@ -255,7 +262,7 @@ async function buildTier0PlatformDraft(
  * - 主舞台：每一行 = 1 支母片（视频或 4 图精排），横向 4 列直观展示「视频号 / 抖音 / 小红书 / B 站」各自的发布态；
  * - 点击任意平台格子 → 右侧抽出清爽单平台审核抽屉（只显示该平台相关字段），或一键补齐未发平台！
  */
-export function PublishingChannelsAutoPanel({ gameKey }: Props) {
+export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props) {
   const [overview, setOverview] = useState<WxChannelsOverviewResponse | null>(null);
   const [creatives, setCreatives] = useState<PromoCreativeRecord[]>([]);
   const [loading, setLoading] = useState(false);
@@ -413,6 +420,8 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
       map.set(key, {
         piece_key: key,
         creative_id: c.creative_id,
+        raw_creative_id: c.creative_id,
+        has_creative_record: true,
         title: c.title || c.creative_id,
         summary: c.script_summary || '',
         hook_type: c.hook_type || '',
@@ -423,6 +432,8 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
         creative_status: c.status || 'fresh',
         applicable_platforms: isImages ? ['xiaohongshu'] : PUBLISHER_PLATFORM_ORDER,
         jobs_by_platform: {},
+        all_job_ids: [],
+        active_job_ids: [],
         latest_updated_at: c.updated_at || c.created_at || 0,
       });
     }
@@ -438,6 +449,8 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
         piece = {
           piece_key: key,
           creative_id: j.creative_id || key,
+          raw_creative_id: j.creative_id || '',
+          has_creative_record: false,
           title: j.short_title || j.creative_id || `内容 #${j.id}`,
           summary: j.description || '',
           hook_type: '',
@@ -448,6 +461,8 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
           creative_status: 'fresh',
           applicable_platforms: isImages ? ['xiaohongshu'] : PUBLISHER_PLATFORM_ORDER,
           jobs_by_platform: {},
+          all_job_ids: [],
+          active_job_ids: [],
           latest_updated_at: j.updated_at || j.created_at || 0,
         };
         map.set(key, piece);
@@ -458,6 +473,10 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
         if (j.updated_at > piece.latest_updated_at) piece.latest_updated_at = j.updated_at;
       }
 
+      piece.all_job_ids.push(j.id);
+      if (j.status === 'running' || j.status === 'awaiting_scan') {
+        piece.active_job_ids.push(j.id);
+      }
       if (!piece.jobs_by_platform[p]) {
         piece.jobs_by_platform[p] = j;
       }
@@ -521,6 +540,14 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
   const drawerJob = useMemo(
     () => videoJobs.find((j) => j.id === drawerJobId) || null,
     [videoJobs, drawerJobId],
+  );
+
+  const activePreviewPiece = useMemo(
+    () =>
+      previewPiece
+        ? contentPieces.find((p) => p.piece_key === previewPiece.piece_key) || previewPiece
+        : null,
+    [previewPiece, contentPieces],
   );
 
   const allRecentPosts = useMemo(() => {
@@ -896,6 +923,73 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
       await loadOverview();
     } catch (err) {
       message.error(err instanceof Error ? err.message : '操作失败');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDeleteJob = async (job: WxChannelsPublishJobRecord) => {
+    setBusyKey(`delete_job_${job.id}`);
+    try {
+      const res = await fetchJson<{ ok: boolean; error?: string }>(
+        `/api/publishing/channels/jobs/${job.id}`,
+        { method: 'DELETE' },
+      );
+      if (!res.ok) throw new Error(res.error || '删除任务失败');
+      if (drawerJobId === job.id) setDrawerJobId(null);
+      if (activeModalJobId === job.id) setActiveModalJobId(null);
+      setEditsById((prev) => {
+        if (!(job.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[job.id];
+        return next;
+      });
+      message.success(`已删除发片单 #${job.id}`);
+      await loadOverview();
+      await onContentChanged?.();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '删除任务失败');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDeletePiece = async (piece: ContentPieceRow) => {
+    setBusyKey(`delete_piece_${piece.piece_key}`);
+    try {
+      const params = new URLSearchParams({ game_key: gameKey });
+      if (piece.raw_creative_id) params.set('creative_id', piece.raw_creative_id);
+      if (piece.all_job_ids.length > 0) params.set('job_ids', piece.all_job_ids.join(','));
+      const res = await fetchJson<{
+        ok: boolean;
+        deleted_jobs?: number;
+        deleted_creative?: boolean;
+        error?: string;
+      }>(`/api/publishing/channels/pieces?${params.toString()}`, { method: 'DELETE' });
+      if (!res.ok) throw new Error(res.error || '删除内容失败');
+
+      const removedIdSet = new Set(piece.all_job_ids);
+      if (drawerJobId !== null && removedIdSet.has(drawerJobId)) setDrawerJobId(null);
+      if (activeModalJobId !== null && removedIdSet.has(activeModalJobId)) setActiveModalJobId(null);
+      if (previewPiece?.piece_key === piece.piece_key) setPreviewPiece(null);
+      if (removedIdSet.size > 0) {
+        setEditsById((prev) => {
+          const next = { ...prev };
+          for (const id of removedIdSet) delete next[id];
+          return next;
+        });
+      }
+
+      const parts: string[] = [];
+      if (res.deleted_jobs) parts.push(`${res.deleted_jobs} 条平台任务`);
+      if (res.deleted_creative) parts.push('素材库记录');
+      message.success(
+        `已删除内容「${piece.title}」${parts.length ? `（已清理 ${parts.join(' + ')}）` : ''}`,
+      );
+      await loadOverview();
+      await onContentChanged?.();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '删除内容失败');
     } finally {
       setBusyKey(null);
     }
@@ -1613,6 +1707,36 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
                               ✅ 全平台已覆盖
                             </Tag>
                           )}
+                          {piece.active_job_ids.length > 0 ? (
+                            <Tooltip title="该内容有正在执行或等待扫码的平台任务，请先中止后再删除">
+                              <Button size="small" block danger disabled icon={<DeleteOutlined />}>
+                                删除内容
+                              </Button>
+                            </Tooltip>
+                          ) : (
+                            <Popconfirm
+                              title="确认彻底删除该条内容？"
+                              description={
+                                doneCnt > 0
+                                  ? `将移除素材登记与全部 ${piece.all_job_ids.length} 条平台任务。注意：其中 ${doneCnt} 个平台已发布，删除仅清理经分管线记录，不会撤回平台已发作品。`
+                                  : `审核不通过可直接删除，将同步移除素材登记与关联的 ${piece.all_job_ids.length} 条平台任务。`
+                              }
+                              okText="确认删除"
+                              cancelText="取消"
+                              okButtonProps={{ danger: true }}
+                              onConfirm={() => void handleDeletePiece(piece)}
+                            >
+                              <Button
+                                size="small"
+                                block
+                                danger
+                                icon={<DeleteOutlined />}
+                                loading={busyKey === `delete_piece_${piece.piece_key}`}
+                              >
+                                删除内容
+                              </Button>
+                            </Popconfirm>
+                          )}
                         </Space>
                       </Col>
                     </Row>
@@ -1683,12 +1807,40 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
                   },
                   {
                     title: '操作',
-                    width: 110,
-                    render: (_, r) => (
-                      <Button size="small" type="link" onClick={() => setActiveModalJobId(r.id)}>
-                        查看实况
-                      </Button>
-                    ),
+                    width: 150,
+                    render: (_, r) => {
+                      const isActive = r.status === 'running' || r.status === 'awaiting_scan';
+                      return (
+                        <Space size={4}>
+                          <Button size="small" type="link" onClick={() => setActiveModalJobId(r.id)}>
+                            查看实况
+                          </Button>
+                          {isActive ? (
+                            <Tooltip title="执行中/待扫码任务请先中止后再删除">
+                              <Button size="small" type="link" danger disabled icon={<DeleteOutlined />} />
+                            </Tooltip>
+                          ) : (
+                            <Popconfirm
+                              title={`删除任务 #${r.id}？`}
+                              okText="删除"
+                              cancelText="取消"
+                              okButtonProps={{ danger: true }}
+                              onConfirm={() => void handleDeleteJob(r)}
+                            >
+                              <Button
+                                size="small"
+                                type="link"
+                                danger
+                                icon={<DeleteOutlined />}
+                                loading={busyKey === `delete_job_${r.id}`}
+                              >
+                                删除
+                              </Button>
+                            </Popconfirm>
+                          )}
+                        </Space>
+                      );
+                    },
                   },
                 ]}
               />
@@ -2005,6 +2157,22 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
                         退回重做
                       </Button>
                     )}
+                    <Popconfirm
+                      title={`确认删除发片单 #${drawerJob.id}？`}
+                      description="仅删除当前平台的这条任务记录，不影响该母片在其他平台的任务。"
+                      okText="确认删除"
+                      cancelText="取消"
+                      okButtonProps={{ danger: true }}
+                      onConfirm={() => void handleDeleteJob(drawerJob)}
+                    >
+                      <Button
+                        danger
+                        icon={<DeleteOutlined />}
+                        loading={busyKey === `delete_job_${drawerJob.id}`}
+                      >
+                        删除此任务
+                      </Button>
+                    </Popconfirm>
                   </Space>
                   <Segmented
                     block
@@ -2036,7 +2204,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
               })()}
 
               {drawerJob.status === 'succeeded' && (
-                <Space>
+                <Space wrap>
                   <Button type="primary" icon={<EyeOutlined />} onClick={() => setActiveModalJobId(drawerJob.id)}>
                     查看后台回执截图
                   </Button>
@@ -2046,6 +2214,46 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
                   >
                     重新发一版
                   </Button>
+                  <Popconfirm
+                    title={`删除发片单 #${drawerJob.id} 记录？`}
+                    description="仅删除经分系统中的这条发片记录，不会撤回平台后台已发布作品。"
+                    okText="确认删除"
+                    cancelText="取消"
+                    okButtonProps={{ danger: true }}
+                    onConfirm={() => void handleDeleteJob(drawerJob)}
+                  >
+                    <Button
+                      danger
+                      icon={<DeleteOutlined />}
+                      loading={busyKey === `delete_job_${drawerJob.id}`}
+                    >
+                      删除记录
+                    </Button>
+                  </Popconfirm>
+                </Space>
+              )}
+
+              {drawerJob.status === 'queued' && (
+                <Space wrap>
+                  <Button type="primary" icon={<EyeOutlined />} onClick={() => setActiveModalJobId(drawerJob.id)}>
+                    查看排队实况
+                  </Button>
+                  <Popconfirm
+                    title={`取消并删除排队任务 #${drawerJob.id}？`}
+                    description="删除后本机 Runner 将不会认领该任务。"
+                    okText="确认删除"
+                    cancelText="取消"
+                    okButtonProps={{ danger: true }}
+                    onConfirm={() => void handleDeleteJob(drawerJob)}
+                  >
+                    <Button
+                      danger
+                      icon={<DeleteOutlined />}
+                      loading={busyKey === `delete_job_${drawerJob.id}`}
+                    >
+                      删除排队任务
+                    </Button>
+                  </Popconfirm>
                 </Space>
               )}
             </Space>
@@ -2055,22 +2263,59 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
 
       {/* 母片全屏快速看片 / 看4图预览弹窗 */}
       <Modal
-        open={previewPiece !== null}
-        title={previewPiece ? `${previewPiece.title}` : ''}
+        open={activePreviewPiece !== null}
+        title={activePreviewPiece ? `${activePreviewPiece.title}` : ''}
         footer={
-          previewPiece?.video_url ? (
-            <Button type="primary" icon={<ExportOutlined />} href={previewPiece.video_url} target="_blank">
-              新窗口打开 1080p 原片
-            </Button>
-          ) : null
+          activePreviewPiece ? (() => {
+            const doneCnt = activePreviewPiece.applicable_platforms.filter(
+              (p) => activePreviewPiece.jobs_by_platform[p]?.status === 'succeeded',
+            ).length;
+            return (
+              <Space wrap>
+                {activePreviewPiece.active_job_ids.length > 0 ? (
+                  <Tooltip title="该内容有正在执行或等待扫码的平台任务，请先中止后再删除">
+                    <Button danger disabled icon={<DeleteOutlined />}>
+                      删除本片
+                    </Button>
+                  </Tooltip>
+                ) : (
+                  <Popconfirm
+                    title="审核不通过，确认彻底删除本片？"
+                    description={
+                      doneCnt > 0
+                        ? `将同步移除素材库登记与关联的 ${activePreviewPiece.all_job_ids.length} 条平台任务。注意：其中 ${doneCnt} 个平台已发布，删除仅清理经分管线记录，不会撤回平台已发作品。`
+                        : `将同步移除素材库登记与关联的 ${activePreviewPiece.all_job_ids.length} 条平台任务。`
+                    }
+                    okText="确认删除"
+                    cancelText="取消"
+                    okButtonProps={{ danger: true }}
+                    onConfirm={() => void handleDeletePiece(activePreviewPiece)}
+                  >
+                    <Button
+                      danger
+                      icon={<DeleteOutlined />}
+                      loading={busyKey === `delete_piece_${activePreviewPiece.piece_key}`}
+                    >
+                      删除本片
+                    </Button>
+                  </Popconfirm>
+                )}
+                {activePreviewPiece.video_url && (
+                  <Button type="primary" icon={<ExportOutlined />} href={activePreviewPiece.video_url} target="_blank">
+                    新窗口打开 1080p 原片
+                  </Button>
+                )}
+              </Space>
+            );
+          })() : null
         }
         onCancel={() => setPreviewPiece(null)}
         width={620}
       >
-        {previewPiece && (
-          previewPiece.media_type === 'images' ? (
+        {activePreviewPiece && (
+          activePreviewPiece.media_type === 'images' ? (
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 10 }}>
-              {previewPiece.image_urls.map((u, i) => (
+              {activePreviewPiece.image_urls.map((u, i) => (
                 <img key={i} src={u} alt={`图${i + 1}`} style={{ width: '100%', borderRadius: 8 }} />
               ))}
             </div>
@@ -2080,8 +2325,8 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
                 controls
                 autoPlay
                 playsInline
-                src={previewPiece.video_url}
-                poster={previewPiece.cover_url || undefined}
+                src={activePreviewPiece.video_url}
+                poster={activePreviewPiece.cover_url || undefined}
                 style={{ maxHeight: 520, maxWidth: '100%' }}
               />
             </div>

@@ -14,6 +14,7 @@ import {
   type WxChannelsPublishMode,
 } from '../shared/publishing';
 import { getMysqlPool, isMysqlMode } from './db';
+import { deletePromoCreative } from './publishing-db';
 import { getRunnerStatusSummary } from './release-runner';
 
 const VALID_PLATFORMS = new Set<PublisherPlatform>(['wx_channels', 'douyin', 'xiaohongshu', 'bilibili']);
@@ -1005,6 +1006,175 @@ export async function batchApproveWxChannelsJobs(input: {
     if (updated) jobs.push(updated);
   }
   return { approved: jobs.length, jobs };
+}
+
+export class WxChannelsError extends Error {
+  statusCode: number;
+
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.name = 'WxChannelsError';
+    this.statusCode = statusCode;
+  }
+}
+
+export function isActiveWxChannelsJobStatus(status: string): boolean {
+  return status === 'running' || status === 'awaiting_scan';
+}
+
+export interface DeleteWxChannelsContentPieceInput {
+  gameKey: string;
+  creativeId?: string;
+  jobIds?: number[];
+  deleteCreative?: boolean;
+}
+
+export interface NormalizedDeletePieceTargets {
+  gameKey: string;
+  creativeId: string;
+  jobIds: number[];
+  deleteCreative: boolean;
+}
+
+export interface DeleteWxChannelsContentPieceResult {
+  game_key: string;
+  creative_id: string;
+  deleted_jobs: number;
+  deleted_creative: boolean;
+}
+
+export function normalizeDeletePieceTargets(
+  input: DeleteWxChannelsContentPieceInput,
+): NormalizedDeletePieceTargets {
+  const rawGameKey = String(input.gameKey || '').trim();
+  if (!rawGameKey) {
+    throw new WxChannelsError('缺少 game_key 参数', 400);
+  }
+  const gameKey = resolveCanonicalGameKey(rawGameKey);
+  const creativeId = cleanStr(input.creativeId, 128);
+  const jobIds = Array.from(
+    new Set(
+      (input.jobIds || [])
+        .map((n) => Number(n))
+        .filter((n) => Number.isInteger(n) && n > 0),
+    ),
+  ).slice(0, 100);
+  if (!creativeId && jobIds.length === 0) {
+    throw new WxChannelsError('请提供 creative_id 或 job_ids 以定位待删除的内容', 400);
+  }
+  return {
+    gameKey,
+    creativeId,
+    jobIds,
+    deleteCreative: input.deleteCreative !== false,
+  };
+}
+
+export async function deleteWxChannelsJob(
+  id: number,
+): Promise<{ deleted: boolean; job: WxChannelsPublishJobRecord | null }> {
+  await ensureWxChannelsTables();
+  const existing = await getWxChannelsJob(id, { omitLargeImages: true });
+  if (!existing) {
+    return { deleted: false, job: null };
+  }
+  if (isActiveWxChannelsJobStatus(existing.status)) {
+    throw new WxChannelsError(
+      `任务 #${id} 正在执行或等待扫码，请先点击「中止任务」后再删除`,
+      409,
+    );
+  }
+  const pool = await getMysqlPool();
+  const [res] = await pool.query<mysql.ResultSetHeader>(
+    `DELETE FROM wx_channels_publish_jobs
+      WHERE id = ? AND status NOT IN ('running', 'awaiting_scan')`,
+    [id],
+  );
+  if ((res.affectedRows || 0) === 0) {
+    const latest = await getWxChannelsJob(id, { omitLargeImages: true });
+    if (latest && isActiveWxChannelsJobStatus(latest.status)) {
+      throw new WxChannelsError(
+        `任务 #${id} 刚刚进入执行/待扫码状态，请先中止任务后再删除`,
+        409,
+      );
+    }
+    return { deleted: false, job: null };
+  }
+  return { deleted: true, job: existing };
+}
+
+export async function deleteWxChannelsContentPiece(
+  input: DeleteWxChannelsContentPieceInput,
+): Promise<DeleteWxChannelsContentPieceResult> {
+  const target = normalizeDeletePieceTargets(input);
+  await ensureWxChannelsTables();
+  const pool = await getMysqlPool();
+
+  const matchClauses: string[] = [];
+  const matchParams: unknown[] = [];
+  if (target.creativeId) {
+    matchClauses.push('creative_id = ?');
+    matchParams.push(target.creativeId);
+  }
+  if (target.jobIds.length > 0) {
+    matchClauses.push(`id IN (${target.jobIds.map(() => '?').join(', ')})`);
+    matchParams.push(...target.jobIds);
+  }
+  const matchSql = `(${matchClauses.join(' OR ')})`;
+
+  const [existingRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT id, status FROM wx_channels_publish_jobs
+      WHERE game_key = ? AND action = 'publish_video' AND ${matchSql}`,
+    [target.gameKey, ...matchParams],
+  );
+
+  const activeIds = existingRows
+    .filter((r) => isActiveWxChannelsJobStatus(String(r.status || '')))
+    .map((r) => Number(r.id));
+  if (activeIds.length > 0) {
+    throw new WxChannelsError(
+      `该内容仍有正在执行或等待扫码的平台任务（${activeIds.map((n) => `#${n}`).join('、')}），请先中止任务后再删除`,
+      409,
+    );
+  }
+
+  let deletedJobs = 0;
+  if (existingRows.length > 0) {
+    const [delRes] = await pool.query<mysql.ResultSetHeader>(
+      `DELETE FROM wx_channels_publish_jobs
+        WHERE game_key = ? AND action = 'publish_video'
+          AND status NOT IN ('running', 'awaiting_scan')
+          AND ${matchSql}`,
+      [target.gameKey, ...matchParams],
+    );
+    deletedJobs = delRes.affectedRows || 0;
+
+    const [leftActive] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT id FROM wx_channels_publish_jobs
+        WHERE game_key = ? AND action = 'publish_video'
+          AND status IN ('running', 'awaiting_scan')
+          AND ${matchSql}`,
+      [target.gameKey, ...matchParams],
+    );
+    if (leftActive.length > 0) {
+      throw new WxChannelsError(
+        `任务 ${leftActive.map((r) => `#${Number(r.id)}`).join('、')} 刚刚开始执行，请先中止后再删除`,
+        409,
+      );
+    }
+  }
+
+  let deletedCreative = false;
+  if (target.deleteCreative && target.creativeId) {
+    deletedCreative = await deletePromoCreative(target.gameKey, target.creativeId);
+  }
+
+  return {
+    game_key: target.gameKey,
+    creative_id: target.creativeId,
+    deleted_jobs: deletedJobs,
+    deleted_creative: deletedCreative,
+  };
 }
 
 export async function getWxChannelsOverview(gameKey?: string): Promise<WxChannelsOverviewResponse> {

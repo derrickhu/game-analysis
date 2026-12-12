@@ -889,7 +889,7 @@ export function PublishingPage() {
                     ]}
                   />
                   {officialSubTab === 'auto' ? (
-                    <PublishingChannelsAutoPanel gameKey={gameKey} />
+                    <PublishingChannelsAutoPanel gameKey={gameKey} onContentChanged={loadAll} />
                   ) : (
                     <PublishingCreativeReviewPanel
                       gameKey={gameKey}

@@ -5,6 +5,7 @@ import {
   Card,
   Col,
   Empty,
+  Popconfirm,
   Row,
   Segmented,
   Space,
@@ -15,6 +16,7 @@ import {
 import {
   CheckCircleOutlined,
   CopyOutlined,
+  DeleteOutlined,
   ExportOutlined,
   PlayCircleOutlined,
   RocketOutlined,
@@ -106,6 +108,30 @@ export function PublishingCreativeReviewPanel({ gameKey, creatives, onUpdated }:
       await onUpdated();
     } catch (err) {
       message.error(err instanceof Error ? err.message : '状态更新失败');
+    } finally {
+      setUpdatingId(null);
+    }
+  };
+
+  const handleDeleteCreativePiece = async (item: PromoCreativeRecord) => {
+    setUpdatingId(item.creative_id);
+    try {
+      const params = new URLSearchParams({
+        game_key: item.game_key || gameKey,
+        creative_id: item.creative_id,
+      });
+      const res = await fetchJson<{
+        ok: boolean;
+        deleted_jobs?: number;
+        error?: string;
+      }>(`/api/publishing/channels/pieces?${params.toString()}`, { method: 'DELETE' });
+      if (!res.ok) throw new Error(res.error || '删除内容失败');
+      message.success(
+        `已彻底删除「${item.title || item.creative_id}」${res.deleted_jobs ? `（同时清理 ${res.deleted_jobs} 条关联发片任务）` : ''}`,
+      );
+      await onUpdated();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '删除内容失败');
     } finally {
       setUpdatingId(null);
     }
@@ -354,13 +380,29 @@ export function PublishingCreativeReviewPanel({ gameKey, creatives, onUpdated }:
                           </Button>
                           <Button
                             size="small"
-                            danger
                             icon={<StopOutlined />}
                             loading={busy}
                             onClick={() => void handleSetStatus(item, 'retired')}
                           >
                             淘汰
                           </Button>
+                          <Popconfirm
+                            title={`确认彻底删除「${item.title || item.creative_id}」？`}
+                            description="审核不通过可直接删除：将同时从素材库与四平台发片矩阵中移除（不影响已发布到第三方平台的作品）。"
+                            okText="确认删除"
+                            cancelText="取消"
+                            okButtonProps={{ danger: true }}
+                            onConfirm={() => void handleDeleteCreativePiece(item)}
+                          >
+                            <Button
+                              size="small"
+                              danger
+                              icon={<DeleteOutlined />}
+                              loading={busy}
+                            >
+                              删除
+                            </Button>
+                          </Popconfirm>
                         </Space>
                       </Col>
                     </Row>

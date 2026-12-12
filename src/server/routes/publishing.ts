@@ -36,6 +36,8 @@ import {
   claimNextWxChannelsJob,
   consumeWxChannelsVerifyCommand,
   createWxChannelsJob,
+  deleteWxChannelsContentPiece,
+  deleteWxChannelsJob,
   getWxChannelsJob,
   getWxChannelsOverview,
   reviewAndDispatchWxChannelsJob,
@@ -43,6 +45,7 @@ import {
   updateWxChannelsJobDraft,
   updateWxChannelsJobProgress,
   upsertWxChannelsAccountSync,
+  WxChannelsError,
   type CreateWxChannelsJobInput,
   type ReviewWxChannelsJobInput,
   type UpdateWxChannelsJobDraftInput,
@@ -544,6 +547,75 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
       return { ok: true, job };
     } catch (error) {
       return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.delete('/api/publishing/channels/jobs/:id', async (request, reply) => {
+    const id = Number((request.params as { id: string }).id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的任务 ID' });
+    }
+    try {
+      const res = await deleteWxChannelsJob(id);
+      if (!res.deleted) {
+        return reply.code(404).send({ ok: false, error: '发布任务不存在' });
+      }
+      return { ok: true, deleted: true, id };
+    } catch (error) {
+      const status = error instanceof WxChannelsError ? error.statusCode : 400;
+      return reply.code(status).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.delete('/api/publishing/channels/pieces', async (request, reply) => {
+    const q = (request.query || {}) as {
+      game_key?: string;
+      game?: string;
+      creative_id?: string;
+      job_ids?: string;
+      delete_creative?: string;
+    };
+    const body = (request.body && typeof request.body === 'object' ? request.body : {}) as {
+      game_key?: string;
+      game?: string;
+      creative_id?: string;
+      job_ids?: number[] | string;
+      delete_creative?: boolean | string;
+    };
+    const rawGameKey = q.game_key || q.game || body.game_key || body.game || '';
+    const creativeId = q.creative_id ?? body.creative_id ?? '';
+    const rawJobIds = q.job_ids ?? body.job_ids;
+    const jobIds = Array.isArray(rawJobIds)
+      ? rawJobIds.map((v) => Number(v))
+      : typeof rawJobIds === 'string' && rawJobIds.trim()
+        ? rawJobIds.split(',').map((v) => Number(v.trim()))
+        : [];
+    const rawDeleteCreative = q.delete_creative ?? body.delete_creative;
+    const deleteCreative =
+      rawDeleteCreative === false || rawDeleteCreative === 'false' || rawDeleteCreative === '0'
+        ? false
+        : true;
+
+    try {
+      const res = await deleteWxChannelsContentPiece({
+        gameKey: rawGameKey,
+        creativeId,
+        jobIds,
+        deleteCreative,
+      });
+      if (res.deleted_jobs === 0 && !res.deleted_creative) {
+        return reply.code(404).send({ ok: false, error: '未找到要删除的内容记录' });
+      }
+      return { ok: true, deleted: true, ...res };
+    } catch (error) {
+      const status = error instanceof WxChannelsError ? error.statusCode : 400;
+      return reply.code(status).send({
         ok: false,
         error: error instanceof Error ? error.message : String(error),
       });
