@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url';
 
 import {
   SOCIAL_PLATFORMS,
+  buildAutoFirstCommentText,
   classifySocialPublishError,
+  formatFirstCommentReceipt,
   cleanSocialAccountKey,
   clickFirstVisible,
   computeVerifyModalClip,
@@ -555,4 +557,25 @@ test('evaluateBilibiliPostSubmit catches cover/statement blockers, 601 captcha, 
   });
   assert.equal(bounced.done, false);
   assert.equal(bounced.failed, true);
+});
+
+test('M2.2 自动首评文本清洗与回执格式化：草稿跳过、超长截断、审核中诚实提示', () => {
+  assert.equal(buildAutoFirstCommentText({ pinned_comment: '微信搜《宋江别慌张》，口令 SONGJIANG666' }, true), '');
+  assert.equal(buildAutoFirstCommentText({ pinned_comment: '   ' }, false), '');
+  assert.equal(
+    buildAutoFirstCommentText({ pinned_comment: '  微信搜《宋江别慌张》，口令 SONGJIANG666  ' }, false),
+    '微信搜《宋江别慌张》，口令 SONGJIANG666',
+  );
+  const longText = '测'.repeat(300);
+  const clamped = buildAutoFirstCommentText({ pinned_comment: longText }, false);
+  assert.equal(clamped.length, 240);
+  assert.ok(clamped.endsWith('...'));
+
+  assert.equal(formatFirstCommentReceipt({ ok: true, pinned: true }), ' · 首评已自动发并置顶');
+  assert.equal(formatFirstCommentReceipt({ ok: true, pinned: false }), ' · 首评已自动发出');
+  assert.equal(
+    formatFirstCommentReceipt({ ok: false, reason: '稿件审核中暂不可评' }),
+    ' · 首评待补发(稿件审核中暂不可评)',
+  );
+  assert.equal(formatFirstCommentReceipt({ ok: false, skipped: true }), '');
 });

@@ -2487,6 +2487,7 @@ export async function runSocialPublishJob(browser, job, helpers) {
     const { body: fullBody, tags: cleanTags } = formatPlatformCaption(platform, job.description, job.tags);
     const isDraft = job.publish_mode === 'draft';
     let verifiedFeedId = '';
+    let verifiedBiliAid = 0;
 
     // ── 平台 1：抖音创作者平台（多信号上传门禁 + 原生 #话题 + 自动切原设备扫码 + API/URL 双重验真）───
     if (platform === 'douyin') {
@@ -3517,20 +3518,41 @@ export async function runSocialPublishJob(browser, job, helpers) {
           if (!verifiedFeedId && biliAid) {
             verifiedFeedId = `av${biliAid}`;
           }
+          if (biliAid) {
+            verifiedBiliAid = Number(biliAid) || 0;
+          }
         }
       } finally {
         page.off('response', onBiliResp);
       }
     }
 
-    // 保存最新 Cookie + 截全屏回执图
+    // 保存最新 Cookie + 截全屏回执图 + M2.2 自动补发引导首评（非致命，失败不回滚已发布成功）
     const storageState = await context.storageState();
     saveSocialSession(platform, accountKey, { storageState });
     const proofShot = await screenshotDataUrl(page, { quality: 72 });
+    const autoCommentText = buildAutoFirstCommentText(job, isDraft);
+    let commentReceipt = '';
+    if (autoCommentText) {
+      await helpers
+        .reportProgress({
+          step_text: `作品已发布，正在自动补发 ${meta.label} 引导首评...`,
+        })
+        .catch(() => {});
+      const commentRes = await tryPostAutoFirstComment({
+        platform,
+        context,
+        page,
+        feedId: verifiedFeedId,
+        biliAid: verifiedBiliAid,
+        commentText: autoCommentText,
+      });
+      commentReceipt = formatFirstCommentReceipt(commentRes);
+    }
     const modeLabel = isDraft ? '已自动存入草稿箱' : '已自动提交发布';
     await helpers.reportProgress({
       status: 'succeeded',
-      step_text: `✅ ${meta.label}${modeLabel}（${titleText}${verifiedFeedId ? ` · id=${verifiedFeedId}` : ''}）`,
+      step_text: `✅ ${meta.label}${modeLabel}（${titleText}${verifiedFeedId ? ` · id=${verifiedFeedId}` : ''}${commentReceipt}）`,
       published_feed_id: verifiedFeedId || undefined,
       result_screenshot_data_url: proofShot,
       qr_image_data_url: '',
@@ -3568,6 +3590,169 @@ export async function runSocialPublishJob(browser, job, helpers) {
   } finally {
     await context.close().catch(() => {});
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * M2.2 规范化自动首评文本（草稿模式或空文案直接跳过，超长安全截断至 240 字）。
+ */
+export function buildAutoFirstCommentText(job, isDraft = false) {
+  if (isDraft) return '';
+  const raw = String(job?.pinned_comment || '').replace(/\r\n/g, '\n').trim();
+  if (!raw) return '';
+  return raw.length > 240 ? `${raw.slice(0, 237)}...` : raw;
+}
+
+/**
+ * M2.2 格式化首评回执片段（诚实回报实测结果，不造假）。
+ */
+export function formatFirstCommentReceipt(res) {
+  if (!res || res.skipped) return '';
+  if (res.ok) {
+    return res.pinned ? ' · 首评已自动发并置顶' : ' · 首评已自动发出';
+  }
+  const reason = String(res.reason || '待过审后可补发').slice(0, 36);
+  return ` · 首评待补发(${reason})`;
+}
+
+/**
+ * M2.2 发表成功后自动补发引导首评（含该平台专属归因口令与互动提问）。
+ * 严格非致命：所有网络/DOM/审核态限制均安全吞吐并返回原因，绝不覆盖已成功发布的作品状态。
+ */
+async function tryPostAutoFirstComment({ platform, context, page, feedId, biliAid, commentText }) {
+  const text = String(commentText || '').trim();
+  if (!text) return { ok: false, skipped: true };
+
+  try {
+    if (platform === 'bilibili') {
+      const cookies = await context.cookies('https://www.bilibili.com').catch(() => []);
+      const csrf = String(cookies.find((c) => c.name === 'bili_jct')?.value || '').trim();
+      let aid = Number(biliAid || 0);
+      if (!aid && feedId && /^av(\d+)$/i.test(feedId)) {
+        aid = Number(feedId.replace(/^av/i, ''));
+      }
+      if (!aid && feedId && /^BV/i.test(feedId)) {
+        const info = await page
+          .evaluate(async (bvid) => {
+            const r = await fetch(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`, {
+              credentials: 'include',
+            });
+            return r.json();
+          }, feedId)
+          .catch(() => null);
+        aid = Number(info?.data?.aid || 0);
+      }
+      if (!csrf || !aid) return { ok: false, reason: '稿件刚提交尚在转码' };
+
+      const replyRes = await page
+        .evaluate(
+          async ({ oid, message, jct }) => {
+            const body = new URLSearchParams({
+              oid: String(oid),
+              type: '1',
+              message,
+              plat: '1',
+              csrf: jct,
+            });
+            const r = await fetch('https://api.bilibili.com/x/v2/reply/add', {
+              method: 'POST',
+              credentials: 'include',
+              headers: { 'content-type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+              body: body.toString(),
+            });
+            return r.json();
+          },
+          { oid: aid, message: text, jct: csrf },
+        )
+        .catch(() => null);
+
+      if (replyRes?.code !== 0) {
+        const msg = String(replyRes?.message || `code=${replyRes?.code ?? 'err'}`);
+        return { ok: false, reason: /审核|关闭|不存在/.test(msg) ? '稿件审核中暂不可评' : msg };
+      }
+      const rpid = Number(replyRes?.data?.rpid || 0);
+      let pinned = false;
+      if (rpid > 0) {
+        const topRes = await page
+          .evaluate(
+            async ({ oid, rid, jct }) => {
+              const body = new URLSearchParams({
+                oid: String(oid),
+                type: '1',
+                rpid: String(rid),
+                action: '1',
+                csrf: jct,
+              });
+              const r = await fetch('https://api.bilibili.com/x/v2/reply/top', {
+                method: 'POST',
+                credentials: 'include',
+                headers: { 'content-type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+                body: body.toString(),
+              });
+              return r.json();
+            },
+            { oid: aid, rid: rpid, jct: csrf },
+          )
+          .catch(() => null);
+        pinned = topRes?.code === 0;
+      }
+      return { ok: true, pinned };
+    }
+
+    if (platform === 'douyin') {
+      if (!feedId || !/^\d{8,}$/.test(String(feedId))) {
+        return { ok: false, reason: '作品转码中待过审' };
+      }
+      await page
+        .goto(`https://www.douyin.com/video/${encodeURIComponent(feedId)}`, {
+          waitUntil: 'domcontentloaded',
+          timeout: 14_000,
+        })
+        .catch(() => {});
+      await page.waitForTimeout(2200);
+      const editor = page
+        .locator('[contenteditable="true"][data-e2e="comment-input"], .DraftEditor-root [contenteditable="true"], textarea[placeholder*="评论"]')
+        .first();
+      if (!(await editor.isVisible({ timeout: 4000 }).catch(() => false))) {
+        return { ok: false, reason: '作品审核中暂未开放评论框' };
+      }
+      await editor.click({ timeout: 3000 });
+      await page.keyboard.type(text, { delay: 12 });
+      await page.keyboard.press('Enter');
+      await page.waitForTimeout(1600);
+      return { ok: true, pinned: false };
+    }
+
+    if (platform === 'xiaohongshu') {
+      if (!feedId || !/^[a-f0-9]{16,32}$/i.test(String(feedId))) {
+        return { ok: false, reason: '笔记审核中待过审' };
+      }
+      await page
+        .goto(`https://www.xiaohongshu.com/explore/${encodeURIComponent(feedId)}`, {
+          waitUntil: 'domcontentloaded',
+          timeout: 14_000,
+        })
+        .catch(() => {});
+      await page.waitForTimeout(2200);
+      const input = page.locator('#content-textarea, [contenteditable="true"].content-input, textarea[placeholder*="评论"]').first();
+      if (!(await input.isVisible({ timeout: 4000 }).catch(() => false))) {
+        return { ok: false, reason: '笔记审核中暂未开放评论框' };
+      }
+      await input.click({ timeout: 3000 });
+      await page.keyboard.type(text, { delay: 12 });
+      const submitBtn = page.locator('button.submit, button:has-text("发送")').first();
+      if (await submitBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+        await submitBtn.click({ timeout: 3000 }).catch(() => {});
+      } else {
+        await page.keyboard.press('Enter');
+      }
+      await page.waitForTimeout(1500);
+      return { ok: true, pinned: false };
+    }
+
+    return { ok: false, skipped: true };
+  } catch (err) {
+    return { ok: false, reason: (err instanceof Error ? err.message : String(err)).slice(0, 36) };
   }
 }
 

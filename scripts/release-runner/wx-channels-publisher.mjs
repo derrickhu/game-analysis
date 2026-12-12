@@ -1131,11 +1131,46 @@ export async function runWxChannelsPublishJob(browser, job, helpers) {
 
     const mountMsg = formatMiniGameMountReceipt(mountStatus, mountAvailableOptions);
 
+    // M2.2 微信视频号发表成功后尝试自动补发引导首评（非致命，失败不回滚已发布成功）
+    let firstCommentNote = '';
+    const commentText =
+      job.publish_mode !== 'draft' ? String(job.pinned_comment || '').trim().slice(0, 240) : '';
+    if (commentText && newPost?.feed_id) {
+      try {
+        await page
+          .goto('https://channels.weixin.qq.com/platform/comment', {
+            waitUntil: 'domcontentloaded',
+            timeout: 12_000,
+          })
+          .catch(() => {});
+        await page.waitForTimeout(1800);
+        const input = page
+          .locator('textarea[placeholder*="评论"], textarea[placeholder*="回复"], [contenteditable="true"]')
+          .first();
+        if (await input.isVisible({ timeout: 3500 }).catch(() => false)) {
+          await input.click({ timeout: 2500 });
+          await page.keyboard.type(commentText, { delay: 12 });
+          const sendBtn = page.locator('button:has-text("发送"), button:has-text("发表"), button:has-text("评论")').first();
+          if (await sendBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+            await sendBtn.click({ timeout: 2500 }).catch(() => {});
+            await page.waitForTimeout(1200);
+            firstCommentNote = ' · 首评已自动发出';
+          } else {
+            firstCommentNote = ' · 首评待作品过审后补发';
+          }
+        } else {
+          firstCommentNote = ' · 首评待作品过审后补发';
+        }
+      } catch {
+        firstCommentNote = ' · 首评待作品过审后补发';
+      }
+    }
+
     await reportProgress({
       status: 'succeeded',
       published_feed_id: job.publish_mode === 'draft' ? 'DRAFT_SAVED' : newPost?.feed_id || '',
       mount_status: mountStatus,
-      step_text: `✅ 已完成「${targetBtnLabel}」（视频号：${auth.nickname} · ${mountMsg}）`,
+      step_text: `✅ 已完成「${targetBtnLabel}」（视频号：${auth.nickname} · ${mountMsg}${firstCommentNote}）`,
       scan_hint: '',
       qr_image_data_url: '',
       result_screenshot_data_url: receiptShot,
