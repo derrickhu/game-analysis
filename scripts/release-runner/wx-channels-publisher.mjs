@@ -634,51 +634,80 @@ export async function runWxChannelsAccountJob(browser, job, helpers) {
 }
 
 /**
+ * 格式化小游戏扩展链接挂载状态的可读回执文案
+ */
+export function formatMiniGameMountReceipt(mountStatus, availableOptions = []) {
+  if (mountStatus === 'mounted') return '已自动挂载小游戏直链';
+  if (mountStatus === 'unavailable_not_bound') {
+    const opts = Array.isArray(availableOptions) ? availableOptions.filter(Boolean) : [];
+    const optsNote = opts.length ? `（当前账号「选择链接」仅开放：${opts.join('、')}，暂无「小游戏」入口）` : '（请确认微信 MP 后台已关联绑定该视频号）';
+    return `未挂上小游戏直链${optsNote}`;
+  }
+  return '未配置小游戏挂载';
+}
+
+/**
  * 尝试挂载微信小游戏扩展链接（如《宋江别慌张》）
+ * 返回 { status: 'mounted' | 'unavailable_not_bound' | 'skipped', availableOptions: string[] }
  */
 async function tryMountMiniGameLink(page, job, reportProgress) {
   const targetName = String(job.mount_minigame_name || '').trim();
   const targetAppId = String(job.mount_minigame_appid || '').trim();
-  if (!targetName && !targetAppId) return 'skipped';
+  if (!targetName && !targetAppId) return { status: 'skipped', availableOptions: [] };
 
   await reportProgress({
     status: 'running',
     step_text: `正在检测并尝试挂载微信小游戏扩展链接「${targetName || targetAppId}」…`,
   });
 
-  // 视频号发布页通常在「扩展链接 / 添加链接 / 游戏 / 小游戏」区域挂载
+  // 视频号发表页（2026 真机 Wujie DOM）中「链接」下拉触发器为 .link-placeholder（文案「选择链接」）
   const trigger = await locateFirstMatching(
     page,
     [
+      '.link-placeholder',
+      'text="选择链接"',
       'text="扩展链接"',
       'text="添加链接"',
       'text="选择小游戏"',
       'text="挂载小游戏"',
-      'text="游戏"',
       '[class*="extend"] button',
       '[class*="link"] button:has-text("添加")',
     ],
-    { visibleOnly: true, timeout: 600 },
+    { visibleOnly: true, timeout: 1000 },
   );
 
   if (!trigger) {
-    return 'unavailable_not_bound';
+    return { status: 'unavailable_not_bound', availableOptions: [] };
   }
 
   try {
     await trigger.loc.click();
-    await page.waitForTimeout(1000);
+    await page.waitForTimeout(900);
 
-    // 若弹出下拉/菜单，尝试选择「小游戏」或「游戏」选项
+    // 尝试在下拉菜单中选择「小游戏」选项
     const gameMenu = await locateFirstMatching(
       page,
-      ['text="小游戏"', 'text="微信小游戏"', 'text="添加小游戏"', 'text="选择游戏"'],
+      ['text="小游戏"', 'text="微信小游戏"', 'text="添加小游戏"', 'text="选择小游戏"', 'text="选择游戏"'],
       { visibleOnly: true, timeout: 1000 },
     );
-    if (gameMenu) {
-      await gameMenu.loc.click();
-      await page.waitForTimeout(1000);
+
+    if (!gameMenu) {
+      // 探测当前视频号「选择链接」实际开放的选项（如：公众号文章、红包封面），便于精准诊断账号权限
+      const knownLinkTypes = ['公众号文章', '红包封面', '商品', '小程序', '小游戏', '活动', '服务'];
+      const availableOptions = [];
+      for (const label of knownLinkTypes) {
+        const hit = await locateFirstMatching(page, [`text="${label}"`], { visibleOnly: true, timeout: 150 });
+        if (hit) availableOptions.push(label);
+      }
+      // 收起下拉菜单避免遮挡后续表单/发表按钮
+      await page.keyboard.press('Escape').catch(() => {});
+      await trigger.loc.click().catch(() => {});
+      await page.waitForTimeout(300);
+      return { status: 'unavailable_not_bound', availableOptions };
     }
+
+    await gameMenu.loc.click();
+    await page.waitForTimeout(1000);
 
     // 尝试在弹窗中搜索或直接点选目标游戏名称
     const searchInput = await locateFirstMatching(
@@ -690,7 +719,7 @@ async function tryMountMiniGameLink(page, job, reportProgress) {
         'input[placeholder*="小游戏名称"]',
         'input[placeholder*="输入关键词"]',
       ],
-      { visibleOnly: true, timeout: 1000 },
+      { visibleOnly: true, timeout: 1200 },
     );
     if (searchInput && targetName) {
       await searchInput.loc.fill(targetName);
@@ -698,17 +727,16 @@ async function tryMountMiniGameLink(page, job, reportProgress) {
     }
 
     const gameOption = targetName
-      ? await locateFirstMatching(page, [`text="${targetName}"`, `text*="${targetName}"`], {
+      ? await locateFirstMatching(page, [`text="${targetName}"`, `text=${targetName}`], {
           visibleOnly: true,
           timeout: 1500,
         })
       : null;
 
     if (!gameOption) {
-      // 关闭可能打开的弹窗避免遮挡发表按钮
       await page.keyboard.press('Escape').catch(() => {});
       await page.waitForTimeout(400);
-      return 'unavailable_not_bound';
+      return { status: 'unavailable_not_bound', availableOptions: ['小游戏（未搜到目标游戏）'] };
     }
 
     await gameOption.loc.click();
@@ -723,10 +751,10 @@ async function tryMountMiniGameLink(page, job, reportProgress) {
       await confirmBtn.loc.click();
       await page.waitForTimeout(800);
     }
-    return 'mounted';
+    return { status: 'mounted', availableOptions: ['小游戏'] };
   } catch {
     await page.keyboard.press('Escape').catch(() => {});
-    return 'unavailable_not_bound';
+    return { status: 'unavailable_not_bound', availableOptions: [] };
   }
 }
 
@@ -984,12 +1012,17 @@ export async function runWxChannelsPublishJob(browser, job, helpers) {
     }
 
     // 挂载小游戏扩展链接
-    const mountStatus = await tryMountMiniGameLink(page, job, reportProgress);
+    const mountResult = await tryMountMiniGameLink(page, job, reportProgress);
+    const mountStatus = mountResult.status;
+    const mountAvailableOptions = mountResult.availableOptions || [];
     if (job.require_minigame_mount && mountStatus !== 'mounted') {
       const failShot = await screenshotJpegDataUrl(page, true);
       await reportProgress({ mount_status: mountStatus, result_screenshot_data_url: failShot });
+      const optsHint = mountAvailableOptions.length
+        ? `当前视频号「选择链接」仅开放：${mountAvailableOptions.join('、')}，尚无「小游戏」选项；`
+        : '';
       throw new Error(
-        `已开启「必须挂载小游戏」强拦截，但未能在视频号页面挂载「${job.mount_minigame_name || job.mount_minigame_appid}」（请先确认微信 MP 后台已完成与该视频号的主体绑定，或关闭强制挂载后先传草稿箱）`,
+        `已开启「必须挂载小游戏」强拦截，未能挂载「${job.mount_minigame_name || job.mount_minigame_appid}」（${optsHint}请先在微信小游戏 MP 后台完成官方视频号关联绑定，或开通游戏发行人计划后再发）`,
       );
     }
 
@@ -1094,12 +1127,7 @@ export async function runWxChannelsPublishJob(browser, job, helpers) {
       recent_posts: afterPosts,
     });
 
-    const mountMsg =
-      mountStatus === 'mounted'
-        ? '已自动挂载小游戏直链'
-        : mountStatus === 'unavailable_not_bound'
-          ? '未检测到小游戏扩展链接（请确认 MP 后台已绑定视频号）'
-          : '未配置小游戏挂载';
+    const mountMsg = formatMiniGameMountReceipt(mountStatus, mountAvailableOptions);
 
     await reportProgress({
       status: 'succeeded',

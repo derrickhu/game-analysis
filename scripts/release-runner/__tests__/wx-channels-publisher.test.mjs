@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   cleanAccountKey,
+  formatMiniGameMountReceipt,
   formatWxChannelsDescription,
   parseChannelsAuthData,
   parseChannelsPostList,
@@ -99,4 +100,14 @@ test('cleanAccountKey and summarizeChannelsCookieTtl normalize inputs safely', (
   assert.equal(ttl.hasSessionId, true);
   assert.match(ttl.summary, /sessionid=24h/);
   assert.match(ttl.summary, /wxuin=session/);
+});
+
+test('formatMiniGameMountReceipt clearly reports available link options when MiniGame mount is missing', () => {
+  assert.equal(formatMiniGameMountReceipt('mounted'), '已自动挂载小游戏直链');
+  assert.equal(formatMiniGameMountReceipt('skipped'), '未配置小游戏挂载');
+  const msgWithOpts = formatMiniGameMountReceipt('unavailable_not_bound', ['公众号文章', '红包封面']);
+  assert.match(msgWithOpts, /公众号文章、红包封面/);
+  assert.match(msgWithOpts, /暂无「小游戏」入口/);
+  const msgFallback = formatMiniGameMountReceipt('unavailable_not_bound', []);
+  assert.match(msgFallback, /MP 后台/);
 });
