@@ -2518,7 +2518,7 @@ async function processWxMpMemberJob(job) {
             await clickFirstVisible(page, ['text=刷新', 'text=重新加载', 'text=点击刷新'], 500);
             if (Date.now() - lastShotAt >= 3500) {
               lastShotAt = Date.now();
-              const qr = await captureQrCodeDataUrl(page);
+              const qr = await captureOfficialQr(page);
               await report({
                 status: 'awaiting_scan',
                 scan_phase: 'login',
@@ -2579,7 +2579,7 @@ async function processWxMpMemberJob(job) {
       token,
       reportProgress: report,
       isCancelled,
-      fallbackCaptureQr: captureQrCodeDataUrl,
+      fallbackCaptureQr: captureOfficialQr,
       screenshotDataUrl: async (p) => {
         const buf = await p.screenshot({ type: 'jpeg', quality: 68 }).catch(() => null);
         return buf ? `data:image/jpeg;base64,${buf.toString('base64')}` : '';

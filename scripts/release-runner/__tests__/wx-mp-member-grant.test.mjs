@@ -53,3 +53,14 @@ test('parseAuthProfileSearchResp and parseAddMemberResp classify all official re
   assert.equal(parseAddMemberResp({ ret: 0 }).ok, true);
   assert.equal(parseAddMemberResp({ ret: 504001 }).ok, false);
 });
+
+test('runner.mjs wires captureOfficialQr (never undefined captureQrCodeDataUrl) for MP member jobs', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const runnerSrc = fs.readFileSync(path.join(dir, '..', 'runner.mjs'), 'utf8');
+  assert.equal(runnerSrc.includes('captureQrCodeDataUrl'), false);
+  assert.match(runnerSrc, /async function captureOfficialQr\(/);
+  assert.match(runnerSrc, /fallbackCaptureQr:\s*captureOfficialQr/);
+});
