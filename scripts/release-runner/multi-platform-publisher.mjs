@@ -53,7 +53,7 @@ export const SOCIAL_PLATFORMS = {
     label: 'B 站 UP 主',
     scanAppName: '哔哩哔哩 App',
     defaultAccountKey: 'luckygua_bilibili',
-    loginUrl: 'https://passport.bilibili.com/login',
+    loginUrl: 'https://passport.bilibili.com/login?gourl=https%3A%2F%2Fmember.bilibili.com%2Fplatform%2Fhome',
     homeUrl: 'https://member.bilibili.com/platform/home',
     publishUrl: 'https://member.bilibili.com/platform/upload/video/frame',
     manageUrl: 'https://member.bilibili.com/platform/upload-manager/article',
@@ -217,21 +217,61 @@ async function screenshotDataUrl(page, opts = {}) {
 }
 
 /**
- * 精准提取官方高清无损二维码（优先直取 512×512 原生 base64 PNG <img> 或 <canvas>，
- * 其次紧包围裁切二维码区域输出无损 PNG），彻底杜绝全屏缩略图模糊扫不出的问题。
+ * 安全依次探测多个独立 Playwright 选择器（严禁把 CSS 与 `text=` 用逗号混写进同一 locator）。
+ * 每项可为纯 CSS 选择器、`:has-text(...)` 选择器或 `{ text: '...' }`。
  */
-export async function capturePlatformQrDataUrl(platform, page) {
+export async function findFirstVisibleLocator(root, specs) {
+  for (const spec of specs || []) {
+    try {
+      const loc =
+        typeof spec === 'string'
+          ? root.locator(spec).first()
+          : spec?.text
+            ? root.getByText(spec.text, { exact: Boolean(spec.exact) }).first()
+            : null;
+      if (!loc) continue;
+      if (await loc.isVisible().catch(() => false)) {
+        return loc;
+      }
+    } catch {
+      // ignore invalid or detached locator
+    }
+  }
+  return null;
+}
+
+export async function clickFirstVisible(root, specs, clickOpts = {}) {
+  const loc = await findFirstVisibleLocator(root, specs);
+  if (!loc) return false;
+  try {
+    await loc.click({ timeout: 5000, ...clickOpts });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 精准提取官方高清无损二维码（优先直取原生 base64 PNG <img> 或 <canvas>，
+ * 并自动在离屏 canvas 中做整数倍像素级锐利放大 + 纯白静区 Quiet Zone 补边，
+ * 彻底解决 B 站 140×140 零白边难扫、小红书未切扫码态误截左侧宣传图等问题）。
+ *
+ * 返回 `{ dataUrl, isRealQr, width, height, source }`。
+ */
+export async function capturePlatformQrDetail(platform, page) {
   const frames = [page.mainFrame(), ...page.frames()];
 
-  // 1) 优先直接提取原生高清 PNG/JPEG dataURL <img>（抖音 512×512 PNG / B站 Scan me! PNG / 小红书 PNG）
+  // 1) 优先直接提取原生高清 PNG/JPEG <img>（抖音 512×512 / B站 Scan me! 140×140 / 小红书 244×244）
   for (const frame of frames) {
     try {
-      const nativeQr = await frame.evaluate((plat) => {
+      const nativeQr = await frame.evaluate(async (plat) => {
         const candidates = [];
         for (const el of document.querySelectorAll('img')) {
           const r = el.getBoundingClientRect();
-          if (r.width < 110 || r.width > 380 || r.height < 110 || r.height > 380) continue;
-          if (Math.abs(r.width - r.height) > 22) continue;
+          if (r.width < 110 || r.width > 400 || r.height < 110 || r.height > 400) continue;
+          if (Math.abs(r.width - r.height) > 24) continue;
+          const style = window.getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity || 1) < 0.1) continue;
           const src = el.getAttribute('src') || '';
           const alt = el.getAttribute('alt') || '';
           const cls = (el.className || '').toString();
@@ -243,27 +283,80 @@ export async function capturePlatformQrDataUrl(platform, page) {
             /qr/i.test(cls) ||
             /qr/i.test(src);
           if (!looksLikeQr) continue;
-          // 跳过装饰球/背景图（抖音左侧装饰球 x < 300 且 src 是 cdn 静态图）
+          // 跳过装饰球/左侧插画（抖音/小红书右侧为登录框）
           if (plat === 'douyin' && !isDataImg && r.x < 350) continue;
+          if (plat === 'xiaohongshu' && r.x < 450) continue;
           candidates.push({
+            el,
             src,
             isDataImg,
-            score: (isDataImg ? 100 : 0) + (/qr|scan/i.test(alt + cls) ? 50 : 0) + (r.x > 300 ? 20 : 0),
+            score:
+              (isDataImg ? 100 : 0) +
+              (/scan me/i.test(alt) ? 80 : 0) +
+              (/qr|scan/i.test(alt + cls) ? 50 : 0) +
+              (r.x > 300 ? 20 : 0),
             x: r.x,
             y: r.y,
             w: r.width,
             h: r.height,
+            natW: el.naturalWidth || Math.round(r.width),
+            natH: el.naturalHeight || Math.round(r.height),
           });
         }
         candidates.sort((a, b) => b.score - a.score);
-        return candidates[0] || null;
+        const best = candidates[0];
+        if (!best) return null;
+
+        // 对原生 dataURL PNG 做无损整数倍锐利放大 + 28px 纯白 Quiet Zone（解决 B 站 140×140 零白边问题）
+        let normalizedDataUrl = best.isDataImg ? best.src : '';
+        if (best.isDataImg && best.el.complete && best.natW > 0 && best.natH > 0) {
+          try {
+            const scale = best.natW < 220 ? 3 : best.natW < 340 ? 2 : 1;
+            const pad = 28;
+            const outW = best.natW * scale + pad * 2;
+            const outH = best.natH * scale + pad * 2;
+            const canvas = document.createElement('canvas');
+            canvas.width = outW;
+            canvas.height = outH;
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, outW, outH);
+              ctx.imageSmoothingEnabled = false;
+              ctx.drawImage(best.el, pad, pad, best.natW * scale, best.natH * scale);
+              const rendered = canvas.toDataURL('image/png');
+              if (rendered && rendered.length > 600) {
+                normalizedDataUrl = rendered;
+              }
+            }
+          } catch {
+            // fallback to original native dataURL
+          }
+        }
+
+        return {
+          dataUrl: normalizedDataUrl,
+          isDataImg: best.isDataImg,
+          x: best.x,
+          y: best.y,
+          w: best.w,
+          h: best.h,
+          natW: best.natW,
+          natH: best.natH,
+        };
       }, platform);
 
-      if (nativeQr?.isDataImg && nativeQr.src) {
-        return nativeQr.src;
+      if (nativeQr?.isDataImg && nativeQr.dataUrl) {
+        return {
+          dataUrl: nativeQr.dataUrl,
+          isRealQr: true,
+          width: nativeQr.natW,
+          height: nativeQr.natH,
+          source: 'native_img',
+        };
       }
       if (nativeQr && nativeQr.w >= 110) {
-        const pad = 18;
+        const pad = 22;
         const shot = await screenshotDataUrl(page, {
           type: 'png',
           clip: {
@@ -273,48 +366,86 @@ export async function capturePlatformQrDataUrl(platform, page) {
             height: Math.min(900, nativeQr.h + pad * 2),
           },
         });
-        if (shot) return shot;
+        if (shot) {
+          return { dataUrl: shot, isRealQr: true, width: nativeQr.w, height: nativeQr.h, source: 'img_clip' };
+        }
       }
     } catch {
       // ignore detached/cross-origin frames
     }
   }
 
-  // 2) 其次尝试正方形 <canvas> 二维码直出 PNG
+  // 2) 其次尝试正方形 <canvas> 二维码直出带纯白静区的高清 PNG
   for (const frame of frames) {
     try {
       const canvasQr = await frame.evaluate(() => {
         for (const c of document.querySelectorAll('canvas')) {
           const r = c.getBoundingClientRect();
-          if (r.width >= 110 && r.width <= 360 && r.height >= 110 && r.height <= 360 && Math.abs(r.width - r.height) <= 20) {
+          if (r.width >= 110 && r.width <= 380 && r.height >= 110 && r.height <= 380 && Math.abs(r.width - r.height) <= 22) {
             try {
-              const url = c.toDataURL('image/png');
-              if (url && url.length > 500) return url;
+              const pad = 24;
+              const scale = c.width < 220 ? 2 : 1;
+              const out = document.createElement('canvas');
+              out.width = c.width * scale + pad * 2;
+              out.height = c.height * scale + pad * 2;
+              const ctx = out.getContext('2d');
+              if (ctx) {
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, out.width, out.height);
+                ctx.imageSmoothingEnabled = false;
+                ctx.drawImage(c, pad, pad, c.width * scale, c.height * scale);
+                const url = out.toDataURL('image/png');
+                if (url && url.length > 600) return { dataUrl: url, w: c.width, h: c.height };
+              }
             } catch {}
           }
         }
-        return '';
+        return null;
       });
-      if (canvasQr) return canvasQr;
+      if (canvasQr?.dataUrl) {
+        return { dataUrl: canvasQr.dataUrl, isRealQr: true, width: canvasQr.w, height: canvasQr.h, source: 'canvas' };
+      }
     } catch {
       // ignore
     }
   }
 
-  // 3) 兜底：裁切登录弹窗居中区域输出无损 PNG
+  // 3) 兜底：精准裁切登录卡片（严禁命中 1366px 全屏 .login-container 误截左侧宣传插画）
   const cardBox = await page
     .evaluate(() => {
-      const el = document.querySelector('[class*="login-card"], [class*="login-box"], [class*="qrcode"], .login-container');
-      if (!el) return null;
-      const r = el.getBoundingClientRect();
-      if (r.width >= 200 && r.height >= 200) {
-        return { x: Math.max(0, r.x), y: Math.max(0, r.y), width: Math.min(900, r.width), height: Math.min(700, r.height) };
+      const selectors = [
+        '.login-box-container',
+        '.sso-login-wrapper',
+        '.login-scan__qrcode',
+        '.login-scan',
+        '[class*="login-card"]',
+        '[class*="login-box"]',
+        '[class*="qrcode"]',
+      ];
+      for (const sel of selectors) {
+        for (const el of document.querySelectorAll(sel)) {
+          const r = el.getBoundingClientRect();
+          if (r.width >= 160 && r.width <= 920 && r.height >= 160 && r.height <= 760) {
+            return {
+              x: Math.max(0, r.x),
+              y: Math.max(0, r.y),
+              width: Math.min(1366 - Math.max(0, r.x), r.width),
+              height: Math.min(900 - Math.max(0, r.y), r.height),
+            };
+          }
+        }
       }
       return null;
     })
     .catch(() => null);
 
-  return screenshotDataUrl(page, { type: 'png', clip: cardBox || undefined });
+  const fallbackShot = await screenshotDataUrl(page, { type: 'png', clip: cardBox || undefined });
+  return { dataUrl: fallbackShot, isRealQr: false, width: cardBox?.width || 0, height: cardBox?.height || 0, source: 'fallback' };
+}
+
+export async function capturePlatformQrDataUrl(platform, page) {
+  const detail = await capturePlatformQrDetail(platform, page);
+  return detail.dataUrl;
 }
 
 async function downloadMediaToTemp(url, dir, filename) {
@@ -355,8 +486,9 @@ async function checkPlatformLoggedIn(platform, page, context) {
   }
   if (platform === 'bilibili') {
     const hasSess = cookies.some((c) => c.name === 'SESSDATA' && Boolean(c.value));
+    const hasUid = cookies.some((c) => c.name === 'DedeUserID' && Boolean(c.value));
     const notLoginPage = !url.includes('passport.bilibili.com');
-    return { loggedIn: hasSess && notLoginPage, ttl, url };
+    return { loggedIn: hasSess && (notLoginPage || hasUid), ttl, url };
   }
   return { loggedIn: false, ttl, url };
 }
@@ -570,37 +702,70 @@ export async function runSocialAccountJob(browser, job, helpers) {
     await page.goto(meta.loginUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
     await sleep(3200);
 
-    // 仅当二维码尚未直接展示时，才点击切换「扫码登录」（避免抖音首页已显示 QR 时误点）
-    if (platform === 'xiaohongshu') {
-      // 小红书登录框右上角 64×64 二维码切换图标
-      const qrToggle = page.locator('img.css-wemwzq, img[src^="data:image/png"], [class*="qr-icon"], text=扫码登录').first();
-      if (await qrToggle.isVisible().catch(() => false)) {
-        await qrToggle.click().catch(() => {});
-        await sleep(1800);
-      }
-    } else if (platform === 'douyin') {
-      const hasQrAlready = await page
-        .evaluate(() =>
-          Array.from(document.querySelectorAll('img')).some((el) => {
-            const r = el.getBoundingClientRect();
-            const src = el.getAttribute('src') || '';
-            return src.startsWith('data:image/png') && r.width >= 110 && r.height >= 110 && Math.abs(r.width - r.height) <= 20;
-          }),
-        )
-        .catch(() => false);
-      if (!hasQrAlready) {
-        const loginBtn = page.locator('text=我是创作者, button:has-text("登录")').first();
-        if (await loginBtn.isVisible().catch(() => false)) {
-          await loginBtn.click().catch(() => {});
-          await sleep(2000);
+    // 确保当前登录页处于「扫码登录」态（绝不把 CSS 与 text= 混写进同一个 locator，避免 Playwright 抛异常被吞）
+    async function ensurePlatformQrMode() {
+      const pre = await capturePlatformQrDetail(platform, page);
+      if (pre.isRealQr) return pre;
+
+      if (platform === 'xiaohongshu') {
+        // 小红书默认显示「短信登录」，需点击登录卡片右上角 64×64 二维码切换图标（严禁在已显示 QR 时误点切回短信登录）
+        const alreadyQrText = await page
+          .evaluate(() => /APP扫一扫登录|打开小红书.*扫一扫/i.test(document.body?.innerText || ''))
+          .catch(() => false);
+        if (!alreadyQrText) {
+          let toggled = await clickFirstVisible(page, [
+            '.login-box-container img.css-wemwzq',
+            '.sso-login-wrapper img.css-wemwzq',
+            'img.css-wemwzq',
+            '.login-box-container [class*="qr-icon"]',
+            { text: '扫码登录' },
+          ]);
+          // 兜底：按登录框右上角几何位置定位切换图标（防御小红书未来更换 CSS-in-JS 类名哈希）
+          if (!toggled) {
+            toggled = await page
+              .evaluate(() => {
+                const box = document.querySelector('.login-box-container, .sso-login-wrapper');
+                if (!box) return false;
+                const br = box.getBoundingClientRect();
+                for (const el of box.querySelectorAll('img, svg')) {
+                  const r = el.getBoundingClientRect();
+                  if (r.width >= 28 && r.width <= 96 && r.height >= 28 && r.height <= 96 && r.x >= br.x + br.width * 0.55 && r.y <= br.y + 90) {
+                    el.click();
+                    return true;
+                  }
+                }
+                return false;
+              })
+              .catch(() => false);
+          }
+          if (toggled) await sleep(1800);
         }
-        const qrTab = page.locator('text=扫码登录, [class*="qrcode-tab"]').first();
-        if (await qrTab.isVisible().catch(() => false)) {
-          await qrTab.click().catch(() => {});
-          await sleep(1500);
+        // 等待小红书接口返回原生 244×244 二维码 <img>
+        for (let i = 0; i < 6; i += 1) {
+          const cur = await capturePlatformQrDetail(platform, page);
+          if (cur.isRealQr) return cur;
+          await sleep(1000);
         }
+      } else if (platform === 'bilibili') {
+        // B 站 passport.bilibili.com/login 默认展示左侧官方二维码；若异步接口稍慢，主动等待 Scan me! 渲染
+        await page.waitForSelector('img[alt="Scan me!"]', { timeout: 10_000 }).catch(() => {});
+        await sleep(600);
+      } else if (platform === 'douyin') {
+        const clickedLogin = await clickFirstVisible(page, [
+          { text: '我是创作者' },
+          'button:has-text("登录")',
+        ]);
+        if (clickedLogin) await sleep(2000);
+        const clickedQr = await clickFirstVisible(page, [
+          { text: '扫码登录' },
+          '[class*="qrcode-tab"]',
+        ]);
+        if (clickedQr) await sleep(1500);
       }
+      return capturePlatformQrDetail(platform, page);
     }
+
+    await ensurePlatformQrMode();
 
     const deadline = Date.now() + 240_000;
     let lastShotAt = 0;
@@ -651,23 +816,39 @@ export async function runSocialAccountJob(browser, job, helpers) {
         return;
       }
 
-      // 抖音/小红书若二维码过期出现「点击刷新」，自动帮点刷新
-      const refreshBtn = page.locator('text=刷新二维码, text=点击刷新, text=二维码已失效').first();
-      if (await refreshBtn.isVisible().catch(() => false)) {
-        await refreshBtn.click().catch(() => {});
-        await sleep(1200);
+      // 抖音 / 小红书 / B 站 若二维码过期出现「点击刷新 / 已失效」，自动点击刷新新码
+      const refreshed = await clickFirstVisible(page, [
+        { text: '刷新二维码' },
+        { text: '点击刷新' },
+        { text: '二维码已失效' },
+        { text: '二维码已过期' },
+        '.login-scan__qrcode [class*="refresh"]',
+        '.login-scan__qrcode [class*="mask"]',
+      ]);
+      if (refreshed) {
+        await sleep(1500);
         lastShotAt = 0;
       }
 
       // 每 6 秒刷新一次原生无损高清二维码推到 GameOS 弹窗
       if (Date.now() - lastShotAt >= 6000) {
-        const qrShot = await capturePlatformQrDataUrl(platform, page);
+        let detail = await capturePlatformQrDetail(platform, page);
+        if (!detail.isRealQr) {
+          detail = await ensurePlatformQrMode();
+        }
+        const scannedWaitingConfirm = await page
+          .evaluate(() => /扫描成功|已扫码|请在手机上确认|手机确认登录/.test(document.body?.innerText || ''))
+          .catch(() => false);
         lastShotAt = Date.now();
         await helpers.reportProgress({
           status: 'awaiting_scan',
-          step_text: `等待手机【${meta.scanAppName}】扫码登录${meta.label}…`,
-          scan_hint: `请打开手机【${meta.scanAppName}】扫一扫下方官方高清二维码（扫完请在手机上点「确认登录」）`,
-          qr_image_data_url: qrShot,
+          step_text: scannedWaitingConfirm
+            ? `手机已扫码！请在【${meta.scanAppName}】上点击「确认登录」…`
+            : `等待手机【${meta.scanAppName}】扫码登录${meta.label}…`,
+          scan_hint: detail.isRealQr
+            ? `请打开手机【${meta.scanAppName}】扫一扫下方官方高清二维码（扫完请在手机上点「确认登录」）`
+            : `正在加载${meta.label}官方二维码，如未清晰展示请稍候数秒自动刷新`,
+          qr_image_data_url: detail.dataUrl,
         });
       }
       await sleep(2000);
@@ -853,11 +1034,12 @@ export async function runSocialPublishJob(browser, job, helpers) {
     // ── 平台 2：小红书创作服务平台（支持视频 + 4 图精排图文）─────────────────────
     if (platform === 'xiaohongshu') {
       if (mediaType === 'images') {
-        const imgTab = page.locator('span:has-text("上传图文"), div.creator-tab:has-text("上传图文"), text=上传图文').first();
-        if (await imgTab.isVisible().catch(() => false)) {
-          await imgTab.click().catch(() => {});
-          await sleep(1500);
-        }
+        const switchedImg = await clickFirstVisible(page, [
+          'span:has-text("上传图文")',
+          'div.creator-tab:has-text("上传图文")',
+          { text: '上传图文' },
+        ]);
+        if (switchedImg) await sleep(1500);
       }
       const found = await findFileInputAcrossFrames(page, mediaType === 'images' ? 'image' : 'video');
       if (!found) throw new Error('未在小红书发布页找到上传控件');

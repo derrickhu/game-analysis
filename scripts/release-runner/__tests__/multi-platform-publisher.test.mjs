@@ -1,9 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   SOCIAL_PLATFORMS,
   cleanSocialAccountKey,
+  clickFirstVisible,
   formatPlatformCaption,
   normalizePublisherPlatform,
   sanitizePlatformTitle,
@@ -49,4 +53,59 @@ test('summarizeSocialCookieTtl detects valid auth cookies per platform', () => {
   const emptyDy = summarizeSocialCookieTtl('douyin', { cookies: [{ name: 'foo', value: 'bar' }] }, now);
   assert.equal(emptyDy.hasAuthCookie, false);
   assert.equal(cleanSocialAccountKey('xiaohongshu', ''), SOCIAL_PLATFORMS.xiaohongshu.defaultAccountKey);
+});
+
+test('multi-platform-publisher never mixes comma CSS selectors with text= engine', () => {
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const src = fs.readFileSync(path.join(dir, '..', 'multi-platform-publisher.mjs'), 'utf-8');
+  const locatorMatches = [...src.matchAll(/\.locator\(\s*(['"`])([^'"`]+)\1\s*\)/g)].map((m) => m[2]);
+  for (const sel of locatorMatches) {
+    if (sel.includes(',') && /\btext=/.test(sel)) {
+      assert.fail(`Invalid Playwright mixed CSS + text= selector found: ${sel}`);
+    }
+  }
+  assert.equal(
+    SOCIAL_PLATFORMS.bilibili.loginUrl.includes('member.bilibili.com'),
+    true,
+    'Bilibili loginUrl should redirect to creator center via gourl',
+  );
+});
+
+test('clickFirstVisible safely skips throwing or hidden locators and clicks first visible match', async () => {
+  let clicked = '';
+  const fakeRoot = {
+    locator(sel) {
+      return {
+        first() {
+          return {
+            async isVisible() {
+              if (sel === 'bad') throw new Error('syntax error');
+              return sel === 'good';
+            },
+            async click() {
+              clicked = sel;
+            },
+          };
+        },
+      };
+    },
+    getByText(txt) {
+      return {
+        first() {
+          return {
+            async isVisible() {
+              return txt === '扫码登录';
+            },
+            async click() {
+              clicked = `text:${txt}`;
+            },
+          };
+        },
+      };
+    },
+  };
+  assert.equal(await clickFirstVisible(fakeRoot, ['bad', 'hidden', 'good']), true);
+  assert.equal(clicked, 'good');
+  assert.equal(await clickFirstVisible(fakeRoot, ['hidden', { text: '扫码登录' }]), true);
+  assert.equal(clicked, 'text:扫码登录');
 });
