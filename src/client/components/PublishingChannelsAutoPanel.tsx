@@ -64,6 +64,7 @@ import {
   type PromoCreativeRecord,
   type PublisherMediaType,
   type PublisherPlatform,
+  type PublishingDigestResponse,
   type WxChannelsAccountRecord,
   type WxChannelsJobStatus,
   type WxChannelsOverviewResponse,
@@ -75,10 +76,34 @@ import {
   diffJobTransitions,
   isActivePublishStatus,
 } from '../../shared/publishing-async-state';
+import {
+  computeContentPipelineAnalytics,
+  type ContentPerfTier,
+  type PiecePlatformPerf,
+} from '../../shared/publishing-content-analytics';
 import { fetchJson } from '../fetchJson';
+import { ContentDirectionCompass } from './ContentDirectionCompass';
 import { PublishingAsyncJobDock } from './PublishingAsyncJobDock';
 
 const { Text, Paragraph } = Typography;
+
+function fmtMetricCount(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  if (n >= 100_000) return `${(n / 10_000).toFixed(1)}w`;
+  if (n >= 10_000) return `${(n / 10_000).toFixed(2)}w`;
+  return n.toLocaleString();
+}
+
+function fmtMetricPct(v: number | null): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  return `${(v * 100).toFixed(v >= 0.1 ? 1 : 2)}%`;
+}
+
+const TIER_BADGE: Record<Exclude<ContentPerfTier, 'NEW' | 'C'>, { label: string; bg: string; color: string }> = {
+  S: { label: 'S 爆款', bg: 'linear-gradient(135deg, #f59e0b, #fbbf24)', color: '#09101f' },
+  A: { label: 'A 优质', bg: 'linear-gradient(135deg, #10b981, #34d399)', color: '#06281e' },
+  B: { label: 'B 稳定', bg: 'linear-gradient(135deg, #0ea5e9, #38bdf8)', color: '#082032' },
+};
 
 const JOB_STATUS_META: Record<WxChannelsJobStatus, { label: string; color: string }> = {
   pending_review: { label: '待老板批准', color: 'gold' },
@@ -272,9 +297,12 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
   const [notifyApi, notifyContextHolder] = notification.useNotification();
   const [overview, setOverview] = useState<WxChannelsOverviewResponse | null>(null);
   const [creatives, setCreatives] = useState<PromoCreativeRecord[]>([]);
+  const [digest, setDigest] = useState<PublishingDigestResponse | null>(null);
   const [loading, setLoading] = useState(false);
 
-  const [pieceFilter, setPieceFilter] = useState<'all' | 'pending' | 'missing' | 'published'>('all');
+  const [pieceFilter, setPieceFilter] = useState<'all' | 'pending' | 'missing' | 'published' | 'warning'>('all');
+  const [pieceSort, setPieceSort] = useState<'default' | 'plays' | 'engagement'>('default');
+  const [directionFilter, setDirectionFilter] = useState<string | null>(null);
   const [batchSubmitting, setBatchSubmitting] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
@@ -350,13 +378,18 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
     const silent = Boolean(opts?.silent);
     if (!silent) setLoading(true);
     try {
-      const [ovRes, crRes] = await Promise.all([
+      const [ovRes, crRes, digestRes] = await Promise.all([
         fetchJson<WxChannelsOverviewResponse>(
           `/api/publishing/channels/overview?game_key=${encodeURIComponent(gameKey)}`,
         ),
         fetchJson<{ ok: boolean; creatives: PromoCreativeRecord[] }>(
           `/api/publishing/creatives?game_key=${encodeURIComponent(gameKey)}&limit=100`,
         ).catch(() => ({ ok: true, creatives: [] as PromoCreativeRecord[] })),
+        silent
+          ? Promise.resolve(undefined)
+          : fetchJson<PublishingDigestResponse>(
+              `/api/publishing/digest?game_key=${encodeURIComponent(gameKey)}&days=30`,
+            ).catch(() => null),
       ]);
       const jobs = ovRes.jobs || [];
 
@@ -453,6 +486,9 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
 
       setOverview(ovRes);
       setCreatives(crRes.creatives || []);
+      if (digestRes !== undefined) {
+        setDigest(digestRes);
+      }
       setEditsById((prev) => {
         const next = { ...prev };
         for (const j of jobs) {
@@ -686,20 +722,73 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
     };
   }, [contentPieces]);
 
+  const pipelineAnalytics = useMemo(
+    () =>
+      computeContentPipelineAnalytics({
+        pieces: contentPieces,
+        accounts: overview?.accounts || [],
+        codeBackfills: digest?.code_backfills || [],
+        creativeRankings: digest?.creative_rankings || [],
+        creatives,
+      }),
+    [contentPieces, overview?.accounts, digest, creatives],
+  );
+
   const visiblePieces = useMemo(() => {
-    return contentPieces.filter((piece) => {
+    const filtered = contentPieces.filter((piece) => {
+      const perf = pipelineAnalytics.piecePerfByKey[piece.piece_key];
+      if (directionFilter && perf?.direction_key !== directionFilter) return false;
       const jobs = piece.applicable_platforms.map((p) => piece.jobs_by_platform[p]);
       if (pieceFilter === 'pending') return jobs.some((j) => j?.status === 'pending_review');
       if (pieceFilter === 'missing') return jobs.some((j) => !j || j.status === 'failed' || j.status === 'cancelled');
       if (pieceFilter === 'published') return jobs.some((j) => j?.status === 'succeeded');
+      if (pieceFilter === 'warning') return (perf?.warnings.length || 0) > 0;
       return true;
     });
-  }, [contentPieces, pieceFilter]);
+    if (pieceSort === 'plays') {
+      return [...filtered].sort((a, b) => {
+        const pa = pipelineAnalytics.piecePerfByKey[a.piece_key];
+        const pb = pipelineAnalytics.piecePerfByKey[b.piece_key];
+        if ((pb?.total_plays || 0) !== (pa?.total_plays || 0)) {
+          return (pb?.total_plays || 0) - (pa?.total_plays || 0);
+        }
+        if ((pb?.total_engagements || 0) !== (pa?.total_engagements || 0)) {
+          return (pb?.total_engagements || 0) - (pa?.total_engagements || 0);
+        }
+        return (b.latest_updated_at || 0) - (a.latest_updated_at || 0);
+      });
+    }
+    if (pieceSort === 'engagement') {
+      return [...filtered].sort((a, b) => {
+        const pa = pipelineAnalytics.piecePerfByKey[a.piece_key];
+        const pb = pipelineAnalytics.piecePerfByKey[b.piece_key];
+        const ra = pa?.engagement_rate ?? -1;
+        const rb = pb?.engagement_rate ?? -1;
+        if (rb !== ra) return rb - ra;
+        if ((pb?.total_engagements || 0) !== (pa?.total_engagements || 0)) {
+          return (pb?.total_engagements || 0) - (pa?.total_engagements || 0);
+        }
+        return (pb?.total_plays || 0) - (pa?.total_plays || 0);
+      });
+    }
+    return filtered;
+  }, [contentPieces, pieceFilter, pieceSort, directionFilter, pipelineAnalytics]);
 
   const drawerJob = useMemo(
     () => videoJobs.find((j) => j.id === drawerJobId) || null,
     [videoJobs, drawerJobId],
   );
+
+  const drawerJobPerf = useMemo<PiecePlatformPerf | null>(() => {
+    if (!drawerJob) return null;
+    const plat = (drawerJob.platform || 'wx_channels') as PublisherPlatform;
+    for (const piece of contentPieces) {
+      if (piece.jobs_by_platform[plat]?.id === drawerJob.id) {
+        return pipelineAnalytics.piecePerfByKey[piece.piece_key]?.platforms[plat] || null;
+      }
+    }
+    return null;
+  }, [drawerJob, contentPieces, pipelineAnalytics]);
 
   const activePreviewPiece = useMemo(
     () =>
@@ -1377,7 +1466,15 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
               const acc = accountByPlatform.get(plat);
               const alive = Boolean(acc?.session_alive);
               const accent = PLATFORM_ACCENT[plat];
-              const totalPlays = (acc?.recent_posts || []).reduce((s, p) => s + (p.play_count || 0), 0);
+              const posts = acc?.recent_posts || [];
+              const totalPlays = posts.reduce((s, p) => s + (p.play_count || 0), 0);
+              const totalEng = posts.reduce(
+                (s, p) => s + (p.like_count || 0) + (p.comment_count || 0) + (p.fav_count || 0) + (p.forward_count || 0),
+                0,
+              );
+              const warnCnt = posts.filter((p) =>
+                /仅自己可见|私密|未通过|不通过|违规|下架|限流/.test(String(p.status_label || '')),
+              ).length;
               return (
                 <Col xs={24} sm={12} lg={6} key={plat}>
                   <div
@@ -1386,8 +1483,10 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                       padding: '12px 14px',
                       borderRadius: 12,
                       background: 'linear-gradient(155deg, rgba(20, 30, 52, 0.96), rgba(12, 18, 34, 0.98))',
-                      border: `1px solid ${alive ? 'rgba(52, 211, 153, 0.45)' : 'rgba(148, 163, 184, 0.22)'}`,
                       borderTop: `3px solid ${accent}`,
+                      borderRight: `1px solid ${alive ? 'rgba(52, 211, 153, 0.45)' : 'rgba(148, 163, 184, 0.22)'}`,
+                      borderBottom: `1px solid ${alive ? 'rgba(52, 211, 153, 0.45)' : 'rgba(148, 163, 184, 0.22)'}`,
+                      borderLeft: `1px solid ${alive ? 'rgba(52, 211, 153, 0.45)' : 'rgba(148, 163, 184, 0.22)'}`,
                       display: 'flex',
                       flexDirection: 'column',
                       justifyContent: 'space-between',
@@ -1424,10 +1523,16 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                       >
                         {acc?.nickname || `待绑定（${meta.scanAppName}扫码）`}
                       </div>
-                      <div style={{ marginTop: 2, fontSize: 12, color: '#94a3b8' }}>
+                      <div style={{ marginTop: 3, fontSize: 12, color: '#94a3b8', fontVariantNumeric: 'tabular-nums' }}>
                         粉丝 <strong style={{ color: '#e2e8f0' }}>{acc?.fans_count ?? 0}</strong> · 作品{' '}
                         <strong style={{ color: '#e2e8f0' }}>{acc?.feeds_count ?? 0}</strong> · 播放{' '}
-                        <strong style={{ color: '#e2e8f0' }}>{totalPlays.toLocaleString()}</strong>
+                        <strong style={{ color: '#f8fafc' }}>{fmtMetricCount(totalPlays)}</strong> · 互动{' '}
+                        <strong style={{ color: '#38bdf8' }}>{fmtMetricCount(totalEng)}</strong>
+                        {warnCnt > 0 && (
+                          <Tooltip title={`检测到 ${warnCnt} 条作品处于仅自己可见/受限状态`}>
+                            <span style={{ marginLeft: 6, color: '#fcd34d', fontWeight: 700 }}>⚠️{warnCnt}</span>
+                          </Tooltip>
+                        )}
                       </div>
                     </div>
 
@@ -1438,7 +1543,17 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                         icon={<QrcodeOutlined />}
                         disabled={!overview?.runner_online}
                         onClick={() => void handleTriggerAccountAction(plat, 'bind_login')}
-                        style={{ flex: 1, fontWeight: 600 }}
+                        style={{
+                          flex: 1,
+                          fontWeight: 600,
+                          ...(!overview?.runner_online
+                            ? {
+                                background: 'rgba(148, 163, 184, 0.14)',
+                                borderColor: 'rgba(148, 163, 184, 0.28)',
+                                color: '#94a3b8',
+                              }
+                            : {}),
+                        }}
                       >
                         {alive ? '重绑' : '扫码绑定'}
                       </Button>
@@ -1447,6 +1562,15 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                         icon={<SyncOutlined />}
                         disabled={!overview?.runner_online || !alive}
                         onClick={() => void handleTriggerAccountAction(plat, 'sync_account')}
+                        style={
+                          !overview?.runner_online || !alive
+                            ? {
+                                background: 'rgba(148, 163, 184, 0.12)',
+                                borderColor: 'rgba(148, 163, 184, 0.25)',
+                                color: '#94a3b8',
+                              }
+                            : undefined
+                        }
                       >
                         同步
                       </Button>
@@ -1469,7 +1593,22 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
         onClearRecent={() => setRecentSessionResults([])}
       />
 
-      {/* Layer 2: 世界顶级发行视角 —「按母片管理 × 四平台分发总控台」 */}
+      {/* Layer 1.5: 顶级发行复盘 × 下一批内容制作方向罗盘 */}
+      <ContentDirectionCompass
+        analytics={pipelineAnalytics}
+        activeDirectionKey={directionFilter}
+        onSelectDirection={(key) => setDirectionFilter(key)}
+        onFilterWarnings={() => {
+          setDirectionFilter(null);
+          setPieceFilter('warning');
+        }}
+        onSortByPlays={() => {
+          setPieceFilter('all');
+          setPieceSort('plays');
+        }}
+      />
+
+      {/* Layer 2: 世界顶级发行视角 —「按母片管理 × 四平台分发与实时数据总控台」 */}
       <Card
         size="small"
         style={{
@@ -1477,14 +1616,19 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
           borderColor: 'rgba(148, 163, 184, 0.22)',
         }}
         title={
-          <Space wrap size={12}>
+          <Space wrap size={10}>
             <span style={{ fontSize: 15, fontWeight: 700, color: '#f8fafc' }}>
-              🎬 内容母片 × 四平台分发总览（按片子管理）
+              🎬 内容母片 × 四平台分发与数据总览（按片子管理）
             </span>
             <Tag color="blue" style={{ margin: 0 }}>共 {matrixStats.totalPieces} 支母片</Tag>
             <Tag color="green" style={{ margin: 0 }}>🟢 已完成 {matrixStats.publishedSlots}</Tag>
             <Tag color="gold" style={{ margin: 0 }}>🟡 待批准 {matrixStats.pendingSlots}</Tag>
             <Tag color="default" style={{ margin: 0 }}>⚪ 未发缺口 {matrixStats.missingSlots}</Tag>
+            {pipelineAnalytics.totals.warning_slots > 0 && (
+              <Tag color="warning" style={{ margin: 0, fontWeight: 700 }}>
+                ⚠️ 可见性异常 {pipelineAnalytics.totals.warning_slots}
+              </Tag>
+            )}
           </Space>
         }
         extra={
@@ -1507,6 +1651,15 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
               loading={batchSubmitting}
               disabled={!overview?.runner_online || matrixStats.allPendingJobIds.length === 0}
               onClick={() => void handleBatchApprove(matrixStats.allPendingJobIds, '全部待审')}
+              style={
+                !overview?.runner_online || matrixStats.allPendingJobIds.length === 0
+                  ? {
+                      background: 'rgba(148, 163, 184, 0.16)',
+                      borderColor: 'rgba(148, 163, 184, 0.3)',
+                      color: '#94a3b8',
+                    }
+                  : undefined
+              }
             >
               🚀 一键立即发表全部待审 ({matrixStats.allPendingJobIds.length})
             </Button>
@@ -1516,21 +1669,48 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
         <Space direction="vertical" size={14} style={{ width: '100%' }}>
           <Row justify="space-between" align="middle" gutter={[12, 8]}>
             <Col>
-              <Segmented
-                value={pieceFilter}
-                onChange={(v) => setPieceFilter(v as typeof pieceFilter)}
-                options={[
-                  { label: `全部片子 (${contentPieces.length})`, value: 'all' },
-                  { label: '🟡 有待批准', value: 'pending' },
-                  { label: '⚪ 有未发缺口', value: 'missing' },
-                  { label: '🟢 已发布', value: 'published' },
-                ]}
-              />
+              <Space wrap size={8}>
+                <Segmented
+                  value={pieceFilter}
+                  onChange={(v) => setPieceFilter(v as typeof pieceFilter)}
+                  options={[
+                    { label: `全部片子 (${contentPieces.length})`, value: 'all' },
+                    { label: '🟡 有待批准', value: 'pending' },
+                    { label: '⚪ 有未发缺口', value: 'missing' },
+                    { label: '🟢 已发布', value: 'published' },
+                    ...(pipelineAnalytics.totals.warning_slots > 0
+                      ? [{ label: `⚠️ 异常可见 (${pipelineAnalytics.totals.warning_slots})`, value: 'warning' }]
+                      : []),
+                  ]}
+                />
+                {directionFilter && (
+                  <Tag
+                    closable
+                    color="cyan"
+                    onClose={() => setDirectionFilter(null)}
+                    style={{ margin: 0, padding: '3px 8px', fontSize: 12 }}
+                  >
+                    方向：
+                    {pipelineAnalytics.directionInsights.find((d) => d.direction_key === directionFilter)?.label ||
+                      directionFilter}
+                  </Tag>
+                )}
+              </Space>
             </Col>
             <Col>
-              <Text style={{ fontSize: 12, color: '#94a3b8' }}>
-                💡 每一行 = 1 支独立母片；点击任意平台格子即可审核/改文案/查看回执，点「+ 排入」秒补齐未发平台！
-              </Text>
+              <Space wrap size={8} align="center">
+                <Text style={{ fontSize: 12, color: '#94a3b8' }}>排序：</Text>
+                <Segmented
+                  size="small"
+                  value={pieceSort}
+                  onChange={(v) => setPieceSort(v as typeof pieceSort)}
+                  options={[
+                    { label: '默认', value: 'default' },
+                    { label: '🔥 播放最高', value: 'plays' },
+                    { label: '💬 互动最高', value: 'engagement' },
+                  ]}
+                />
+              </Space>
             </Col>
           </Row>
 
@@ -1548,6 +1728,14 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                   .map((j) => j.id);
                 const missingPlats = piece.applicable_platforms.filter((p) => !piece.jobs_by_platform[p]);
                 const totalApp = piece.applicable_platforms.length;
+                const perf = pipelineAnalytics.piecePerfByKey[piece.piece_key];
+                const tierMeta =
+                  perf && perf.tracked_count > 0 && (perf.tier === 'S' || perf.tier === 'A' || perf.tier === 'B')
+                    ? TIER_BADGE[perf.tier]
+                    : null;
+                const bestPlatMeta = perf?.best_platform ? PUBLISHER_PLATFORM_META[perf.best_platform] : null;
+                const bestPlatAccent = perf?.best_platform ? PLATFORM_ACCENT[perf.best_platform] : '#94a3b8';
+                const hasWarn = (perf?.warnings.length || 0) > 0;
 
                 return (
                   <div
@@ -1556,11 +1744,11 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                       padding: 14,
                       borderRadius: 14,
                       background: 'linear-gradient(155deg, rgba(20, 30, 52, 0.94), rgba(12, 18, 34, 0.96))',
-                      border: '1px solid rgba(148, 163, 184, 0.22)',
+                      border: `1px solid ${hasWarn ? 'rgba(251, 191, 36, 0.42)' : 'rgba(148, 163, 184, 0.22)'}`,
                     }}
                   >
                     <Row gutter={[14, 14]} align="middle">
-                      {/* 1. 左侧缩略图（点一下弹高清播放器/4图预览） */}
+                      {/* 1. 左侧缩略图（点一下弹高清播放器/4图预览 + 右上角表现分层徽章） */}
                       <Col xs={24} sm={5} lg={3}>
                         <div
                           onClick={() => setPreviewPiece(piece)}
@@ -1595,26 +1783,41 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                             style={{
                               position: 'absolute',
                               inset: 0,
-                              background: 'linear-gradient(to top, rgba(0,0,0,0.72) 0%, rgba(0,0,0,0.1) 50%)',
+                              background: 'linear-gradient(to top, rgba(0,0,0,0.75) 0%, rgba(0,0,0,0.08) 50%)',
                               display: 'flex',
                               flexDirection: 'column',
                               justifyContent: 'space-between',
                               padding: 6,
                             }}
                           >
-                            <span
-                              style={{
-                                alignSelf: 'flex-start',
-                                fontSize: 10,
-                                fontWeight: 700,
-                                padding: '1px 6px',
-                                borderRadius: 6,
-                                background: piece.media_type === 'images' ? 'rgba(244,114,182,0.9)' : 'rgba(56,189,248,0.9)',
-                                color: '#09101f',
-                              }}
-                            >
-                              {piece.media_type === 'images' ? `🖼️ ${piece.image_urls.length || 4}图` : '🎬 1080p'}
-                            </span>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 4 }}>
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: 700,
+                                  padding: '1px 5px',
+                                  borderRadius: 5,
+                                  background: piece.media_type === 'images' ? 'rgba(244,114,182,0.92)' : 'rgba(56,189,248,0.92)',
+                                  color: '#09101f',
+                                }}
+                              >
+                                {piece.media_type === 'images' ? `🖼️${piece.image_urls.length || 4}图` : '🎬1080p'}
+                              </span>
+                              {tierMeta && (
+                                <span
+                                  style={{
+                                    fontSize: 9,
+                                    fontWeight: 800,
+                                    padding: '1px 5px',
+                                    borderRadius: 5,
+                                    background: tierMeta.bg,
+                                    color: tierMeta.color,
+                                  }}
+                                >
+                                  {tierMeta.label}
+                                </span>
+                              )}
+                            </div>
                             <span
                               style={{
                                 alignSelf: 'center',
@@ -1632,54 +1835,192 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                         </div>
                       </Col>
 
-                      {/* 2. 中左：母片信息与覆盖率进度 */}
-                      <Col xs={24} sm={19} lg={7}>
+                      {/* 2. 中左：母片信息 + 题材方向标签 + 跨平台汇总表现条 */}
+                      <Col xs={24} sm={19} lg={6}>
                         <Space direction="vertical" size={6} style={{ width: '100%' }}>
-                          <Space wrap size={6}>
+                          <Space wrap size={5}>
+                            {perf && (
+                              <span
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: 700,
+                                  padding: '1px 7px',
+                                  borderRadius: 6,
+                                  background: `${perf.direction_color}22`,
+                                  border: `1px solid ${perf.direction_color}66`,
+                                  color: perf.direction_color,
+                                }}
+                              >
+                                {perf.direction_label}
+                              </span>
+                            )}
                             {piece.creative_status === 'winning' && (
-                              <Tag color="gold" style={{ margin: 0, fontWeight: 700 }}>
-                                🏆 主推赢家片
+                              <Tag color="gold" style={{ margin: 0, fontWeight: 700, fontSize: 11 }}>
+                                🏆 主推赢家
                               </Tag>
                             )}
                             <Tag
                               color={doneCnt === totalApp ? 'success' : doneCnt > 0 ? 'processing' : 'default'}
-                              style={{ margin: 0 }}
+                              style={{ margin: 0, fontSize: 11 }}
                             >
-                              已发 {doneCnt} / {totalApp} 平台
+                              已发 {doneCnt}/{totalApp}
                             </Tag>
+                            {bestPlatMeta && (
+                              <span
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: 700,
+                                  color: bestPlatAccent,
+                                  padding: '1px 6px',
+                                  borderRadius: 6,
+                                  background: 'rgba(15, 23, 42, 0.8)',
+                                  border: `1px solid ${bestPlatAccent}44`,
+                                }}
+                              >
+                                👑 {bestPlatMeta.shortLabel}最爆
+                              </span>
+                            )}
                           </Space>
+
                           <div
                             style={{
                               fontSize: 14,
                               fontWeight: 700,
                               color: '#f8fafc',
-                              lineHeight: 1.4,
+                              lineHeight: 1.38,
                             }}
                           >
                             {piece.title}
                           </div>
+
                           {piece.summary && (
                             <Paragraph
-                              style={{ margin: 0, fontSize: 12, color: '#94a3b8' }}
-                              ellipsis={{ rows: 2 }}
+                              style={{ margin: 0, fontSize: 11, color: '#94a3b8' }}
+                              ellipsis={{ rows: 1 }}
                             >
                               {piece.summary}
                             </Paragraph>
                           )}
-                          <Text style={{ fontSize: 11, color: '#64748b', fontFamily: 'monospace' }}>
-                            {piece.creative_id}
-                          </Text>
+
+                          {/* 跨平台汇总数据条（只要有真实回流播放或口令归因就展示，零估算） */}
+                          {perf && (perf.tracked_count > 0 || perf.total_attributed_users > 0) ? (
+                            <div
+                              style={{
+                                padding: '7px 9px',
+                                borderRadius: 9,
+                                background: 'rgba(9, 14, 28, 0.78)',
+                                border: '1px solid rgba(148, 163, 184, 0.16)',
+                                fontVariantNumeric: 'tabular-nums',
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  justifyContent: 'space-between',
+                                  alignItems: 'center',
+                                  gap: 6,
+                                  flexWrap: 'wrap',
+                                  fontSize: 11,
+                                }}
+                              >
+                                <span style={{ color: '#cbd5e1' }}>
+                                  合计 <strong style={{ color: '#f8fafc', fontSize: 13 }}>{fmtMetricCount(perf.total_plays)}</strong> 播
+                                  {perf.engagement_rate !== null && (
+                                    <span style={{ color: '#38bdf8', marginLeft: 6, fontWeight: 600 }}>
+                                      互动 {fmtMetricPct(perf.engagement_rate)}
+                                    </span>
+                                  )}
+                                </span>
+                                {perf.total_attributed_users > 0 && (
+                                  <span style={{ color: '#34d399', fontWeight: 700 }}>
+                                    🎮 引流 +{perf.total_attributed_users}人
+                                  </span>
+                                )}
+                              </div>
+
+                              {/* 4 色平台播放占比堆叠条 */}
+                              {perf.platform_play_shares.length > 0 && (
+                                <Tooltip
+                                  title={perf.platform_play_shares
+                                    .map(
+                                      (s) =>
+                                        `${PUBLISHER_PLATFORM_META[s.platform].shortLabel} ${fmtMetricCount(s.plays)} (${Math.round(s.pct * 100)}%)`,
+                                    )
+                                    .join(' · ')}
+                                >
+                                  <div
+                                    style={{
+                                      marginTop: 5,
+                                      height: 5,
+                                      borderRadius: 999,
+                                      overflow: 'hidden',
+                                      display: 'flex',
+                                      gap: 1,
+                                      background: 'rgba(148, 163, 184, 0.15)',
+                                    }}
+                                  >
+                                    {perf.platform_play_shares.map((s) => (
+                                      <div
+                                        key={s.platform}
+                                        style={{
+                                          width: `${Math.max(4, Math.round(s.pct * 100))}%`,
+                                          background: PLATFORM_ACCENT[s.platform],
+                                          height: '100%',
+                                        }}
+                                      />
+                                    ))}
+                                  </div>
+                                </Tooltip>
+                              )}
+
+                              <div
+                                style={{
+                                  marginTop: 5,
+                                  fontSize: 10,
+                                  color: '#94a3b8',
+                                  display: 'flex',
+                                  gap: 8,
+                                  flexWrap: 'wrap',
+                                }}
+                              >
+                                <span>👍 {fmtMetricCount(perf.total_likes)}</span>
+                                <span>💬 {fmtMetricCount(perf.total_comments)}</span>
+                                <span>⭐ {fmtMetricCount(perf.total_favs)}</span>
+                                <span>↗ {fmtMetricCount(perf.total_shares)}</span>
+                              </div>
+                            </div>
+                          ) : doneCnt > 0 ? (
+                            <div
+                              style={{
+                                fontSize: 11,
+                                color: '#94a3b8',
+                                padding: '4px 8px',
+                                borderRadius: 7,
+                                background: 'rgba(15, 23, 42, 0.6)',
+                                border: '1px dashed rgba(148, 163, 184, 0.22)',
+                              }}
+                            >
+                              ⏳ 已发 {doneCnt} 平台，等待 10 分钟定时回流播放数据
+                            </div>
+                          ) : (
+                            <Text style={{ fontSize: 11, color: '#64748b', fontFamily: 'monospace' }}>
+                              {piece.creative_id}
+                            </Text>
+                          )}
                         </Space>
                       </Col>
 
-                      {/* 3. 中右：四平台分发矩阵状态格子（一眼看清哪发了、哪没发！） */}
-                      <Col xs={24} lg={11}>
+                      {/* 3. 中右：四平台分发与实时数据卡格子（每格直接展示本篇在该平台的真实数据！） */}
+                      <Col xs={24} lg={12}>
                         <Row gutter={[8, 8]}>
                           {PUBLISHER_PLATFORM_ORDER.map((plat) => {
                             const meta = PUBLISHER_PLATFORM_META[plat];
                             const accent = PLATFORM_ACCENT[plat];
                             const applicable = piece.applicable_platforms.includes(plat);
                             const job = piece.jobs_by_platform[plat];
+                            const platPerf = perf?.platforms[plat];
+                            const isBestOnPiece =
+                              Boolean(perf?.best_platform) && perf?.best_platform === plat && (platPerf?.plays || 0) > 0;
                             const isCreating = busyKey === `${piece.piece_key}::${plat}`;
 
                             if (!applicable) {
@@ -1689,15 +2030,15 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                                     style={{
                                       padding: '10px 8px',
                                       borderRadius: 10,
-                                      background: 'rgba(15, 23, 42, 0.38)',
-                                      border: '1px dashed rgba(100, 116, 139, 0.25)',
+                                      background: 'rgba(15, 23, 42, 0.36)',
+                                      border: '1px dashed rgba(100, 116, 139, 0.24)',
                                       textAlign: 'center',
-                                      minHeight: 88,
+                                      minHeight: 112,
                                       display: 'flex',
                                       flexDirection: 'column',
                                       justifyContent: 'center',
                                       gap: 4,
-                                      opacity: 0.55,
+                                      opacity: 0.52,
                                     }}
                                   >
                                     <span style={{ fontSize: 11, fontWeight: 600, color: '#94a3b8' }}>
@@ -1720,17 +2061,17 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                                       onClick={() => void handleScheduleSinglePlatform(piece, plat)}
                                       style={{
                                         width: '100%',
-                                        minHeight: 88,
+                                        minHeight: 112,
                                         padding: '10px 8px',
                                         borderRadius: 10,
-                                        background: 'rgba(15, 23, 42, 0.55)',
-                                        border: '1px dashed rgba(148, 163, 184, 0.38)',
+                                        background: 'rgba(15, 23, 42, 0.52)',
+                                        border: '1px dashed rgba(148, 163, 184, 0.34)',
                                         cursor: isCreating ? 'wait' : 'pointer',
                                         display: 'flex',
                                         flexDirection: 'column',
                                         alignItems: 'center',
                                         justifyContent: 'center',
-                                        gap: 5,
+                                        gap: 6,
                                         color: '#cbd5e1',
                                       }}
                                     >
@@ -1755,29 +2096,186 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                               );
                             }
 
-                            // 已有任务 -> 按状态呈现高对比度交互格子
                             const isDone = job.status === 'succeeded';
                             const isRunning = ['queued', 'running', 'awaiting_scan'].includes(job.status);
                             const isFailed = job.status === 'failed';
                             const isPending = job.status === 'pending_review';
+                            const hasLiveMetrics = Boolean(platPerf?.has_metrics);
+                            const hasPlatWarn = Boolean(platPerf?.visibility_warning);
 
+                            // Case A: 已发表且已匹配到真实回流数据 -> 顶级数据指标卡！
+                            if (isDone && hasLiveMetrics && platPerf) {
+                              const unitLabel = plat === 'xiaohongshu' ? '阅读' : '播放';
+                              const tooltipLines = [
+                                `${meta.label} · 作品「${platPerf.matched_post?.title || job.short_title}」`,
+                                `${unitLabel} ${platPerf.plays.toLocaleString()} · 赞 ${platPerf.likes} · 评 ${platPerf.comments} · 藏 ${platPerf.favs} · 转 ${platPerf.shares}`,
+                                `综合互动率 ${fmtMetricPct(platPerf.engagement_rate)} · 传播率 ${fmtMetricPct(platPerf.viral_rate)}`,
+                                ...(platPerf.attributed_users > 0 ? [`口令归因进游：+${platPerf.attributed_users} 人`] : []),
+                                ...(hasPlatWarn ? [`⚠️ 异常提示：${platPerf.visibility_warning}`] : []),
+                                '点击展开右侧单平台复盘与文案抽屉',
+                              ].join('\n');
+
+                              const cardSideBorder = `1px solid ${
+                                hasPlatWarn
+                                  ? 'rgba(251, 191, 36, 0.65)'
+                                  : isBestOnPiece
+                                    ? 'rgba(52, 211, 153, 0.65)'
+                                    : 'rgba(52, 211, 153, 0.36)'
+                              }`;
+
+                              return (
+                                <Col xs={12} sm={6} key={plat}>
+                                  <Tooltip title={<span style={{ whiteSpace: 'pre-line', fontSize: 12 }}>{tooltipLines}</span>}>
+                                    <button
+                                      type="button"
+                                      onClick={() => setDrawerJobId(job.id)}
+                                      style={{
+                                        width: '100%',
+                                        minHeight: 112,
+                                        padding: '9px 10px',
+                                        borderRadius: 10,
+                                        background: hasPlatWarn
+                                          ? 'linear-gradient(155deg, rgba(120, 53, 15, 0.34), rgba(18, 22, 38, 0.95))'
+                                          : isBestOnPiece
+                                            ? 'linear-gradient(155deg, rgba(16, 185, 129, 0.2), rgba(15, 23, 42, 0.96))'
+                                            : 'linear-gradient(155deg, rgba(22, 34, 58, 0.92), rgba(12, 19, 36, 0.96))',
+                                        borderTop: `2.5px solid ${hasPlatWarn ? '#f59e0b' : accent}`,
+                                        borderRight: cardSideBorder,
+                                        borderBottom: cardSideBorder,
+                                        borderLeft: cardSideBorder,
+                                        cursor: 'pointer',
+                                        display: 'flex',
+                                        flexDirection: 'column',
+                                        justifyContent: 'space-between',
+                                        gap: 4,
+                                        textAlign: 'left',
+                                        fontVariantNumeric: 'tabular-nums',
+                                      }}
+                                    >
+                                      {/* 顶行：平台名 + 冠标/异常/已发态 */}
+                                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', gap: 4 }}>
+                                        <span style={{ fontSize: 11, fontWeight: 700, color: accent }}>
+                                          {meta.shortLabel}
+                                        </span>
+                                        {hasPlatWarn ? (
+                                          <span
+                                            style={{
+                                              fontSize: 10,
+                                              fontWeight: 800,
+                                              color: '#fcd34d',
+                                              background: 'rgba(245, 158, 11, 0.24)',
+                                              padding: '0 5px',
+                                              borderRadius: 4,
+                                            }}
+                                          >
+                                            ⚠️ 受限
+                                          </span>
+                                        ) : isBestOnPiece ? (
+                                          <span
+                                            style={{
+                                              fontSize: 10,
+                                              fontWeight: 800,
+                                              color: '#fde68a',
+                                              background: 'rgba(245, 158, 11, 0.22)',
+                                              padding: '0 5px',
+                                              borderRadius: 4,
+                                            }}
+                                          >
+                                            👑 最爆
+                                          </span>
+                                        ) : (
+                                          <span style={{ fontSize: 10, fontWeight: 600, color: '#34d399' }}>● 已发</span>
+                                        )}
+                                      </div>
+
+                                      {/* 中行：核心播放/阅读大数字 + 互动率 */}
+                                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', width: '100%', gap: 4 }}>
+                                        <div style={{ display: 'flex', alignItems: 'baseline', gap: 3 }}>
+                                          <span style={{ fontSize: 19, fontWeight: 800, color: '#f8fafc', lineHeight: 1.05 }}>
+                                            {fmtMetricCount(platPerf.plays)}
+                                          </span>
+                                          <span style={{ fontSize: 10, color: '#94a3b8' }}>
+                                            {plat === 'xiaohongshu' ? '看' : '播'}
+                                          </span>
+                                        </div>
+                                        <span
+                                          style={{
+                                            fontSize: 10,
+                                            fontWeight: 700,
+                                            color:
+                                              platPerf.engagement_rate !== null && platPerf.engagement_rate >= 0.04
+                                                ? '#34d399'
+                                                : '#94a3b8',
+                                            background: 'rgba(15, 23, 42, 0.8)',
+                                            padding: '1px 5px',
+                                            borderRadius: 5,
+                                          }}
+                                        >
+                                          互动 {fmtMetricPct(platPerf.engagement_rate)}
+                                        </span>
+                                      </div>
+
+                                      {/* 异常警告条 或 互动微指标行 */}
+                                      {hasPlatWarn ? (
+                                        <div
+                                          style={{
+                                            fontSize: 10,
+                                            fontWeight: 700,
+                                            color: '#fde68a',
+                                            whiteSpace: 'nowrap',
+                                            overflow: 'hidden',
+                                            textOverflow: 'ellipsis',
+                                            width: '100%',
+                                          }}
+                                        >
+                                          ⚠️ {platPerf.visibility_warning}
+                                        </div>
+                                      ) : (
+                                        <div
+                                          style={{
+                                            fontSize: 10,
+                                            color: '#cbd5e1',
+                                            display: 'flex',
+                                            justifyContent: 'space-between',
+                                            alignItems: 'center',
+                                            width: '100%',
+                                            gap: 3,
+                                          }}
+                                        >
+                                          <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                            👍{fmtMetricCount(platPerf.likes)} · 💬{fmtMetricCount(platPerf.comments)} · ⭐{fmtMetricCount(platPerf.favs)}
+                                          </span>
+                                          {platPerf.attributed_users > 0 && (
+                                            <span style={{ color: '#34d399', fontWeight: 800, flexShrink: 0 }}>
+                                              +{platPerf.attributed_users}
+                                            </span>
+                                          )}
+                                        </div>
+                                      )}
+                                    </button>
+                                  </Tooltip>
+                                </Col>
+                              );
+                            }
+
+                            // Case B: 其他状态（待批准 / 上传中 / 失败 / 已发待回流）-> 等高清晰交互格
                             const tileBg = isDone
-                              ? 'rgba(16, 185, 129, 0.16)'
+                              ? 'rgba(16, 185, 129, 0.14)'
                               : isRunning
                                 ? 'rgba(56, 189, 248, 0.16)'
                                 : isFailed
                                   ? 'rgba(239, 68, 68, 0.16)'
                                   : isPending
-                                    ? 'rgba(245, 158, 11, 0.16)'
+                                    ? 'rgba(245, 158, 11, 0.15)'
                                     : 'rgba(100, 116, 139, 0.14)';
                             const tileBorder = isDone
-                              ? 'rgba(52, 211, 153, 0.5)'
+                              ? 'rgba(52, 211, 153, 0.48)'
                               : isRunning
                                 ? 'rgba(56, 189, 248, 0.5)'
                                 : isFailed
                                   ? 'rgba(248, 113, 113, 0.55)'
                                   : isPending
-                                    ? 'rgba(251, 191, 36, 0.5)'
+                                    ? 'rgba(251, 191, 36, 0.48)'
                                     : 'rgba(148, 163, 184, 0.3)';
                             const statusText = isDone
                               ? job.publish_mode === 'draft'
@@ -1806,7 +2304,9 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                                   title={
                                     isFailed
                                       ? `失败原因：${job.error_message || job.step_text}`
-                                      : `单号 #${job.id} · 点击查看/编辑文案或查看回执`
+                                      : isDone
+                                        ? `单号 #${job.id} · 已发布，等待下一轮 10 分钟数据回流（可点击同步账号立刻拉取）`
+                                        : `单号 #${job.id} · 点击查看/编辑文案或查看回执`
                                   }
                                 >
                                   <button
@@ -1817,17 +2317,20 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                                     }}
                                     style={{
                                       width: '100%',
-                                      minHeight: 88,
+                                      minHeight: 112,
                                       padding: '9px 8px',
                                       borderRadius: 10,
                                       background: tileBg,
-                                      border: `1px solid ${tileBorder}`,
+                                      borderTop: `2.5px solid ${accent}`,
+                                      borderRight: `1px solid ${tileBorder}`,
+                                      borderBottom: `1px solid ${tileBorder}`,
+                                      borderLeft: `1px solid ${tileBorder}`,
                                       cursor: 'pointer',
                                       display: 'flex',
                                       flexDirection: 'column',
                                       alignItems: 'center',
                                       justifyContent: 'center',
-                                      gap: 4,
+                                      gap: 5,
                                       textAlign: 'center',
                                     }}
                                   >
@@ -1837,8 +2340,12 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                                     <span style={{ fontSize: 12, fontWeight: 700, color: statusColor }}>
                                       {statusText}
                                     </span>
-                                    <span style={{ fontSize: 11, color: '#cbd5e1' }}>
-                                      {job.gift_code ? `码 ${job.gift_code}` : `#${job.id}`}
+                                    <span style={{ fontSize: 11, color: '#94a3b8' }}>
+                                      {isDone
+                                        ? '⏳ 数据待回流'
+                                        : job.gift_code
+                                          ? `码 ${job.gift_code}`
+                                          : `#${job.id}`}
                                     </span>
                                   </button>
                                 </Tooltip>
@@ -1871,6 +2378,15 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                               loading={batchSubmitting}
                               disabled={!overview?.runner_online}
                               onClick={() => void handleBatchApprove(pendingIdsForPiece, `本片 (${pendingIdsForPiece.length}平台)`)}
+                              style={
+                                !overview?.runner_online
+                                  ? {
+                                      background: 'rgba(148, 163, 184, 0.16)',
+                                      borderColor: 'rgba(148, 163, 184, 0.3)',
+                                      color: '#94a3b8',
+                                    }
+                                  : undefined
+                              }
                             >
                               发本片 ({pendingIdsForPiece.length})
                             </Button>
@@ -2084,6 +2600,131 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                   message={drawerJob.step_text}
                   description={drawerJob.error_message || undefined}
                 />
+              )}
+
+              {/* 📊 本篇在当前平台的实时回流表现面板 */}
+              {(drawerJob.status === 'succeeded' || drawerJobPerf?.has_metrics) && (
+                <div
+                  style={{
+                    padding: '12px 14px',
+                    borderRadius: 12,
+                    background: 'linear-gradient(150deg, rgba(16, 26, 50, 0.96), rgba(10, 16, 32, 0.98))',
+                    border: `1px solid ${
+                      drawerJobPerf?.visibility_warning
+                        ? 'rgba(251, 191, 36, 0.55)'
+                        : 'rgba(56, 189, 248, 0.34)'
+                    }`,
+                    fontVariantNumeric: 'tabular-nums',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      marginBottom: 10,
+                      flexWrap: 'wrap',
+                      gap: 6,
+                    }}
+                  >
+                    <span style={{ fontSize: 13, fontWeight: 800, color: '#f8fafc' }}>
+                      📊 本篇在【{PUBLISHER_PLATFORM_META[plat].label}】实时表现
+                    </span>
+                    <Space size={6}>
+                      {drawerJobPerf?.has_metrics && (
+                        <Tag color="cyan" style={{ margin: 0, fontSize: 11 }}>
+                          {drawerJobPerf.matched_post?.status_label || '已发布'}
+                        </Tag>
+                      )}
+                      <Button
+                        size="small"
+                        icon={<SyncOutlined />}
+                        disabled={!overview?.runner_online}
+                        onClick={() => void handleTriggerAccountAction(plat, 'sync_account')}
+                      >
+                        立即刷新
+                      </Button>
+                    </Space>
+                  </div>
+
+                  {drawerJobPerf?.visibility_warning && (
+                    <Alert
+                      type="warning"
+                      showIcon
+                      style={{ marginBottom: 10 }}
+                      message={`可见性受限：${drawerJobPerf.visibility_warning}`}
+                      description={`该作品在${PUBLISHER_PLATFORM_META[plat].shortLabel}侧处于受限/私密状态，不会进入公域推荐流，请前往官方创作者后台检查权限或修改重发。`}
+                    />
+                  )}
+
+                  {drawerJobPerf?.has_metrics ? (
+                    <>
+                      <Row gutter={[8, 8]}>
+                        {[
+                          { label: plat === 'xiaohongshu' ? '阅读' : '播放', value: drawerJobPerf.plays, color: '#f8fafc' },
+                          { label: '点赞', value: drawerJobPerf.likes, color: '#fb7185' },
+                          { label: '评论', value: drawerJobPerf.comments, color: '#38bdf8' },
+                          { label: '收藏', value: drawerJobPerf.favs, color: '#fbbf24' },
+                          { label: '转发', value: drawerJobPerf.shares, color: '#34d399' },
+                        ].map((item) => (
+                          <Col flex="1 0 18%" key={item.label}>
+                            <div
+                              style={{
+                                padding: '8px 6px',
+                                borderRadius: 8,
+                                background: 'rgba(15, 23, 42, 0.8)',
+                                border: '1px solid rgba(148, 163, 184, 0.14)',
+                                textAlign: 'center',
+                              }}
+                            >
+                              <div style={{ fontSize: 10, color: '#94a3b8' }}>{item.label}</div>
+                              <div style={{ fontSize: 16, fontWeight: 800, color: item.color, marginTop: 2 }}>
+                                {fmtMetricCount(item.value)}
+                              </div>
+                            </div>
+                          </Col>
+                        ))}
+                      </Row>
+
+                      <div
+                        style={{
+                          marginTop: 10,
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: 8,
+                          fontSize: 12,
+                          color: '#cbd5e1',
+                        }}
+                      >
+                        <Space wrap size={12}>
+                          <span>
+                            综合互动率 <strong style={{ color: '#38bdf8' }}>{fmtMetricPct(drawerJobPerf.engagement_rate)}</strong>
+                          </span>
+                          <span>
+                            传播率(藏+转) <strong style={{ color: '#a855f7' }}>{fmtMetricPct(drawerJobPerf.viral_rate)}</strong>
+                          </span>
+                          <span>
+                            口令进游{' '}
+                            <strong style={{ color: drawerJobPerf.attributed_users > 0 ? '#34d399' : '#94a3b8' }}>
+                              {drawerJobPerf.attributed_users > 0 ? `+${drawerJobPerf.attributed_users} 人` : '0 人'}
+                            </strong>
+                          </span>
+                        </Space>
+                        {drawerJobPerf.matched_post?.create_time ? (
+                          <span style={{ fontSize: 11, color: '#64748b' }}>
+                            发布于 {dayjs(drawerJobPerf.matched_post.create_time).format('MM-DD HH:mm')}
+                          </span>
+                        ) : null}
+                      </div>
+                    </>
+                  ) : (
+                    <Text style={{ fontSize: 12, color: '#94a3b8' }}>
+                      ⏳ 本篇刚完成发布，后台执行器每 10 分钟自动从{PUBLISHER_PLATFORM_META[plat].label}回流单篇播放与互动数据；也可以点右上角「立即刷新」马上拉取。
+                    </Text>
+                  )}
+                </div>
               )}
 
               {/* 媒体预览 */}

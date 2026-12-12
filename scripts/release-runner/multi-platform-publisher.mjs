@@ -563,10 +563,10 @@ async function scrapePlatformAccountStats(platform, page) {
           }
         } catch {}
         try {
-          const arc = await fetch('https://member.bilibili.com/x/web/archives?status=is_pubing,pubed,not_pubed&pn=1&ps=10', { credentials: 'include' }).then((r) => r.json());
+          const arc = await fetch('https://member.bilibili.com/x/web/archives?status=is_pubing,pubed,not_pubed&pn=1&ps=20', { credentials: 'include' }).then((r) => r.json());
           if (arc?.code === 0 && arc.data) {
             out.feeds = Number(arc.data.page?.count || (arc.data.arc_audits || []).length || 0);
-            for (const item of (arc.data.arc_audits || []).slice(0, 10)) {
+            for (const item of (arc.data.arc_audits || []).slice(0, 20)) {
               const a = item.Archive || {};
               const s = item.stat || {};
               out.posts.push({
@@ -597,9 +597,10 @@ async function scrapePlatformAccountStats(platform, page) {
     }
 
     if (platform === 'douyin') {
+      // 1) 首页获取昵称、粉丝数、总作品数
       await page.goto(SOCIAL_PLATFORMS.douyin.homeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
-      await sleep(3000);
-      const data = await page.evaluate(() => {
+      await sleep(2500);
+      const homeData = await page.evaluate(() => {
         const txt = document.body?.innerText || '';
         const pickNum = (re) => {
           const m = txt.match(re);
@@ -617,16 +618,71 @@ async function scrapePlatformAccountStats(platform, page) {
           feeds: pickNum(/([0-9.,万w]+)\s*作品/) || pickNum(/全部作品[^\d]{0,6}([0-9.,万w]+)/),
         };
       });
-      stats.nickname = data.nickname || '抖音创作者';
-      stats.fans_count = data.fans || 0;
-      stats.feeds_count = data.feeds || 0;
+
+      // 2) 进入内容管理页，拦截官方 /janus/douyin/creator/pc/work_list 抓取每条作品真实播放/点赞/评论/分享/收藏
+      let workListJson = null;
+      const onWorkList = async (res) => {
+        const u = res.url();
+        if (u.includes('/janus/douyin/creator/pc/work_list') && res.status() === 200) {
+          try {
+            const j = await res.json();
+            const arr = j?.aweme_list || j?.items || [];
+            if (!workListJson || arr.length >= (workListJson.aweme_list || workListJson.items || []).length) {
+              workListJson = j;
+            }
+          } catch {}
+        }
+      };
+      page.on('response', onWorkList);
+      try {
+        await page.goto(SOCIAL_PLATFORMS.douyin.manageUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
+        await sleep(3800);
+      } finally {
+        page.off('response', onWorkList);
+      }
+
+      const rawItems = workListJson?.aweme_list || workListJson?.items || [];
+      const posts = [];
+      for (const it of rawItems.slice(0, 20)) {
+        const st = it.statistics || {};
+        const desc = String(it.desc || '').trim();
+        const title = String(it.item_title || '').trim() || desc.split(/\r?\n/)[0].slice(0, 48);
+        const statusObj = it.status || {};
+        const statusLabel = statusObj.in_reviewing
+          ? '审核中'
+          : statusObj.is_prohibited
+            ? '未通过'
+            : statusObj.is_private
+              ? '仅自己可见'
+              : '已发布';
+        const ct = Number(it.create_time || 0);
+        posts.push({
+          feed_id: String(it.aweme_id || it.item_id || ''),
+          title,
+          description: desc,
+          create_time: ct > 1e12 ? ct : ct * 1000,
+          status_label: statusLabel,
+          play_count: Number(st.play_count || 0),
+          like_count: Number(st.digg_count || 0),
+          comment_count: Number(st.comment_count || 0),
+          forward_count: Number(st.share_count || st.forward_count || 0),
+          fav_count: Number(st.collect_count || 0),
+          cover_url: String(it.video?.cover?.url_list?.[0] || ''),
+        });
+      }
+
+      stats.nickname = homeData.nickname || '抖音创作者';
+      stats.fans_count = homeData.fans || 0;
+      stats.feeds_count = Math.max(homeData.feeds || 0, Number(workListJson?.total || 0), posts.length);
+      stats.recent_posts = posts;
       return stats;
     }
 
     if (platform === 'xiaohongshu') {
+      // 1) 首页获取粉丝数
       await page.goto(SOCIAL_PLATFORMS.xiaohongshu.homeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
-      await sleep(3000);
-      const data = await page.evaluate(() => {
+      await sleep(2500);
+      const homeData = await page.evaluate(() => {
         const txt = document.body?.innerText || '';
         const pickNum = (re) => {
           const m = txt.match(re);
@@ -642,9 +698,63 @@ async function scrapePlatformAccountStats(platform, page) {
           feeds: pickNum(/([0-9.,万w]+)\s*笔记/) || pickNum(/全部笔记[^\d]{0,6}([0-9.,万w]+)/),
         };
       });
-      stats.nickname = data.nickname || '小红书创作号';
-      stats.fans_count = data.fans || 0;
-      stats.feeds_count = data.feeds || 0;
+
+      // 2) 进入笔记管理页，拦截官方 /api/galaxy/user/info 与 /api/galaxy/v2/creator/note/user/posted 抓取每篇真实数据
+      let userInfoJson = null;
+      let notesJson = null;
+      const onXhsResp = async (res) => {
+        const u = res.url();
+        if (res.status() !== 200 || !u.includes('creator.xiaohongshu.com')) return;
+        if (u.includes('/api/galaxy/user/info')) {
+          try {
+            userInfoJson = await res.json();
+          } catch {}
+        } else if (u.includes('/api/galaxy/v2/creator/note/user/posted')) {
+          try {
+            const j = await res.json();
+            if (Array.isArray(j?.data?.notes) && (!notesJson || j.data.notes.length >= (notesJson?.data?.notes?.length || 0))) {
+              notesJson = j;
+            }
+          } catch {}
+        }
+      };
+      page.on('response', onXhsResp);
+      try {
+        await page.goto(SOCIAL_PLATFORMS.xiaohongshu.manageUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
+        await sleep(3800);
+      } finally {
+        page.off('response', onXhsResp);
+      }
+
+      const uData = userInfoJson?.data || {};
+      const rawNotes = Array.isArray(notesJson?.data?.notes) ? notesJson.data.notes : [];
+      const posts = [];
+      for (const n of rawNotes.slice(0, 20)) {
+        const vt = Number(n.visible_time || 0);
+        const parsedTime = vt > 0 ? (vt > 1e12 ? vt : vt * 1000) : Date.parse(String(n.time || '').replace(' ', 'T')) || 0;
+        const permMsg = String(n.permission_msg || '').trim();
+        const statusLabel = permMsg || (Number(n.tab_status) === 1 ? '已发布' : '审核中');
+        posts.push({
+          feed_id: String(n.id || ''),
+          title: String(n.display_title || '').trim(),
+          description: '',
+          create_time: Number.isFinite(parsedTime) ? parsedTime : 0,
+          status_label: statusLabel,
+          play_count: Number(n.view_count || 0),
+          like_count: Number(n.likes || 0),
+          comment_count: Number(n.comments_count || 0),
+          forward_count: Number(n.shared_count || 0),
+          fav_count: Number(n.collected_count || 0),
+          cover_url: String(n.images_list?.[0]?.url || ''),
+        });
+      }
+
+      stats.nickname = String(uData.userName || homeData.nickname || '小红书创作号').trim();
+      stats.finder_username = String(uData.redId || uData.userId || '');
+      stats.avatar_url = String(uData.userAvatar || '');
+      stats.fans_count = homeData.fans || 0;
+      stats.feeds_count = Math.max(homeData.feeds || 0, posts.length);
+      stats.recent_posts = posts;
       return stats;
     }
   } catch {
@@ -2028,11 +2138,9 @@ export async function pollSavedSocialSessions(browser, { pushAccountSync, verbos
         cookie_ttl_summary: ttl.summary,
         recent_posts: stats.recent_posts,
       });
-      if (verbose) {
-        console.log(
-          `[social-poll] ✅ ${meta.label}(${stats.nickname || s.accountKey}) 在线 · 粉丝 ${stats.fans_count} · 作品 ${stats.feeds_count}`,
-        );
-      }
+      console.log(
+        `[social-poll] ✅ ${meta.label}(${stats.nickname || s.accountKey}) 保活成功 | 粉丝=${stats.fans_count} 作品=${stats.feeds_count} 近期同步=${(stats.recent_posts || []).length}条`,
+      );
       results.push({ platform: s.platform, accountKey: s.accountKey, alive: true, stats });
     } catch (err) {
       if (verbose) console.warn(`[social-poll] ${meta.label} 巡检异常: ${err.message}`);
