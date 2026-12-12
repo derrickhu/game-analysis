@@ -6,11 +6,13 @@ import 'antd/dist/reset.css';
 import { Navigate, RouterProvider, createBrowserRouter, useLocation } from 'react-router-dom';
 
 import { BusinessLayout } from './layouts/BusinessLayout';
+import { CompanyLayout } from './layouts/CompanyLayout';
 import { FeedbackLayout } from './layouts/FeedbackLayout';
 import { HomeLayout } from './layouts/HomeLayout';
 import { ManageLayout } from './layouts/ManageLayout';
 import { OpsLayout } from './layouts/OpsLayout';
 import { PublishingLayout } from './layouts/PublishingLayout';
+import { CompanyPage } from './pages/CompanyPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { FeedbackPage } from './pages/FeedbackPage';
 import { HomePage } from './pages/HomePage';
@@ -69,6 +71,11 @@ const router = createBrowserRouter([
     path: '/manage',
     element: <ManageLayout />,
     children: [{ index: true, element: <ManagePage /> }],
+  },
+  {
+    path: '/company',
+    element: <CompanyLayout />,
+    children: [{ index: true, element: <CompanyPage /> }],
   },
   {
     path: '/ops',
