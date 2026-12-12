@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   extractMpToken,
   buildWechatVersionPageUrl,
+  buildWechatFilingGuideUrl,
+  parseWechatFilingGuideText,
   parseWechatMpVersionText,
   normalizeChromeUserAgent,
   pickWechatDevSubmitCard,
@@ -203,4 +205,44 @@ test('parseWechatMpVersionText picks newest draft version when no 体验版 badg
   `;
   const res = parseWechatMpVersionText(pageText, ['提交审核']);
   assert.equal(res.exp_version, '2.35.1');
+});
+
+test('buildWechatFilingGuideUrl and parseWechatFilingGuideText parse all 4 WeChat filing gates accurately', () => {
+  assert.equal(
+    buildWechatFilingGuideUrl('1672761958'),
+    'https://mp.weixin.qq.com/wxamp/subApp/game/minigame_new_setting/record/step?token=1672761958&lang=zh_CN',
+  );
+
+  const pendingGameFiling = `
+    小游戏备案&发布流程指引
+    资质提交
+    已完成
+    请先提交材料，并在页面内选择“不同时申请支付”
+    小游戏备案 平台审核中
+    审核中
+    预计该流程需10个工作日，需平台初审+主管部门审核。
+    小程序备案
+    开始备案
+    请先完成以上2个步骤及微信认证，再开始备案。
+    版本提审
+    前往提交
+  `;
+  const r1 = parseWechatFilingGuideText(pendingGameFiling);
+  assert.equal(r1.qualification_status, '已完成');
+  assert.equal(r1.game_filing_status, '平台审核中');
+  assert.equal(r1.icp_filing_status, '未解锁');
+  assert.equal(r1.icp_unlocked, false);
+  assert.equal(r1.version_submit_ready, true);
+
+  const unlockedIcp = `
+    资质提交 已完成
+    小游戏备案 已完成
+    小程序备案 开始备案 预计该流程需3-10个工作日
+    版本提审 前往提交
+  `;
+  const r2 = parseWechatFilingGuideText(unlockedIcp);
+  assert.equal(r2.qualification_status, '已完成');
+  assert.equal(r2.game_filing_status, '已完成');
+  assert.equal(r2.icp_filing_status, '可开始备案');
+  assert.equal(r2.icp_unlocked, true);
 });

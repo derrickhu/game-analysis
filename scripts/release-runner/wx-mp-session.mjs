@@ -134,6 +134,64 @@ export function buildWechatVersionPageUrl(token) {
   return `https://mp.weixin.qq.com/wxamp/wacodepage/getcodepage?token=${encodeURIComponent(token)}&lang=zh_CN`;
 }
 
+export function buildWechatFilingGuideUrl(token) {
+  return `https://mp.weixin.qq.com/wxamp/subApp/game/minigame_new_setting/record/step?token=${encodeURIComponent(token)}&lang=zh_CN`;
+}
+
+/**
+ * 解析微信公众平台「小游戏备案&发布流程指引」（/minigame_new_setting/record/step）四项核心门禁状态：
+ *   1. 资质提交（已完成 / 审核中 / 已驳回 / 未提交）
+ *   2. 小游戏备案（已完成 / 平台审核中 / 主管部门审核中 / 审核中 / 已驳回 / 未提交）
+ *   3. 小程序备案（已完成 / 审核中 / 已驳回 / 可开始备案 / 未解锁）
+ *   4. 版本提审（是否已解锁「前往提交」）
+ */
+export function parseWechatFilingGuideText(fullText = '') {
+  const text = String(fullText || '').replace(/\r/g, '');
+  const idxQual = text.indexOf('资质提交');
+  const idxGameFiling = text.indexOf('小游戏备案', idxQual >= 0 ? idxQual + 4 : 0);
+  const idxIcp = text.indexOf('小程序备案', idxGameFiling >= 0 ? idxGameFiling + 5 : 0);
+  const idxVer = text.indexOf('版本提审', idxIcp >= 0 ? idxIcp + 5 : 0);
+
+  const sliceSec = (start, end) => {
+    if (start < 0) return '';
+    return end > start ? text.slice(start, end) : text.slice(start, start + 420);
+  };
+
+  const qualSec = sliceSec(idxQual, idxGameFiling > idxQual ? idxGameFiling : idxIcp);
+  const gameSec = sliceSec(idxGameFiling, idxIcp > idxGameFiling ? idxIcp : idxVer);
+  const icpSec = sliceSec(idxIcp, idxVer > idxIcp ? idxVer : text.length);
+  const verSec = sliceSec(idxVer, text.length);
+
+  const detectStatus = (sec, isIcp = false) => {
+    if (!sec) return '未知';
+    if (/已完成|已通过|备案已完成|审核通过/.test(sec)) return '已完成';
+    if (/已驳回|审核不通过|未通过|被驳回/.test(sec)) return '已驳回';
+    if (/主管部门审核中|管局审核中|通管局审核中/.test(sec)) return '主管部门审核中';
+    if (/平台审核中|平台初审中/.test(sec)) return '平台审核中';
+    if (/审核中|备案中/.test(sec)) return '审核中';
+    if (isIcp) {
+      if (/请先完成以上2个步骤|需先填写小程序类目|先完成.*微信认证/.test(sec)) return '未解锁';
+      if (/开始备案|去备案/.test(sec)) return '可开始备案';
+    }
+    if (/去提交|去完善|前往提交|开始备案/.test(sec)) return '未提交';
+    return '未提交';
+  };
+
+  const qualificationStatus = detectStatus(qualSec, false);
+  const gameFilingStatus = detectStatus(gameSec, false);
+  const icpFilingStatus = detectStatus(icpSec, true);
+  const icpUnlocked = icpFilingStatus === '可开始备案' || icpFilingStatus === '已完成' || icpFilingStatus === '审核中';
+  const versionSubmitReady = Boolean(verSec && /前往提交|去提交|查看/.test(verSec));
+
+  return {
+    qualification_status: qualificationStatus,
+    game_filing_status: gameFilingStatus,
+    icp_filing_status: icpFilingStatus,
+    icp_unlocked: icpUnlocked,
+    version_submit_ready: versionSubmitReady,
+  };
+}
+
 /**
  * 识别当前已登录微信公众平台页面对应的是工作室哪一款小游戏（防串号、且支持免指定游戏名扫码自动归档）。
  */
@@ -573,6 +631,99 @@ export async function probeWechatMpSessionHeadless(browser, gameKey, expectedDis
       setCookieCount,
       cookieTtl,
       snapshot,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      alive: saved.alive !== false,
+      transient: true,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+}
+
+/**
+ * 复用本地已持久化的独立微信 MP 会话（wx-mp-sessions/<gameKey>.json），零扫码巡检「小游戏备案&发布流程指引」四项门禁进度，
+ * 并顺带回写最新 Set-Cookie 维持 Token 保活（绝不绕过登录或触发非法抓包）。
+ */
+export async function probeWechatMpFilingHeadless(browser, gameKey, expectedDisplayName = '') {
+  const saved = loadMpSession(gameKey);
+  if (!saved || !saved.token || !saved.storageState) {
+    return { ok: false, alive: false, reason: '本地尚未保存该游戏的微信 MP 登录会话（请先运行 --wx-login 扫码绑定一次）' };
+  }
+  const ua = normalizeChromeUserAgent(saved.userAgent);
+  const ctx = await browser.newContext({
+    storageState: saved.storageState,
+    userAgent: ua,
+    viewport: { width: 1360, height: 900 },
+    locale: 'zh-CN',
+  });
+  let setCookieCount = 0;
+  try {
+    const page = await ctx.newPage();
+    page.on('response', (resp) => {
+      try {
+        if (resp.url().includes('mp.weixin.qq.com') && resp.headers()['set-cookie']) {
+          setCookieCount++;
+        }
+      } catch {}
+    });
+
+    const targetUrl = buildWechatFilingGuideUrl(saved.token);
+    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+    await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => {});
+    await page
+      .waitForFunction(
+        () => {
+          const txt = document.body?.innerText || '';
+          return /小游戏备案|资质提交|请先设置小程序类目|扫码登录|登录超时/.test(txt);
+        },
+        { timeout: 10_000 },
+      )
+      .catch(() => {});
+    await page.waitForTimeout(600);
+
+    const auth = await isMpSessionLoggedIn(page);
+    if (!auth.ok) {
+      if (auth.definiteExpired) markMpSessionExpired(gameKey, auth.reason);
+      return { ok: false, alive: false, reason: auth.reason };
+    }
+
+    const detected = await detectLoggedInWxGame(page);
+    if (expectedDisplayName && detected.matched && detected.matched.gameKey !== gameKey) {
+      const err = `MP 会话账号不匹配：期望 ${expectedDisplayName}，实得 ${detected.matched.displayName}`;
+      markMpSessionExpired(gameKey, err);
+      return { ok: false, alive: false, reason: err };
+    }
+
+    const bodyText = await page.evaluate(() => (document.body?.innerText || '').replace(/\r/g, ''));
+    const filing = parseWechatFilingGuideText(bodyText);
+    const freshState = await ctx.storageState();
+    const cookieTtl = summarizeWxCookieTtl(freshState);
+
+    saveMpSession(gameKey, {
+      displayName: expectedDisplayName || detected.accountName || saved.displayName,
+      token: auth.token,
+      userAgent: ua,
+      storageState: freshState,
+      alive: true,
+      consecutiveAuthFails: 0,
+      lastAliveAt: Date.now(),
+      lastSetCookieRefreshes: setCookieCount,
+      cookieTtlSummary: cookieTtl.summary,
+      lastError: '',
+      lastFilingSnapshot: { ...filing, checkedAt: Date.now() },
+    });
+
+    return {
+      ok: true,
+      alive: true,
+      token: auth.token,
+      setCookieCount,
+      cookieTtl,
+      filing,
     };
   } catch (err) {
     return {
