@@ -13,6 +13,10 @@ import {
   type WxChannelsPublishJobRecord,
   type WxChannelsPublishMode,
 } from '../shared/publishing';
+import {
+  filterEligibleQueuedJobs,
+  makeSocialLaneKey,
+} from '../shared/publishing-async-state';
 import { getMysqlPool, isMysqlMode } from './db';
 import { deletePromoCreative } from './publishing-db';
 import { getRunnerStatusSummary } from './release-runner';
@@ -814,6 +818,7 @@ export async function reviewAndDispatchWxChannelsJob(
 
 export async function claimNextWxChannelsJob(
   runnerId: string,
+  opts?: { busyLanes?: string[] },
 ): Promise<WxChannelsPublishJobRecord | null> {
   await ensureWxChannelsTables();
   await expireStaleJobs().catch(() => {});
@@ -821,24 +826,52 @@ export async function claimNextWxChannelsJob(
   const cleanRunner = cleanStr(runnerId, 96);
   if (!cleanRunner) throw new Error('缺少 runner_id');
 
+  // 汇总当前已占用车道（数据库活跃任务 ∪ Runner 上报的本地占用车道）：
+  // 同平台同账号严格串行（防浏览器 Profile 锁冲突/风控），跨平台（视频号/抖音/小红书/B站）全速并行。
+  const occupiedLanes = new Set<string>();
+  for (const rawLane of opts?.busyLanes || []) {
+    const s = String(rawLane || '').trim();
+    if (!s) continue;
+    const [p, acc] = s.split('::');
+    occupiedLanes.add(makeSocialLaneKey(p, acc));
+  }
+  const [activeRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT DISTINCT platform, account_key FROM wx_channels_publish_jobs
+      WHERE status IN ('running', 'awaiting_scan')`,
+  );
+  for (const row of activeRows) {
+    occupiedLanes.add(makeSocialLaneKey(String(row.platform || ''), String(row.account_key || '')));
+  }
+
   const [candidates] = await pool.query<mysql.RowDataPacket[]>(
-    `SELECT id FROM wx_channels_publish_jobs
+    `SELECT id, platform, account_key FROM wx_channels_publish_jobs
       WHERE status = 'queued'
       ORDER BY FIELD(action, 'bind_login', 'sync_account', 'publish_video'), created_at ASC
-      LIMIT 3`,
+      LIMIT 24`,
   );
 
-  for (const row of candidates) {
-    const id = Number(row.id);
+  const eligible = filterEligibleQueuedJobs(
+    candidates.map((row) => ({
+      id: Number(row.id),
+      platform: String(row.platform || 'wx_channels'),
+      account_key: String(row.account_key || ''),
+    })),
+    occupiedLanes,
+  );
+
+  for (const row of eligible) {
+    const id = row.id;
+    const plat = cleanPlatform(row.platform);
+    const pLabel = PUBLISHER_PLATFORM_META[plat]?.label || plat;
     const now = Date.now();
     const [upd] = await pool.query<mysql.ResultSetHeader>(
       `UPDATE wx_channels_publish_jobs
           SET status = 'running',
               runner_id = ?,
-              step_text = '本机 Runner 已认领，正在启动微信视频号通道…',
+              step_text = ?,
               updated_at = ?
         WHERE id = ? AND status = 'queued'`,
-      [cleanRunner, now, id],
+      [cleanRunner, `本机 Runner 已认领，正在启动${pLabel}并行通道…`, now, id],
     );
     if (upd.affectedRows === 1) {
       return getWxChannelsJob(id);

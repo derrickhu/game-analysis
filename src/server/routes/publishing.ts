@@ -671,8 +671,11 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
 
   app.post('/api/publishing/channels/runner/claim', async (request, reply) => {
     try {
-      const body = (request.body || {}) as { runner_id?: string };
-      const job = await claimNextWxChannelsJob(String(body.runner_id || ''));
+      const body = (request.body || {}) as { runner_id?: string; busy_lanes?: string[] };
+      const busyLanes = Array.isArray(body.busy_lanes)
+        ? body.busy_lanes.map((v) => String(v || '').trim()).filter(Boolean).slice(0, 20)
+        : [];
+      const job = await claimNextWxChannelsJob(String(body.runner_id || ''), { busyLanes });
       return { ok: true, job };
     } catch (error) {
       return reply.code(400).send({

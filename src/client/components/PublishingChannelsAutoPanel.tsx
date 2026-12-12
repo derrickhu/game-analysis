@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Badge,
@@ -24,6 +24,7 @@ import {
   Tooltip,
   Typography,
   message,
+  notification,
 } from 'antd';
 import {
   AppstoreAddOutlined,
@@ -70,7 +71,12 @@ import {
   type WxChannelsPublishJobRecord,
   type WxChannelsPublishMode,
 } from '../../shared/publishing';
+import {
+  diffJobTransitions,
+  isActivePublishStatus,
+} from '../../shared/publishing-async-state';
 import { fetchJson } from '../fetchJson';
+import { PublishingAsyncJobDock } from './PublishingAsyncJobDock';
 
 const { Text, Paragraph } = Typography;
 
@@ -263,6 +269,7 @@ async function buildTier0PlatformDraft(
  * - 点击任意平台格子 → 右侧抽出清爽单平台审核抽屉（只显示该平台相关字段），或一键补齐未发平台！
  */
 export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props) {
+  const [notifyApi, notifyContextHolder] = notification.useNotification();
   const [overview, setOverview] = useState<WxChannelsOverviewResponse | null>(null);
   const [creatives, setCreatives] = useState<PromoCreativeRecord[]>([]);
   const [loading, setLoading] = useState(false);
@@ -272,6 +279,21 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
   const [editsById, setEditsById] = useState<Record<number, DraftEditState>>({});
+
+  // 异步并行发片体验：待确认自动弹窗开关 + 本会话已完成回执列表 + 状态变更追踪
+  const [autoPopOnVerify, setAutoPopOnVerify] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('ga_pub_auto_pop_verify');
+      return saved === null ? true : saved !== '0';
+    } catch {
+      return true;
+    }
+  });
+  const [recentSessionResults, setRecentSessionResults] = useState<WxChannelsPublishJobRecord[]>([]);
+  const [pollingKick, setPollingKick] = useState(0);
+  const prevJobStatusesRef = useRef<Map<number, WxChannelsJobStatus> | null>(null);
+  const autoPoppedIdsRef = useRef<Set<number>>(new Set());
+  const recentDispatchUntilRef = useRef<number>(0);
 
   // 右侧清爽单平台编辑/审核抽屉
   const [drawerJobId, setDrawerJobId] = useState<number | null>(null);
@@ -295,14 +317,38 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
   const [createSaving, setCreateSaving] = useState(false);
   const [createForm] = Form.useForm();
 
+  const uiFocusRef = useRef({
+    activeModalJobId: null as number | null,
+    drawerJobId: null as number | null,
+    createOpen: false,
+    autoPopOnVerify: true,
+  });
+  uiFocusRef.current = { activeModalJobId, drawerJobId, createOpen, autoPopOnVerify };
+
+  const handleToggleAutoPop = (checked: boolean) => {
+    setAutoPopOnVerify(checked);
+    try {
+      window.localStorage.setItem('ga_pub_auto_pop_verify', checked ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  useEffect(() => {
+    prevJobStatusesRef.current = null;
+    autoPoppedIdsRef.current.clear();
+    setRecentSessionResults([]);
+  }, [gameKey]);
+
   const currentGame = useMemo(
     () => ALL_GAMES.find((g) => g.gameKey === gameKey),
     [gameKey],
   );
   const gameDisplayName = currentGame?.displayName || gameKey;
 
-  const loadOverview = useCallback(async () => {
-    setLoading(true);
+  const loadOverview = useCallback(async (opts?: { silent?: boolean }) => {
+    const silent = Boolean(opts?.silent);
+    if (!silent) setLoading(true);
     try {
       const [ovRes, crRes] = await Promise.all([
         fetchJson<WxChannelsOverviewResponse>(
@@ -312,11 +358,104 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
           `/api/publishing/creatives?game_key=${encodeURIComponent(gameKey)}&limit=100`,
         ).catch(() => ({ ok: true, creatives: [] as PromoCreativeRecord[] })),
       ]);
+      const jobs = ovRes.jobs || [];
+
+      // 对比状态跃迁：自动提醒完成/失败，并在遇到扫码或短信确认时非侵入式弹出确认队列
+      if (prevJobStatusesRef.current === null) {
+        prevJobStatusesRef.current = new Map(jobs.map((j) => [j.id, j.status]));
+      } else {
+        const transitions = diffJobTransitions(prevJobStatusesRef.current, jobs);
+        const nextMap = new Map(prevJobStatusesRef.current);
+        for (const j of jobs) {
+          nextMap.set(j.id, j.status);
+          if (j.status !== 'awaiting_scan') {
+            autoPoppedIdsRef.current.delete(j.id);
+            notifyApi.destroy(`verify_${j.id}`);
+          }
+        }
+        prevJobStatusesRef.current = nextMap;
+
+        for (const job of transitions.newlyAwaitingScan) {
+          const plat = (job.platform || 'wx_channels') as PublisherPlatform;
+          const meta = PUBLISHER_PLATFORM_META[plat] || PUBLISHER_PLATFORM_META.wx_channels;
+          const isSms =
+            Boolean(job.scan_hint?.includes('[SMS]')) ||
+            /短信验证|获取验证码/.test(`${job.step_text || ''} ${job.scan_hint || ''}`);
+          notifyApi.warning({
+            key: `verify_${job.id}`,
+            message: `📱 ${meta.label} 需要${isSms ? '短信验证码' : '扫码确认'} (#${job.id})`,
+            description: job.scan_hint || job.step_text || '确认后将继续在后台自动发布，其余平台不受影响。',
+            duration: 0,
+            btn: (
+              <Button
+                type="primary"
+                size="small"
+                onClick={() => {
+                  notifyApi.destroy(`verify_${job.id}`);
+                  setActiveModalJobId(job.id);
+                }}
+              >
+                立即确认
+              </Button>
+            ),
+          });
+          const focus = uiFocusRef.current;
+          if (
+            focus.autoPopOnVerify &&
+            focus.activeModalJobId === null &&
+            focus.drawerJobId === null &&
+            !focus.createOpen &&
+            !autoPoppedIdsRef.current.has(job.id)
+          ) {
+            autoPoppedIdsRef.current.add(job.id);
+            setActiveModalJobId(job.id);
+          }
+        }
+
+        if (transitions.newlySucceeded.length > 0 || transitions.newlyFailed.length > 0) {
+          const finished = [...transitions.newlySucceeded, ...transitions.newlyFailed];
+          setRecentSessionResults((prev) => {
+            const seen = new Set(finished.map((j) => j.id));
+            return [...finished, ...prev.filter((p) => !seen.has(p.id))].slice(0, 8);
+          });
+        }
+
+        for (const job of transitions.newlySucceeded) {
+          const plat = (job.platform || 'wx_channels') as PublisherPlatform;
+          const meta = PUBLISHER_PLATFORM_META[plat] || PUBLISHER_PLATFORM_META.wx_channels;
+          notifyApi.success({
+            message: `✅ ${meta.label} 发表成功 (#${job.id})`,
+            description: job.short_title || job.step_text || '已自动完成发布',
+            duration: 8,
+            btn: (
+              <Button size="small" type="link" onClick={() => setActiveModalJobId(job.id)}>
+                查看后台回执
+              </Button>
+            ),
+          });
+        }
+
+        for (const job of transitions.newlyFailed) {
+          const plat = (job.platform || 'wx_channels') as PublisherPlatform;
+          const meta = PUBLISHER_PLATFORM_META[plat] || PUBLISHER_PLATFORM_META.wx_channels;
+          notifyApi.error({
+            message: `❌ ${meta.label} 执行失败 (#${job.id})`,
+            description: job.error_message || job.step_text || '请查看现场截图并重试',
+            duration: 12,
+            btn: (
+              <Button size="small" danger onClick={() => setActiveModalJobId(job.id)}>
+                查看现场
+              </Button>
+            ),
+          });
+        }
+      }
+
       setOverview(ovRes);
       setCreatives(crRes.creatives || []);
       setEditsById((prev) => {
         const next = { ...prev };
-        for (const j of ovRes.jobs || []) {
+        for (const j of jobs) {
           if (j.action !== 'publish_video') continue;
           if (!next[j.id]) {
             next[j.id] = {
@@ -335,18 +474,48 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
         return next;
       });
     } catch (err) {
-      message.error(err instanceof Error ? err.message : '加载四平台自动发行台失败');
+      if (!silent) {
+        message.error(err instanceof Error ? err.message : '加载四平台自动发行台失败');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  }, [gameKey, currentGame?.displayName]);
+  }, [gameKey, currentGame?.displayName, notifyApi]);
 
   useEffect(() => {
     void loadOverview();
   }, [loadOverview]);
 
+  const hasActiveBackgroundJobs = useMemo(
+    () => (overview?.jobs || []).some((j) => isActivePublishStatus(j.status)),
+    [overview?.jobs],
+  );
+
+  // 只要存在排队中 / 并行上传中 / 待人工确认的后台任务，自动静默 3s 轮询刷新矩阵与推送通知（绝不打断编辑态）
+  useEffect(() => {
+    const shouldPoll = hasActiveBackgroundJobs || Date.now() < recentDispatchUntilRef.current;
+    if (!shouldPoll) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const tick = async () => {
+      if (cancelled) return;
+      await loadOverview({ silent: true });
+      if (!cancelled) {
+        timer = setTimeout(() => void tick(), 3000);
+      }
+    };
+
+    timer = setTimeout(() => void tick(), 2500);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [hasActiveBackgroundJobs, pollingKick, loadOverview]);
+
   // 轮询弹窗中正在运行的任务（含实时无损 PNG 二维码与步骤回执）
   useEffect(() => {
+    setSmsCodeInput('');
     if (!activeModalJobId) {
       setActiveModalJob(null);
       return;
@@ -366,7 +535,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
         if (st === 'queued' || st === 'running' || st === 'awaiting_scan') {
           timer = setTimeout(() => void poll(), 2000);
         } else {
-          void loadOverview();
+          void loadOverview({ silent: true });
         }
       } catch {
         if (!cancelled) {
@@ -395,16 +564,6 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
 
   const videoJobs = useMemo(
     () => (overview?.jobs || []).filter((j) => j.action === 'publish_video'),
-    [overview],
-  );
-
-  const activeSystemJob = useMemo(
-    () =>
-      (overview?.jobs || []).find(
-        (j) =>
-          (j.action === 'bind_login' || j.action === 'sync_account') &&
-          (j.status === 'queued' || j.status === 'running' || j.status === 'awaiting_scan'),
-      ) || null,
     [overview],
   );
 
@@ -561,6 +720,11 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
     return rows.sort((a, b) => (b.create_time || 0) - (a.create_time || 0));
   }, [overview?.accounts]);
 
+  const awaitingScanJobs = useMemo(
+    () => (overview?.jobs || []).filter((j) => j.status === 'awaiting_scan'),
+    [overview?.jobs],
+  );
+
   const activeModalPlatformMeta = useMemo(() => {
     const p = (activeModalJob?.platform || 'wx_channels') as PublisherPlatform;
     return PUBLISHER_PLATFORM_META[p] || PUBLISHER_PLATFORM_META.wx_channels;
@@ -587,8 +751,15 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
         },
       );
       if (!res.ok || !res.job) throw new Error(res.error || '下发任务失败');
-      setActiveModalJobId(res.job.id);
-      await loadOverview();
+      recentDispatchUntilRef.current = Date.now() + 20_000;
+      setPollingKick((n) => n + 1);
+      if (action === 'bind_login') {
+        // 扫码绑定由用户主动等待二维码，保留立即弹窗
+        setActiveModalJobId(res.job.id);
+      } else {
+        message.success(`已提交后台同步 ${meta.label} 账号数据，完成后自动刷新`);
+      }
+      await loadOverview({ silent: true });
     } catch (err) {
       message.error(err instanceof Error ? err.message : `发起${meta.label}任务失败`);
     }
@@ -860,11 +1031,12 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
         },
       );
       if (!res.ok) throw new Error(res.error || '批量批准失败');
+      recentDispatchUntilRef.current = Date.now() + 20_000;
+      setPollingKick((n) => n + 1);
       message.success(
-        `${label}已批准 ${res.approved ?? jobIds.length} 个平台任务！AI 执行器正在后台全自动上传并立即发布`,
+        `🚀 ${label}已提交 ${res.approved ?? jobIds.length} 个平台进入后台并行队列（跨平台同时发片），可继续操作其他内容，完成或需确认时自动提醒`,
       );
-      if (res.jobs?.[0]) setActiveModalJobId(res.jobs[0].id);
-      await loadOverview();
+      await loadOverview({ silent: true });
     } catch (err) {
       message.error(err instanceof Error ? err.message : '批量批准失败');
     } finally {
@@ -911,16 +1083,19 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
       );
       if (!res.ok || !res.job) throw new Error(res.error || '操作失败');
       if (decision === 'approve' || decision === 'retry') {
-        message.success(`已派发给本机 AI 执行器自动上传${PUBLISHER_PLATFORM_META[plat].label}！`);
+        recentDispatchUntilRef.current = Date.now() + 20_000;
+        setPollingKick((n) => n + 1);
+        message.success(
+          `🚀 已提交后台异步并行发布（${PUBLISHER_PLATFORM_META[plat].label} #${res.job.id}），可继续去发其他平台，完成或需扫码/短信时自动通知`,
+        );
         setDrawerJobId(null);
-        setActiveModalJobId(res.job.id);
       } else if (decision === 'reject') {
         message.info('已退回该素材，待 AI 重做');
         setDrawerJobId(null);
       } else {
         message.info('已取消任务');
       }
-      await loadOverview();
+      await loadOverview({ silent: true });
     } catch (err) {
       message.error(err instanceof Error ? err.message : '操作失败');
     } finally {
@@ -1139,6 +1314,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      {notifyContextHolder}
       {/* Layer 1: 顶部四平台 AI 账号连通控制台 */}
       <Card
         size="small"
@@ -1283,18 +1459,15 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
         </Space>
       </Card>
 
-      {activeSystemJob && (
-        <Alert
-          type={activeSystemJob.status === 'awaiting_scan' ? 'warning' : 'info'}
-          showIcon
-          message={`账号操作执行中：${activeSystemJob.step_text}`}
-          action={
-            <Button size="small" type="primary" onClick={() => setActiveModalJobId(activeSystemJob.id)}>
-              {activeSystemJob.status === 'awaiting_scan' ? '打开高清二维码扫码' : '查看进度'}
-            </Button>
-          }
-        />
-      )}
+      {/* 后台异步并行发片控制台 + 待人工确认聚合队列 */}
+      <PublishingAsyncJobDock
+        jobs={overview?.jobs || []}
+        recentResults={recentSessionResults}
+        autoPopOnVerify={autoPopOnVerify}
+        onToggleAutoPop={handleToggleAutoPop}
+        onOpenJobModal={(jobId) => setActiveModalJobId(jobId)}
+        onClearRecent={() => setRecentSessionResults([])}
+      />
 
       {/* Layer 2: 世界顶级发行视角 —「按母片管理 × 四平台分发总控台」 */}
       <Card
@@ -2352,21 +2525,40 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
         }
         width={620}
         onCancel={() => setActiveModalJobId(null)}
-        footer={[
-          activeModalJob && ['queued', 'running', 'awaiting_scan'].includes(activeModalJob.status) ? (
-            <Button
-              key="cancel-job"
-              danger
-              icon={<StopOutlined />}
-              onClick={() => void handleReviewJob(activeModalJob, 'cancel')}
-            >
-              中止任务
-            </Button>
-          ) : null,
-          <Button key="close" type="primary" onClick={() => setActiveModalJobId(null)}>
-            关闭
-          </Button>,
-        ]}
+        footer={(() => {
+          const nextPendingVerify = awaitingScanJobs.find((j) => j.id !== activeModalJob?.id) || null;
+          const isBgRunning = Boolean(
+            activeModalJob && ['queued', 'running'].includes(activeModalJob.status),
+          );
+          return [
+            activeModalJob && ['queued', 'running', 'awaiting_scan'].includes(activeModalJob.status) ? (
+              <Button
+                key="cancel-job"
+                danger
+                icon={<StopOutlined />}
+                onClick={() => void handleReviewJob(activeModalJob, 'cancel')}
+              >
+                中止任务
+              </Button>
+            ) : null,
+            nextPendingVerify ? (
+              <Button
+                key="next-verify"
+                type="primary"
+                icon={<QrcodeOutlined />}
+                onClick={() => setActiveModalJobId(nextPendingVerify.id)}
+              >
+                切到下一个待确认（
+                {(PUBLISHER_PLATFORM_META[(nextPendingVerify.platform || 'wx_channels') as PublisherPlatform] ||
+                  PUBLISHER_PLATFORM_META.wx_channels).shortLabel}{' '}
+                #{nextPendingVerify.id}）
+              </Button>
+            ) : null,
+            <Button key="close" type={nextPendingVerify ? 'default' : 'primary'} onClick={() => setActiveModalJobId(null)}>
+              {isBgRunning ? '转入后台继续跑' : '关闭'}
+            </Button>,
+          ];
+        })()}
       >
         {modalLoading && !activeModalJob ? (
           <div style={{ textAlign: 'center', padding: 40 }}>
@@ -2374,6 +2566,41 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
           </div>
         ) : activeModalJob ? (
           <Space direction="vertical" size={14} style={{ width: '100%' }}>
+            {awaitingScanJobs.length > 1 ||
+            (awaitingScanJobs.length === 1 && awaitingScanJobs[0].id !== activeModalJob.id) ? (
+              <div
+                style={{
+                  padding: '8px 12px',
+                  borderRadius: 10,
+                  background: 'rgba(120, 53, 15, 0.25)',
+                  border: '1px solid rgba(251, 191, 36, 0.45)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: 8,
+                }}
+              >
+                <Text strong style={{ fontSize: 12, color: '#fef08a' }}>
+                  📱 待人工确认队列 ({awaitingScanJobs.length})：
+                </Text>
+                {awaitingScanJobs.map((item) => {
+                  const p = (item.platform || 'wx_channels') as PublisherPlatform;
+                  const m = PUBLISHER_PLATFORM_META[p] || PUBLISHER_PLATFORM_META.wx_channels;
+                  const active = item.id === activeModalJob.id;
+                  return (
+                    <Button
+                      key={item.id}
+                      size="small"
+                      type={active ? 'primary' : 'default'}
+                      onClick={() => setActiveModalJobId(item.id)}
+                    >
+                      {m.shortLabel} #{item.id}
+                      {active ? '（当前）' : ''}
+                    </Button>
+                  );
+                })}
+              </div>
+            ) : null}
             <Alert
               type={
                 activeModalJob.status === 'succeeded'

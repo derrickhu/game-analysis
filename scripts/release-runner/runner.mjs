@@ -128,8 +128,11 @@ const WX_HELPER_SYNC_INTERVAL_MS = Math.max(5 * 60_000, Number(process.env.WX_HE
 const WX_FEEDBACK_POLL_INTERVAL_MS = Math.max(5 * 60_000, Number(process.env.WX_FEEDBACK_POLL_INTERVAL_MS || 30 * 60_000));
 const WX_CHANNELS_POLL_INTERVAL_MS = Math.max(3 * 60_000, Number(process.env.WX_CHANNELS_POLL_INTERVAL_MS || 10 * 60_000));
 const WX_CPS_POLL_INTERVAL_MS = Math.max(15 * 60_000, Number(process.env.WX_CPS_POLL_INTERVAL_MS || 60 * 60_000));
+const MAX_CONCURRENT_SOCIAL_JOBS = Math.max(1, Math.min(4, Number(process.env.SOCIAL_PUBLISH_CONCURRENCY || 4)));
 let wxCpsPolling = false;
 let busyJobId = null;
+/** 四平台内容发行并发车道表：key=`${platform}::${account_key}`，跨平台最多 4 车道并行，同平台同账号严格串行 */
+const activeSocialLanes = new Map();
 let wxMpPolling = false;
 let wxHelperSyncing = false;
 let wxFeedbackPolling = false;
@@ -137,7 +140,20 @@ let wxChannelsPolling = false;
 let lastWakeWatchAt = Date.now();
 let sharedContext = null;
 let headlessBrowser = null;
+let headlessBrowserPromise = null;
 let wxInteractiveBrowser = null;
+
+function makeSocialLaneKey(platform, accountKey) {
+  const plat = String(platform || 'wx_channels').trim().toLowerCase() || 'wx_channels';
+  const acc = String(accountKey || '').trim().replace(/[^a-zA-Z0-9_-]/g, '') || 'default';
+  return `${plat}::${acc}`;
+}
+
+function getReportedBusyJobId() {
+  if (busyJobId) return busyJobId;
+  const first = activeSocialLanes.values().next().value;
+  return first ? first.jobId : null;
+}
 
 /**
  * 优先使用纯后台轻量 HTTP JSON 接口探测并保活 MP 会话（~300ms、0 无头浏览器）；
@@ -155,16 +171,23 @@ async function probeWechatMpSessionSmart(gameKey, expectedDisplayName = '') {
 
 async function ensureHeadlessBrowser() {
   if (headlessBrowser && headlessBrowser.isConnected()) return headlessBrowser;
-  const opts = {
-    headless: true,
-    args: ['--headless=new', '--disable-blink-features=AutomationControlled', '--no-first-run', '--no-default-browser-check'],
-  };
-  if (fs.existsSync(CHROME_PATH)) opts.executablePath = CHROME_PATH;
-  headlessBrowser = await chromium.launch(opts);
-  headlessBrowser.on('disconnected', () => {
-    headlessBrowser = null;
+  if (headlessBrowserPromise) return headlessBrowserPromise;
+  headlessBrowserPromise = (async () => {
+    const opts = {
+      headless: true,
+      args: ['--headless=new', '--disable-blink-features=AutomationControlled', '--no-first-run', '--no-default-browser-check'],
+    };
+    if (fs.existsSync(CHROME_PATH)) opts.executablePath = CHROME_PATH;
+    const browser = await chromium.launch(opts);
+    browser.on('disconnected', () => {
+      if (headlessBrowser === browser) headlessBrowser = null;
+    });
+    headlessBrowser = browser;
+    return browser;
+  })().finally(() => {
+    headlessBrowserPromise = null;
   });
-  return headlessBrowser;
+  return headlessBrowserPromise;
 }
 
 async function ensureWxInteractiveBrowser() {
@@ -272,7 +295,7 @@ async function sendHeartbeat() {
       runner_id: RUNNER_ID,
       hostname: HOSTNAME,
       platforms: PLATFORMS,
-      busy_job_id: busyJobId,
+      busy_job_id: getReportedBusyJobId(),
       version: RUNNER_VERSION,
     });
   } catch (err) {
@@ -2267,7 +2290,7 @@ async function consumeWxChannelsVerifyCommand(jobId) {
 }
 
 async function pollWxChannelsBackground({ verbose = false } = {}) {
-  if (wxChannelsPolling) return [];
+  if (wxChannelsPolling || activeSocialLanes.size > 0) return [];
   wxChannelsPolling = true;
   try {
     const browser = await ensureHeadlessBrowser();
@@ -2310,12 +2333,21 @@ async function syncWxCpsForAllGames({ days = 30, verbose = false } = {}) {
   }
 }
 
-async function processWxChannelsJob(job) {
-  busyJobId = job.id;
-  await sendHeartbeat();
+async function processWxChannelsJob(job, laneKey) {
   const platform = job.platform || 'wx_channels';
+  const resolvedLane = laneKey || makeSocialLaneKey(platform, job.account_key);
+  if (!activeSocialLanes.has(resolvedLane)) {
+    activeSocialLanes.set(resolvedLane, {
+      jobId: job.id,
+      platform,
+      accountKey: job.account_key || '',
+      action: job.action || 'publish_video',
+      startedAt: Date.now(),
+    });
+  }
+  await sendHeartbeat();
   console.log(
-    `[social-runner] ▶ Claimed job #${job.id}: platform=${platform} action=${job.action} account=${job.account_key} game=${job.game_key} mode=${job.publish_mode}`,
+    `[social-runner] ▶ Claimed job #${job.id}: platform=${platform} lane=${resolvedLane} activeLanes=${activeSocialLanes.size}/${MAX_CONCURRENT_SOCIAL_JOBS} action=${job.action} game=${job.game_key} mode=${job.publish_mode}`,
   );
   const helpers = {
     reportProgress: (patch) => reportWxChannelsProgress(job.id, patch),
@@ -2340,7 +2372,7 @@ async function processWxChannelsJob(job) {
     console.log(`[social-runner] ✅ Job #${job.id} (${platform}) completed!`);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.error(`[wx-channels] ❌ Job #${job.id} failed: ${msg}`);
+    console.error(`[wx-channels] ❌ Job #${job.id} (${platform}) failed: ${msg}`);
     if (!(await isWxChannelsJobCancelled(job.id))) {
       await reportWxChannelsProgress(job.id, {
         status: 'failed',
@@ -2351,7 +2383,7 @@ async function processWxChannelsJob(job) {
       });
     }
   } finally {
-    busyJobId = null;
+    activeSocialLanes.delete(resolvedLane);
     await sendHeartbeat();
   }
 }
@@ -2510,23 +2542,40 @@ async function main() {
 
   while (true) {
     try {
+      // 轨道 A：小游戏提审/发外网任务（单通道串行，异步派发不阻塞四平台内容发片）
       if (!busyJobId) {
         const res = await apiReq('POST', '/api/manage/releases/runner/claim', {
           runner_id: RUNNER_ID,
           platforms: PLATFORMS,
-        });
+        }).catch(() => null);
         if (res && res.ok && res.job) {
-          await processJob(res.job);
-          continue;
+          busyJobId = res.job.id;
+          void processJob(res.job);
         }
-        // 认领微信视频号自动发行 / 扫码绑定任务
+      }
+
+      // 轨道 B：四平台内容发行并发车道（视频号/抖音/小红书/B站跨平台并行，同平台同账号严格串行）
+      let claimedAnySocial = false;
+      while (activeSocialLanes.size < MAX_CONCURRENT_SOCIAL_JOBS) {
         const chRes = await apiReq('POST', '/api/publishing/channels/runner/claim', {
           runner_id: RUNNER_ID,
+          busy_lanes: Array.from(activeSocialLanes.keys()),
         }).catch(() => null);
-        if (chRes && chRes.ok && chRes.job) {
-          await processWxChannelsJob(chRes.job);
-          continue;
-        }
+        if (!chRes || !chRes.ok || !chRes.job) break;
+        const job = chRes.job;
+        const laneKey = makeSocialLaneKey(job.platform, job.account_key);
+        activeSocialLanes.set(laneKey, {
+          jobId: job.id,
+          platform: job.platform || 'wx_channels',
+          accountKey: job.account_key || '',
+          action: job.action || 'publish_video',
+          startedAt: Date.now(),
+        });
+        claimedAnySocial = true;
+        void processWxChannelsJob(job, laneKey);
+      }
+      if (claimedAnySocial) {
+        continue;
       }
     } catch (err) {
       console.warn(`[runner] poll warn: ${err.message}`);
