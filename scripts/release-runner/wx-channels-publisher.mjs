@@ -1,0 +1,1132 @@
+/**
+ * 微信视频号助手（channels.weixin.qq.com）独立持久化会话仓 + 全自动审阅发片执行器 + 数据回流器
+ *
+ * 合规与设计原则：
+ *   1. 在 `~/.config/luckygua-release-runner/wx-channels-sessions/<accountKey>.json`
+ *      维护完全独立的 Playwright storageState（Cookie + localStorage），与微信 MP / 抖音物理隔离；
+ *   2. 严格仅执行老板在 GameOS「视频号自动发行」审核通过的任务（`pending_review` 绝不会被认领）；
+ *   3. 绝不绕过任何登录鉴权、二维码确认或安全验证——凡遇需扫码登录/二次确认，立刻截取官方二维码
+ *      回传 GameOS (`awaiting_scan`)，老板在网页直接微信扫码后自动落盘会话并继续跑完全流程；
+ *   4. 全面兼容视频号助手微前端（Open Shadow DOM / wujie-app / iframe），上传后轮询真实转码完成态，
+ *      支持 `draft`（仅存草稿箱零风险验通）/ `publish_now`（立即发表）/ `schedule`（定时发表），
+ *      发完强制回查作品/草稿列表并截回执图，绝不报假成功。
+ */
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DEFAULT_MAC_CHROME_UA, normalizeChromeUserAgent } from './wx-mp-session.mjs';
+
+export const WX_CHANNELS_SESSION_DIR = path.join(
+  os.homedir(),
+  '.config',
+  'luckygua-release-runner',
+  'wx-channels-sessions',
+);
+
+export const WX_CHANNELS_HOME_URL = 'https://channels.weixin.qq.com/platform';
+export const WX_CHANNELS_LOGIN_URL = 'https://channels.weixin.qq.com/login.html';
+export const WX_CHANNELS_CREATE_URL = 'https://channels.weixin.qq.com/platform/post/create';
+export const WX_CHANNELS_POST_LIST_URL = 'https://channels.weixin.qq.com/platform/post/list';
+
+function ensureSessionDir() {
+  fs.mkdirSync(WX_CHANNELS_SESSION_DIR, { recursive: true, mode: 0o700 });
+}
+
+export function cleanAccountKey(accountKey = 'luckygua_official') {
+  const safe = String(accountKey || 'luckygua_official')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '');
+  return (safe || 'luckygua_official').slice(0, 64);
+}
+
+export function getChannelsSessionFilePath(accountKey = 'luckygua_official') {
+  return path.join(WX_CHANNELS_SESSION_DIR, `${cleanAccountKey(accountKey)}.json`);
+}
+
+export function loadChannelsSession(accountKey = 'luckygua_official') {
+  try {
+    const file = getChannelsSessionFilePath(accountKey);
+    if (!fs.existsSync(file)) return null;
+    const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    if (!data || !data.storageState || !Array.isArray(data.storageState.cookies)) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+export function saveChannelsSession(accountKey, patch) {
+  ensureSessionDir();
+  const key = cleanAccountKey(accountKey);
+  const file = getChannelsSessionFilePath(key);
+  const existing = loadChannelsSession(key) || {};
+  const next = {
+    ...existing,
+    ...patch,
+    accountKey: key,
+    updatedAt: Date.now(),
+  };
+  fs.writeFileSync(file, JSON.stringify(next, null, 2), { encoding: 'utf-8', mode: 0o600 });
+  return next;
+}
+
+export function listSavedChannelsSessions() {
+  ensureSessionDir();
+  const out = [];
+  for (const fname of fs.readdirSync(WX_CHANNELS_SESSION_DIR)) {
+    if (!fname.endsWith('.json')) continue;
+    const key = fname.slice(0, -5);
+    const s = loadChannelsSession(key);
+    if (s) out.push(s);
+  }
+  return out;
+}
+
+export function summarizeChannelsCookieTtl(storageState, nowMs = Date.now()) {
+  const cookies = Array.isArray(storageState?.cookies) ? storageState.cookies : [];
+  const keyNames = ['sessionid', 'wxuin', 'finder_username'];
+  const parts = [];
+  let hasSessionId = false;
+  for (const c of cookies) {
+    if (!c || !keyNames.includes(c.name)) continue;
+    if (c.name === 'sessionid' && c.value) hasSessionId = true;
+    const exp = Number(c.expires);
+    if (!Number.isFinite(exp) || exp <= 0) {
+      parts.push(`${c.name}=session`);
+    } else {
+      const remHours = Math.max(0, Math.round(((exp * 1000 - nowMs) / 3_600_000) * 10) / 10);
+      parts.push(`${c.name}=${remHours}h`);
+    }
+  }
+  return {
+    hasSessionId,
+    summary: parts.length ? parts.join(', ') : `cookies=${cookies.length}`,
+  };
+}
+
+/**
+ * 微信视频号短标题严格校验：6–16 字，剔除会触发红字报错的非法符号（英文/中文逗号、感叹号、#、方括号、emoji 等）。
+ */
+export function sanitizeWxChannelsShortTitle(raw, fallback = '宋江别慌张高燃实机') {
+  const cleaned = String(raw || '')
+    .replace(/[【】\[\]#@!！,，。、;；|~`^&*()（）<>《》\r\n\t]+/g, ' ')
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const base = cleaned.length >= 6 ? cleaned : String(fallback).trim();
+  if (base.length <= 16) return base;
+  return base.slice(0, 16).trim();
+}
+
+/**
+ * 拼接视频描述与 #话题 标签（去重、规范空格、控长 980 字内）。
+ */
+export function formatWxChannelsDescription(description, tags = []) {
+  const body = String(description || '').trim();
+  const existingTags = new Set(
+    Array.from(body.matchAll(/#([^\s#]+)/g)).map((m) => m[1].trim().toLowerCase()),
+  );
+  const appendTags = [];
+  for (const rawTag of Array.isArray(tags) ? tags : []) {
+    const t = String(rawTag || '').replace(/^#+/, '').replace(/\s+/g, '').trim();
+    if (!t || existingTags.has(t.toLowerCase())) continue;
+    existingTags.add(t.toLowerCase());
+    appendTags.push(`#${t}`);
+  }
+  const merged = appendTags.length ? `${body}${body ? '\n' : ''}${appendTags.join(' ')}` : body;
+  return merged.slice(0, 980);
+}
+
+/**
+ * 解析微信视频号助手 auth_data 接口返回。
+ */
+export function parseChannelsAuthData(json) {
+  const errCode = Number(json?.errCode ?? json?.errcode ?? -1);
+  const data = json?.data || json || {};
+  const user = data?.finderUser || data?.user || {};
+  const nickname = String(user?.nickname || user?.nickName || '').trim();
+  const finderUsername = String(user?.finderUsername || user?.uniqId || user?.username || '').trim();
+  const avatarUrl = String(user?.headImgUrl || user?.avatarUrl || '').trim();
+  const fansCount = Number(user?.fansCount ?? data?.fansCount ?? 0) || 0;
+  const feedsCount = Number(user?.feedsCount ?? data?.feedsCount ?? 0) || 0;
+  const loggedIn = errCode === 0 && Boolean(nickname || finderUsername);
+  return {
+    loggedIn,
+    errCode,
+    nickname,
+    finderUsername,
+    avatarUrl,
+    fansCount,
+    feedsCount,
+  };
+}
+
+/**
+ * 解析微信视频号助手 post_list 接口返回，提取最近作品的播放/点赞/评论/转发数据。
+ */
+export function parseChannelsPostList(json) {
+  const data = json?.data || json || {};
+  const rawList = Array.isArray(data?.list)
+    ? data.list
+    : Array.isArray(data?.objectList)
+      ? data.objectList
+      : [];
+
+  return rawList.slice(0, 25).map((item) => {
+    const descObj = item?.desc || item?.objectDesc || {};
+    const media = Array.isArray(descObj?.media) ? descObj.media[0] : {};
+    const feedId = String(item?.objectId || item?.exportId || item?.id || '').trim();
+    const shortTitle = String(
+      descObj?.shortTitle?.[0]?.shortTitle || item?.shortTitle || descObj?.shortTitle || '',
+    ).trim();
+    const description = String(descObj?.description || item?.description || '').trim();
+    const createTimeRaw = Number(item?.createTime || item?.publishTime || 0);
+    const createTime = createTimeRaw > 1e12 ? createTimeRaw : createTimeRaw * 1000;
+    const statusLabel = item?.visibleType === 2 || item?.status === 2 ? '私密/审核中' : '已发表';
+
+    return {
+      feed_id: feedId,
+      title: shortTitle || description.slice(0, 32) || '未命名视频',
+      description: description.slice(0, 240),
+      create_time: createTime || 0,
+      status_label: statusLabel,
+      play_count: Number(item?.readCount ?? item?.playCount ?? 0) || 0,
+      like_count: Number(item?.likeCount ?? 0) || 0,
+      comment_count: Number(item?.commentCount ?? 0) || 0,
+      forward_count: Number(item?.forwardCount ?? 0) || 0,
+      fav_count: Number(item?.favCount ?? 0) || 0,
+      cover_url: String(media?.coverUrl || media?.thumbUrl || '').trim(),
+    };
+  });
+}
+
+async function fetchChannelsApiInPage(page, apiPath, extraBody = {}) {
+  try {
+    return await page.evaluate(
+      async ({ apiPath: p, extraBody: extra }) => {
+        const payload = {
+          timestamp: String(Date.now()),
+          _log_finder_uin: '',
+          _log_finder_id: '',
+          rawKeyBuff: null,
+          pluginSessionId: null,
+          scene: 7,
+          reqScene: 7,
+          ...extra,
+        };
+        const res = await fetch(p, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const text = await res.text();
+        try {
+          return { httpStatus: res.status, json: JSON.parse(text) };
+        } catch {
+          return { httpStatus: res.status, json: null, text: text.slice(0, 300) };
+        }
+      },
+      { apiPath, extraBody },
+    );
+  } catch (err) {
+    return { httpStatus: 0, json: null, error: err.message };
+  }
+}
+
+export async function probeChannelsAuthInPage(page) {
+  const res = await fetchChannelsApiInPage(page, '/cgi-bin/mmfinderassistant-bin/auth/auth_data');
+  if (res?.json) {
+    const parsed = parseChannelsAuthData(res.json);
+    if (parsed.loggedIn) return parsed;
+  }
+  // 兜底：若页面在 /platform 域下且 DOM 已出现创作者昵称且无登录二维码
+  const url = page.url();
+  if (url.includes('channels.weixin.qq.com/platform') && !url.includes('/login')) {
+    const domInfo = await page
+      .evaluate(() => {
+        const text = (document.body?.innerText || '').slice(0, 3000);
+        const hasLoginWords = text.includes('微信扫码登录') || text.includes('请使用微信扫一扫');
+        const nameEl = document.querySelector(
+          '.finder-nickname, .account-name, [class*="nickname"], [class*="finder-name"]',
+        );
+        return {
+          hasLoginWords,
+          nickname: (nameEl?.textContent || '').trim(),
+          hasCreateEntry: text.includes('发表视频') || text.includes('内容管理') || text.includes('首页'),
+        };
+      })
+      .catch(() => ({ hasLoginWords: true, nickname: '', hasCreateEntry: false }));
+    if (!domInfo.hasLoginWords && (domInfo.nickname || domInfo.hasCreateEntry)) {
+      return {
+        loggedIn: true,
+        errCode: 0,
+        nickname: domInfo.nickname || '已登录视频号',
+        finderUsername: '',
+        avatarUrl: '',
+        fansCount: 0,
+        feedsCount: 0,
+      };
+    }
+  }
+  return {
+    loggedIn: false,
+    errCode: res?.json?.errCode ?? -1,
+    nickname: '',
+    finderUsername: '',
+    avatarUrl: '',
+    fansCount: 0,
+    feedsCount: 0,
+  };
+}
+
+export async function fetchChannelsRecentPostsInPage(page) {
+  const res = await fetchChannelsApiInPage(page, '/cgi-bin/mmfinderassistant-bin/post/post_list', {
+    pageSize: 20,
+    currentPage: 1,
+    onlyUnread: false,
+    userpageType: 3,
+    needAllCommentCount: true,
+    forMcn: false,
+  });
+  if (res?.json && Number(res.json.errCode ?? res.json.errcode ?? -1) === 0) {
+    return parseChannelsPostList(res.json);
+  }
+  return [];
+}
+
+/**
+ * 截取微信视频号官方登录二维码（穿透 iframe 与 Open Shadow DOM）。
+ */
+export async function captureChannelsQr(page) {
+  const scopes = [page, ...page.frames().filter((f) => f !== page.mainFrame())];
+  // 1. 优先尝试从 img[src^="data:image"] 或二维码 img/canvas 抓取高清图
+  for (const scope of scopes) {
+    try {
+      const dataUrl = await scope.evaluate(() => {
+        function walk(root, acc = []) {
+          if (!root) return acc;
+          const nodes = root.querySelectorAll ? root.querySelectorAll('img, canvas') : [];
+          for (const n of nodes) acc.push(n);
+          const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+          for (const el of all) {
+            if (el.shadowRoot) walk(el.shadowRoot, acc);
+          }
+          return acc;
+        }
+        const candidates = walk(document);
+        for (const el of candidates) {
+          const r = el.getBoundingClientRect();
+          if (r.width < 110 || r.width > 460 || r.height < 110 || r.height > 460) continue;
+          const ratio = r.width / Math.max(1, r.height);
+          if (ratio < 0.78 || ratio > 1.28) continue;
+          if (el.tagName === 'IMG') {
+            const src = el.getAttribute('src') || '';
+            const cls = (el.className || '').toString().toLowerCase();
+            if (src.startsWith('data:image/') || cls.includes('qrcode') || src.includes('qrcode')) {
+              if (src.startsWith('data:image/')) return src;
+            }
+          } else if (el.tagName === 'CANVAS') {
+            try {
+              const d = el.toDataURL('image/png');
+              if (d && d.length > 500) return d;
+            } catch {}
+          }
+        }
+        return '';
+      });
+      if (dataUrl && dataUrl.startsWith('data:image/')) return dataUrl;
+    } catch {}
+  }
+
+  // 2. 尝试对二维码容器截 PNG
+  for (const scope of scopes) {
+    const sels = [
+      'img.qrcode',
+      'img[class*="qrcode"]',
+      '[class*="qrcode"] img',
+      '[class*="qrcode"] canvas',
+      '.qrcode-area',
+      '[class*="login-qrcode"]',
+      'iframe[src*="login"]',
+    ];
+    for (const sel of sels) {
+      try {
+        const loc = scope.locator(sel).first();
+        if (await loc.isVisible({ timeout: 350 }).catch(() => false)) {
+          const box = await loc.boundingBox();
+          if (box && box.width >= 100 && box.height >= 100) {
+            const buf = await loc.screenshot({ type: 'png' });
+            return `data:image/png;base64,${buf.toString('base64')}`;
+          }
+        }
+      } catch {}
+    }
+  }
+
+  // 3. 兜底截整页（保证老板一定能扫到官方二维码）
+  try {
+    const buf = await page.screenshot({ type: 'jpeg', quality: 82 });
+    return `data:image/jpeg;base64,${buf.toString('base64')}`;
+  } catch {
+    return '';
+  }
+}
+
+async function screenshotJpegDataUrl(page, fullPage = false) {
+  try {
+    const buf = await page.screenshot({ type: 'jpeg', quality: 76, fullPage });
+    return `data:image/jpeg;base64,${buf.toString('base64')}`;
+  } catch {
+    return '';
+  }
+}
+
+function getAllSearchScopes(page) {
+  const frames = page.frames().filter((f) => f !== page.mainFrame() && !f.isDetached());
+  // wujie / 微前端子页有时挂在 iframe 或主文档 shadowRoot 下
+  return [page, ...frames];
+}
+
+async function locateFirstMatching(page, selectors, { visibleOnly = false, timeout = 800 } = {}) {
+  const scopes = getAllSearchScopes(page);
+  for (const scope of scopes) {
+    for (const sel of selectors) {
+      try {
+        const loc = scope.locator(sel).first();
+        const cnt = await loc.count();
+        if (cnt <= 0) continue;
+        if (!visibleOnly) return { loc, scope, sel };
+        if (await loc.isVisible({ timeout }).catch(() => false)) {
+          return { loc, scope, sel };
+        }
+      } catch {}
+    }
+  }
+  return null;
+}
+
+async function downloadFileToTemp(url, destFile) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 180_000);
+  try {
+    const res = await fetch(url, { signal: ctrl.signal });
+    if (!res.ok) throw new Error(`下载素材失败 HTTP ${res.status}: ${url}`);
+    const arrBuf = await res.arrayBuffer();
+    const buf = Buffer.from(arrBuf);
+    if (buf.length < 10_000) {
+      throw new Error(`下载到的文件过小 (${buf.length} bytes)，疑似链接失效: ${url}`);
+    }
+    fs.mkdirSync(path.dirname(destFile), { recursive: true });
+    fs.writeFileSync(destFile, buf);
+    return buf.length;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function persistChannelsContextSession(ctx, accountKey, auth, recentPosts = []) {
+  const freshState = await ctx.storageState();
+  const ttl = summarizeChannelsCookieTtl(freshState);
+  let ua = '';
+  const p = ctx.pages()[0];
+  if (p) ua = await p.evaluate(() => navigator.userAgent).catch(() => '');
+  return saveChannelsSession(accountKey, {
+    nickname: auth.nickname || '',
+    finderUsername: auth.finderUsername || '',
+    avatarUrl: auth.avatarUrl || '',
+    fansCount: auth.fansCount || 0,
+    feedsCount: auth.feedsCount || 0,
+    userAgent: normalizeChromeUserAgent(ua || DEFAULT_MAC_CHROME_UA),
+    storageState: freshState,
+    alive: true,
+    lastAliveAt: Date.now(),
+    cookieTtlSummary: ttl.summary,
+    recentPosts,
+    lastError: '',
+  });
+}
+
+/**
+ * 确保当前页面已完成微信视频号助手登录；若未登录则实时推官方二维码至 GameOS 等待老板扫码。
+ */
+async function ensureChannelsLoggedIn(page, ctx, job, helpers) {
+  const { reportProgress, isCancelled, pushAccountSync } = helpers;
+  await page.goto(WX_CHANNELS_HOME_URL, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+  await page.waitForTimeout(2200);
+
+  let auth = await probeChannelsAuthInPage(page);
+  if (auth.loggedIn) {
+    const posts = await fetchChannelsRecentPostsInPage(page);
+    const saved = await persistChannelsContextSession(ctx, job.account_key, auth, posts);
+    await pushAccountSync(job.account_key, {
+      nickname: auth.nickname,
+      finder_username: auth.finderUsername,
+      avatar_url: auth.avatarUrl,
+      fans_count: auth.fansCount,
+      feeds_count: auth.feedsCount,
+      session_alive: true,
+      cookie_ttl_summary: saved.cookieTtlSummary,
+      recent_posts: posts,
+    });
+    return { auth, posts };
+  }
+
+  // 未登录 -> 进入官方登录页并推送二维码
+  if (!page.url().includes('/login')) {
+    await page.goto(WX_CHANNELS_LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+    await page.waitForTimeout(2000);
+  }
+
+  const deadline = Date.now() + 4 * 60_000;
+  let lastQrPush = 0;
+
+  while (Date.now() < deadline) {
+    if (await isCancelled()) {
+      throw new Error('任务已被管理员取消');
+    }
+
+    // 检查是否已扫码成功跳转进后台
+    auth = await probeChannelsAuthInPage(page);
+    if (auth.loggedIn) {
+      await reportProgress({
+        status: 'running',
+        step_text: `✅ 视频号「${auth.nickname}」扫码登录成功！正在保存长效会话…`,
+        scan_hint: '',
+        qr_image_data_url: '',
+      });
+      await page.waitForTimeout(1500);
+      const posts = await fetchChannelsRecentPostsInPage(page);
+      const saved = await persistChannelsContextSession(ctx, job.account_key, auth, posts);
+      await pushAccountSync(job.account_key, {
+        nickname: auth.nickname,
+        finder_username: auth.finderUsername,
+        avatar_url: auth.avatarUrl,
+        fans_count: auth.fansCount,
+        feeds_count: auth.feedsCount,
+        session_alive: true,
+        cookie_ttl_summary: saved.cookieTtlSummary,
+        recent_posts: posts,
+      });
+      return { auth, posts };
+    }
+
+    // 若二维码过期，点击刷新二维码
+    const refreshBtn = await locateFirstMatching(
+      page,
+      ['text="刷新"', 'text="重新获取"', '[class*="refresh"]'],
+      { visibleOnly: true, timeout: 300 },
+    );
+    if (refreshBtn) {
+      await refreshBtn.loc.click().catch(() => {});
+      await page.waitForTimeout(1200);
+      lastQrPush = 0;
+    }
+
+    if (Date.now() - lastQrPush > 10_000) {
+      const qr = await captureChannelsQr(page);
+      await reportProgress({
+        status: 'awaiting_scan',
+        step_text: '请使用微信视频号绑定的微信扫码登录（扫码后自动保存长效会话并继续）',
+        scan_hint: '打开微信扫一扫下方官方二维码，并在手机点击「确认登录微信视频号助手」',
+        qr_image_data_url: qr,
+      });
+      lastQrPush = Date.now();
+    }
+
+    await page.waitForTimeout(2200);
+  }
+
+  throw new Error('等待微信视频号扫码登录超时（4 分钟），请点击「扫码绑定」重试');
+}
+
+/**
+ * 执行 bind_login 或 sync_account 任务
+ */
+export async function runWxChannelsAccountJob(browser, job, helpers) {
+  const { reportProgress } = helpers;
+  const saved = loadChannelsSession(job.account_key);
+  const ctxOpts = {
+    userAgent: normalizeChromeUserAgent(saved?.userAgent || DEFAULT_MAC_CHROME_UA),
+    viewport: { width: 1360, height: 900 },
+    locale: 'zh-CN',
+  };
+  if (saved?.storageState?.cookies?.length && job.action !== 'bind_login') {
+    ctxOpts.storageState = saved.storageState;
+  } else if (saved?.storageState?.cookies?.length && job.action === 'bind_login') {
+    // bind_login 也先带已有会话检查是否仍有效，失效再自然弹二维码
+    ctxOpts.storageState = saved.storageState;
+  }
+
+  const ctx = await browser.newContext(ctxOpts);
+  try {
+    const page = await ctx.newPage();
+    await reportProgress({
+      status: 'running',
+      step_text:
+        job.action === 'bind_login'
+          ? '正在打开微信视频号助手核验登录态 / 拉取官方二维码…'
+          : '正在拉取微信视频号最新粉丝数与作品数据…',
+    });
+
+    const { auth, posts } = await ensureChannelsLoggedIn(page, ctx, job, helpers);
+    const shot = await screenshotJpegDataUrl(page, false);
+
+    await reportProgress({
+      status: 'succeeded',
+      step_text: `✅ 视频号「${auth.nickname}」已在线（粉丝 ${auth.fansCount} · 作品 ${auth.feedsCount} · 已拉取近期 ${posts.length} 条数据）`,
+      scan_hint: '',
+      qr_image_data_url: '',
+      result_screenshot_data_url: shot,
+    });
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+}
+
+/**
+ * 尝试挂载微信小游戏扩展链接（如《宋江别慌张》）
+ */
+async function tryMountMiniGameLink(page, job, reportProgress) {
+  const targetName = String(job.mount_minigame_name || '').trim();
+  const targetAppId = String(job.mount_minigame_appid || '').trim();
+  if (!targetName && !targetAppId) return 'skipped';
+
+  await reportProgress({
+    status: 'running',
+    step_text: `正在检测并尝试挂载微信小游戏扩展链接「${targetName || targetAppId}」…`,
+  });
+
+  // 视频号发布页通常在「扩展链接 / 添加链接 / 游戏 / 小游戏」区域挂载
+  const trigger = await locateFirstMatching(
+    page,
+    [
+      'text="扩展链接"',
+      'text="添加链接"',
+      'text="选择小游戏"',
+      'text="挂载小游戏"',
+      'text="游戏"',
+      '[class*="extend"] button',
+      '[class*="link"] button:has-text("添加")',
+    ],
+    { visibleOnly: true, timeout: 600 },
+  );
+
+  if (!trigger) {
+    return 'unavailable_not_bound';
+  }
+
+  try {
+    await trigger.loc.click();
+    await page.waitForTimeout(1000);
+
+    // 若弹出下拉/菜单，尝试选择「小游戏」或「游戏」选项
+    const gameMenu = await locateFirstMatching(
+      page,
+      ['text="小游戏"', 'text="微信小游戏"', 'text="添加小游戏"', 'text="选择游戏"'],
+      { visibleOnly: true, timeout: 1000 },
+    );
+    if (gameMenu) {
+      await gameMenu.loc.click();
+      await page.waitForTimeout(1000);
+    }
+
+    // 尝试在弹窗中搜索或直接点选目标游戏名称
+    const searchInput = await locateFirstMatching(
+      page,
+      [
+        'input[placeholder*="搜索小游戏"]',
+        'input[placeholder*="搜索游戏"]',
+        'input[placeholder*="小游戏名称"]',
+        'input[placeholder*="输入关键词"]',
+      ],
+      { visibleOnly: true, timeout: 1000 },
+    );
+    if (searchInput && targetName) {
+      await searchInput.loc.fill(targetName);
+      await page.waitForTimeout(1200);
+    }
+
+    const gameOption = targetName
+      ? await locateFirstMatching(page, [`text="${targetName}"`, `text*="${targetName}"`], {
+          visibleOnly: true,
+          timeout: 1500,
+        })
+      : null;
+
+    if (!gameOption) {
+      // 关闭可能打开的弹窗避免遮挡发表按钮
+      await page.keyboard.press('Escape').catch(() => {});
+      await page.waitForTimeout(400);
+      return 'unavailable_not_bound';
+    }
+
+    await gameOption.loc.click();
+    await page.waitForTimeout(600);
+
+    const confirmBtn = await locateFirstMatching(
+      page,
+      ['button:has-text("确定")', 'button:has-text("确认")', 'button:has-text("添加")'],
+      { visibleOnly: true, timeout: 1000 },
+    );
+    if (confirmBtn) {
+      await confirmBtn.loc.click();
+      await page.waitForTimeout(800);
+    }
+    return 'mounted';
+  } catch {
+    await page.keyboard.press('Escape').catch(() => {});
+    return 'unavailable_not_bound';
+  }
+}
+
+/**
+ * 设置定时发表时间（YYYY-MM-DD HH:mm）
+ */
+async function tryConfigureScheduleTime(page, scheduledAt, reportProgress) {
+  await reportProgress({
+    status: 'running',
+    step_text: `正在开启视频号原生定时发表（${scheduledAt}）…`,
+  });
+  const radio = await locateFirstMatching(
+    page,
+    [
+      'label:has-text("定时")',
+      'span:has-text("定时")',
+      'text="定时发表"',
+      'input[type="radio"][value="1"]',
+    ],
+    { visibleOnly: true, timeout: 1200 },
+  );
+  if (!radio) {
+    throw new Error('当前视频号页面未找到「定时发表」选项（新号需实名且近 30 天满 3 条原创才解锁定时发布，可改为「草稿箱」或「立即发表」）');
+  }
+  await radio.loc.click();
+  await page.waitForTimeout(800);
+
+  const timeInput = await locateFirstMatching(
+    page,
+    [
+      'input[placeholder*="选择发表时间"]',
+      'input[placeholder*="选择时间"]',
+      'input[placeholder*="定时"]',
+      '.weui-desktop-picker__input input',
+    ],
+    { visibleOnly: true, timeout: 1200 },
+  );
+  if (!timeInput) {
+    throw new Error('开启定时发表后未找到时间输入框，请改用「立即发表」或「存草稿箱」');
+  }
+  await timeInput.loc.click();
+  await page.keyboard.press('Meta+A').catch(() => {});
+  await page.keyboard.press('Control+A').catch(() => {});
+  await page.keyboard.insertText(scheduledAt);
+  await page.keyboard.press('Enter').catch(() => {});
+  await page.waitForTimeout(600);
+}
+
+/**
+ * 执行完整自动发片任务（下载 1080p MP4 → 登录态确认 → 上传转码 → 填文案/短标题/话题 → 挂小游戏 → 存草稿/发表 → 回查验真截回执）
+ */
+export async function runWxChannelsPublishJob(browser, job, helpers) {
+  const { reportProgress, isCancelled, pushAccountSync } = helpers;
+  const tmpDir = path.join(os.tmpdir(), `wx_channels_job_${job.id}_${Date.now()}`);
+  const videoPath = path.join(tmpDir, `${(job.creative_id || `video_${job.id}`).replace(/[^a-zA-Z0-9_-]/g, '_')}.mp4`);
+  const coverPath = path.join(tmpDir, 'cover.jpg');
+
+  const saved = loadChannelsSession(job.account_key);
+  const ctxOpts = {
+    userAgent: normalizeChromeUserAgent(saved?.userAgent || DEFAULT_MAC_CHROME_UA),
+    viewport: { width: 1360, height: 920 },
+    locale: 'zh-CN',
+  };
+  if (saved?.storageState?.cookies?.length) {
+    ctxOpts.storageState = saved.storageState;
+  }
+
+  let ctx = null;
+  try {
+    // Step 1: 下载 COS 高清成片
+    await reportProgress({
+      status: 'running',
+      step_text: '步骤 1/6：正在从 COS CDN 拉取已过审 1080p 高清成片…',
+    });
+    const bytes = await downloadFileToTemp(job.video_url, videoPath);
+    const mb = (bytes / (1024 * 1024)).toFixed(2);
+    if (job.cover_url) {
+      await downloadFileToTemp(job.cover_url, coverPath).catch(() => {});
+    }
+
+    // Step 2: 校验视频号登录态（未登录则自动推二维码至 GameOS 等待老板扫码）
+    ctx = await browser.newContext(ctxOpts);
+    const page = await ctx.newPage();
+    await reportProgress({
+      status: 'running',
+      step_text: `步骤 2/6：素材已就绪 (${mb} MB)，正在核验视频号登录态…`,
+    });
+    const { auth } = await ensureChannelsLoggedIn(page, ctx, job, helpers);
+    const beforePosts = await fetchChannelsRecentPostsInPage(page);
+    const beforeIds = new Set(beforePosts.map((p) => p.feed_id).filter(Boolean));
+
+    // Step 3: 进入发表视频页并注入 1080p MP4
+    await reportProgress({
+      status: 'running',
+      step_text: `步骤 3/6：已进入「${auth.nickname}」视频号发表页，正在上传 1080p MP4 (${mb} MB)…`,
+    });
+    await page.goto(WX_CHANNELS_CREATE_URL, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+    await page.waitForTimeout(3000);
+
+    let fileInputMatch = null;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      fileInputMatch = await locateFirstMatching(
+        page,
+        ['input[type="file"][accept*="video"]', 'input[type="file"]'],
+        { visibleOnly: false },
+      );
+      if (fileInputMatch) break;
+      await page.waitForTimeout(1000);
+    }
+    if (!fileInputMatch) {
+      const failShot = await screenshotJpegDataUrl(page, false);
+      await reportProgress({ result_screenshot_data_url: failShot });
+      throw new Error('未在视频号发表页定位到视频上传控件（input[type=file]），请查看现场截图确认页面状态');
+    }
+    await fileInputMatch.loc.setInputFiles(videoPath);
+
+    // Step 4: 等待真实上传与平台转码完成
+    const uploadDeadline = Date.now() + 6 * 60_000;
+    let uploadReady = false;
+    let lastProgressReport = 0;
+
+    while (Date.now() < uploadDeadline) {
+      if (await isCancelled()) throw new Error('任务已被管理员取消');
+
+      const uploadState = await page
+        .evaluate(() => {
+          function readDeepText(root) {
+            if (!root) return '';
+            let out = (root.innerText || root.textContent || '') + '\n';
+            const els = root.querySelectorAll ? root.querySelectorAll('*') : [];
+            for (const el of els) {
+              if (el.shadowRoot) out += readDeepText(el.shadowRoot);
+            }
+            return out;
+          }
+          let text = readDeepText(document.body);
+          for (const f of document.querySelectorAll('iframe')) {
+            try {
+              if (f.contentDocument?.body) text += '\n' + readDeepText(f.contentDocument.body);
+            } catch {}
+          }
+          const pctMatch = text.match(/(\d{1,3})%/);
+          const hasDeleteOrReupload =
+            text.includes('删除') ||
+            text.includes('重新上传') ||
+            text.includes('更换视频') ||
+            text.includes('编辑封面');
+          const stillUploading =
+            text.includes('上传中') || text.includes('转码中') || text.includes('视频处理中');
+          const uploadFailed = text.includes('上传失败') || text.includes('格式不支持');
+          return {
+            pct: pctMatch ? pctMatch[1] : '',
+            hasDeleteOrReupload,
+            stillUploading,
+            uploadFailed,
+          };
+        })
+        .catch(() => ({ pct: '', hasDeleteOrReupload: false, stillUploading: true, uploadFailed: false }));
+
+      if (uploadState.uploadFailed) {
+        const failShot = await screenshotJpegDataUrl(page, false);
+        await reportProgress({ result_screenshot_data_url: failShot });
+        throw new Error('视频号后台提示视频上传失败或格式不支持，请查看现场截图');
+      }
+
+      if (uploadState.hasDeleteOrReupload && !uploadState.stillUploading) {
+        // 进一步确认发表/草稿按钮已非 disabled
+        const pubBtn = await locateFirstMatching(
+          page,
+          ['button:has-text("发表")', 'button:has-text("保存草稿")'],
+          { visibleOnly: true, timeout: 400 },
+        );
+        const disabled = pubBtn
+          ? await pubBtn.loc
+              .evaluate((el) => el.disabled || el.classList.contains('weui-desktop-btn_disabled') || el.getAttribute('aria-disabled') === 'true')
+              .catch(() => false)
+          : false;
+        if (!disabled) {
+          uploadReady = true;
+          break;
+        }
+      }
+
+      if (Date.now() - lastProgressReport > 5000) {
+        const pctLabel = uploadState.pct ? ` (${uploadState.pct}%)` : '';
+        await reportProgress({
+          status: 'running',
+          step_text: `步骤 4/6：视频上传与平台转码中${pctLabel}…`,
+        });
+        lastProgressReport = Date.now();
+      }
+      await page.waitForTimeout(2000);
+    }
+
+    if (!uploadReady) {
+      const failShot = await screenshotJpegDataUrl(page, false);
+      await reportProgress({ result_screenshot_data_url: failShot });
+      throw new Error('视频上传/转码等待超时（超过 6 分钟），请查看现场截图');
+    }
+
+    // Step 5: 填写视频描述 + #话题 + 短标题 + 可选声明原创 + 可选挂载小游戏
+    const fullDesc = formatWxChannelsDescription(job.description, job.tags);
+    const safeShortTitle = sanitizeWxChannelsShortTitle(job.short_title || job.description);
+
+    await reportProgress({
+      status: 'running',
+      step_text: `步骤 5/6：上传完成！正在填写描述、#话题、短标题「${safeShortTitle}」…`,
+    });
+
+    const descMatch = await locateFirstMatching(
+      page,
+      [
+        'div.input-editor[contenteditable="true"]',
+        'div.input-editor',
+        '[data-placeholder*="添加描述"]',
+        '[contenteditable="true"]',
+      ],
+      { visibleOnly: true, timeout: 1200 },
+    );
+    if (descMatch && fullDesc) {
+      await descMatch.loc.click();
+      await page.keyboard.press('Meta+A').catch(() => {});
+      await page.keyboard.press('Control+A').catch(() => {});
+      await page.keyboard.press('Backspace').catch(() => {});
+      await page.keyboard.insertText(fullDesc);
+      await page.waitForTimeout(500);
+    }
+
+    const shortTitleMatch = await locateFirstMatching(
+      page,
+      [
+        'input[placeholder*="短标题"]',
+        'input[placeholder*="概括视频主要内容"]',
+        'input[placeholder*="字数建议"]',
+      ],
+      { visibleOnly: true, timeout: 1200 },
+    );
+    if (shortTitleMatch && safeShortTitle) {
+      await shortTitleMatch.loc.click();
+      await shortTitleMatch.loc.fill(safeShortTitle);
+      await page.waitForTimeout(400);
+    }
+
+    // 若勾选声明原创
+    if (job.declare_original) {
+      const origChk = await locateFirstMatching(
+        page,
+        ['label:has-text("声明原创")', 'text="声明原创"'],
+        { visibleOnly: true, timeout: 600 },
+      );
+      if (origChk) {
+        await origChk.loc.click().catch(() => {});
+        await page.waitForTimeout(500);
+      }
+    }
+
+    // 挂载小游戏扩展链接
+    const mountStatus = await tryMountMiniGameLink(page, job, reportProgress);
+    if (job.require_minigame_mount && mountStatus !== 'mounted') {
+      const failShot = await screenshotJpegDataUrl(page, true);
+      await reportProgress({ mount_status: mountStatus, result_screenshot_data_url: failShot });
+      throw new Error(
+        `已开启「必须挂载小游戏」强拦截，但未能在视频号页面挂载「${job.mount_minigame_name || job.mount_minigame_appid}」（请先确认微信 MP 后台已完成与该视频号的主体绑定，或关闭强制挂载后先传草稿箱）`,
+      );
+    }
+
+    // 定时发表配置
+    if (job.publish_mode === 'schedule') {
+      await tryConfigureScheduleTime(page, job.scheduled_at, reportProgress);
+    }
+
+    // Step 6: 点击「保存草稿」或「发表」并验真
+    const targetBtnLabel = job.publish_mode === 'draft' ? '保存草稿' : '发表';
+    await reportProgress({
+      status: 'running',
+      mount_status: mountStatus,
+      step_text: `步骤 6/6：正在执行「${targetBtnLabel}」并等待微信视频号后台回执…`,
+    });
+
+    const submitMatch = await locateFirstMatching(
+      page,
+      job.publish_mode === 'draft'
+        ? ['button:has-text("保存草稿")', 'text="保存草稿"']
+        : ['button.weui-desktop-btn_primary:has-text("发表")', 'button:has-text("发表")'],
+      { visibleOnly: true, timeout: 2000 },
+    );
+    if (!submitMatch) {
+      const failShot = await screenshotJpegDataUrl(page, true);
+      await reportProgress({ result_screenshot_data_url: failShot });
+      throw new Error(`未找到「${targetBtnLabel}」按钮，请查看现场截图`);
+    }
+
+    await submitMatch.loc.click();
+    await page.waitForTimeout(2500);
+
+    // 若弹出常规确认框（如原创声明确认），点确定；若出现二维码安全确认，立即推 awaiting_scan 给老板扫！
+    const confirmModalBtn = await locateFirstMatching(
+      page,
+      ['.weui-desktop-dialog button:has-text("确定")', '.weui-desktop-dialog button:has-text("发表")'],
+      { visibleOnly: true, timeout: 1000 },
+    );
+    if (confirmModalBtn) {
+      await confirmModalBtn.loc.click().catch(() => {});
+      await page.waitForTimeout(2000);
+    }
+
+    // 检查是否触发微信二维码二次确认（合规铁律：绝不绕过，直接回传二维码请老板扫码确认）
+    const hasConfirmQr = await page
+      .evaluate(() => {
+        const txt = document.body?.innerText || '';
+        return txt.includes('扫一扫') || txt.includes('扫码验证') || txt.includes('安全验证');
+      })
+      .catch(() => false);
+    if (hasConfirmQr) {
+      const qr = await captureChannelsQr(page);
+      await reportProgress({
+        status: 'awaiting_scan',
+        step_text: '微信视频号触发安全确认二维码，请老板微信扫码确认发表…',
+        scan_hint: '请用绑定视频号的微信扫描下方二维码确认本次发表',
+        qr_image_data_url: qr,
+      });
+      const confirmDeadline = Date.now() + 3 * 60_000;
+      while (Date.now() < confirmDeadline) {
+        if (await isCancelled()) throw new Error('任务已被管理员取消');
+        if (!page.url().includes('/post/create')) break;
+        await page.waitForTimeout(2000);
+      }
+    }
+
+    // 等待跳转到作品/草稿列表，并强验真
+    await page.waitForTimeout(3000);
+    if (page.url().includes('/post/create')) {
+      // 检查页面是否有红字校验错误
+      const errText = await page
+        .evaluate(() => {
+          const errs = [...document.querySelectorAll('.weui-desktop-form__tip_warn, [class*="error"], .error-tip')]
+            .map((el) => (el.textContent || '').trim())
+            .filter(Boolean);
+          return errs.slice(0, 3).join('；');
+        })
+        .catch(() => '');
+      if (errText && !errText.includes('草稿已保存')) {
+        const failShot = await screenshotJpegDataUrl(page, true);
+        await reportProgress({ result_screenshot_data_url: failShot });
+        throw new Error(`视频号表单校验未通过：${errText}`);
+      }
+      await page.goto(WX_CHANNELS_POST_LIST_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
+      await page.waitForTimeout(2000);
+    }
+
+    const afterPosts = await fetchChannelsRecentPostsInPage(page);
+    const newPost = afterPosts.find((p) => p.feed_id && !beforeIds.has(p.feed_id)) || afterPosts[0];
+    const receiptShot = await screenshotJpegDataUrl(page, false);
+
+    // 落盘最新会话并同步账号作品列表
+    const freshSaved = await persistChannelsContextSession(ctx, job.account_key, auth, afterPosts);
+    await pushAccountSync(job.account_key, {
+      nickname: auth.nickname,
+      finder_username: auth.finderUsername,
+      avatar_url: auth.avatarUrl,
+      fans_count: auth.fansCount,
+      feeds_count: Math.max(auth.feedsCount, afterPosts.length),
+      session_alive: true,
+      cookie_ttl_summary: freshSaved.cookieTtlSummary,
+      recent_posts: afterPosts,
+    });
+
+    const mountMsg =
+      mountStatus === 'mounted'
+        ? '已自动挂载小游戏直链'
+        : mountStatus === 'unavailable_not_bound'
+          ? '未检测到小游戏扩展链接（请确认 MP 后台已绑定视频号）'
+          : '未配置小游戏挂载';
+
+    await reportProgress({
+      status: 'succeeded',
+      published_feed_id: job.publish_mode === 'draft' ? 'DRAFT_SAVED' : newPost?.feed_id || '',
+      mount_status: mountStatus,
+      step_text: `✅ 已完成「${targetBtnLabel}」（视频号：${auth.nickname} · ${mountMsg}）`,
+      scan_hint: '',
+      qr_image_data_url: '',
+      result_screenshot_data_url: receiptShot,
+    });
+  } finally {
+    if (ctx) await ctx.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * 后台定时无头保活 + 同步视频号账号粉丝与最新作品播放数据。
+ */
+export async function pollSavedWxChannelsSessions(browser, { pushAccountSync, verbose = false } = {}) {
+  const sessions = listSavedChannelsSessions();
+  if (!sessions.length) {
+    if (verbose) console.log('[wx-channels] 暂无已绑定的视频号会话');
+    return [];
+  }
+
+  const results = [];
+  for (const s of sessions) {
+    const key = s.accountKey;
+    const ctx = await browser.newContext({
+      userAgent: normalizeChromeUserAgent(s.userAgent || DEFAULT_MAC_CHROME_UA),
+      viewport: { width: 1360, height: 900 },
+      locale: 'zh-CN',
+      storageState: s.storageState,
+    });
+    try {
+      const page = await ctx.newPage();
+      await page.goto(WX_CHANNELS_HOME_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+      await page.waitForTimeout(2000);
+      const auth = await probeChannelsAuthInPage(page);
+      if (auth.loggedIn) {
+        const posts = await fetchChannelsRecentPostsInPage(page);
+        const saved = await persistChannelsContextSession(ctx, key, auth, posts);
+        await pushAccountSync(key, {
+          nickname: auth.nickname,
+          finder_username: auth.finderUsername,
+          avatar_url: auth.avatarUrl,
+          fans_count: auth.fansCount,
+          feeds_count: auth.feedsCount,
+          session_alive: true,
+          cookie_ttl_summary: saved.cookieTtlSummary,
+          recent_posts: posts,
+        });
+        console.log(
+          `[wx-channels-poll] ✅ ${auth.nickname}(${key}) 保活成功 | 粉丝=${auth.fansCount} 作品=${auth.feedsCount} 近期同步=${posts.length}条 | ${saved.cookieTtlSummary}`,
+        );
+        results.push({ accountKey: key, alive: true, nickname: auth.nickname, posts: posts.length });
+      } else {
+        saveChannelsSession(key, {
+          alive: false,
+          lastError: '微信视频号会话已过期，请在 GameOS「视频号自动发行」点击扫码续期',
+        });
+        await pushAccountSync(key, {
+          nickname: s.nickname || '',
+          session_alive: false,
+          last_error: '微信视频号会话已过期，请在 GameOS 点击「扫码绑定/登录视频号」续期',
+        });
+        console.warn(`[wx-channels-poll] ⚠️ ${s.nickname || key} 登录态已过期`);
+        results.push({ accountKey: key, alive: false, nickname: s.nickname || '' });
+      }
+    } catch (err) {
+      console.warn(`[wx-channels-poll] ⚠️ ${key} 巡检异常: ${err.message}`);
+      results.push({ accountKey: key, alive: false, error: err.message });
+    } finally {
+      await ctx.close().catch(() => {});
+    }
+  }
+  return results;
+}

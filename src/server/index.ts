@@ -34,6 +34,7 @@ import { ensureGameReleaseTables } from './game-release';
 import { ensureFactTables } from './fact-tables';
 import { ensureGovernanceTables } from './data-governance';
 import { ensurePublishingTables } from './publishing-db';
+import { ensureWxChannelsTables } from './wx-channels-db';
 import { ensurePlayerFeedbackTables } from './player-feedback';
 import { findAnalyticsGame } from './config/analytics-games';
 import { initSnapshotStorage } from './snapshot-db';
@@ -212,6 +213,7 @@ async function start(): Promise<void> {
     await ensureFactTables();
     await ensureGovernanceTables();
     await ensurePublishingTables();
+    await ensureWxChannelsTables();
     await ensurePlayerFeedbackTables();
   } catch (error) {
     app.log.error(error, '存储初始化失败');

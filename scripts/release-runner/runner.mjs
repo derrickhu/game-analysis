@@ -40,6 +40,12 @@ import {
   waitForWechatVersionPageReady,
 } from './wx-mp-session.mjs';
 import { collectWechatFeedbackForSession } from './wx-feedback-collector.mjs';
+import {
+  WX_CHANNELS_SESSION_DIR,
+  pollSavedWxChannelsSessions,
+  runWxChannelsAccountJob,
+  runWxChannelsPublishJob,
+} from './wx-channels-publisher.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER_VERSION = '1.0.0';
@@ -93,9 +99,11 @@ function resolveApiConfig() {
 const API = resolveApiConfig();
 const WX_MP_POLL_INTERVAL_MS = Math.max(60_000, Number(process.env.WX_MP_POLL_INTERVAL_MS || 3 * 60_000));
 const WX_FEEDBACK_POLL_INTERVAL_MS = Math.max(5 * 60_000, Number(process.env.WX_FEEDBACK_POLL_INTERVAL_MS || 30 * 60_000));
+const WX_CHANNELS_POLL_INTERVAL_MS = Math.max(3 * 60_000, Number(process.env.WX_CHANNELS_POLL_INTERVAL_MS || 10 * 60_000));
 let busyJobId = null;
 let wxMpPolling = false;
 let wxFeedbackPolling = false;
+let wxChannelsPolling = false;
 let lastWakeWatchAt = Date.now();
 let sharedContext = null;
 let headlessBrowser = null;
@@ -2220,6 +2228,95 @@ async function syncFeedbackForSavedWechatGames({ targetGameKey = '', verbose = f
   }
 }
 
+async function pushWxChannelsAccountSync(accountKey, payload) {
+  try {
+    return await apiReq('POST', '/api/publishing/channels/runner/account-sync', {
+      runner_id: RUNNER_ID,
+      account_key: accountKey,
+      ...payload,
+    });
+  } catch (err) {
+    console.warn(`[wx-channels] 同步账号 ${accountKey} 状态失败: ${err.message}`);
+    return null;
+  }
+}
+
+async function reportWxChannelsProgress(jobId, patch) {
+  try {
+    const res = await apiReq('POST', `/api/publishing/channels/runner/jobs/${jobId}/progress`, {
+      runner_id: RUNNER_ID,
+      ...patch,
+    });
+    return res.job || null;
+  } catch (err) {
+    console.warn(`[wx-channels] 上报任务 #${jobId} 进度失败: ${err.message}`);
+    return null;
+  }
+}
+
+async function isWxChannelsJobCancelled(jobId) {
+  try {
+    const res = await apiReq('GET', `/api/publishing/channels/jobs/${jobId}`);
+    return res?.job?.status === 'cancelled';
+  } catch {
+    return false;
+  }
+}
+
+async function pollWxChannelsBackground({ verbose = false } = {}) {
+  if (wxChannelsPolling) return [];
+  wxChannelsPolling = true;
+  try {
+    const browser = await ensureHeadlessBrowser();
+    return await pollSavedWxChannelsSessions(browser, {
+      pushAccountSync: pushWxChannelsAccountSync,
+      verbose,
+    });
+  } catch (err) {
+    console.warn(`[wx-channels-poll] 后台巡检异常: ${err.message}`);
+    return [];
+  } finally {
+    wxChannelsPolling = false;
+  }
+}
+
+async function processWxChannelsJob(job) {
+  busyJobId = job.id;
+  await sendHeartbeat();
+  console.log(
+    `[wx-channels] ▶ Claimed job #${job.id}: action=${job.action} account=${job.account_key} game=${job.game_key} mode=${job.publish_mode}`,
+  );
+  const helpers = {
+    reportProgress: (patch) => reportWxChannelsProgress(job.id, patch),
+    isCancelled: () => isWxChannelsJobCancelled(job.id),
+    pushAccountSync: pushWxChannelsAccountSync,
+  };
+  try {
+    const browser = await ensureWxInteractiveBrowser();
+    if (job.action === 'bind_login' || job.action === 'sync_account') {
+      await runWxChannelsAccountJob(browser, job, helpers);
+    } else {
+      await runWxChannelsPublishJob(browser, job, helpers);
+    }
+    console.log(`[wx-channels] ✅ Job #${job.id} completed!`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`[wx-channels] ❌ Job #${job.id} failed: ${msg}`);
+    if (!(await isWxChannelsJobCancelled(job.id))) {
+      await reportWxChannelsProgress(job.id, {
+        status: 'failed',
+        step_text: `执行失败：${msg.slice(0, 180)}`,
+        scan_hint: '',
+        qr_image_data_url: '',
+        error_message: msg,
+      });
+    }
+  } finally {
+    busyJobId = null;
+    await sendHeartbeat();
+  }
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   if (argv.includes('--login')) {
@@ -2235,6 +2332,11 @@ async function main() {
     if (headlessBrowser) await headlessBrowser.close().catch(() => {});
     return;
   }
+  if (argv.includes('--wx-channels-status')) {
+    await pollWxChannelsBackground({ verbose: true });
+    if (headlessBrowser) await headlessBrowser.close().catch(() => {});
+    return;
+  }
   if (argv.includes('--wx-feedback')) {
     const gameArg = argv.find((a) => a !== '--wx-feedback' && !a.startsWith('-')) || '';
     const resolved = gameArg ? findStudioWxGame(gameArg)?.gameKey || gameArg : '';
@@ -2243,12 +2345,13 @@ async function main() {
   }
 
   console.log('══════════════════════════════════════════════════════════════');
-  console.log(`🚀 LuckyGua 双端发版执行器已启动 (runner_id=${RUNNER_ID})`);
+  console.log(`🚀 LuckyGua 双端发版 + 视频号全流程发行执行器已启动 (runner_id=${RUNNER_ID})`);
   console.log(`   后端地址: ${API.baseUrl}`);
-  console.log(`   支持平台: ${PLATFORMS.join(', ')}`);
+  console.log(`   支持平台: ${PLATFORMS.join(', ')}, wx_channels`);
   console.log(`   Chrome:   ${fs.existsSync(CHROME_PATH) ? CHROME_PATH : 'Playwright default'}`);
   console.log(`   抖音 Profile: ${PROFILE_DIR}`);
   console.log(`   微信会话仓:   ${WX_MP_SESSION_DIR} (每 ${Math.round(WX_MP_POLL_INTERVAL_MS / 60000)} 分钟保活 · 每 ${Math.round(WX_FEEDBACK_POLL_INTERVAL_MS / 60000)} 分钟拉取游戏圈与用户反馈)`);
+  console.log(`   视频号会话仓: ${WX_CHANNELS_SESSION_DIR} (每 ${Math.round(WX_CHANNELS_POLL_INTERVAL_MS / 60000)} 分钟保活与同步播放数据)`);
   console.log('══════════════════════════════════════════════════════════════');
 
   await sendHeartbeat();
@@ -2257,6 +2360,10 @@ async function main() {
   setTimeout(() => {
     void pollSavedWechatMpSessions().catch(() => {});
   }, 15_000);
+  // 启动 25 秒后首轮静默保活并同步已绑定的微信视频号会话与作品播放数据
+  setTimeout(() => {
+    void pollWxChannelsBackground().catch(() => {});
+  }, 25_000);
   // 启动 45 秒后首轮静默拉取游戏圈与用户反馈，之后每 30 分钟自动拉取入库并触发 AI 价值筛选
   setTimeout(() => {
     void syncFeedbackForSavedWechatGames().catch(() => {});
@@ -2268,16 +2375,20 @@ async function main() {
     void pollSavedWechatMpSessions().catch(() => {});
   }, WX_MP_POLL_INTERVAL_MS);
   setInterval(() => {
+    void pollWxChannelsBackground().catch(() => {});
+  }, WX_CHANNELS_POLL_INTERVAL_MS);
+  setInterval(() => {
     void syncFeedbackForSavedWechatGames().catch(() => {});
   }, WX_FEEDBACK_POLL_INTERVAL_MS);
-  // 休眠唤醒立即抢救保活：若 macOS 休眠导致时钟跳变 > 90 秒，醒来第一时间立刻刷新所有微信 MP Cookie 与官方助手会话
+  // 休眠唤醒立即抢救保活：若 macOS 休眠导致时钟跳变 > 90 秒，醒来第一时间立刻刷新所有微信 MP / 视频号会话
   setInterval(() => {
     const now = Date.now();
     const gap = now - lastWakeWatchAt;
     lastWakeWatchAt = now;
     if (gap > 90_000) {
-      console.log(`[runner] ⏰ 检测到系统休眠唤醒（间隔 ${Math.round(gap / 1000)}s），立即抢救保活全部微信会话…`);
+      console.log(`[runner] ⏰ 检测到系统休眠唤醒（间隔 ${Math.round(gap / 1000)}s），立即抢救保活全部微信与视频号会话…`);
       void pollSavedWechatMpSessions().catch(() => {});
+      void pollWxChannelsBackground().catch(() => {});
       void keepaliveAllBoundGames().catch(() => {});
     }
   }, 15_000);
@@ -2295,6 +2406,14 @@ async function main() {
         });
         if (res && res.ok && res.job) {
           await processJob(res.job);
+          continue;
+        }
+        // 认领微信视频号自动发行 / 扫码绑定任务
+        const chRes = await apiReq('POST', '/api/publishing/channels/runner/claim', {
+          runner_id: RUNNER_ID,
+        }).catch(() => null);
+        if (chRes && chRes.ok && chRes.job) {
+          await processWxChannelsJob(chRes.job);
           continue;
         }
       }

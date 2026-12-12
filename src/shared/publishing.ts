@@ -544,3 +544,100 @@ export interface PublishingDecisionCardRecord {
   created_at: number;
   updated_at: number;
 }
+
+// ── 微信视频号 AI 原生全流程自动发行管线协议 ───────────────────────────────────
+
+export type WxChannelsJobAction = 'bind_login' | 'sync_account' | 'publish_video';
+
+export type WxChannelsPublishMode = 'draft' | 'publish_now' | 'schedule';
+
+export type WxChannelsJobStatus =
+  | 'pending_review'
+  | 'queued'
+  | 'running'
+  | 'awaiting_scan'
+  | 'succeeded'
+  | 'failed'
+  | 'rejected'
+  | 'cancelled';
+
+export interface WxChannelsPostSummary {
+  feed_id: string;
+  title: string;
+  description: string;
+  create_time: number;
+  status_label: string;
+  play_count: number;
+  like_count: number;
+  comment_count: number;
+  forward_count: number;
+  fav_count: number;
+  cover_url?: string;
+}
+
+export interface WxChannelsAccountRecord {
+  account_key: string;
+  nickname: string;
+  finder_username: string;
+  avatar_url: string;
+  fans_count: number;
+  feeds_count: number;
+  session_alive: boolean;
+  runner_id: string;
+  cookie_ttl_summary: string;
+  recent_posts: WxChannelsPostSummary[];
+  last_synced_at: number;
+  last_alive_at: number | null;
+  last_error: string;
+  updated_at: number;
+}
+
+export interface WxChannelsPublishJobRecord {
+  id: number;
+  game_key: string;
+  account_key: string;
+  creative_id: string;
+  action: WxChannelsJobAction;
+  publish_mode: WxChannelsPublishMode;
+  scheduled_at: string;
+  video_url: string;
+  cover_url: string;
+  short_title: string;
+  description: string;
+  tags: string[];
+  gift_code: string;
+  pinned_comment: string;
+  mount_minigame_name: string;
+  mount_minigame_appid: string;
+  require_minigame_mount: boolean;
+  declare_original: boolean;
+  status: WxChannelsJobStatus;
+  runner_id: string;
+  step_text: string;
+  scan_hint: string;
+  qr_image_data_url: string;
+  result_screenshot_data_url: string;
+  published_feed_id: string;
+  mount_status: string;
+  error_message: string;
+  reviewed_by: string;
+  review_note: string;
+  reviewed_at: number | null;
+  created_at: number;
+  updated_at: number;
+  finished_at: number | null;
+}
+
+export interface WxChannelsOverviewResponse {
+  ok: true;
+  runner_online: boolean;
+  online_runners: Array<{
+    runner_id: string;
+    hostname: string;
+    platforms: string[];
+    busy_job_id: number | null;
+    last_heartbeat_at: number;
+  }>;
+  accounts: WxChannelsAccountRecord[];
+  jobs: WxChannelsPublishJobRecord[];
+}

@@ -1,0 +1,755 @@
+import type mysql from 'mysql2/promise';
+
+import { resolveCanonicalGameKey } from '../shared/games';
+import type {
+  WxChannelsAccountRecord,
+  WxChannelsJobAction,
+  WxChannelsJobStatus,
+  WxChannelsOverviewResponse,
+  WxChannelsPostSummary,
+  WxChannelsPublishJobRecord,
+  WxChannelsPublishMode,
+} from '../shared/publishing';
+import { getMysqlPool, isMysqlMode } from './db';
+import { getRunnerStatusSummary } from './release-runner';
+
+const VALID_ACTIONS = new Set<WxChannelsJobAction>(['bind_login', 'sync_account', 'publish_video']);
+const VALID_MODES = new Set<WxChannelsPublishMode>(['draft', 'publish_now', 'schedule']);
+const VALID_STATUSES = new Set<WxChannelsJobStatus>([
+  'pending_review',
+  'queued',
+  'running',
+  'awaiting_scan',
+  'succeeded',
+  'failed',
+  'rejected',
+  'cancelled',
+]);
+
+const JOB_STALE_TIMEOUT_MS = 18 * 60_000;
+
+let tablesReady = false;
+let tablesPromise: Promise<void> | null = null;
+
+function assertMysql(): void {
+  if (!isMysqlMode()) {
+    throw new Error('视频号自动发行管线仅支持 MySQL 模式');
+  }
+}
+
+function cleanStr(v: unknown, maxLen = 255): string {
+  if (v === undefined || v === null) return '';
+  const s = String(v).trim();
+  return s.length > maxLen ? s.slice(0, maxLen) : s;
+}
+
+function cleanAccountKey(v: unknown): string {
+  const raw = String(v || 'luckygua_official')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '');
+  return (raw || 'luckygua_official').slice(0, 64);
+}
+
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (!raw) return fallback;
+  if (typeof raw === 'object') return raw as T;
+  if (typeof raw !== 'string') return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export async function ensureWxChannelsTables(): Promise<void> {
+  assertMysql();
+  if (tablesReady) return;
+  if (tablesPromise) return tablesPromise;
+  tablesPromise = (async () => {
+    const pool = await getMysqlPool();
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS wx_channels_accounts (
+        account_key VARCHAR(64) NOT NULL PRIMARY KEY,
+        nickname VARCHAR(128) NOT NULL DEFAULT '',
+        finder_username VARCHAR(128) NOT NULL DEFAULT '',
+        avatar_url VARCHAR(512) NOT NULL DEFAULT '',
+        fans_count INT NOT NULL DEFAULT 0,
+        feeds_count INT NOT NULL DEFAULT 0,
+        session_alive TINYINT(1) NOT NULL DEFAULT 0,
+        runner_id VARCHAR(96) NOT NULL DEFAULT '',
+        cookie_ttl_summary VARCHAR(255) NOT NULL DEFAULT '',
+        recent_posts_json MEDIUMTEXT NULL,
+        last_synced_at BIGINT NOT NULL DEFAULT 0,
+        last_alive_at BIGINT NULL,
+        last_error VARCHAR(512) NOT NULL DEFAULT '',
+        updated_at BIGINT NOT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS wx_channels_publish_jobs (
+        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        game_key VARCHAR(32) NOT NULL DEFAULT 'biehuang',
+        account_key VARCHAR(64) NOT NULL DEFAULT 'luckygua_official',
+        creative_id VARCHAR(128) NOT NULL DEFAULT '',
+        action VARCHAR(24) NOT NULL DEFAULT 'publish_video',
+        publish_mode VARCHAR(24) NOT NULL DEFAULT 'draft',
+        scheduled_at VARCHAR(32) NOT NULL DEFAULT '',
+        video_url VARCHAR(512) NOT NULL DEFAULT '',
+        cover_url VARCHAR(512) NOT NULL DEFAULT '',
+        short_title VARCHAR(64) NOT NULL DEFAULT '',
+        description TEXT NOT NULL,
+        tags_json VARCHAR(1024) NOT NULL DEFAULT '[]',
+        gift_code VARCHAR(32) NOT NULL DEFAULT '',
+        pinned_comment TEXT NOT NULL,
+        mount_minigame_name VARCHAR(128) NOT NULL DEFAULT '',
+        mount_minigame_appid VARCHAR(64) NOT NULL DEFAULT '',
+        require_minigame_mount TINYINT(1) NOT NULL DEFAULT 0,
+        declare_original TINYINT(1) NOT NULL DEFAULT 0,
+        status VARCHAR(24) NOT NULL DEFAULT 'pending_review',
+        runner_id VARCHAR(96) NOT NULL DEFAULT '',
+        step_text VARCHAR(255) NOT NULL DEFAULT '',
+        scan_hint VARCHAR(255) NOT NULL DEFAULT '',
+        qr_image_data_url MEDIUMTEXT NULL,
+        result_screenshot_data_url MEDIUMTEXT NULL,
+        published_feed_id VARCHAR(128) NOT NULL DEFAULT '',
+        mount_status VARCHAR(64) NOT NULL DEFAULT '',
+        error_message VARCHAR(1000) NOT NULL DEFAULT '',
+        reviewed_by VARCHAR(64) NOT NULL DEFAULT '',
+        review_note VARCHAR(512) NOT NULL DEFAULT '',
+        reviewed_at BIGINT NULL,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        finished_at BIGINT NULL,
+        INDEX idx_wxch_status_created (status, created_at),
+        INDEX idx_wxch_game_updated (game_key, updated_at),
+        INDEX idx_wxch_creative (game_key, creative_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+    tablesReady = true;
+  })().finally(() => {
+    tablesPromise = null;
+  });
+  return tablesPromise;
+}
+
+function mapAccountRow(row: Record<string, unknown>): WxChannelsAccountRecord {
+  const posts = safeJsonParse<WxChannelsPostSummary[]>(row.recent_posts_json, []);
+  return {
+    account_key: String(row.account_key || 'luckygua_official'),
+    nickname: String(row.nickname || ''),
+    finder_username: String(row.finder_username || ''),
+    avatar_url: String(row.avatar_url || ''),
+    fans_count: Number(row.fans_count || 0),
+    feeds_count: Number(row.feeds_count || 0),
+    session_alive: Boolean(Number(row.session_alive || 0)),
+    runner_id: String(row.runner_id || ''),
+    cookie_ttl_summary: String(row.cookie_ttl_summary || ''),
+    recent_posts: Array.isArray(posts) ? posts : [],
+    last_synced_at: Number(row.last_synced_at || 0),
+    last_alive_at: row.last_alive_at != null ? Number(row.last_alive_at) : null,
+    last_error: String(row.last_error || ''),
+    updated_at: Number(row.updated_at || 0),
+  };
+}
+
+function mapJobRow(
+  row: Record<string, unknown>,
+  opts?: { omitLargeImages?: boolean },
+): WxChannelsPublishJobRecord {
+  const omit = Boolean(opts?.omitLargeImages);
+  const rawTags = safeJsonParse<string[]>(row.tags_json, []);
+  return {
+    id: Number(row.id),
+    game_key: String(row.game_key || 'biehuang'),
+    account_key: String(row.account_key || 'luckygua_official'),
+    creative_id: String(row.creative_id || ''),
+    action: (VALID_ACTIONS.has(row.action as WxChannelsJobAction)
+      ? row.action
+      : 'publish_video') as WxChannelsJobAction,
+    publish_mode: (VALID_MODES.has(row.publish_mode as WxChannelsPublishMode)
+      ? row.publish_mode
+      : 'draft') as WxChannelsPublishMode,
+    scheduled_at: String(row.scheduled_at || ''),
+    video_url: String(row.video_url || ''),
+    cover_url: String(row.cover_url || ''),
+    short_title: String(row.short_title || ''),
+    description: String(row.description || ''),
+    tags: Array.isArray(rawTags) ? rawTags.map((t) => String(t).replace(/^#+/, '').trim()).filter(Boolean) : [],
+    gift_code: String(row.gift_code || ''),
+    pinned_comment: String(row.pinned_comment || ''),
+    mount_minigame_name: String(row.mount_minigame_name || ''),
+    mount_minigame_appid: String(row.mount_minigame_appid || ''),
+    require_minigame_mount: Boolean(Number(row.require_minigame_mount || 0)),
+    declare_original: Boolean(Number(row.declare_original || 0)),
+    status: (VALID_STATUSES.has(row.status as WxChannelsJobStatus)
+      ? row.status
+      : 'pending_review') as WxChannelsJobStatus,
+    runner_id: String(row.runner_id || ''),
+    step_text: String(row.step_text || ''),
+    scan_hint: String(row.scan_hint || ''),
+    qr_image_data_url: omit ? '' : String(row.qr_image_data_url || ''),
+    result_screenshot_data_url: omit ? '' : String(row.result_screenshot_data_url || ''),
+    published_feed_id: String(row.published_feed_id || ''),
+    mount_status: String(row.mount_status || ''),
+    error_message: String(row.error_message || ''),
+    reviewed_by: String(row.reviewed_by || ''),
+    review_note: String(row.review_note || ''),
+    reviewed_at: row.reviewed_at != null ? Number(row.reviewed_at) : null,
+    created_at: Number(row.created_at || 0),
+    updated_at: Number(row.updated_at || 0),
+    finished_at: row.finished_at != null ? Number(row.finished_at) : null,
+  };
+}
+
+async function expireStaleJobs(): Promise<void> {
+  const pool = await getMysqlPool();
+  const now = Date.now();
+  const cutoff = now - JOB_STALE_TIMEOUT_MS;
+  await pool.query(
+    `UPDATE wx_channels_publish_jobs
+        SET status = 'failed',
+            error_message = IF(error_message = '', '执行器超过 18 分钟未回报进度，请确认本机 Runner 在线后重试', error_message),
+            qr_image_data_url = NULL,
+            finished_at = ?,
+            updated_at = ?
+      WHERE status IN ('running', 'awaiting_scan')
+        AND updated_at < ?`,
+    [now, now, cutoff],
+  );
+}
+
+export async function listWxChannelsAccounts(): Promise<WxChannelsAccountRecord[]> {
+  await ensureWxChannelsTables();
+  const pool = await getMysqlPool();
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM wx_channels_accounts ORDER BY updated_at DESC`,
+  );
+  return rows.map((r) => mapAccountRow(r));
+}
+
+export interface UpsertWxChannelsAccountInput {
+  account_key?: string;
+  nickname?: string;
+  finder_username?: string;
+  avatar_url?: string;
+  fans_count?: number;
+  feeds_count?: number;
+  session_alive: boolean;
+  runner_id?: string;
+  cookie_ttl_summary?: string;
+  recent_posts?: WxChannelsPostSummary[];
+  last_error?: string;
+}
+
+export async function upsertWxChannelsAccountSync(
+  input: UpsertWxChannelsAccountInput,
+): Promise<WxChannelsAccountRecord> {
+  await ensureWxChannelsTables();
+  const pool = await getMysqlPool();
+  const accountKey = cleanAccountKey(input.account_key);
+  const now = Date.now();
+  const alive = input.session_alive ? 1 : 0;
+  const recentPostsJson = Array.isArray(input.recent_posts)
+    ? JSON.stringify(input.recent_posts.slice(0, 30))
+    : null;
+
+  const [existingRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM wx_channels_accounts WHERE account_key = ? LIMIT 1`,
+    [accountKey],
+  );
+  const prev = existingRows[0] ? mapAccountRow(existingRows[0]) : null;
+
+  const nickname = cleanStr(input.nickname, 128) || prev?.nickname || '';
+  const finderUsername = cleanStr(input.finder_username, 128) || prev?.finder_username || '';
+  const avatarUrl = cleanStr(input.avatar_url, 512) || prev?.avatar_url || '';
+  const fansCount =
+    input.fans_count !== undefined && Number.isFinite(Number(input.fans_count))
+      ? Math.max(0, Math.round(Number(input.fans_count)))
+      : (prev?.fans_count ?? 0);
+  const feedsCount =
+    input.feeds_count !== undefined && Number.isFinite(Number(input.feeds_count))
+      ? Math.max(0, Math.round(Number(input.feeds_count)))
+      : (prev?.feeds_count ?? 0);
+  const runnerId = cleanStr(input.runner_id, 96) || prev?.runner_id || '';
+  const cookieTtl = cleanStr(input.cookie_ttl_summary, 255) || prev?.cookie_ttl_summary || '';
+  const finalPostsJson = recentPostsJson ?? JSON.stringify(prev?.recent_posts || []);
+  const lastAliveAt = alive ? now : (prev?.last_alive_at ?? null);
+  const lastError = alive ? '' : cleanStr(input.last_error, 512);
+
+  await pool.query(
+    `INSERT INTO wx_channels_accounts (
+       account_key, nickname, finder_username, avatar_url,
+       fans_count, feeds_count, session_alive, runner_id,
+       cookie_ttl_summary, recent_posts_json, last_synced_at,
+       last_alive_at, last_error, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE
+       nickname = VALUES(nickname),
+       finder_username = VALUES(finder_username),
+       avatar_url = VALUES(avatar_url),
+       fans_count = VALUES(fans_count),
+       feeds_count = VALUES(feeds_count),
+       session_alive = VALUES(session_alive),
+       runner_id = VALUES(runner_id),
+       cookie_ttl_summary = VALUES(cookie_ttl_summary),
+       recent_posts_json = VALUES(recent_posts_json),
+       last_synced_at = VALUES(last_synced_at),
+       last_alive_at = VALUES(last_alive_at),
+       last_error = VALUES(last_error),
+       updated_at = VALUES(updated_at)`,
+    [
+      accountKey,
+      nickname,
+      finderUsername,
+      avatarUrl,
+      fansCount,
+      feedsCount,
+      alive,
+      runnerId,
+      cookieTtl,
+      finalPostsJson,
+      now,
+      lastAliveAt,
+      lastError,
+      now,
+    ],
+  );
+
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM wx_channels_accounts WHERE account_key = ? LIMIT 1`,
+    [accountKey],
+  );
+  return mapAccountRow(rows[0]);
+}
+
+export interface CreateWxChannelsJobInput {
+  game_key?: string;
+  account_key?: string;
+  creative_id?: string;
+  action?: WxChannelsJobAction;
+  publish_mode?: WxChannelsPublishMode;
+  scheduled_at?: string;
+  video_url?: string;
+  cover_url?: string;
+  short_title?: string;
+  description?: string;
+  tags?: string[];
+  gift_code?: string;
+  pinned_comment?: string;
+  mount_minigame_name?: string;
+  mount_minigame_appid?: string;
+  require_minigame_mount?: boolean;
+  declare_original?: boolean;
+  auto_queue?: boolean;
+  actor?: string;
+}
+
+export async function createWxChannelsJob(
+  input: CreateWxChannelsJobInput,
+): Promise<WxChannelsPublishJobRecord> {
+  await ensureWxChannelsTables();
+  const pool = await getMysqlPool();
+  const action: WxChannelsJobAction = VALID_ACTIONS.has(input.action as WxChannelsJobAction)
+    ? (input.action as WxChannelsJobAction)
+    : 'publish_video';
+  const gameKey = resolveCanonicalGameKey(input.game_key || 'biehuang');
+  const accountKey = cleanAccountKey(input.account_key);
+  const publishMode: WxChannelsPublishMode = VALID_MODES.has(input.publish_mode as WxChannelsPublishMode)
+    ? (input.publish_mode as WxChannelsPublishMode)
+    : 'draft';
+
+  const videoUrl = cleanStr(input.video_url, 512);
+  if (action === 'publish_video' && !videoUrl) {
+    throw new Error('发布视频任务必须提供 video_url（COS 高清 MP4 直链）');
+  }
+
+  // 对 bind_login / sync_account 防止重复堆积，若已有活跃任务直接返回
+  if (action === 'bind_login' || action === 'sync_account') {
+    const [active] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT * FROM wx_channels_publish_jobs
+        WHERE account_key = ? AND action = ? AND status IN ('queued', 'running', 'awaiting_scan')
+        ORDER BY id DESC LIMIT 1`,
+      [accountKey, action],
+    );
+    if (active[0]) return mapJobRow(active[0]);
+  }
+
+  const tags = Array.isArray(input.tags)
+    ? input.tags.map((t) => String(t).replace(/^#+/, '').trim()).filter(Boolean).slice(0, 12)
+    : [];
+  const now = Date.now();
+  const initialStatus: WxChannelsJobStatus =
+    action === 'bind_login' || action === 'sync_account' || input.auto_queue
+      ? 'queued'
+      : 'pending_review';
+  const stepText =
+    action === 'bind_login'
+      ? '已派发至本机 Runner，等待拉起微信视频号登录二维码…'
+      : action === 'sync_account'
+        ? '已派发至本机 Runner，正在同步视频号粉丝与作品数据…'
+        : initialStatus === 'queued'
+          ? '审核已通过，等待本机 Runner 认领并自动上传视频号…'
+          : 'AI 成片已过 100/100 质检并就绪，等待负责人一键审核拍板';
+
+  const [res] = await pool.query<mysql.ResultSetHeader>(
+    `INSERT INTO wx_channels_publish_jobs (
+       game_key, account_key, creative_id, action, publish_mode, scheduled_at,
+       video_url, cover_url, short_title, description, tags_json,
+       gift_code, pinned_comment, mount_minigame_name, mount_minigame_appid,
+       require_minigame_mount, declare_original,
+       status, step_text, reviewed_by, reviewed_at, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      gameKey,
+      accountKey,
+      cleanStr(input.creative_id, 128),
+      action,
+      publishMode,
+      cleanStr(input.scheduled_at, 32),
+      videoUrl,
+      cleanStr(input.cover_url, 512),
+      cleanStr(input.short_title, 64),
+      String(input.description || '').trim(),
+      JSON.stringify(tags),
+      cleanStr(input.gift_code, 32),
+      String(input.pinned_comment || '').trim(),
+      cleanStr(input.mount_minigame_name, 128),
+      cleanStr(input.mount_minigame_appid, 64),
+      input.require_minigame_mount ? 1 : 0,
+      input.declare_original ? 1 : 0,
+      initialStatus,
+      stepText,
+      initialStatus === 'queued' ? cleanStr(input.actor || '管理员', 64) : '',
+      initialStatus === 'queued' ? now : null,
+      now,
+      now,
+    ],
+  );
+  const created = await getWxChannelsJob(res.insertId);
+  if (!created) throw new Error('创建视频号发布任务失败');
+  return created;
+}
+
+export async function getWxChannelsJob(
+  id: number,
+  opts?: { omitLargeImages?: boolean },
+): Promise<WxChannelsPublishJobRecord | null> {
+  await ensureWxChannelsTables();
+  const pool = await getMysqlPool();
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM wx_channels_publish_jobs WHERE id = ? LIMIT 1`,
+    [id],
+  );
+  return rows[0] ? mapJobRow(rows[0], opts) : null;
+}
+
+export async function listWxChannelsJobs(opts?: {
+  gameKey?: string;
+  accountKey?: string;
+  limit?: number;
+  omitLargeImages?: boolean;
+}): Promise<WxChannelsPublishJobRecord[]> {
+  await ensureWxChannelsTables();
+  await expireStaleJobs().catch(() => {});
+  const pool = await getMysqlPool();
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (opts?.gameKey) {
+    where.push('(game_key = ? OR action IN ("bind_login", "sync_account"))');
+    params.push(resolveCanonicalGameKey(opts.gameKey));
+  }
+  if (opts?.accountKey) {
+    where.push('account_key = ?');
+    params.push(cleanAccountKey(opts.accountKey));
+  }
+  const limit = Math.max(1, Math.min(100, Number(opts?.limit || 40)));
+  const sql = `SELECT * FROM wx_channels_publish_jobs ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`;
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(sql, [...params, limit]);
+  return rows.map((r) => mapJobRow(r, { omitLargeImages: opts?.omitLargeImages !== false }));
+}
+
+export interface ReviewWxChannelsJobInput {
+  id: number;
+  decision: 'approve' | 'reject' | 'cancel' | 'retry';
+  publish_mode?: WxChannelsPublishMode;
+  scheduled_at?: string;
+  short_title?: string;
+  description?: string;
+  tags?: string[];
+  pinned_comment?: string;
+  mount_minigame_name?: string;
+  mount_minigame_appid?: string;
+  require_minigame_mount?: boolean;
+  declare_original?: boolean;
+  account_key?: string;
+  actor?: string;
+  note?: string;
+}
+
+export async function reviewAndDispatchWxChannelsJob(
+  input: ReviewWxChannelsJobInput,
+): Promise<WxChannelsPublishJobRecord | null> {
+  await ensureWxChannelsTables();
+  const existing = await getWxChannelsJob(input.id);
+  if (!existing) return null;
+
+  const pool = await getMysqlPool();
+  const now = Date.now();
+  const actor = cleanStr(input.actor || '负责人', 64);
+  const note = cleanStr(input.note, 512);
+
+  if (input.decision === 'reject' || input.decision === 'cancel') {
+    const nextStatus: WxChannelsJobStatus = input.decision === 'reject' ? 'rejected' : 'cancelled';
+    await pool.query(
+      `UPDATE wx_channels_publish_jobs
+          SET status = ?,
+              step_text = ?,
+              qr_image_data_url = NULL,
+              reviewed_by = ?,
+              review_note = ?,
+              reviewed_at = ?,
+              finished_at = ?,
+              updated_at = ?
+        WHERE id = ?`,
+      [
+        nextStatus,
+        nextStatus === 'rejected' ? '负责人已退回，待 AI 按意见重做' : '已取消任务',
+        actor,
+        note,
+        now,
+        now,
+        now,
+        input.id,
+      ],
+    );
+    return getWxChannelsJob(input.id);
+  }
+
+  // approve or retry -> move into 'queued' for local Runner execution
+  const publishMode: WxChannelsPublishMode = VALID_MODES.has(input.publish_mode as WxChannelsPublishMode)
+    ? (input.publish_mode as WxChannelsPublishMode)
+    : existing.publish_mode;
+  const scheduledAt =
+    input.scheduled_at !== undefined ? cleanStr(input.scheduled_at, 32) : existing.scheduled_at;
+  if (publishMode === 'schedule' && !scheduledAt) {
+    throw new Error('选择「定时发表」时必须填写定时发布时间（YYYY-MM-DD HH:mm）');
+  }
+  const shortTitle =
+    input.short_title !== undefined ? cleanStr(input.short_title, 64) : existing.short_title;
+  const description =
+    input.description !== undefined ? String(input.description).trim() : existing.description;
+  const tags =
+    Array.isArray(input.tags)
+      ? input.tags.map((t) => String(t).replace(/^#+/, '').trim()).filter(Boolean).slice(0, 12)
+      : existing.tags;
+  const pinnedComment =
+    input.pinned_comment !== undefined ? String(input.pinned_comment).trim() : existing.pinned_comment;
+  const mountName =
+    input.mount_minigame_name !== undefined
+      ? cleanStr(input.mount_minigame_name, 128)
+      : existing.mount_minigame_name;
+  const mountAppId =
+    input.mount_minigame_appid !== undefined
+      ? cleanStr(input.mount_minigame_appid, 64)
+      : existing.mount_minigame_appid;
+  const reqMount =
+    input.require_minigame_mount !== undefined
+      ? input.require_minigame_mount
+      : existing.require_minigame_mount;
+  const declOrig =
+    input.declare_original !== undefined ? input.declare_original : existing.declare_original;
+  const accountKey =
+    input.account_key !== undefined ? cleanAccountKey(input.account_key) : existing.account_key;
+
+  const modeLabel =
+    publishMode === 'draft'
+      ? '仅传草稿箱'
+      : publishMode === 'schedule'
+        ? `定时发表 (${scheduledAt})`
+        : '立即自动发表';
+
+  await pool.query(
+    `UPDATE wx_channels_publish_jobs
+        SET account_key = ?,
+            publish_mode = ?,
+            scheduled_at = ?,
+            short_title = ?,
+            description = ?,
+            tags_json = ?,
+            pinned_comment = ?,
+            mount_minigame_name = ?,
+            mount_minigame_appid = ?,
+            require_minigame_mount = ?,
+            declare_original = ?,
+            status = 'queued',
+            runner_id = '',
+            step_text = ?,
+            scan_hint = '',
+            qr_image_data_url = NULL,
+            error_message = '',
+            reviewed_by = ?,
+            review_note = ?,
+            reviewed_at = ?,
+            finished_at = NULL,
+            updated_at = ?
+      WHERE id = ?`,
+    [
+      accountKey,
+      publishMode,
+      scheduledAt,
+      shortTitle,
+      description,
+      JSON.stringify(tags),
+      pinnedComment,
+      mountName,
+      mountAppId,
+      reqMount ? 1 : 0,
+      declOrig ? 1 : 0,
+      `✅ 审核通过（${modeLabel}），已入队等待本机 Runner 自动发布…`,
+      actor,
+      note,
+      now,
+      now,
+      input.id,
+    ],
+  );
+  return getWxChannelsJob(input.id);
+}
+
+export async function claimNextWxChannelsJob(
+  runnerId: string,
+): Promise<WxChannelsPublishJobRecord | null> {
+  await ensureWxChannelsTables();
+  await expireStaleJobs().catch(() => {});
+  const pool = await getMysqlPool();
+  const cleanRunner = cleanStr(runnerId, 96);
+  if (!cleanRunner) throw new Error('缺少 runner_id');
+
+  const [candidates] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT id FROM wx_channels_publish_jobs
+      WHERE status = 'queued'
+      ORDER BY FIELD(action, 'bind_login', 'sync_account', 'publish_video'), created_at ASC
+      LIMIT 3`,
+  );
+
+  for (const row of candidates) {
+    const id = Number(row.id);
+    const now = Date.now();
+    const [upd] = await pool.query<mysql.ResultSetHeader>(
+      `UPDATE wx_channels_publish_jobs
+          SET status = 'running',
+              runner_id = ?,
+              step_text = '本机 Runner 已认领，正在启动微信视频号通道…',
+              updated_at = ?
+        WHERE id = ? AND status = 'queued'`,
+      [cleanRunner, now, id],
+    );
+    if (upd.affectedRows === 1) {
+      return getWxChannelsJob(id);
+    }
+  }
+  return null;
+}
+
+export interface UpdateWxChannelsJobProgressInput {
+  id: number;
+  runner_id?: string;
+  status?: WxChannelsJobStatus;
+  step_text?: string;
+  scan_hint?: string;
+  qr_image_data_url?: string | null;
+  result_screenshot_data_url?: string | null;
+  published_feed_id?: string;
+  mount_status?: string;
+  error_message?: string;
+}
+
+export async function updateWxChannelsJobProgress(
+  input: UpdateWxChannelsJobProgressInput,
+): Promise<WxChannelsPublishJobRecord | null> {
+  await ensureWxChannelsTables();
+  const existing = await getWxChannelsJob(input.id);
+  if (!existing) return null;
+
+  // 若管理员已取消，不覆盖 cancelled 状态
+  if (existing.status === 'cancelled') return existing;
+
+  const pool = await getMysqlPool();
+  const now = Date.now();
+  const nextStatus: WxChannelsJobStatus =
+    input.status && VALID_STATUSES.has(input.status) ? input.status : existing.status;
+
+  const sets: string[] = ['status = ?', 'updated_at = ?'];
+  const vals: unknown[] = [nextStatus, now];
+
+  if (input.runner_id !== undefined) {
+    sets.push('runner_id = ?');
+    vals.push(cleanStr(input.runner_id, 96));
+  }
+  if (input.step_text !== undefined) {
+    sets.push('step_text = ?');
+    vals.push(cleanStr(input.step_text, 255));
+  }
+  if (input.scan_hint !== undefined) {
+    sets.push('scan_hint = ?');
+    vals.push(cleanStr(input.scan_hint, 255));
+  }
+  if (input.qr_image_data_url !== undefined) {
+    sets.push('qr_image_data_url = ?');
+    vals.push(input.qr_image_data_url || null);
+  } else if (nextStatus === 'running' || nextStatus === 'succeeded' || nextStatus === 'failed') {
+    sets.push('qr_image_data_url = NULL');
+  }
+  if (input.result_screenshot_data_url !== undefined) {
+    sets.push('result_screenshot_data_url = ?');
+    vals.push(input.result_screenshot_data_url || null);
+  }
+  if (input.published_feed_id !== undefined) {
+    sets.push('published_feed_id = ?');
+    vals.push(cleanStr(input.published_feed_id, 128));
+  }
+  if (input.mount_status !== undefined) {
+    sets.push('mount_status = ?');
+    vals.push(cleanStr(input.mount_status, 64));
+  }
+  if (input.error_message !== undefined) {
+    sets.push('error_message = ?');
+    vals.push(cleanStr(input.error_message, 1000));
+  }
+  if (nextStatus === 'succeeded' || nextStatus === 'failed') {
+    sets.push('finished_at = ?');
+    vals.push(now);
+  }
+
+  await pool.query(`UPDATE wx_channels_publish_jobs SET ${sets.join(', ')} WHERE id = ?`, [
+    ...vals,
+    input.id,
+  ]);
+  return getWxChannelsJob(input.id);
+}
+
+export async function getWxChannelsOverview(gameKey?: string): Promise<WxChannelsOverviewResponse> {
+  await ensureWxChannelsTables();
+  const [runnerSummary, accounts, jobs] = await Promise.all([
+    getRunnerStatusSummary(),
+    listWxChannelsAccounts(),
+    listWxChannelsJobs({ gameKey, limit: 40, omitLargeImages: true }),
+  ]);
+
+  return {
+    ok: true,
+    runner_online: runnerSummary.online,
+    online_runners: runnerSummary.runners
+      .filter((r) => r.online)
+      .map((r) => ({
+        runner_id: r.runner_id,
+        hostname: r.hostname,
+        platforms: r.platforms,
+        busy_job_id: r.busy_job_id,
+        last_heartbeat_at: r.last_heartbeat_at,
+      })),
+    accounts,
+    jobs,
+  };
+}

@@ -30,6 +30,19 @@ import {
   type UpsertPromoCreativeInput,
 } from '../publishing-db';
 import { recomputeAttribution } from '../metrics/attribution';
+import {
+  claimNextWxChannelsJob,
+  createWxChannelsJob,
+  getWxChannelsJob,
+  getWxChannelsOverview,
+  reviewAndDispatchWxChannelsJob,
+  updateWxChannelsJobProgress,
+  upsertWxChannelsAccountSync,
+  type CreateWxChannelsJobInput,
+  type ReviewWxChannelsJobInput,
+  type UpdateWxChannelsJobProgressInput,
+  type UpsertWxChannelsAccountInput,
+} from '../wx-channels-db';
 
 function pickGameKey(queryOrBody: { game_key?: string; game?: string } | undefined): string {
   const raw = queryOrBody?.game_key || queryOrBody?.game || '';
@@ -420,5 +433,104 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
     });
     if (!card) return reply.code(404).send({ ok: false, error: '作战决策卡不存在' });
     return { ok: true, card };
+  });
+
+  // 9) 微信视频号 AI 原生全流程自动发行管线（审阅入队 + 老板一键拍板 + 本机 Runner 扫码/上传/发表闭环）
+  app.get('/api/publishing/channels/overview', async (request, reply) => {
+    const q = (request.query || {}) as { game_key?: string; game?: string };
+    try {
+      const gk = q.game_key || q.game || undefined;
+      return await getWxChannelsOverview(gk);
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get('/api/publishing/channels/jobs/:id', async (request, reply) => {
+    const id = Number((request.params as { id: string }).id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的任务 ID' });
+    }
+    const job = await getWxChannelsJob(id, { omitLargeImages: false });
+    if (!job) return reply.code(404).send({ ok: false, error: '视频号发布任务不存在' });
+    return { ok: true, job };
+  });
+
+  app.post('/api/publishing/channels/jobs', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as CreateWxChannelsJobInput;
+      const job = await createWxChannelsJob(body);
+      return { ok: true, job };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/channels/jobs/:id/review', async (request, reply) => {
+    const id = Number((request.params as { id: string }).id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的任务 ID' });
+    }
+    try {
+      const body = (request.body || {}) as Omit<ReviewWxChannelsJobInput, 'id'>;
+      const job = await reviewAndDispatchWxChannelsJob({ ...body, id });
+      if (!job) return reply.code(404).send({ ok: false, error: '视频号发布任务不存在' });
+      return { ok: true, job };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/channels/runner/claim', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as { runner_id?: string };
+      const job = await claimNextWxChannelsJob(String(body.runner_id || ''));
+      return { ok: true, job };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/channels/runner/jobs/:id/progress', async (request, reply) => {
+    const id = Number((request.params as { id: string }).id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的任务 ID' });
+    }
+    try {
+      const body = (request.body || {}) as Omit<UpdateWxChannelsJobProgressInput, 'id'>;
+      const job = await updateWxChannelsJobProgress({ ...body, id });
+      if (!job) return reply.code(404).send({ ok: false, error: '视频号发布任务不存在' });
+      return { ok: true, job };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/channels/runner/account-sync', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as UpsertWxChannelsAccountInput;
+      const account = await upsertWxChannelsAccountSync(body);
+      return { ok: true, account };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   });
 }

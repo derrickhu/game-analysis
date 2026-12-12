@@ -17,6 +17,7 @@ import {
   CopyOutlined,
   ExportOutlined,
   PlayCircleOutlined,
+  RocketOutlined,
   RollbackOutlined,
   StopOutlined,
 } from '@ant-design/icons';
@@ -116,6 +117,33 @@ export function PublishingCreativeReviewPanel({ gameKey, creatives, onUpdated }:
       message.success('已复制高清直链，可直接发到微信审阅');
     } catch {
       message.info(url);
+    }
+  };
+
+  const handleEnqueueToChannels = async (item: PromoCreativeRecord) => {
+    if (!item.preview_url) return;
+    setUpdatingId(item.creative_id);
+    try {
+      const res = await fetchJson<{ ok: boolean; error?: string }>('/api/publishing/channels/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          game_key: item.game_key || gameKey,
+          creative_id: item.creative_id,
+          action: 'publish_video',
+          publish_mode: 'draft',
+          video_url: item.preview_url,
+          short_title: (item.title || item.creative_id).slice(0, 16),
+          description: item.script_summary || item.title || '',
+          tags: ['微信小游戏', '解压小游戏'],
+        }),
+      });
+      if (!res.ok) throw new Error(res.error || '入队失败');
+      message.success('已送入「🚀 视频号自动发行」待审核队列，切到第一个页签即可一键自动发片');
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '送入视频号队列失败');
+    } finally {
+      setUpdatingId(null);
     }
   };
 
@@ -295,6 +323,17 @@ export function PublishingCreativeReviewPanel({ gameKey, creatives, onUpdated }:
                       </Col>
                       <Col>
                         <Space size={6} wrap>
+                          {video && (
+                            <Button
+                              size="small"
+                              type="dashed"
+                              icon={<RocketOutlined />}
+                              loading={busy}
+                              onClick={() => void handleEnqueueToChannels(item)}
+                            >
+                              送入视频号队列
+                            </Button>
+                          )}
                           <Button
                             size="small"
                             type={item.status === 'winning' ? 'primary' : 'default'}

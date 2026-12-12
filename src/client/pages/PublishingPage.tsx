@@ -52,6 +52,7 @@ import {
   type PublishingDigestResponse,
 } from '../../shared/publishing';
 import { GameIcon } from '../components/GameIcon';
+import { PublishingChannelsAutoPanel } from '../components/PublishingChannelsAutoPanel';
 import { PublishingCreativeReviewPanel } from '../components/PublishingCreativeReviewPanel';
 import {
   PublishingDecisionCardsPanel,
@@ -834,11 +835,16 @@ export function PublishingPage() {
         />
       )}
 
-      {/* 四大功能工作台 */}
+      {/* 五大功能工作台 */}
       <Card>
         <Tabs
-          defaultActiveKey="channels"
+          defaultActiveKey="wx_channels_auto"
           items={[
+            {
+              key: 'wx_channels_auto',
+              label: '🚀 视频号自动发行',
+              children: <PublishingChannelsAutoPanel gameKey={gameKey} />,
+            },
             {
               key: 'channels',
               label: '七大渠道组总账',
