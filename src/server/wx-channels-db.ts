@@ -1,19 +1,58 @@
 import type mysql from 'mysql2/promise';
 
 import { resolveCanonicalGameKey } from '../shared/games';
-import type {
-  WxChannelsAccountRecord,
-  WxChannelsJobAction,
-  WxChannelsJobStatus,
-  WxChannelsOverviewResponse,
-  WxChannelsPostSummary,
-  WxChannelsPublishJobRecord,
-  WxChannelsPublishMode,
+import {
+  PUBLISHER_PLATFORM_META,
+  type PublisherMediaType,
+  type PublisherPlatform,
+  type WxChannelsAccountRecord,
+  type WxChannelsJobAction,
+  type WxChannelsJobStatus,
+  type WxChannelsOverviewResponse,
+  type WxChannelsPostSummary,
+  type WxChannelsPublishJobRecord,
+  type WxChannelsPublishMode,
 } from '../shared/publishing';
 import { getMysqlPool, isMysqlMode } from './db';
 import { getRunnerStatusSummary } from './release-runner';
 
+const VALID_PLATFORMS = new Set<PublisherPlatform>(['wx_channels', 'douyin', 'xiaohongshu', 'bilibili']);
+const VALID_MEDIA_TYPES = new Set<PublisherMediaType>(['video', 'images']);
 const VALID_ACTIONS = new Set<WxChannelsJobAction>(['bind_login', 'sync_account', 'publish_video']);
+
+function cleanPlatform(v: unknown): PublisherPlatform {
+  const s = String(v || 'wx_channels').trim().toLowerCase() as PublisherPlatform;
+  return VALID_PLATFORMS.has(s) ? s : 'wx_channels';
+}
+
+function cleanMediaType(v: unknown): PublisherMediaType {
+  const s = String(v || 'video').trim().toLowerCase() as PublisherMediaType;
+  return VALID_MEDIA_TYPES.has(s) ? s : 'video';
+}
+
+function defaultAccountKeyForPlatform(platform: PublisherPlatform): string {
+  return PUBLISHER_PLATFORM_META[platform]?.defaultAccountKey || 'luckygua_official';
+}
+
+async function addColumnIfMissing(
+  pool: mysql.Pool,
+  table: string,
+  column: string,
+  definition: string,
+): Promise<void> {
+  try {
+    const [rows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT 1 FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ? LIMIT 1`,
+      [table, column],
+    );
+    if (rows.length === 0) {
+      await pool.query(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  } catch {
+    // 兼容并发迁移或低权限环境
+  }
+}
 const VALID_MODES = new Set<WxChannelsPublishMode>(['draft', 'publish_now', 'schedule']);
 const VALID_STATUSES = new Set<WxChannelsJobStatus>([
   'pending_review',
@@ -126,6 +165,32 @@ export async function ensureWxChannelsTables(): Promise<void> {
         INDEX idx_wxch_creative (game_key, creative_id)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
+
+    // 向后兼容多平台扩展列（视频号 / 抖音 / 小红书 / B站 + 图文模式）
+    await addColumnIfMissing(
+      pool,
+      'wx_channels_accounts',
+      'platform',
+      "VARCHAR(32) NOT NULL DEFAULT 'wx_channels' AFTER account_key",
+    );
+    await addColumnIfMissing(
+      pool,
+      'wx_channels_publish_jobs',
+      'platform',
+      "VARCHAR(32) NOT NULL DEFAULT 'wx_channels' AFTER id",
+    );
+    await addColumnIfMissing(
+      pool,
+      'wx_channels_publish_jobs',
+      'media_type',
+      "VARCHAR(16) NOT NULL DEFAULT 'video' AFTER platform",
+    );
+    await addColumnIfMissing(
+      pool,
+      'wx_channels_publish_jobs',
+      'image_urls_json',
+      'TEXT NULL AFTER video_url',
+    );
     tablesReady = true;
   })().finally(() => {
     tablesPromise = null;
@@ -136,6 +201,7 @@ export async function ensureWxChannelsTables(): Promise<void> {
 function mapAccountRow(row: Record<string, unknown>): WxChannelsAccountRecord {
   const posts = safeJsonParse<WxChannelsPostSummary[]>(row.recent_posts_json, []);
   return {
+    platform: cleanPlatform(row.platform),
     account_key: String(row.account_key || 'luckygua_official'),
     nickname: String(row.nickname || ''),
     finder_username: String(row.finder_username || ''),
@@ -159,10 +225,17 @@ function mapJobRow(
 ): WxChannelsPublishJobRecord {
   const omit = Boolean(opts?.omitLargeImages);
   const rawTags = safeJsonParse<string[]>(row.tags_json, []);
+  const rawImages = safeJsonParse<string[]>(row.image_urls_json, []);
+  const platform = cleanPlatform(row.platform);
   return {
     id: Number(row.id),
+    platform,
+    media_type: cleanMediaType(row.media_type),
+    image_urls: Array.isArray(rawImages)
+      ? rawImages.map((u) => String(u || '').trim()).filter(Boolean)
+      : [],
     game_key: String(row.game_key || 'biehuang'),
-    account_key: String(row.account_key || 'luckygua_official'),
+    account_key: String(row.account_key || defaultAccountKeyForPlatform(platform)),
     creative_id: String(row.creative_id || ''),
     action: (VALID_ACTIONS.has(row.action as WxChannelsJobAction)
       ? row.action
@@ -229,6 +302,7 @@ export async function listWxChannelsAccounts(): Promise<WxChannelsAccountRecord[
 }
 
 export interface UpsertWxChannelsAccountInput {
+  platform?: PublisherPlatform;
   account_key?: string;
   nickname?: string;
   finder_username?: string;
@@ -247,7 +321,8 @@ export async function upsertWxChannelsAccountSync(
 ): Promise<WxChannelsAccountRecord> {
   await ensureWxChannelsTables();
   const pool = await getMysqlPool();
-  const accountKey = cleanAccountKey(input.account_key);
+  const platform = cleanPlatform(input.platform);
+  const accountKey = cleanAccountKey(input.account_key || defaultAccountKeyForPlatform(platform));
   const now = Date.now();
   const alive = input.session_alive ? 1 : 0;
   const recentPostsJson = Array.isArray(input.recent_posts)
@@ -259,6 +334,7 @@ export async function upsertWxChannelsAccountSync(
     [accountKey],
   );
   const prev = existingRows[0] ? mapAccountRow(existingRows[0]) : null;
+  const resolvedPlatform = input.platform ? platform : (prev?.platform || platform);
 
   const nickname = cleanStr(input.nickname, 128) || prev?.nickname || '';
   const finderUsername = cleanStr(input.finder_username, 128) || prev?.finder_username || '';
@@ -279,12 +355,13 @@ export async function upsertWxChannelsAccountSync(
 
   await pool.query(
     `INSERT INTO wx_channels_accounts (
-       account_key, nickname, finder_username, avatar_url,
+       account_key, platform, nickname, finder_username, avatar_url,
        fans_count, feeds_count, session_alive, runner_id,
        cookie_ttl_summary, recent_posts_json, last_synced_at,
        last_alive_at, last_error, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON DUPLICATE KEY UPDATE
+       platform = VALUES(platform),
        nickname = VALUES(nickname),
        finder_username = VALUES(finder_username),
        avatar_url = VALUES(avatar_url),
@@ -300,6 +377,7 @@ export async function upsertWxChannelsAccountSync(
        updated_at = VALUES(updated_at)`,
     [
       accountKey,
+      resolvedPlatform,
       nickname,
       finderUsername,
       avatarUrl,
@@ -324,6 +402,9 @@ export async function upsertWxChannelsAccountSync(
 }
 
 export interface CreateWxChannelsJobInput {
+  platform?: PublisherPlatform;
+  media_type?: PublisherMediaType;
+  image_urls?: string[];
   game_key?: string;
   account_key?: string;
   creative_id?: string;
@@ -350,27 +431,37 @@ export async function createWxChannelsJob(
 ): Promise<WxChannelsPublishJobRecord> {
   await ensureWxChannelsTables();
   const pool = await getMysqlPool();
+  const platform = cleanPlatform(input.platform);
+  const mediaType = cleanMediaType(input.media_type);
+  const imageUrls = Array.isArray(input.image_urls)
+    ? input.image_urls.map((u) => cleanStr(u, 512)).filter(Boolean).slice(0, 18)
+    : [];
   const action: WxChannelsJobAction = VALID_ACTIONS.has(input.action as WxChannelsJobAction)
     ? (input.action as WxChannelsJobAction)
     : 'publish_video';
   const gameKey = resolveCanonicalGameKey(input.game_key || 'biehuang');
-  const accountKey = cleanAccountKey(input.account_key);
+  const accountKey = cleanAccountKey(input.account_key || defaultAccountKeyForPlatform(platform));
   const publishMode: WxChannelsPublishMode = VALID_MODES.has(input.publish_mode as WxChannelsPublishMode)
     ? (input.publish_mode as WxChannelsPublishMode)
     : 'draft';
 
   const videoUrl = cleanStr(input.video_url, 512);
-  if (action === 'publish_video' && !videoUrl) {
-    throw new Error('发布视频任务必须提供 video_url（COS 高清 MP4 直链）');
+  if (action === 'publish_video') {
+    if (mediaType === 'images' && imageUrls.length === 0) {
+      throw new Error('发布图文任务必须提供至少 1 张 image_urls（COS 高清图直链）');
+    }
+    if (mediaType === 'video' && !videoUrl) {
+      throw new Error('发布视频任务必须提供 video_url（COS 高清 MP4 直链）');
+    }
   }
 
   // 对 bind_login / sync_account 防止重复堆积，若已有活跃任务直接返回
   if (action === 'bind_login' || action === 'sync_account') {
     const [active] = await pool.query<mysql.RowDataPacket[]>(
       `SELECT * FROM wx_channels_publish_jobs
-        WHERE account_key = ? AND action = ? AND status IN ('queued', 'running', 'awaiting_scan')
+        WHERE platform = ? AND account_key = ? AND action = ? AND status IN ('queued', 'running', 'awaiting_scan')
         ORDER BY id DESC LIMIT 1`,
-      [accountKey, action],
+      [platform, accountKey, action],
     );
     if (active[0]) return mapJobRow(active[0]);
   }
@@ -378,6 +469,7 @@ export async function createWxChannelsJob(
   const tags = Array.isArray(input.tags)
     ? input.tags.map((t) => String(t).replace(/^#+/, '').trim()).filter(Boolean).slice(0, 12)
     : [];
+  const pLabel = PUBLISHER_PLATFORM_META[platform]?.label || platform;
   const now = Date.now();
   const initialStatus: WxChannelsJobStatus =
     action === 'bind_login' || action === 'sync_account' || input.auto_queue
@@ -385,22 +477,24 @@ export async function createWxChannelsJob(
       : 'pending_review';
   const stepText =
     action === 'bind_login'
-      ? '已派发至本机 Runner，等待拉起微信视频号登录二维码…'
+      ? `已派发至本机 Runner，等待拉起${pLabel}登录二维码…`
       : action === 'sync_account'
-        ? '已派发至本机 Runner，正在同步视频号粉丝与作品数据…'
+        ? `已派发至本机 Runner，正在同步${pLabel}粉丝与作品数据…`
         : initialStatus === 'queued'
-          ? '审核已通过，等待本机 Runner 认领并自动上传视频号…'
-          : 'AI 成片已过 100/100 质检并就绪，等待负责人一键审核拍板';
+          ? `审核已通过，等待本机 Runner 认领并自动上传${pLabel}…`
+          : `AI 成片已就绪（${pLabel}），等待负责人一键批准自动发布`;
 
   const [res] = await pool.query<mysql.ResultSetHeader>(
     `INSERT INTO wx_channels_publish_jobs (
-       game_key, account_key, creative_id, action, publish_mode, scheduled_at,
-       video_url, cover_url, short_title, description, tags_json,
+       platform, media_type, game_key, account_key, creative_id, action, publish_mode, scheduled_at,
+       video_url, image_urls_json, cover_url, short_title, description, tags_json,
        gift_code, pinned_comment, mount_minigame_name, mount_minigame_appid,
        require_minigame_mount, declare_original,
        status, step_text, reviewed_by, reviewed_at, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
+      platform,
+      mediaType,
       gameKey,
       accountKey,
       cleanStr(input.creative_id, 128),
@@ -408,6 +502,7 @@ export async function createWxChannelsJob(
       publishMode,
       cleanStr(input.scheduled_at, 32),
       videoUrl,
+      imageUrls.length ? JSON.stringify(imageUrls) : null,
       cleanStr(input.cover_url, 512),
       cleanStr(input.short_title, 64),
       String(input.description || '').trim(),
@@ -427,7 +522,7 @@ export async function createWxChannelsJob(
     ],
   );
   const created = await getWxChannelsJob(res.insertId);
-  if (!created) throw new Error('创建视频号发布任务失败');
+  if (!created) throw new Error(`创建${pLabel}发布任务失败`);
   return created;
 }
 
@@ -727,6 +822,33 @@ export async function updateWxChannelsJobProgress(
     input.id,
   ]);
   return getWxChannelsJob(input.id);
+}
+
+export async function batchApproveWxChannelsJobs(input: {
+  jobIds: number[];
+  publishMode?: WxChannelsPublishMode;
+  actor?: string;
+}): Promise<{ approved: number; jobs: WxChannelsPublishJobRecord[] }> {
+  await ensureWxChannelsTables();
+  const ids = Array.from(
+    new Set((input.jobIds || []).map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0)),
+  ).slice(0, 30);
+  if (ids.length === 0) return { approved: 0, jobs: [] };
+
+  const jobs: WxChannelsPublishJobRecord[] = [];
+  for (const id of ids) {
+    const existing = await getWxChannelsJob(id);
+    if (!existing || existing.action !== 'publish_video') continue;
+    if (existing.status !== 'pending_review' && existing.status !== 'failed') continue;
+    const updated = await reviewAndDispatchWxChannelsJob({
+      id,
+      decision: existing.status === 'failed' ? 'retry' : 'approve',
+      publish_mode: input.publishMode || existing.publish_mode,
+      actor: input.actor || '负责人批量批准',
+    });
+    if (updated) jobs.push(updated);
+  }
+  return { approved: jobs.length, jobs };
 }
 
 export async function getWxChannelsOverview(gameKey?: string): Promise<WxChannelsOverviewResponse> {

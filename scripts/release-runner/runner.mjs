@@ -62,6 +62,11 @@ import {
   runWxChannelsAccountJob,
   runWxChannelsPublishJob,
 } from './wx-channels-publisher.mjs';
+import {
+  pollSavedSocialSessions,
+  runSocialAccountJob,
+  runSocialPublishJob,
+} from './multi-platform-publisher.mjs';
 import { collectAllGamesWxCps } from './wx-cps-collector.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -2541,15 +2546,15 @@ async function syncFeedbackForSavedWechatGames({ targetGameKey = '', verbose = f
   }
 }
 
-async function pushWxChannelsAccountSync(accountKey, payload) {
+async function pushWxChannelsAccountSync(accountKeyOrPayload, maybePayload) {
+  const body =
+    typeof accountKeyOrPayload === 'object' && accountKeyOrPayload !== null
+      ? { runner_id: RUNNER_ID, ...accountKeyOrPayload }
+      : { runner_id: RUNNER_ID, account_key: accountKeyOrPayload, ...(maybePayload || {}) };
   try {
-    return await apiReq('POST', '/api/publishing/channels/runner/account-sync', {
-      runner_id: RUNNER_ID,
-      account_key: accountKey,
-      ...payload,
-    });
+    return await apiReq('POST', '/api/publishing/channels/runner/account-sync', body);
   } catch (err) {
-    console.warn(`[wx-channels] 同步账号 ${accountKey} 状态失败: ${err.message}`);
+    console.warn(`[social-sync] 同步账号 ${body.account_key || body.platform} 状态失败: ${err.message}`);
     return null;
   }
 }
@@ -2581,10 +2586,15 @@ async function pollWxChannelsBackground({ verbose = false } = {}) {
   wxChannelsPolling = true;
   try {
     const browser = await ensureHeadlessBrowser();
-    return await pollSavedWxChannelsSessions(browser, {
+    const wxRes = await pollSavedWxChannelsSessions(browser, {
       pushAccountSync: pushWxChannelsAccountSync,
       verbose,
     });
+    const socialRes = await pollSavedSocialSessions(browser, {
+      pushAccountSync: pushWxChannelsAccountSync,
+      verbose,
+    });
+    return [...(wxRes || []), ...(socialRes || [])];
   } catch (err) {
     console.warn(`[wx-channels-poll] 后台巡检异常: ${err.message}`);
     return [];
@@ -2618,8 +2628,9 @@ async function syncWxCpsForAllGames({ days = 30, verbose = false } = {}) {
 async function processWxChannelsJob(job) {
   busyJobId = job.id;
   await sendHeartbeat();
+  const platform = job.platform || 'wx_channels';
   console.log(
-    `[wx-channels] ▶ Claimed job #${job.id}: action=${job.action} account=${job.account_key} game=${job.game_key} mode=${job.publish_mode}`,
+    `[social-runner] ▶ Claimed job #${job.id}: platform=${platform} action=${job.action} account=${job.account_key} game=${job.game_key} mode=${job.publish_mode}`,
   );
   const helpers = {
     reportProgress: (patch) => reportWxChannelsProgress(job.id, patch),
@@ -2629,12 +2640,18 @@ async function processWxChannelsJob(job) {
   try {
     // 全程使用无头浏览器在后台运行（零桌面弹窗干扰、不会误关窗口中断，扫码二维码直接推到 GameOS Web 弹窗）
     const browser = await ensureHeadlessBrowser();
-    if (job.action === 'bind_login' || job.action === 'sync_account') {
+    if (platform !== 'wx_channels') {
+      if (job.action === 'bind_login' || job.action === 'sync_account') {
+        await runSocialAccountJob(browser, job, helpers);
+      } else {
+        await runSocialPublishJob(browser, job, helpers);
+      }
+    } else if (job.action === 'bind_login' || job.action === 'sync_account') {
       await runWxChannelsAccountJob(browser, job, helpers);
     } else {
       await runWxChannelsPublishJob(browser, job, helpers);
     }
-    console.log(`[wx-channels] ✅ Job #${job.id} completed!`);
+    console.log(`[social-runner] ✅ Job #${job.id} (${platform}) completed!`);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error(`[wx-channels] ❌ Job #${job.id} failed: ${msg}`);

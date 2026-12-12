@@ -32,6 +32,7 @@ import {
 } from '../publishing-db';
 import { recomputeAttribution } from '../metrics/attribution';
 import {
+  batchApproveWxChannelsJobs,
   claimNextWxChannelsJob,
   createWxChannelsJob,
   getWxChannelsJob,
@@ -491,6 +492,30 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
       const body = (request.body || {}) as CreateWxChannelsJobInput;
       const job = await createWxChannelsJob(body);
       return { ok: true, job };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/channels/jobs/approve-batch', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as {
+        job_ids?: number[];
+        publish_mode?: 'draft' | 'publish_now' | 'schedule';
+        actor?: string;
+      };
+      if (!Array.isArray(body.job_ids) || body.job_ids.length === 0) {
+        return reply.code(400).send({ ok: false, error: '请提供非空 job_ids 列表' });
+      }
+      const res = await batchApproveWxChannelsJobs({
+        jobIds: body.job_ids,
+        publishMode: body.publish_mode,
+        actor: body.actor,
+      });
+      return { ok: true, ...res };
     } catch (error) {
       return reply.code(400).send({
         ok: false,

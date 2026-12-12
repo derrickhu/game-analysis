@@ -545,7 +545,78 @@ export interface PublishingDecisionCardRecord {
   updated_at: number;
 }
 
-// ── 微信视频号 AI 原生全流程自动发行管线协议 ───────────────────────────────────
+// ── 全平台（视频号 / 抖音 / 小红书 / B站）AI 原生全流程自动发行管线协议 ───────────
+
+export type PublisherPlatform = 'wx_channels' | 'douyin' | 'xiaohongshu' | 'bilibili';
+
+export type PublisherMediaType = 'video' | 'images';
+
+export const PUBLISHER_PLATFORM_ORDER: PublisherPlatform[] = [
+  'wx_channels',
+  'douyin',
+  'xiaohongshu',
+  'bilibili',
+];
+
+export const PUBLISHER_PLATFORM_META: Record<
+  PublisherPlatform,
+  {
+    label: string;
+    shortLabel: string;
+    color: string;
+    tagColor: string;
+    defaultAccountKey: string;
+    scanAppName: string;
+    creatorHomeUrl: string;
+    supportsImages: boolean;
+    supportsMiniGameMount: boolean;
+  }
+> = {
+  wx_channels: {
+    label: '微信视频号',
+    shortLabel: '视频号',
+    color: '#07C160',
+    tagColor: 'green',
+    defaultAccountKey: 'luckygua_official',
+    scanAppName: '微信',
+    creatorHomeUrl: 'https://channels.weixin.qq.com/platform/post/list',
+    supportsImages: false,
+    supportsMiniGameMount: true,
+  },
+  douyin: {
+    label: '抖音创作者',
+    shortLabel: '抖音',
+    color: '#111827',
+    tagColor: 'purple',
+    defaultAccountKey: 'luckygua_douyin',
+    scanAppName: '抖音 App',
+    creatorHomeUrl: 'https://creator.douyin.com/creator-micro/content/manage',
+    supportsImages: false,
+    supportsMiniGameMount: false,
+  },
+  xiaohongshu: {
+    label: '小红书创作号',
+    shortLabel: '小红书',
+    color: '#FF2442',
+    tagColor: 'magenta',
+    defaultAccountKey: 'luckygua_xhs',
+    scanAppName: '小红书 App',
+    creatorHomeUrl: 'https://creator.xiaohongshu.com/new/note-manager',
+    supportsImages: true,
+    supportsMiniGameMount: false,
+  },
+  bilibili: {
+    label: 'B 站 UP 主',
+    shortLabel: 'B 站',
+    color: '#00A1D6',
+    tagColor: 'blue',
+    defaultAccountKey: 'luckygua_bilibili',
+    scanAppName: '哔哩哔哩 App',
+    creatorHomeUrl: 'https://member.bilibili.com/platform/upload-manager/article',
+    supportsImages: false,
+    supportsMiniGameMount: false,
+  },
+};
 
 export type WxChannelsJobAction = 'bind_login' | 'sync_account' | 'publish_video';
 
@@ -576,6 +647,7 @@ export interface WxChannelsPostSummary {
 }
 
 export interface WxChannelsAccountRecord {
+  platform: PublisherPlatform;
   account_key: string;
   nickname: string;
   finder_username: string;
@@ -594,6 +666,9 @@ export interface WxChannelsAccountRecord {
 
 export interface WxChannelsPublishJobRecord {
   id: number;
+  platform: PublisherPlatform;
+  media_type: PublisherMediaType;
+  image_urls: string[];
   game_key: string;
   account_key: string;
   creative_id: string;

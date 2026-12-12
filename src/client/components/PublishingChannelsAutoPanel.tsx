@@ -40,12 +40,16 @@ import type { ColumnsType } from 'antd/es/table';
 import dayjs, { type Dayjs } from 'dayjs';
 
 import { ALL_GAMES } from '../../shared/games';
-import type {
-  WxChannelsJobStatus,
-  WxChannelsOverviewResponse,
-  WxChannelsPostSummary,
-  WxChannelsPublishJobRecord,
-  WxChannelsPublishMode,
+import {
+  PUBLISHER_PLATFORM_META,
+  PUBLISHER_PLATFORM_ORDER,
+  type PublisherPlatform,
+  type WxChannelsAccountRecord,
+  type WxChannelsJobStatus,
+  type WxChannelsOverviewResponse,
+  type WxChannelsPostSummary,
+  type WxChannelsPublishJobRecord,
+  type WxChannelsPublishMode,
 } from '../../shared/publishing';
 import { fetchJson } from '../fetchJson';
 
@@ -86,7 +90,10 @@ interface Props {
 export function PublishingChannelsAutoPanel({ gameKey }: Props) {
   const [overview, setOverview] = useState<WxChannelsOverviewResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [platformFilter, setPlatformFilter] = useState<'all' | PublisherPlatform>('all');
   const [statusFilter, setStatusFilter] = useState<'pending_review' | 'active' | 'done' | 'all'>('pending_review');
+  const [batchMode, setBatchMode] = useState<'draft' | 'publish_now'>('draft');
+  const [batchSubmitting, setBatchSubmitting] = useState(false);
   const [editsById, setEditsById] = useState<Record<number, DraftEditState>>({});
   const [submittingId, setSubmittingId] = useState<number | null>(null);
 
@@ -181,7 +188,16 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
     };
   }, [activeModalJobId, loadOverview]);
 
-  const primaryAccount = overview?.accounts?.[0] || null;
+  const accountByPlatform = useMemo(() => {
+    const map = new Map<PublisherPlatform, WxChannelsAccountRecord>();
+    for (const a of overview?.accounts || []) {
+      const p = (a.platform || 'wx_channels') as PublisherPlatform;
+      if (!map.has(p)) map.set(p, a);
+    }
+    return map;
+  }, [overview?.accounts]);
+
+  const primaryAccount = accountByPlatform.get('wx_channels') || overview?.accounts?.[0] || null;
   const videoJobs = useMemo(
     () => (overview?.jobs || []).filter((j) => j.action === 'publish_video'),
     [overview],
@@ -196,10 +212,11 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
     [overview],
   );
 
-  const pendingCount = useMemo(
-    () => videoJobs.filter((j) => j.status === 'pending_review').length,
+  const pendingJobs = useMemo(
+    () => videoJobs.filter((j) => j.status === 'pending_review'),
     [videoJobs],
   );
+  const pendingCount = pendingJobs.length;
   const activeCount = useMemo(
     () => videoJobs.filter((j) => ['queued', 'running', 'awaiting_scan'].includes(j.status)).length,
     [videoJobs],
@@ -211,12 +228,14 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
 
   const visibleVideoJobs = useMemo(() => {
     return videoJobs.filter((j) => {
+      const p = (j.platform || 'wx_channels') as PublisherPlatform;
+      if (platformFilter !== 'all' && p !== platformFilter) return false;
       if (statusFilter === 'pending_review') return j.status === 'pending_review';
       if (statusFilter === 'active') return ['queued', 'running', 'awaiting_scan'].includes(j.status);
       if (statusFilter === 'done') return ['succeeded', 'failed', 'rejected', 'cancelled'].includes(j.status);
       return true;
     });
-  }, [videoJobs, statusFilter]);
+  }, [videoJobs, platformFilter, statusFilter]);
 
   // 若待审核为空且存在其他任务，自动切到全部避免空白感
   useEffect(() => {
@@ -225,7 +244,12 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
     }
   }, [statusFilter, pendingCount, videoJobs.length]);
 
-  const handleTriggerAccountAction = async (action: 'bind_login' | 'sync_account') => {
+  const handleTriggerAccountAction = async (
+    platform: PublisherPlatform,
+    action: 'bind_login' | 'sync_account',
+  ) => {
+    const acc = accountByPlatform.get(platform);
+    const meta = PUBLISHER_PLATFORM_META[platform];
     try {
       const res = await fetchJson<{ ok: boolean; job?: WxChannelsPublishJobRecord; error?: string }>(
         '/api/publishing/channels/jobs',
@@ -233,8 +257,9 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            platform,
             game_key: gameKey,
-            account_key: primaryAccount?.account_key || 'luckygua_official',
+            account_key: acc?.account_key || meta.defaultAccountKey,
             action,
           }),
         },
@@ -243,7 +268,41 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
       setActiveModalJobId(res.job.id);
       await loadOverview();
     } catch (err) {
-      message.error(err instanceof Error ? err.message : '发起视频号任务失败');
+      message.error(err instanceof Error ? err.message : `发起${meta.label}任务失败`);
+    }
+  };
+
+  const handleBatchApprovePending = async () => {
+    const targetJobs = pendingJobs.filter(
+      (j) => platformFilter === 'all' || (j.platform || 'wx_channels') === platformFilter,
+    );
+    if (!targetJobs.length) {
+      message.info('当前没有待审核的发片单');
+      return;
+    }
+    setBatchSubmitting(true);
+    try {
+      const res = await fetchJson<{ ok: boolean; approved?: number; jobs?: WxChannelsPublishJobRecord[]; error?: string }>(
+        '/api/publishing/channels/jobs/approve-batch',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            job_ids: targetJobs.map((j) => j.id),
+            publish_mode: batchMode,
+          }),
+        },
+      );
+      if (!res.ok) throw new Error(res.error || '批量批准失败');
+      message.success(
+        `已一键批准 ${res.approved ?? targetJobs.length} 条发片单！本机 Runner 将按队列自动上传并${batchMode === 'draft' ? '存入各平台草稿箱' : '全平台自动发表'}`,
+      );
+      if (res.jobs?.[0]) setActiveModalJobId(res.jobs[0].id);
+      await loadOverview();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '批量批准失败');
+    } finally {
+      setBatchSubmitting(false);
     }
   };
 
@@ -275,13 +334,17 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
             mount_minigame_name: edit?.mount_minigame_name ?? job.mount_minigame_name,
             require_minigame_mount: edit?.require_minigame_mount ?? job.require_minigame_mount,
             declare_original: edit?.declare_original ?? job.declare_original,
-            account_key: primaryAccount?.account_key || job.account_key || 'luckygua_official',
+            account_key:
+              accountByPlatform.get((job.platform || 'wx_channels') as PublisherPlatform)?.account_key ||
+              job.account_key ||
+              PUBLISHER_PLATFORM_META[(job.platform || 'wx_channels') as PublisherPlatform]?.defaultAccountKey,
           }),
         },
       );
       if (!res.ok || !res.job) throw new Error(res.error || '操作失败');
       if (decision === 'approve' || decision === 'retry') {
-        message.success('审核通过！已派发给本机 Runner 自动上传视频号');
+        const pMeta = PUBLISHER_PLATFORM_META[(job.platform || 'wx_channels') as PublisherPlatform];
+        message.success(`审核通过！已派发给本机 Runner 自动上传${pMeta?.label || '平台'}`);
         setActiveModalJobId(res.job.id);
       } else if (decision === 'reject') {
         message.info('已退回该素材，待 AI 重做');
@@ -398,103 +461,127 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      {/* 顶部：全流程管线与视频号登录态总览 */}
+      {/* 顶部：四平台 AI 原生全流程自动发片总控与账号绑定区 */}
       <Card
         size="small"
         style={{
-          background: 'linear-gradient(135deg, rgba(15,23,42,0.03), rgba(59,130,246,0.05))',
-          borderColor: primaryAccount?.session_alive ? '#86efac' : '#fde68a',
+          background: 'linear-gradient(135deg, rgba(15,23,42,0.03), rgba(59,130,246,0.06))',
+          borderColor: overview?.runner_online ? '#93c5fd' : '#fca5a5',
         }}
       >
-        <Row justify="space-between" align="middle" gutter={[16, 16]}>
-          <Col xs={24} lg={14}>
-            <Space direction="vertical" size={6} style={{ width: '100%' }}>
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <Row justify="space-between" align="middle" gutter={[12, 12]}>
+            <Col xs={24} lg={16}>
               <Space wrap size={8}>
                 <Tag color="geekblue" icon={<RocketOutlined />}>
-                  AI 原生全流程自动发行管线
+                  四平台 AI 全流程自动发行引擎（视频号 · 抖音 · 小红书 · B站）
                 </Tag>
                 {overview?.runner_online ? (
                   <Badge
                     status="success"
                     text={
                       <Text strong style={{ color: '#059669' }}>
-                        本机 Runner 在线（{overview.online_runners[0]?.hostname || 'Mac'}）
+                        本机 AI 执行器在线（{overview.online_runners[0]?.hostname || 'Mac'}）
                       </Text>
                     }
                   />
                 ) : (
                   <Badge
                     status="error"
-                    text={<Text type="danger">本机 Runner 离线（请在 Mac 启动 cn.luckygua.release-runner）</Text>}
+                    text={<Text type="danger">本机执行器离线（请检查 cn.luckygua.release-runner）</Text>}
                   />
-                )}
-                {primaryAccount?.session_alive ? (
-                  <Tag color="success">
-                    ✅ 视频号已在线：{primaryAccount.nickname || primaryAccount.account_key}
-                  </Tag>
-                ) : (
-                  <Tag color="warning">尚未扫码绑定视频号（点右侧按钮 10 秒扫码接入）</Tag>
                 )}
               </Space>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                闭环：AI 自动出片过 100/100 质检 → 自动推入下方「待老板审核」队列 →{' '}
-                <strong>你只需看片并点一次「审核通过 · 自动发视频号」</strong> → 本机常驻 Runner
-                自动传片/填短标题/#话题/挂小游戏/存草稿或定时发表，并持续每 10 分钟保活回流播放数据。
-              </Text>
-              {primaryAccount && (
-                <Space size={20} wrap style={{ marginTop: 4 }}>
-                  <Statistic title="绑定视频号" value={primaryAccount.nickname || primaryAccount.account_key} valueStyle={{ fontSize: 16 }} />
-                  <Statistic title="粉丝数" value={primaryAccount.fans_count} valueStyle={{ fontSize: 16 }} />
-                  <Statistic title="累计作品" value={primaryAccount.feeds_count} valueStyle={{ fontSize: 16 }} />
-                  <Statistic
-                    title="最近同步"
-                    value={primaryAccount.last_synced_at ? dayjs(primaryAccount.last_synced_at).format('MM-DD HH:mm') : '未同步'}
-                    valueStyle={{ fontSize: 14 }}
-                  />
-                </Space>
-              )}
-              {primaryAccount && !primaryAccount.session_alive && primaryAccount.last_error && (
-                <Text type="danger" style={{ fontSize: 12 }}>
-                  提示：{primaryAccount.last_error}
+              <div style={{ marginTop: 4 }}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  零人工手动传片：下方 4 个平台账号<strong>只需一次性扫码授权</strong>，Mac 后台每 10 分钟自动保活并拉回播放数据；之后每天 AI 自动造片入队，你只需点 <strong>1 下「一键批准全平台自动发」</strong> 即可全自动上传发布！
                 </Text>
-              )}
-            </Space>
-          </Col>
-          <Col xs={24} lg={10} style={{ textAlign: 'right' }}>
-            <Space wrap>
-              <Button
-                type="primary"
-                icon={<QrcodeOutlined />}
-                onClick={() => void handleTriggerAccountAction('bind_login')}
-                disabled={!overview?.runner_online}
-              >
-                {primaryAccount?.session_alive ? '重新扫码 / 切换视频号' : '🔗 扫码绑定微信视频号'}
-              </Button>
-              <Button
-                icon={<SyncOutlined />}
-                onClick={() => void handleTriggerAccountAction('sync_account')}
-                disabled={!overview?.runner_online || !primaryAccount?.session_alive}
-              >
-                同步粉丝与播放
-              </Button>
-              <Button
-                icon={<PlusOutlined />}
-                onClick={() => {
-                  createForm.setFieldsValue({
-                    publish_mode: 'draft',
-                    mount_minigame_name: currentGame?.displayName || '',
-                  });
-                  setCreateOpen(true);
-                }}
-              >
-                新建发片单
-              </Button>
-              <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void loadOverview()}>
-                刷新
-              </Button>
-            </Space>
-          </Col>
-        </Row>
+              </div>
+            </Col>
+            <Col xs={24} lg={8} style={{ textAlign: 'right' }}>
+              <Space wrap>
+                <Button
+                  icon={<PlusOutlined />}
+                  onClick={() => {
+                    createForm.setFieldsValue({
+                      publish_mode: 'draft',
+                      mount_minigame_name: currentGame?.displayName || '',
+                    });
+                    setCreateOpen(true);
+                  }}
+                >
+                  新建发片单
+                </Button>
+                <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void loadOverview()}>
+                  刷新
+                </Button>
+              </Space>
+            </Col>
+          </Row>
+
+          {/* 四平台官方账号一键扫码授权卡片 */}
+          <Row gutter={[10, 10]}>
+            {PUBLISHER_PLATFORM_ORDER.map((plat) => {
+              const meta = PUBLISHER_PLATFORM_META[plat];
+              const acc = accountByPlatform.get(plat);
+              const alive = Boolean(acc?.session_alive);
+              const totalPlays = (acc?.recent_posts || []).reduce((s, p) => s + (p.play_count || 0), 0);
+              return (
+                <Col xs={24} sm={12} lg={6} key={plat}>
+                  <Card
+                    size="small"
+                    style={{
+                      height: '100%',
+                      background: '#ffffff',
+                      borderColor: alive ? '#86efac' : '#fde68a',
+                    }}
+                  >
+                    <Space direction="vertical" size={6} style={{ width: '100%' }}>
+                      <Row justify="space-between" align="middle">
+                        <Tag color={meta.tagColor} style={{ margin: 0, fontWeight: 600 }}>
+                          {meta.label}
+                        </Tag>
+                        <Badge
+                          status={alive ? 'success' : 'warning'}
+                          text={
+                            <Text style={{ fontSize: 11, color: alive ? '#059669' : '#d97706' }}>
+                              {alive ? '在线保活' : acc ? '需扫码续期' : '未绑定'}
+                            </Text>
+                          }
+                        />
+                      </Row>
+                      <Text strong ellipsis style={{ fontSize: 13 }}>
+                        {acc?.nickname || `待绑定（用${meta.scanAppName}扫码）`}
+                      </Text>
+                      <Text type="secondary" style={{ fontSize: 11 }}>
+                        粉丝 {acc?.fans_count ?? 0} · 作品 {acc?.feeds_count ?? 0} · 播放 {totalPlays.toLocaleString()}
+                      </Text>
+                      <Space size={6} style={{ marginTop: 2 }}>
+                        <Button
+                          size="small"
+                          type={alive ? 'default' : 'primary'}
+                          icon={<QrcodeOutlined />}
+                          disabled={!overview?.runner_online}
+                          onClick={() => void handleTriggerAccountAction(plat, 'bind_login')}
+                        >
+                          {alive ? '重绑' : '扫码绑定'}
+                        </Button>
+                        <Button
+                          size="small"
+                          icon={<SyncOutlined />}
+                          disabled={!overview?.runner_online || !alive}
+                          onClick={() => void handleTriggerAccountAction(plat, 'sync_account')}
+                        >
+                          同步
+                        </Button>
+                      </Space>
+                    </Space>
+                  </Card>
+                </Col>
+              );
+            })}
+          </Row>
+        </Space>
       </Card>
 
       {activeSystemJob && (
@@ -510,24 +597,56 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
         />
       )}
 
-      {/* 队列筛选栏 */}
+      {/* 队列筛选栏 + 一键批量全平台自动发布 */}
       <Row justify="space-between" align="middle" gutter={[12, 12]}>
         <Col>
-          <Segmented
-            value={statusFilter}
-            onChange={(v) => setStatusFilter(v as typeof statusFilter)}
-            options={[
-              { label: `待审核 (${pendingCount})`, value: 'pending_review' },
-              { label: `自动执行中 (${activeCount})`, value: 'active' },
-              { label: `已完结 (${doneCount})`, value: 'done' },
-              { label: `全部发片单 (${videoJobs.length})`, value: 'all' },
-            ]}
-          />
+          <Space wrap size={10}>
+            <Segmented
+              value={platformFilter}
+              onChange={(v) => setPlatformFilter(v as typeof platformFilter)}
+              options={[
+                { label: `全部平台 (${videoJobs.length})`, value: 'all' },
+                ...PUBLISHER_PLATFORM_ORDER.map((p) => ({
+                  label: `${PUBLISHER_PLATFORM_META[p].shortLabel} (${videoJobs.filter((j) => (j.platform || 'wx_channels') === p).length})`,
+                  value: p,
+                })),
+              ]}
+            />
+            <Segmented
+              value={statusFilter}
+              onChange={(v) => setStatusFilter(v as typeof statusFilter)}
+              options={[
+                { label: `待审核 (${pendingCount})`, value: 'pending_review' },
+                { label: `自动执行中 (${activeCount})`, value: 'active' },
+                { label: `已完结 (${doneCount})`, value: 'done' },
+                { label: `全部 (${videoJobs.length})`, value: 'all' },
+              ]}
+            />
+          </Space>
         </Col>
         <Col>
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            安全机制：所有 AI 产出默认先进入「待老板审核」，首跑推荐选「仅传草稿箱」零风险验证全链路！
-          </Text>
+          {pendingCount > 0 && (
+            <Space wrap>
+              <Segmented
+                size="small"
+                value={batchMode}
+                onChange={(v) => setBatchMode(v as 'draft' | 'publish_now')}
+                options={[
+                  { label: '📝 先存草稿箱', value: 'draft' },
+                  { label: '🚀 直接全发表', value: 'publish_now' },
+                ]}
+              />
+              <Button
+                type="primary"
+                icon={<RocketOutlined />}
+                loading={batchSubmitting}
+                disabled={!overview?.runner_online}
+                onClick={() => void handleBatchApprovePending()}
+              >
+                一键批准全部待审（{pendingCount} 条 · AI 自动发）
+              </Button>
+            </Space>
+          )}
         </Col>
       </Row>
 
@@ -561,11 +680,18 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
                 }}
                 title={
                   <Space wrap size={8}>
+                    <Tag
+                      color={PUBLISHER_PLATFORM_META[(job.platform || 'wx_channels') as PublisherPlatform]?.tagColor || 'green'}
+                      style={{ margin: 0, fontWeight: 600 }}
+                    >
+                      {PUBLISHER_PLATFORM_META[(job.platform || 'wx_channels') as PublisherPlatform]?.label || '微信视频号'}
+                      {job.media_type === 'images' ? ` · ${job.image_urls?.length || 0}图` : ''}
+                    </Tag>
                     <Tag color={st.color} style={{ margin: 0 }}>
                       {st.label}
                     </Tag>
                     <Text strong>
-                      #{job.id} · {job.short_title || job.creative_id || '视频号待发单'}
+                      #{job.id} · {job.short_title || job.creative_id || '待发单'}
                     </Text>
                     {job.gift_code && <Tag color="volcano">口令：{job.gift_code}</Tag>}
                     {job.creative_id && (
@@ -580,43 +706,74 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
                     <Text type="secondary" style={{ fontSize: 12 }}>
                       {dayjs(job.updated_at).format('MM-DD HH:mm')}
                     </Text>
-                    <Button
-                      size="small"
-                      type="link"
-                      icon={<ExportOutlined />}
-                      href={job.video_url}
-                      target="_blank"
-                    >
-                      1080p 直链
-                    </Button>
+                    {job.video_url && (
+                      <Button
+                        size="small"
+                        type="link"
+                        icon={<ExportOutlined />}
+                        href={job.video_url}
+                        target="_blank"
+                      >
+                        1080p 直链
+                      </Button>
+                    )}
                   </Space>
                 }
               >
                 <Row gutter={[18, 16]}>
-                  {/* 左侧 9:16 成片播放器 */}
+                  {/* 左侧 9:16 成片播放器 或 4图精排预览 */}
                   <Col xs={24} md={8} lg={6}>
-                    <div
-                      style={{
-                        width: '100%',
-                        background: '#0b0c10',
-                        borderRadius: 12,
-                        overflow: 'hidden',
-                        display: 'flex',
-                        justifyContent: 'center',
-                        alignItems: 'center',
-                        aspectRatio: '9 / 16',
-                        maxHeight: 420,
-                      }}
-                    >
-                      <video
-                        controls
-                        playsInline
-                        preload="metadata"
-                        poster={job.cover_url || undefined}
-                        src={job.video_url}
-                        style={{ width: '100%', height: '100%', objectFit: 'contain' }}
-                      />
-                    </div>
+                    {job.media_type === 'images' && (job.image_urls?.length || 0) > 0 ? (
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(2, 1fr)',
+                          gap: 6,
+                          background: '#0b0c10',
+                          padding: 6,
+                          borderRadius: 12,
+                        }}
+                      >
+                        {job.image_urls.slice(0, 4).map((u, idx) => (
+                          <a key={idx} href={u} target="_blank" rel="noreferrer">
+                            <img
+                              src={u}
+                              alt={`图${idx + 1}`}
+                              style={{
+                                width: '100%',
+                                aspectRatio: '3 / 4',
+                                objectFit: 'cover',
+                                borderRadius: 6,
+                                display: 'block',
+                              }}
+                            />
+                          </a>
+                        ))}
+                      </div>
+                    ) : (
+                      <div
+                        style={{
+                          width: '100%',
+                          background: '#0b0c10',
+                          borderRadius: 12,
+                          overflow: 'hidden',
+                          display: 'flex',
+                          justifyContent: 'center',
+                          alignItems: 'center',
+                          aspectRatio: '9 / 16',
+                          maxHeight: 420,
+                        }}
+                      >
+                        <video
+                          controls
+                          playsInline
+                          preload="metadata"
+                          poster={job.cover_url || undefined}
+                          src={job.video_url}
+                          style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+                        />
+                      </div>
+                    )}
                   </Col>
 
                   {/* 右侧：文案微调 + 发布模式 + 老板一键拍板 */}

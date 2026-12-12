@@ -110,7 +110,7 @@ function fmtCny(v: number | null | undefined): string {
 }
 
 export function PublishingPage() {
-  const [viewMode, setViewMode] = useState<'portfolio' | 'single'>('portfolio');
+  const [viewMode, setViewMode] = useState<'portfolio' | 'auto_publish' | 'single'>('portfolio');
   const [gameKey, setGameKey] = useState<string>(() => {
     const preferred = ALL_GAMES.find((g) => g.gameKey === 'biehuang') || ALL_GAMES[0];
     return preferred?.gameKey || 'biehuang';
@@ -210,13 +210,17 @@ export function PublishingPage() {
   useEffect(() => {
     if (viewMode === 'portfolio') {
       void loadPortfolio();
-    } else {
+    } else if (viewMode === 'single') {
       void loadAll();
     }
   }, [viewMode, loadPortfolio, loadAll]);
 
   const handleDrillGame = useCallback((targetGameKey: string, targetTab?: string) => {
     setGameKey(targetGameKey);
+    if (targetTab === 'official_studio') {
+      setViewMode('auto_publish');
+      return;
+    }
     if (targetTab) setActiveTab(targetTab);
     setViewMode('single');
   }, []);
@@ -716,13 +720,14 @@ export function PublishingPage() {
               </Title>
               <Segmented
                 value={viewMode}
-                onChange={(val) => setViewMode(val as 'portfolio' | 'single')}
+                onChange={(val) => setViewMode(val as 'portfolio' | 'auto_publish' | 'single')}
                 options={[
                   { label: '🌐 全盘 15 游总览', value: 'portfolio' },
+                  { label: '🚀 四平台 AI 自动发片', value: 'auto_publish' },
                   { label: '🎮 单款游戏深挖', value: 'single' },
                 ]}
               />
-              {viewMode === 'single' && (
+              {viewMode !== 'portfolio' && (
                 <>
                   <Button
                     icon={<ArrowLeftOutlined />}
@@ -822,6 +827,8 @@ export function PublishingPage() {
           loading={portfolioLoading}
           onDrillGame={handleDrillGame}
         />
+      ) : viewMode === 'auto_publish' ? (
+        <PublishingChannelsAutoPanel gameKey={gameKey} />
       ) : (
         <>
           {/* 5 秒看懂发行驾驶舱（AI 体检 + 白话北极星 KPI + 双栏交互图表） */}
@@ -864,14 +871,14 @@ export function PublishingPage() {
             },
             {
               key: 'official_studio',
-              label: `📣 官号发片 & 审片 (${previewableCreativeCount})`,
+              label: `🚀 四平台自动发片 & 审片 (${previewableCreativeCount})`,
               children: (
                 <Space direction="vertical" size={14} style={{ width: '100%' }}>
                   <Segmented
                     value={officialSubTab}
                     onChange={(v) => setOfficialSubTab(v as 'auto' | 'review')}
                     options={[
-                      { label: '🚀 视频号自动发片流水线', value: 'auto' },
+                      { label: '🚀 四平台 AI 全自动发片中心（视频号/抖音/小红书/B站）', value: 'auto' },
                       { label: `🎬 高清素材审阅台 (${previewableCreativeCount})`, value: 'review' },
                     ]}
                   />
