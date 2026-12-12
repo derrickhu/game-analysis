@@ -189,6 +189,10 @@ test('提审拒绝更高版本、同号多稿、版本号前缀匹配及未处�
     snapshot.draft_versions = versions.map(version => ({ version }));
     await assert.rejects(service.submitReleaseForAudit(7, { auto_approve_qa: true }), /唯一最新/);
   }
+  // 快照早于新版本上传时间且尚未包含新版本时，明确提示点「刷新状态」同步后再提审
+  snapshot.last_alive_at = trial.created_at - 60_000;
+  snapshot.draft_versions = [{ version: '1.3.9' }];
+  await assert.rejects(service.submitReleaseForAudit(7, { auto_approve_qa: true }), /刷新状态/);
   assert.equal(jobs.length, 0);
 });
 

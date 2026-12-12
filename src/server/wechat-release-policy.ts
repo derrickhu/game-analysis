@@ -139,8 +139,13 @@ export function assertWechatSubmission(
   const local = versions.map(normalizeWechatVersion).filter(Boolean);
   const drafts = (session?.draft_versions ?? []).map(d => normalizeWechatVersion(d.version));
   const targets = [...local, ...drafts, normalizeWechatVersion(session?.exp_version || '')];
-  if (local.filter(v => compareSemverStr(v, rec.version) === 0).length !== 1
-    || targets.some(v => v && compareSemverStr(v, rec.version) > 0)
+  const localUniqueLatest = local.filter(v => compareSemverStr(v, rec.version) === 0).length === 1
+    && !targets.some(v => v && compareSemverStr(v, rec.version) > 0);
+  if (localUniqueLatest && session && Number(session.last_alive_at || 0) < rec.created_at
+    && drafts.length > 0 && !drafts.includes(rec.version)) {
+    throw new Error(`微信 v${rec.version} 尚未同步到开发版本快照（暂未确认为唯一最新构建），请先点右上角「刷新状态」约 5 秒后再提审`);
+  }
+  if (!localUniqueLatest
     || (drafts.length && (drafts.filter(v => v === rec.version).length !== 1
       || drafts.some(v => !v || (v !== rec.version && compareSemverStr(v, rec.version) === 0))))) {
     throw new Error(`微信 v${rec.version} 不是唯一最新构建，请同步开发版本并核实版本号`);

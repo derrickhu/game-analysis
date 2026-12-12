@@ -299,7 +299,28 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
         test_channel: b.test_channel,
         source: parseSource(b.source),
       });
-      return { ok: true, created, release: record };
+      // 新微信开发版刚上报时，立即自动派发一次免扫码 sync_status 刷新 MP 草稿列表，
+      // 消除 15 分钟保活窗口内快照滞后于刚上传版本导致「不是唯一最新构建」误拦截。
+      let autoSyncJobId: number | null = null;
+      if (inferredPlatform === 'wechat' && created) {
+        try {
+          const status = await getRunnerStatusSummary();
+          if (status.wechat_online) {
+            const syncJob = await enqueueReleaseAutomationJob({
+              game_key: record.game_key,
+              platform: 'wechat',
+              action: 'sync_status',
+              options: {},
+              actor: record.uploaded_by || 'cli',
+              source: parseSource(b.source),
+            });
+            autoSyncJobId = syncJob.id;
+          }
+        } catch {
+          // 自动同步为尽力加速项，不阻断版本上报主流程
+        }
+      }
+      return { ok: true, created, release: record, auto_sync_job_id: autoSyncJobId };
     } catch (error) {
       return reply.code(400).send({
         ok: false,
