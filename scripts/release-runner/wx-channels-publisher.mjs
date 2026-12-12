@@ -1131,39 +1131,28 @@ export async function runWxChannelsPublishJob(browser, job, helpers) {
 
     const mountMsg = formatMiniGameMountReceipt(mountStatus, mountAvailableOptions);
 
-    // M2.2 微信视频号发表成功后尝试自动补发引导首评（非致命，失败不回滚已发布成功）
+    // M2.2 微信视频号发表成功后自动补发引导首评（走真实「评论」菜单 Wujie 微前端 + 接口/DOM 双向验真，非致命）
     let firstCommentNote = '';
-    const commentText =
+    const rawCommentText =
       job.publish_mode !== 'draft' ? String(job.pinned_comment || '').trim().slice(0, 240) : '';
+    const commentText = adaptWxChannelsCommentForMount(rawCommentText, {
+      mountStatus,
+      gameName: job.mount_minigame_name || '',
+    });
     if (commentText && newPost?.feed_id) {
-      try {
-        await page
-          .goto('https://channels.weixin.qq.com/platform/comment', {
-            waitUntil: 'domcontentloaded',
-            timeout: 12_000,
-          })
-          .catch(() => {});
-        await page.waitForTimeout(1800);
-        const input = page
-          .locator('textarea[placeholder*="评论"], textarea[placeholder*="回复"], [contenteditable="true"]')
-          .first();
-        if (await input.isVisible({ timeout: 3500 }).catch(() => false)) {
-          await input.click({ timeout: 2500 });
-          await page.keyboard.type(commentText, { delay: 12 });
-          const sendBtn = page.locator('button:has-text("发送"), button:has-text("发表"), button:has-text("评论")').first();
-          if (await sendBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
-            await sendBtn.click({ timeout: 2500 }).catch(() => {});
-            await page.waitForTimeout(1200);
-            firstCommentNote = ' · 首评已自动发出';
-          } else {
-            firstCommentNote = ' · 首评待作品过审后补发';
-          }
-        } else {
-          firstCommentNote = ' · 首评待作品过审后补发';
-        }
-      } catch {
-        firstCommentNote = ' · 首评待作品过审后补发';
-      }
+      await reportProgress({
+        step_text: `作品已发表，正在为视频号自动补发引导首评…`,
+      }).catch(() => {});
+      const commentRes = await postWxChannelsFirstComment(page, {
+        commentText,
+        description: newPost?.description || job.description || '',
+        shortTitle: job.short_title || '',
+        feedId: newPost?.feed_id || '',
+      });
+      console.log(
+        `[wx-channels][first-comment] job=${job.id} feed=${newPost.feed_id} ok=${commentRes.ok} pinned=${Boolean(commentRes.pinned)} api=${commentRes.apiUrl || '-'} reason=${commentRes.reason || '-'}`,
+      );
+      firstCommentNote = formatWxChannelsFirstCommentReceipt(commentRes);
     }
 
     await reportProgress({
@@ -1178,6 +1167,406 @@ export async function runWxChannelsPublishJob(browser, job, helpers) {
   } finally {
     if (ctx) await ctx.close().catch(() => {});
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * 当视频号账号无「小游戏直链」挂载权限（mountStatus !== 'mounted'）时，
+ * 自动将首评中误导性的「点左下角 / 左下角直接」替换为「微信搜《游戏名》」，避免玩家点不到链接。
+ */
+export function adaptWxChannelsCommentForMount(commentText, { mountStatus = '', gameName = '' } = {}) {
+  const text = String(commentText || '').trim();
+  if (!text) return '';
+  if (mountStatus === 'mounted') return text;
+  if (!/左下角/.test(text)) return text;
+  const cleanGame = String(gameName || '').trim();
+  const searchLead = cleanGame ? `微信直接搜《${cleanGame}》` : '微信直接搜同名小游戏';
+  return text
+    .replace(/点左下角直接(?:开局|开一局|免下载开局|开刷解压|玩|试玩)?/g, `${searchLead}免下载开局`)
+    .replace(/点左下角(?:亲自)?/g, `${searchLead}，`)
+    .replace(/左下角直接(?:开局|开一局|免下载开局|开刷解压|玩|试玩)?/g, `${searchLead}免下载开局`)
+    .replace(/左下角/g, searchLead)
+    .slice(0, 240);
+}
+
+function normalizeMatchFingerprint(text) {
+  return String(text || '')
+    .replace(/#[^\s#]+/g, ' ')
+    .replace(/[\s\p{P}\p{S}]+/gu, '')
+    .toLowerCase();
+}
+
+/**
+ * 在视频号「评论管理」Wujie 左侧视频卡片列表中定位刚发布的新视频索引（最新在前）。
+ * Fail-Closed：当提供了标题/文案但列表中没有任何卡片匹配时返回 -1，绝不误评到旧视频。
+ */
+export function pickWxChannelsCommentCardIndex(cards, { description = '', shortTitle = '' } = {}) {
+  if (!Array.isArray(cards) || cards.length === 0) return -1;
+  const descFp = normalizeMatchFingerprint(description);
+  const titleFp = normalizeMatchFingerprint(shortTitle);
+  const needles = [
+    descFp.slice(0, 16),
+    descFp.slice(0, 10),
+    titleFp.slice(0, 14),
+    titleFp.slice(0, 8),
+  ].filter((s) => s.length >= 4);
+
+  if (needles.length === 0) return 0;
+
+  for (let i = 0; i < cards.length; i += 1) {
+    const cardFp = normalizeMatchFingerprint(cards[i]?.text || cards[i] || '');
+    if (!cardFp) continue;
+    if (needles.some((n) => cardFp.includes(n))) return i;
+  }
+  return -1;
+}
+
+/**
+ * 解析视频号官方评论创建接口 JSON 响应（Fail-Closed：明确 errCode=0 / ret=0 才判成功）。
+ */
+export function evaluateWxChannelsCommentApiResult(payload) {
+  if (!payload || typeof payload !== 'object') {
+    return { decided: false, ok: false, reason: '' };
+  }
+  const code =
+    payload.errCode !== undefined
+      ? Number(payload.errCode)
+      : payload.ret !== undefined
+        ? Number(payload.ret)
+        : payload.code !== undefined
+          ? Number(payload.code)
+          : NaN;
+  if (!Number.isFinite(code)) {
+    return { decided: false, ok: false, reason: '' };
+  }
+  if (code === 0) {
+    return { decided: true, ok: true, reason: '' };
+  }
+  const rawMsg = String(payload.errMsg || payload.msg || payload.message || `errCode=${code}`).trim();
+  const reason = /审核|转码|不可评|不存在|处理中/.test(rawMsg) ? '作品审核中暂不可评' : rawMsg.slice(0, 36);
+  return { decided: true, ok: false, reason };
+}
+
+export function formatWxChannelsFirstCommentReceipt(res) {
+  if (!res || res.skipped) return '';
+  if (res.ok) {
+    return res.pinned ? ' · 首评已自动发并置顶' : ' · 首评已自动发出';
+  }
+  const reason = String(res.reason || '待过审后可补发').slice(0, 36);
+  return ` · 首评待补发(${reason})`;
+}
+
+/**
+ * 微信视频号助手真实首评发送与尝试置顶：
+ * - 不能直接 page.goto('/platform/comment')（会 302 回首页 /platform）；
+ * - 必须通过外层左侧菜单 `a.finder-ui-desktop-menu__link`（「评论」）切入 `/platform/interaction/comment`，
+ *   进入包含「评论管理」文本的 `<wujie-app>` open shadowRoot；
+ * - 选中目标 `div.comment-feed-wrap` → 点「写评论」→ 聚焦 `textarea.create-input` 输入文案 →
+ *   确认 `.tag-wrap.primary:not(.disabled)` 解锁 → 点击发送并做官方 API / DOM 双重实证验真。
+ */
+export async function postWxChannelsFirstComment(
+  page,
+  { commentText, description = '', shortTitle = '', feedId = '', dryRun = false } = {},
+) {
+  const text = String(commentText || '').replace(/\r\n/g, '\n').trim().slice(0, 240);
+  if (!text) return { ok: false, skipped: true };
+
+  try {
+    const enterCommentMicroApp = async (forceReload = false) => {
+      if (forceReload || !page.url().includes('channels.weixin.qq.com/platform')) {
+        await page.goto(WX_CHANNELS_HOME_URL, { waitUntil: 'domcontentloaded', timeout: 20_000 }).catch(() => {});
+        await page.waitForTimeout(2500);
+      }
+      const clickedMenu = await page
+        .evaluate(() => {
+          const a = [...document.querySelectorAll('a.finder-ui-desktop-menu__link')].find(
+            (el) => (el.textContent || '').trim() === '评论',
+          );
+          if (!a) return false;
+          a.click();
+          return true;
+        })
+        .catch(() => false);
+      if (!clickedMenu) return { ready: false, cards: [] };
+
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        const snap = await page
+          .evaluate(() => {
+            const apps = [...document.querySelectorAll('wujie-app')];
+            const hit = apps.find(
+              (w) => w.shadowRoot && (w.shadowRoot.textContent || '').includes('评论管理'),
+            );
+            if (!hit) return { ready: false, cards: [] };
+            const sr = hit.shadowRoot;
+            const cards = [...sr.querySelectorAll('.comment-feed-wrap')].map((el, idx) => ({
+              idx,
+              text: (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 160),
+            }));
+            return { ready: cards.length > 0, cards };
+          })
+          .catch(() => ({ ready: false, cards: [] }));
+        if (snap.ready) return snap;
+        await page.waitForTimeout(600);
+      }
+      return { ready: false, cards: [] };
+    };
+
+    // 首次进入评论管理，若刚发表尚未索引则等待 5 秒重进一次
+    let appState = await enterCommentMicroApp(false);
+    let targetIdx = appState.ready
+      ? pickWxChannelsCommentCardIndex(appState.cards, { description, shortTitle })
+      : -1;
+    if (targetIdx < 0) {
+      await page.waitForTimeout(5000);
+      appState = await enterCommentMicroApp(true);
+      targetIdx = appState.ready
+        ? pickWxChannelsCommentCardIndex(appState.cards, { description, shortTitle })
+        : -1;
+    }
+    if (!appState.ready) {
+      return { ok: false, reason: '评论管理微前端未就绪' };
+    }
+    if (targetIdx < 0) {
+      return { ok: false, reason: '新作品审核索引中暂未出现在评论列表' };
+    }
+
+    // 1) 选中目标视频卡片
+    const selected = await page
+      .evaluate((idx) => {
+        const hit = [...document.querySelectorAll('wujie-app')].find(
+          (w) => w.shadowRoot && (w.shadowRoot.textContent || '').includes('评论管理'),
+        );
+        const cards = hit?.shadowRoot ? [...hit.shadowRoot.querySelectorAll('.comment-feed-wrap')] : [];
+        const card = cards[idx];
+        if (!card) return false;
+        card.scrollIntoView({ block: 'center' });
+        card.click();
+        return true;
+      }, targetIdx)
+      .catch(() => false);
+    if (!selected) return { ok: false, reason: '无法选中目标视频卡片' };
+
+    // 2) 等待并点击「写评论」按钮
+    let writeRect = null;
+    const writeDeadline = Date.now() + 6000;
+    while (Date.now() < writeDeadline) {
+      writeRect = await page
+        .evaluate(() => {
+          const hit = [...document.querySelectorAll('wujie-app')].find(
+            (w) => w.shadowRoot && (w.shadowRoot.textContent || '').includes('评论管理'),
+          );
+          if (!hit?.shadowRoot) return null;
+          const btn = [...hit.shadowRoot.querySelectorAll('*')].find(
+            (el) => el.children.length === 0 && (el.textContent || '').trim() === '写评论',
+          );
+          if (!btn) return null;
+          const r = btn.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return null;
+          btn.click();
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+        })
+        .catch(() => null);
+      if (writeRect) break;
+      await page.waitForTimeout(450);
+    }
+    if (!writeRect) return { ok: false, reason: '作品审核中暂未开放写评论入口' };
+
+    // 3) 等待 `textarea.create-input` 出现并真实写入首评内容
+    let taRect = null;
+    const taDeadline = Date.now() + 5000;
+    while (Date.now() < taDeadline) {
+      taRect = await page
+        .evaluate(() => {
+          const hit = [...document.querySelectorAll('wujie-app')].find(
+            (w) => w.shadowRoot && (w.shadowRoot.textContent || '').includes('评论管理'),
+          );
+          const ta = hit?.shadowRoot?.querySelector('textarea.create-input, textarea[placeholder*="评论"]');
+          if (!ta) return null;
+          const r = ta.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return null;
+          ta.focus();
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+        })
+        .catch(() => null);
+      if (taRect) break;
+      await page.waitForTimeout(350);
+    }
+    if (!taRect) return { ok: false, reason: '未出现评论输入框' };
+
+    await page.mouse.click(taRect.x, taRect.y);
+    await page.waitForTimeout(200);
+    await page.keyboard.insertText(text);
+    await page.waitForTimeout(350);
+
+    // 兜底检查：若 Shadow DOM 下键盘输入未触发 Vue v-model，改用原生 value setter + input 事件
+    const inputLen = await page
+      .evaluate((val) => {
+        const hit = [...document.querySelectorAll('wujie-app')].find(
+          (w) => w.shadowRoot && (w.shadowRoot.textContent || '').includes('评论管理'),
+        );
+        const ta = hit?.shadowRoot?.querySelector('textarea.create-input, textarea[placeholder*="评论"]');
+        if (!ta) return 0;
+        if (!String(ta.value || '').trim()) {
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+          if (setter) setter.call(ta, val);
+          else ta.value = val;
+          ta.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+          ta.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+        }
+        return String(ta.value || '').trim().length;
+      }, text)
+      .catch(() => 0);
+    if (inputLen === 0) return { ok: false, reason: '评论框写入失败' };
+
+    // 4) 确认「评论」提交按钮已从 disabled 解锁
+    let submitBtnRect = null;
+    const btnDeadline = Date.now() + 4000;
+    while (Date.now() < btnDeadline) {
+      submitBtnRect = await page
+        .evaluate(() => {
+          const hit = [...document.querySelectorAll('wujie-app')].find(
+            (w) => w.shadowRoot && (w.shadowRoot.textContent || '').includes('评论管理'),
+          );
+          if (!hit?.shadowRoot) return null;
+          const candidates = [...hit.shadowRoot.querySelectorAll('.tag-wrap, button, [role="button"]')];
+          const btn = candidates.find((el) => {
+            const t = (el.textContent || '').trim();
+            const cls = String(el.className || '');
+            const r = el.getBoundingClientRect();
+            return (
+              (t === '评论' || t === '发送' || t === '发表') &&
+              r.width > 20 &&
+              r.height > 14 &&
+              !cls.includes('disabled') &&
+              !el.disabled
+            );
+          });
+          if (!btn) return null;
+          const r = btn.getBoundingClientRect();
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2, cls: String(btn.className || '') };
+        })
+        .catch(() => null);
+      if (submitBtnRect) break;
+      await page.waitForTimeout(300);
+    }
+    if (!submitBtnRect) return { ok: false, reason: '评论提交按钮未解锁' };
+
+    if (dryRun) {
+      return {
+        ok: true,
+        dryRun: true,
+        pinned: false,
+        matchedCardIndex: targetIdx,
+        inputLength: inputLen,
+        submitBtnClass: submitBtnRect.cls,
+        feedId,
+      };
+    }
+
+    // 5) 监听视频号官方评论创建 POST 接口，点击提交并 Fail-Closed 双向验真
+    let apiVerdict = null;
+    let apiUrl = '';
+    const onResp = async (res) => {
+      if (res.request().method() !== 'POST') return;
+      const u = res.url();
+      if (!/mmfinderassistant-bin\/comment\/(?!.*(?:list|get_comment_list))/i.test(u)) return;
+      try {
+        const j = await res.json();
+        const ev = evaluateWxChannelsCommentApiResult(j);
+        if (ev.decided) {
+          apiVerdict = ev;
+          apiUrl = u.split('?')[0];
+        }
+      } catch {
+        // ignore non-json
+      }
+    };
+    page.on('response', onResp);
+
+    const commentPrefix = text.slice(0, Math.min(14, text.length));
+    let domConfirmed = false;
+    try {
+      await page.mouse.click(submitBtnRect.x, submitBtnRect.y);
+      const verifyDeadline = Date.now() + 7000;
+      while (Date.now() < verifyDeadline) {
+        if (apiVerdict?.decided) break;
+        domConfirmed = await page
+          .evaluate((prefix) => {
+            const hit = [...document.querySelectorAll('wujie-app')].find(
+              (w) => w.shadowRoot && (w.shadowRoot.textContent || '').includes('评论管理'),
+            );
+            if (!hit?.shadowRoot) return false;
+            const ta = hit.shadowRoot.querySelector('textarea.create-input, textarea[placeholder*="评论"]');
+            const cleared = !ta || !String(ta.value || '').trim();
+            const txt = hit.shadowRoot.textContent || '';
+            return cleared && prefix.length >= 4 && txt.includes(prefix);
+          }, commentPrefix)
+          .catch(() => false);
+        if (domConfirmed) break;
+        await page.waitForTimeout(450);
+      }
+    } finally {
+      page.off('response', onResp);
+    }
+
+    if (apiVerdict?.decided && !apiVerdict.ok) {
+      return { ok: false, apiUrl, reason: apiVerdict.reason || '评论接口返回拒绝' };
+    }
+    if (!apiVerdict?.ok && !domConfirmed) {
+      return { ok: false, apiUrl, reason: '提交后未收到官方成功回执' };
+    }
+
+    // 6) 若评论列表出现「置顶」入口，顺手尝试置顶（非致命）
+    let pinned = false;
+    await page.waitForTimeout(1200);
+    const pinClicked = await page
+      .evaluate(() => {
+        const hit = [...document.querySelectorAll('wujie-app')].find(
+          (w) => w.shadowRoot && (w.shadowRoot.textContent || '').includes('评论管理'),
+        );
+        if (!hit?.shadowRoot) return false;
+        const btn = [...hit.shadowRoot.querySelectorAll('a, button, span, div')].find(
+          (el) => el.children.length === 0 && (el.textContent || '').trim() === '置顶' && el.getBoundingClientRect().width > 0,
+        );
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })
+      .catch(() => false);
+    if (pinClicked) {
+      await page.waitForTimeout(800);
+      // 处理可能弹出的「确定置顶」二次确认弹窗
+      await page
+        .evaluate(() => {
+          const roots = [document, ...[...document.querySelectorAll('wujie-app')].map((w) => w.shadowRoot).filter(Boolean)];
+          for (const root of roots) {
+            const okBtn = [...root.querySelectorAll('button, .weui-desktop-btn_primary, .tag-wrap.primary')].find(
+              (el) => /^(确定|确认|置顶)$/.test((el.textContent || '').trim()) && el.getBoundingClientRect().width > 0,
+            );
+            if (okBtn) {
+              okBtn.click();
+              return true;
+            }
+          }
+          return false;
+        })
+        .catch(() => false);
+      await page.waitForTimeout(1200);
+      pinned = await page
+        .evaluate(() => {
+          const hit = [...document.querySelectorAll('wujie-app')].find(
+            (w) => w.shadowRoot && (w.shadowRoot.textContent || '').includes('评论管理'),
+          );
+          const t = hit?.shadowRoot?.textContent || '';
+          return t.includes('取消置顶') || t.includes('已置顶');
+        })
+        .catch(() => false);
+    }
+
+    return { ok: true, pinned, apiUrl };
+  } catch (err) {
+    return { ok: false, reason: (err instanceof Error ? err.message : String(err)).slice(0, 36) };
   }
 }
 

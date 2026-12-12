@@ -18,6 +18,7 @@ import {
   makeSocialLaneKey,
 } from '../shared/publishing-async-state';
 import { getMysqlPool, isMysqlMode } from './db';
+import { generateTier0PlatformCopy } from './publishing-copywriter';
 import { deletePromoCreative } from './publishing-db';
 import { getRunnerStatusSummary } from './release-runner';
 
@@ -480,6 +481,31 @@ export async function createWxChannelsJob(
   const tags = Array.isArray(input.tags)
     ? input.tags.map((t) => String(t).replace(/^#+/, '').trim()).filter(Boolean).slice(0, 12)
     : [];
+  let resolvedGiftCode = cleanStr(input.gift_code, 32);
+  let resolvedPinnedComment = String(input.pinned_comment || '').trim();
+  // 防漏单兜底：创建视频/图文发布任务时若未传 pinned_comment，自动用 S-Grade 文案引擎补齐该平台专属引导首评
+  if (action === 'publish_video' && !resolvedPinnedComment) {
+    try {
+      const autoCopy = await generateTier0PlatformCopy({
+        game_key: gameKey,
+        platform,
+        media_type: mediaType,
+        creative_id: cleanStr(input.creative_id, 128) || undefined,
+        current_title: cleanStr(input.short_title, 64) || undefined,
+        current_description: String(input.description || '').trim() || undefined,
+        gift_code: resolvedGiftCode || undefined,
+        prefer_fast: true,
+      });
+      if (autoCopy?.pinned_comment) {
+        resolvedPinnedComment = autoCopy.pinned_comment.trim();
+      }
+      if (!resolvedGiftCode && autoCopy?.gift_code) {
+        resolvedGiftCode = cleanStr(autoCopy.gift_code, 32);
+      }
+    } catch {
+      // non-fatal; keep empty if generator unavailable
+    }
+  }
   const pLabel = PUBLISHER_PLATFORM_META[platform]?.label || platform;
   const now = Date.now();
   const initialStatus: WxChannelsJobStatus =
@@ -518,8 +544,8 @@ export async function createWxChannelsJob(
       cleanStr(input.short_title, 64),
       String(input.description || '').trim(),
       JSON.stringify(tags),
-      cleanStr(input.gift_code, 32),
-      String(input.pinned_comment || '').trim(),
+      resolvedGiftCode,
+      resolvedPinnedComment,
       cleanStr(input.mount_minigame_name, 128),
       cleanStr(input.mount_minigame_appid, 64),
       input.require_minigame_mount ? 1 : 0,

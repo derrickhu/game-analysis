@@ -756,8 +756,11 @@ function buildDeterministicFallback(
   const name = profile.displayName;
   const plat = input.platform;
 
-  // 1) 若命中《宋江别慌张》精选母片且用户未强制切换成别的角度，直接给人工级 S-Grade 原生文案
-  const curated = input.creative_id ? BIEHUANG_CURATED_PIECES[input.creative_id] : undefined;
+  // 1) 若命中精选母片（兼容 _v4/_v6 等版本号迭代后缀）且用户未强制切换成别的角度，直接给人工级 S-Grade 原生文案
+  const curated = input.creative_id
+    ? BIEHUANG_CURATED_PIECES[input.creative_id] ||
+      BIEHUANG_CURATED_PIECES[input.creative_id.replace(/_v\d+$/i, '_v4')]
+    : undefined;
   if (curated && (!input.angle || input.angle === 'auto' || input.angle === curated.angle)) {
     const p = curated.byPlatform[plat];
     const short_title = clampTitle(p.short_title, plat);
