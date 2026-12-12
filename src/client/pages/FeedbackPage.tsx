@@ -4,12 +4,14 @@ import {
   CheckCircleOutlined,
   CloudSyncOutlined,
   CopyOutlined,
-  ExclamationCircleOutlined,
   EyeOutlined,
   FilterOutlined,
   HeartOutlined,
   MessageOutlined,
   MobileOutlined,
+  PlusOutlined,
+  QrcodeOutlined,
+  RadarChartOutlined,
   RobotOutlined,
   RocketOutlined,
   SearchOutlined,
@@ -19,7 +21,6 @@ import {
 import {
   Alert,
   Avatar,
-  Badge,
   Button,
   Card,
   Col,
@@ -28,6 +29,7 @@ import {
   Input,
   Modal,
   Row,
+  Segmented,
   Select,
   Space,
   Spin,
@@ -47,6 +49,7 @@ import {
   FEEDBACK_SOURCE_META,
   FEEDBACK_STATUS_META,
   type FeedbackCategory,
+  type FeedbackGameOverviewRow,
   type FeedbackOverviewPayload,
   type FeedbackPriority,
   type FeedbackRoadmapBucketItem,
@@ -64,21 +67,6 @@ interface OverviewResp extends FeedbackOverviewPayload {
   ok: boolean;
 }
 
-const WINDOW_OPTIONS = [
-  { value: 7, label: '近7天' },
-  { value: 30, label: '近30天（推荐）' },
-  { value: 90, label: '近90天' },
-  { value: 0, label: '全部历史' },
-];
-
-function ageTagText(ts?: number | null): string {
-  if (!ts) return '';
-  const days = Math.floor((Date.now() - ts) / 86_400_000);
-  if (days <= 30) return '';
-  if (days >= 60) return `早期历史·${Math.floor(days / 30)}个月前`;
-  return `早期历史·${days}天前`;
-}
-
 interface ItemsResp {
   ok: boolean;
   items: PlayerFeedbackItemRecord[];
@@ -90,11 +78,45 @@ interface RoadmapResp {
   digest: FeedbackRoadmapDigest | null;
 }
 
+interface ScanJobState {
+  gameKey: string;
+  gameName: string;
+  jobId: number | null;
+  status: string;
+  stepText: string;
+  qrImage: string;
+  error: string;
+}
+
+const WINDOW_SEGMENTS = [
+  { value: 7, label: '近7天' },
+  { value: 30, label: '近30天' },
+  { value: 90, label: '近90天' },
+  { value: 0, label: '全部历史' },
+];
+
+const CORE_CATEGORIES: Array<{ key: FeedbackCategory; label: string; color: string }> = [
+  { key: 'bug_crash', label: '闪退/黑屏/卡顿', color: '#fb7185' },
+  { key: 'save_ad_issue', label: '存档/广告异常', color: '#fb923c' },
+  { key: 'balance_monetization', label: '数值/难度/广告', color: '#fbbf24' },
+  { key: 'expectation_gap', label: '玩法理解/引导', color: '#a78bfa' },
+  { key: 'feature_praise', label: '建议/老玩家口碑', color: '#34d399' },
+];
+
+const CHANNEL_ORDER: Array<{ key: FeedbackSource; label: string; dot: string }> = [
+  { key: 'wechat_game_circle', label: '微信游戏圈', dot: '#34d399' },
+  { key: 'wechat_mp_feedback', label: '微信用户反馈', dot: '#fb7185' },
+  { key: 'taptap_review', label: 'TapTap评价', dot: '#38bdf8' },
+  { key: 'wechat_channels_comment', label: '微信视频号', dot: '#a78bfa' },
+  { key: 'douyin_comment', label: '抖音评论', dot: '#f472b6' },
+  { key: 'in_game_feedback', label: '游戏内/外部录入', dot: '#818cf8' },
+];
+
 const PRIORITY_COLORS: Record<FeedbackPriority, string> = {
-  P0: '#DC2626',
-  P1: '#D97706',
-  P2: '#2563EB',
-  P3: '#64748B',
+  P0: '#e11d48',
+  P1: '#d97706',
+  P2: '#2563eb',
+  P3: '#475569',
 };
 
 function formatTime(ts?: number | null): string {
@@ -102,12 +124,20 @@ function formatTime(ts?: number | null): string {
   return dayjs(ts).format('YYYY-MM-DD HH:mm');
 }
 
+function ageTagText(ts?: number | null): string {
+  if (!ts) return '';
+  const days = Math.floor((Date.now() - ts) / 86_400_000);
+  if (days <= 30) return '';
+  if (days >= 60) return `早期历史·${Math.floor(days / 30)}个月前`;
+  return `早期历史·${days}天前`;
+}
+
 function buildRoadmapMarkdown(gameName: string, digest: FeedbackRoadmapDigest): string {
   const lines: string[] = [
     `# ${gameName} · 玩家反馈驱动下版本规划建议`,
     '',
     `- 生成时间：${formatTime(digest.created_at)} | 模型：${digest.model}`,
-    `- 分析样本：近 ${digest.window_days} 天共 ${digest.total_analyzed} 条玩家原声，筛出 ${digest.valuable_count} 条高价值反馈`,
+    `- 分析样本：近 ${digest.window_days || '全历史'} 天共 ${digest.total_analyzed} 条玩家原声，筛出 ${digest.valuable_count} 条高价值反馈`,
     '',
     `> **制作人总评**：${digest.executive_summary}`,
     '',
@@ -142,9 +172,10 @@ export function FeedbackPage() {
   const [sourceFilter, setSourceFilter] = useState<string>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
-  const [valuableOnly, setValuableOnly] = useState<boolean>(false);
+  const [valuableOnly, setValuableOnly] = useState<boolean>(true);
   const [includeOfficial, setIncludeOfficial] = useState<boolean>(false);
   const [searchText, setSearchText] = useState<string>('');
+  const [showFullMatrix, setShowFullMatrix] = useState<boolean>(true);
 
   const [overview, setOverview] = useState<OverviewResp | null>(null);
   const [items, setItems] = useState<PlayerFeedbackItemRecord[]>([]);
@@ -156,10 +187,24 @@ export function FeedbackPage() {
   const [triagingAi, setTriagingAi] = useState<boolean>(false);
   const [generatingRoadmap, setGeneratingRoadmap] = useState<boolean>(false);
 
+  // 纳入规划弹窗
   const [planModalItem, setPlanModalItem] = useState<PlayerFeedbackItemRecord | null>(null);
   const [planTargetVersion, setPlanTargetVersion] = useState<string>('');
   const [planOwnerNote, setPlanOwnerNote] = useState<string>('');
   const [savingPlan, setSavingPlan] = useState<boolean>(false);
+
+  // 手动录入外部舆情弹窗
+  const [manualOpen, setManualOpen] = useState<boolean>(false);
+  const [manualGame, setManualGame] = useState<string>('blackrosa');
+  const [manualSource, setManualSource] = useState<FeedbackSource>('douyin_comment');
+  const [manualAuthor, setManualAuthor] = useState<string>('');
+  const [manualDevice, setManualDevice] = useState<string>('');
+  const [manualTitle, setManualTitle] = useState<string>('');
+  const [manualContent, setManualContent] = useState<string>('');
+  const [savingManual, setSavingManual] = useState<boolean>(false);
+
+  // 扫码接入微信 MP 官方反馈弹窗
+  const [scanModal, setScanModal] = useState<ScanJobState | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -208,7 +253,7 @@ export function FeedbackPage() {
   const handleSyncNow = async () => {
     setSyncing(true);
     try {
-      const res = await fetchJson<{ ok: boolean; job?: { id: number }; message?: string; error?: string }>(
+      const res = await fetchJson<{ ok: boolean; job?: { id: number } | null; message?: string; error?: string }>(
         '/api/manage/feedback/sync-now',
         {
           method: 'POST',
@@ -217,24 +262,23 @@ export function FeedbackPage() {
         },
       );
       if (!res.ok) throw new Error(res.error || '触发同步失败');
-      message.success(res.message || '已派发同步任务，正在拉取微信游戏圈与用户反馈…');
-      // 轮询任务状态最多 25 秒，完成后自动刷新列表
+      message.success(res.message || '已派发全渠道同步任务…');
       const jobId = res.job?.id;
       if (jobId) {
-        for (let i = 0; i < 12; i++) {
+        for (let i = 0; i < 20; i++) {
           await new Promise((r) => setTimeout(r, 2000));
           const jr = await fetchJson<{ ok: boolean; job?: { status: string; step_text?: string; error_message?: string } }>(
             `/api/manage/releases/jobs/${jobId}`,
           ).catch(() => null);
           const st = jr?.job?.status;
           if (st === 'succeeded') {
-            message.success(jr?.job?.step_text || '玩家舆情同步完成！');
+            message.success(jr?.job?.step_text || '全游舆情同步完成！');
             await loadAll();
             return;
           }
           if (st === 'failed') {
             message.warning(jr?.job?.error_message || '同步任务未完成');
-            return;
+            break;
           }
         }
       }
@@ -258,12 +302,12 @@ export function FeedbackPage() {
       }>('/api/manage/feedback/ai-triage', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ game_key: selectedGame, force_recheck: forceRecheck, limit: 40 }),
+        body: JSON.stringify({ game_key: selectedGame, force_recheck: forceRecheck, limit: 80 }),
       });
       if (res.triaged_count === 0) {
-        message.info('当前所有玩家反馈均已完成 AI 筛选评分（可点“重评全部”强制刷新）');
+        message.info('当前所有玩家反馈均已完成 AI 筛选评分');
       } else {
-        message.success(`AI（${res.model}）已完成 ${res.triaged_count} 条反馈评分，筛出 ${res.valuable_count} 条高价值反馈！`);
+        message.success(`AI（${res.model}）已完成 ${res.triaged_count} 条反馈评分，筛出 ${res.valuable_count} 条高价值信号！`);
       }
       await loadAll();
     } catch (err) {
@@ -335,6 +379,106 @@ export function FeedbackPage() {
     }
   };
 
+  const handleSaveManual = async () => {
+    if (!manualContent.trim()) {
+      message.warning('请输入玩家反馈原文');
+      return;
+    }
+    setSavingManual(true);
+    try {
+      const res = await fetchJson<{ ok: boolean; error?: string }>('/api/manage/feedback/manual', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          game_key: manualGame,
+          source: manualSource,
+          author_name: manualAuthor.trim() || undefined,
+          device_model: manualDevice.trim() || undefined,
+          title: manualTitle.trim() || undefined,
+          content: manualContent.trim(),
+        }),
+      });
+      if (!res.ok) throw new Error(res.error || '录入失败');
+      message.success('已录入并自动完成 AI 价值评分与归类！');
+      setManualOpen(false);
+      setManualTitle('');
+      setManualContent('');
+      setManualAuthor('');
+      setManualDevice('');
+      await loadAll();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '录入失败');
+    } finally {
+      setSavingManual(false);
+    }
+  };
+
+  // 一键在本页扫码接入任意游戏的微信 MP 官方反馈工单
+  const handleConnectMpSession = async (gameKey: string, gameName: string) => {
+    setScanModal({
+      gameKey,
+      gameName,
+      jobId: null,
+      status: 'starting',
+      stepText: `正在为「${gameName}」拉起微信公众平台登录二维码…`,
+      qrImage: '',
+      error: '',
+    });
+    try {
+      const res = await fetchJson<{ ok: boolean; job?: { id: number }; error?: string }>(
+        `/api/manage/releases/${encodeURIComponent(gameKey)}/runner-sync`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ platform: 'wechat', actor: 'GameOS舆情中心', source: 'web' }),
+        },
+      );
+      if (!res.ok || !res.job?.id) throw new Error(res.error || '创建扫码任务失败');
+      const jobId = res.job.id;
+      setScanModal((prev) => (prev ? { ...prev, jobId, status: 'running' } : null));
+
+      for (let i = 0; i < 65; i++) {
+        await new Promise((r) => setTimeout(r, 2000));
+        const jr = await fetchJson<{
+          ok: boolean;
+          job?: { status: string; step_text?: string; qr_image_base64?: string; error_message?: string };
+        }>(`/api/manage/releases/jobs/${jobId}`).catch(() => null);
+        const j = jr?.job;
+        if (!j) continue;
+        setScanModal((prev) =>
+          prev && prev.jobId === jobId
+            ? {
+                ...prev,
+                status: j.status,
+                stepText: j.step_text || prev.stepText,
+                qrImage: j.status === 'awaiting_scan' ? j.qr_image_base64 || prev.qrImage : '',
+                error: j.error_message || '',
+              }
+            : prev,
+        );
+        if (j.status === 'succeeded') {
+          message.success(`「${gameName}」MP 会话已保活接入，正在同步最新官方反馈工单！`);
+          await fetchJson('/api/manage/feedback/sync-now', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ game_key: gameKey, actor: 'GameOS舆情中心' }),
+          }).catch(() => {});
+          await loadAll();
+          return;
+        }
+        if (j.status === 'failed' || j.status === 'cancelled') {
+          return;
+        }
+      }
+    } catch (err) {
+      setScanModal((prev) =>
+        prev
+          ? { ...prev, status: 'failed', error: err instanceof Error ? err.message : '拉起扫码失败' }
+          : null,
+      );
+    }
+  };
+
   const selectedGameName = useMemo(() => {
     if (selectedGame === 'all') return '全部游戏';
     return getGameDescriptor(selectedGame)?.displayName || selectedGame;
@@ -347,8 +491,51 @@ export function FeedbackPage() {
 
   const summary = overview?.summary;
   const windowLabel = windowDays === 0 ? '全部历史' : `近${windowDays}天`;
-  const connectedGames = useMemo(
-    () => (overview?.games || []).filter((g) => g.mp_session_alive || g.channels.length > 0 || g.archive_player_items > 0),
+
+  // 计算覆盖率统计（基于全部 15 款工作室游戏）
+  const coverageStats = useMemo(() => {
+    const games = overview?.games || [];
+    let circleOk = 0;
+    let circleNeedsBind = 0;
+    let mpOk = 0;
+    let tapOk = 0;
+    for (const g of games) {
+      const gc = g.channels.find((c) => c.source === 'wechat_game_circle');
+      const mp = g.channels.find((c) => c.source === 'wechat_mp_feedback');
+      const tap = g.channels.find((c) => c.source === 'taptap_review');
+      if (gc?.status === 'ok') circleOk += 1;
+      else if (gc?.status === 'needs_bind') circleNeedsBind += 1;
+      if (g.mp_session_alive || mp?.status === 'ok') mpOk += 1;
+      if (tap?.status === 'ok' || getGameDescriptor(g.game_key)?.taptapAppId) tapOk += 1;
+    }
+    return { total: games.length || ALL_GAMES.length, circleOk, circleNeedsBind, mpOk, tapOk };
+  }, [overview]);
+
+  // 当前视图 KPI（选中单游时聚焦该游戏数据，全部游戏时看大盘）
+  const displayKpi = useMemo(() => {
+    if (activeGameRow) {
+      return {
+        playerItems: activeGameRow.player_items,
+        valuableCount: activeGameRow.valuable_count,
+        p0BugCount: activeGameRow.p0_bug_count,
+        plannedCount: activeGameRow.planned_count,
+        archivePlayerItems: activeGameRow.archive_player_items,
+      };
+    }
+    return {
+      playerItems: summary?.player_items ?? 0,
+      valuableCount: summary?.valuable_count ?? 0,
+      p0BugCount: summary?.p0_bug_count ?? 0,
+      plannedCount: summary?.planned_count ?? 0,
+      archivePlayerItems: summary?.archive_player_items ?? 0,
+    };
+  }, [activeGameRow, summary]);
+
+  const valuableRate =
+    displayKpi.playerItems > 0 ? Math.round((displayKpi.valuableCount / displayKpi.playerItems) * 100) : 0;
+
+  const totalSubstantiveCat = useMemo(
+    () => CORE_CATEGORIES.reduce((acc, c) => acc + Number(overview?.category_counts?.[c.key] || 0), 0),
     [overview],
   );
 
@@ -361,44 +548,42 @@ export function FeedbackPage() {
       .catch(() => message.error('复制失败，请手动选中复制'));
   };
 
-  const renderBucket = (title: string, color: string, icon: React.ReactNode, list: FeedbackRoadmapBucketItem[]) => {
+  const renderBucket = (
+    title: string,
+    tone: 'p0' | 'p1' | 'p2',
+    color: string,
+    icon: React.ReactNode,
+    list: FeedbackRoadmapBucketItem[],
+  ) => {
     if (!list.length) return null;
     return (
       <div style={{ marginBottom: 16 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8, fontWeight: 700, fontSize: 13, color }}>
+        <div className="fb-rm-bucket-head" style={{ color }}>
           {icon}
           <span>{title}</span>
-          <Tag color={color === '#DC2626' ? 'red' : color === '#D97706' ? 'gold' : 'blue'} style={{ marginLeft: 4 }}>
+          <Tag color={tone === 'p0' ? 'error' : tone === 'p1' ? 'warning' : 'processing'} style={{ marginLeft: 4 }}>
             {list.length}
           </Tag>
         </div>
-        <Space direction="vertical" size={8} style={{ width: '100%' }}>
+        <Space direction="vertical" size={9} style={{ width: '100%' }}>
           {list.map((b, idx) => (
-            <div
-              key={`${b.title}-${idx}`}
-              style={{
-                padding: '10px 12px',
-                borderRadius: 10,
-                background: 'var(--bg-subtle, #F8FAFC)',
-                border: '1px solid var(--border-subtle, #E2E8F0)',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <Text strong style={{ fontSize: 13 }}>
-                  {b.title}
-                </Text>
-                <Tag color={b.priority === 'P0' ? 'red' : b.priority === 'P1' ? 'orange' : 'blue'} style={{ margin: 0 }}>
+            <div key={`${b.title}-${idx}`} className={`fb-rm-card tone-${tone}`}>
+              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 }}>
+                <span className="fb-rm-card-title">{b.title}</span>
+                <Tag
+                  color={b.priority === 'P0' ? 'error' : b.priority === 'P1' ? 'warning' : 'processing'}
+                  style={{ margin: 0, flexShrink: 0 }}
+                >
                   {b.priority}
                 </Tag>
               </div>
-              <div style={{ fontSize: 12, color: 'var(--text-secondary, #475569)', marginTop: 4 }}>{b.rationale}</div>
-              <div style={{ fontSize: 12, color: '#0F766E', marginTop: 4, fontWeight: 500 }}>
+              <div className="fb-rm-card-rationale">{b.rationale}</div>
+              <div className="fb-rm-card-action">
+                <ThunderboltOutlined style={{ marginRight: 5 }} />
                 建议：{b.suggested_action}
               </div>
               {b.evidence_quotes?.length > 0 && (
-                <div style={{ fontSize: 11, color: '#64748B', marginTop: 6, fontStyle: 'italic' }}>
-                  原声：{b.evidence_quotes.slice(0, 2).join(' · ')}
-                </div>
+                <div className="fb-rm-card-quote">“{b.evidence_quotes.slice(0, 2).join('” / “')}”</div>
               )}
             </div>
           ))}
@@ -407,258 +592,411 @@ export function FeedbackPage() {
     );
   };
 
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      {/* 顶部标题与核心动作条 */}
-      <div
-        style={{
-          display: 'flex',
-          flexWrap: 'wrap',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 12,
-        }}
-      >
-        <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <Title level={4} style={{ margin: 0 }}>
-              玩家舆情与版本规划
-            </Title>
-            <Tag color="green">微信游戏圈 + 用户反馈 自动采集</Tag>
-          </div>
-          <Text type="secondary" style={{ fontSize: 13 }}>
-            复用已保活的微信公众平台 Cookie，每 30 分钟自动拉取游戏圈主帖/评论/老玩家时长与官方异常工单，AI 自动筛选高价值反馈反哺下版本迭代。
-          </Text>
-        </div>
-        <Space wrap>
-          <Select
-            style={{ width: 140 }}
-            value={windowDays}
-            onChange={(v) => setWindowDays(Number(v))}
-            options={WINDOW_OPTIONS}
-          />
-          <Button icon={<CloudSyncOutlined />} loading={syncing} onClick={() => void handleSyncNow()}>
-            立即拉取最新反馈
-          </Button>
-          <Button icon={<RobotOutlined />} loading={triagingAi} onClick={() => void handleRunAiTriage(true)}>
-            AI 重新筛选打分
-          </Button>
-          <Button
-            type="primary"
-            icon={<BulbOutlined />}
-            loading={generatingRoadmap}
-            onClick={() => void handleGenerateRoadmap()}
-          >
-            生成{windowLabel}版本规划
-          </Button>
-        </Space>
-      </div>
+  const renderGameCell = (g: FeedbackGameOverviewRow) => {
+    const gc = g.channels.find((c) => c.source === 'wechat_game_circle');
+    const mp = g.channels.find((c) => c.source === 'wechat_mp_feedback');
+    const tap = g.channels.find((c) => c.source === 'taptap_review');
+    const hasTap = Boolean(tap?.status === 'ok' || getGameDescriptor(g.game_key)?.taptapAppId);
+    const isActive = selectedGame === g.game_key;
+    const countVal = windowDays > 0 ? g.player_items : g.archive_player_items;
+    const badgeCls = g.p0_bug_count > 0 ? 'is-p0' : countVal > 0 ? 'is-hot' : 'is-muted';
 
-      {/* 顶部 4 枚核心 KPI 卡片 */}
-      <Row gutter={[12, 12]}>
-        <Col xs={12} md={6}>
-          <Card size="small" styles={{ body: { padding: '14px 16px' } }}>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              玩家原声总数（已排除官方帖）
-            </Text>
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginTop: 4 }}>
-              <span style={{ fontSize: 26, fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
-                {summary?.player_items ?? 0}
-              </span>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                已接入 {summary?.connected_games ?? 0} 款游戏
-              </Text>
+    return (
+      <Tooltip
+        key={g.game_key}
+        title={
+          <div style={{ fontSize: 12, lineHeight: 1.6 }}>
+            <div style={{ fontWeight: 700, marginBottom: 4 }}>{g.display_name}（{g.game_key}）</div>
+            <div>微信游戏圈：{gc ? `${gc.status} · ${gc.message}` : '等待首次跨游同步'}</div>
+            <div>官方反馈工单：{mp ? `${mp.status} · ${mp.message}` : g.mp_session_alive ? '已保活' : '未扫码接入'}</div>
+            {hasTap && <div>TapTap 评价：{tap ? `${tap.status} · ${tap.message}` : '云端自动巡检中'}</div>}
+            <div style={{ opacity: 0.8, marginTop: 3 }}>
+              {windowLabel} {g.player_items} 条 · 历史归档 {g.archive_player_items} 条
             </div>
-          </Card>
-        </Col>
-        <Col xs={12} md={6}>
-          <Card size="small" styles={{ body: { padding: '14px 16px' } }}>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              AI 筛出高价值反馈（≥60 分）
-            </Text>
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginTop: 4 }}>
-              <span style={{ fontSize: 26, fontWeight: 700, color: '#2563EB', fontVariantNumeric: 'tabular-nums' }}>
-                {summary?.valuable_count ?? 0}
-              </span>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                价值过滤率{' '}
-                {summary && summary.player_items > 0
-                  ? `${Math.round((summary.valuable_count / summary.player_items) * 100)}%`
-                  : '-'}
-              </Text>
+          </div>
+        }
+      >
+        <div
+          className={`fb-game-cell ${isActive ? 'is-active' : ''}`}
+          onClick={() => handleSelectGame(isActive ? 'all' : g.game_key)}
+        >
+          <div className="fb-game-cell-top">
+            <div className="fb-game-cell-id">
+              <GameIcon gameKey={g.game_key} name={g.display_name} size={20} />
+              <span className="fb-game-cell-name">{g.display_name}</span>
             </div>
-          </Card>
-        </Col>
-        <Col xs={12} md={6}>
-          <Card size="small" styles={{ body: { padding: '14px 16px' } }}>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              P0 严重体验/崩溃阻断
-            </Text>
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginTop: 4 }}>
+            <span className={`fb-game-cell-cnt ${badgeCls}`}>
+              {g.p0_bug_count > 0
+                ? `P0·${g.p0_bug_count}`
+                : countVal > 0
+                  ? countVal
+                  : g.archive_player_items > 0
+                    ? `史${g.archive_player_items}`
+                    : '0'}
+            </span>
+          </div>
+          <div className="fb-game-cell-chs">
+            <div className="fb-ch-dots">
               <span
-                style={{
-                  fontSize: 26,
-                  fontWeight: 700,
-                  color: (summary?.p0_bug_count || 0) > 0 ? '#DC2626' : '#059669',
-                  fontVariantNumeric: 'tabular-nums',
+                className={`fb-ch-pill ${gc?.status === 'ok' ? 'ok' : gc?.status === 'needs_bind' ? 'warn' : 'off'}`}
+              >
+                {gc?.status === 'ok' ? '游戏圈✓' : gc?.status === 'needs_bind' ? '圈待绑' : '游戏圈'}
+              </span>
+              <span className={`fb-ch-pill ${g.mp_session_alive || mp?.status === 'ok' ? 'ok' : 'off'}`}>
+                {g.mp_session_alive || mp?.status === 'ok' ? '工单✓' : '工单'}
+              </span>
+              {hasTap && <span className="fb-ch-pill tap">Tap✓</span>}
+            </div>
+            {!g.mp_session_alive && (
+              <span
+                className="fb-scan-link"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleConnectMpSession(g.game_key, g.display_name);
                 }}
               >
-                {summary?.p0_bug_count ?? 0}
+                <QrcodeOutlined style={{ marginRight: 2 }} />
+                接入
               </span>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                含精确机型与系统参数
-              </Text>
-            </div>
-          </Card>
-        </Col>
-        <Col xs={12} md={6}>
-          <Card size="small" styles={{ body: { padding: '14px 16px' } }}>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              已纳入版本迭代规划
-            </Text>
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginTop: 4 }}>
-              <span style={{ fontSize: 26, fontWeight: 700, color: '#7C3AED', fontVariantNumeric: 'tabular-nums' }}>
-                {summary?.planned_count ?? 0}
-              </span>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                已闭环追踪至目标版本
-              </Text>
-            </div>
-          </Card>
-        </Col>
-      </Row>
-
-      {/* 分类汇总条：按渠道 + 按 5 大根因一键切换 */}
-      <Card size="small" styles={{ body: { padding: '10px 14px', display: 'flex', flexDirection: 'column', gap: 8 } }}>
-        <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-          <Text strong style={{ fontSize: 12, marginRight: 4 }}>
-            渠道分类（{windowLabel}）：
-          </Text>
-          <Button size="small" type={sourceFilter === 'all' ? 'primary' : 'default'} onClick={() => setSourceFilter('all')}>
-            全部渠道 ({summary?.player_items ?? 0})
-          </Button>
-          <Button
-            size="small"
-            type={sourceFilter === 'wechat_game_circle' ? 'primary' : 'default'}
-            onClick={() => setSourceFilter('wechat_game_circle')}
-          >
-            微信游戏圈 ({overview?.source_counts?.wechat_game_circle ?? 0})
-          </Button>
-          <Button
-            size="small"
-            type={sourceFilter === 'wechat_mp_feedback' ? 'primary' : 'default'}
-            onClick={() => setSourceFilter('wechat_mp_feedback')}
-          >
-            微信用户反馈工单 ({overview?.source_counts?.wechat_mp_feedback ?? 0})
-          </Button>
+            )}
+          </div>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-          <Text strong style={{ fontSize: 12, marginRight: 4 }}>
-            问题分类：
-          </Text>
-          <Button size="small" type={categoryFilter === 'all' ? 'primary' : 'default'} onClick={() => setCategoryFilter('all')}>
-            全部分类
-          </Button>
-          {(['bug_crash', 'save_ad_issue', 'balance_monetization', 'expectation_gap', 'feature_praise'] as FeedbackCategory[]).map((cat) => (
-            <Button
-              key={cat}
-              size="small"
-              type={categoryFilter === cat ? 'primary' : 'default'}
-              onClick={() => setCategoryFilter(cat)}
-            >
-              {FEEDBACK_CATEGORY_META[cat].label} ({overview?.category_counts?.[cat] ?? 0})
+      </Tooltip>
+    );
+  };
+
+  return (
+    <div className="fb-page">
+      {/* 1. Aurora Glass Command Header */}
+      <div className="fb-hero">
+        <div className="fb-hero-row">
+          <div className="fb-hero-title-wrap">
+            <div className="fb-hero-title-line">
+              <Title level={4} className="fb-hero-title">
+                玩家舆情情报与版本规划中心
+              </Title>
+              <span className="fb-live-pill">
+                <span className="fb-live-dot" />
+                全 {coverageStats.total} 游多渠道自动汇聚
+              </span>
+            </div>
+            <div className="fb-hero-sub">
+              单会话跨全游打通微信游戏圈 + 微信官方故障工单 + TapTap 评价 + 视频号/抖音/游戏内直达反馈，AI 自动过滤水帖并提炼下版本规划
+            </div>
+          </div>
+
+          <Space wrap size={8}>
+            <Segmented
+              value={windowDays}
+              onChange={(v) => setWindowDays(Number(v))}
+              options={WINDOW_SEGMENTS}
+            />
+            <Button icon={<CloudSyncOutlined />} loading={syncing} onClick={() => void handleSyncNow()}>
+              拉取全游最新舆情
             </Button>
-          ))}
+            <Button icon={<RobotOutlined />} loading={triagingAi} onClick={() => void handleRunAiTriage(false)}>
+              AI 补评未打分
+            </Button>
+            <Button
+              icon={<PlusOutlined />}
+              onClick={() => {
+                setManualGame(selectedGame !== 'all' ? selectedGame : 'blackrosa');
+                setManualOpen(true);
+              }}
+            >
+              录入外部舆情
+            </Button>
+            <Button
+              type="primary"
+              icon={<BulbOutlined />}
+              loading={generatingRoadmap}
+              onClick={() => void handleGenerateRoadmap()}
+            >
+              生成{windowLabel}规划
+            </Button>
+          </Space>
         </div>
-      </Card>
+      </div>
 
-      {/* 已接入游戏的渠道同步健康度快捷切换条 */}
-      <Card size="small" styles={{ body: { padding: '10px 14px' } }}>
-        <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-          <Text strong style={{ fontSize: 12, marginRight: 4 }}>
-            渠道监控：
-          </Text>
-          <Button
-            size="small"
-            type={selectedGame === 'all' ? 'primary' : 'default'}
-            onClick={() => handleSelectGame('all')}
-          >
-            全部游戏 ({summary?.player_items ?? 0})
-          </Button>
-          {connectedGames.map((g) => {
-            const gc = g.channels.find((c) => c.source === 'wechat_game_circle');
-            const fb = g.channels.find((c) => c.source === 'wechat_mp_feedback');
-            const needsBind = gc?.status === 'needs_bind';
-            return (
-              <Tooltip
-                key={g.game_key}
-                title={
-                  <div>
-                    <div>游戏圈：{gc ? `${gc.status} · ${gc.message}` : '等待首次拉取'}</div>
-                    <div>用户反馈：{fb ? `${fb.status} · ${fb.message}` : '等待首次拉取'}</div>
-                  </div>
-                }
-              >
-                <Button
-                  size="small"
-                  type={selectedGame === g.game_key ? 'primary' : 'default'}
-                  onClick={() => handleSelectGame(g.game_key)}
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
-                >
-                  <GameIcon gameKey={g.game_key} name={g.display_name} size={16} />
-                  <span>{g.display_name}</span>
-                  {g.p0_bug_count > 0 && <Badge count={`P0:${g.p0_bug_count}`} style={{ backgroundColor: '#DC2626' }} />}
-                  {g.p0_bug_count === 0 && g.valuable_count > 0 && (
-                    <Badge count={g.valuable_count} style={{ backgroundColor: '#2563EB' }} />
-                  )}
-                  {needsBind && <ExclamationCircleOutlined style={{ color: '#D97706' }} />}
-                </Button>
-              </Tooltip>
-            );
-          })}
-          <Text type="secondary" style={{ fontSize: 12, marginLeft: 'auto' }}>
-            其它游戏在「游戏管理」扫码登录一次 MP 即可自动开启游戏圈 + 用户反馈定时采集
-          </Text>
+      {/* 2. Executive 4 KPI Glass Tiles */}
+      <div className="fb-kpi-grid">
+        <div className="fb-kpi-tile">
+          <div className="fb-kpi-accent" style={{ background: 'linear-gradient(90deg, var(--ga-accent), transparent)' }} />
+          <div className="fb-kpi-label">
+            <span>{selectedGameName} · {windowLabel}玩家原声</span>
+            <span className="mono" style={{ fontSize: 11 }}>已剔除官方帖</span>
+          </div>
+          <div className="fb-kpi-val-row">
+            <span className="fb-kpi-val">{displayKpi.playerItems}</span>
+            <span className="fb-kpi-sub">
+              历史归档共 {displayKpi.archivePlayerItems} 条
+            </span>
+          </div>
+          <div className="fb-kpi-bar">
+            <div
+              className="fb-kpi-bar-fill"
+              style={{
+                width: `${Math.min(100, Math.round((coverageStats.circleOk / Math.max(1, coverageStats.total)) * 100))}%`,
+                background: 'var(--ga-accent)',
+              }}
+            />
+          </div>
         </div>
-      </Card>
+
+        <div className="fb-kpi-tile">
+          <div className="fb-kpi-accent" style={{ background: 'linear-gradient(90deg, var(--ga-info), transparent)' }} />
+          <div className="fb-kpi-label">
+            <span>AI 筛出高价值信号（≥60分）</span>
+            <span className="mono" style={{ fontSize: 11, color: 'var(--ga-info)' }}>
+              信号率 {displayKpi.playerItems > 0 ? `${valuableRate}%` : '—'}
+            </span>
+          </div>
+          <div className="fb-kpi-val-row">
+            <span className="fb-kpi-val" style={{ color: 'var(--ga-info)' }}>
+              {displayKpi.valuableCount}
+            </span>
+            <span className="fb-kpi-sub">自动过滤纯打卡/表情水帖</span>
+          </div>
+          <div className="fb-kpi-bar">
+            <div className="fb-kpi-bar-fill" style={{ width: `${valuableRate}%`, background: 'var(--ga-info)' }} />
+          </div>
+        </div>
+
+        <div className="fb-kpi-tile">
+          <div
+            className="fb-kpi-accent"
+            style={{
+              background:
+                displayKpi.p0BugCount > 0
+                  ? 'linear-gradient(90deg, var(--ga-danger), transparent)'
+                  : 'linear-gradient(90deg, var(--ga-brand-emerald), transparent)',
+            }}
+          />
+          <div className="fb-kpi-label">
+            <span>P0 崩溃 / 严重体验阻断</span>
+            <span
+              className="mono"
+              style={{
+                fontSize: 11,
+                color: displayKpi.p0BugCount > 0 ? 'var(--ga-danger)' : 'var(--ga-brand-emerald)',
+              }}
+            >
+              {displayKpi.p0BugCount > 0 ? '需优先修复' : '运行平稳'}
+            </span>
+          </div>
+          <div className="fb-kpi-val-row">
+            <span
+              className="fb-kpi-val"
+              style={{ color: displayKpi.p0BugCount > 0 ? 'var(--ga-danger)' : 'var(--ga-brand-emerald)' }}
+            >
+              {displayKpi.p0BugCount}
+            </span>
+            <span className="fb-kpi-sub">含精确机型 / CPU / 系统参数</span>
+          </div>
+          <div className="fb-kpi-bar">
+            <div
+              className="fb-kpi-bar-fill"
+              style={{
+                width: displayKpi.p0BugCount > 0 ? '100%' : '18%',
+                background: displayKpi.p0BugCount > 0 ? 'var(--ga-danger)' : 'var(--ga-brand-emerald)',
+              }}
+            />
+          </div>
+        </div>
+
+        <div className="fb-kpi-tile">
+          <div className="fb-kpi-accent" style={{ background: 'linear-gradient(90deg, #a78bfa, transparent)' }} />
+          <div className="fb-kpi-label">
+            <span>已纳入下版本迭代规划</span>
+            <span className="mono" style={{ fontSize: 11, color: '#a78bfa' }}>
+              全渠道覆盖 {coverageStats.circleOk}/{coverageStats.total}
+            </span>
+          </div>
+          <div className="fb-kpi-val-row">
+            <span className="fb-kpi-val" style={{ color: '#a78bfa' }}>
+              {displayKpi.plannedCount}
+            </span>
+            <span className="fb-kpi-sub">已闭环追踪至目标版本号</span>
+          </div>
+          <div className="fb-kpi-bar">
+            <div
+              className="fb-kpi-bar-fill"
+              style={{
+                width: `${
+                  displayKpi.valuableCount > 0
+                    ? Math.min(100, Math.round((displayKpi.plannedCount / displayKpi.valuableCount) * 100))
+                    : 0
+                }%`,
+                background: '#a78bfa',
+              }}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* 3. 全工作室 15 款游戏全景覆盖矩阵 */}
+      <div className="fb-panel">
+        <div className="fb-panel-head">
+          <div className="fb-panel-title">
+            <RadarChartOutlined style={{ color: 'var(--ga-brand-emerald)' }} />
+            <span>全工作室 15 游舆情全景矩阵</span>
+            <Tag color="success" style={{ margin: 0 }}>
+              游戏圈直通 {coverageStats.circleOk}/{coverageStats.total}
+            </Tag>
+            <Tag color="processing" style={{ margin: 0 }}>
+              MP工单保活 {coverageStats.mpOk}/{coverageStats.total}
+            </Tag>
+            <Tag color="cyan" style={{ margin: 0 }}>
+              TapTap 自动发现 {coverageStats.tapOk} 款
+            </Tag>
+            {coverageStats.circleNeedsBind > 0 && (
+              <Tag color="warning" style={{ margin: 0 }}>
+                {coverageStats.circleNeedsBind} 款待绑游戏圈官方号
+              </Tag>
+            )}
+          </div>
+          <Space size={8}>
+            {selectedGame !== 'all' && (
+              <Button size="small" onClick={() => handleSelectGame('all')}>
+                返回全部 15 款游戏
+              </Button>
+            )}
+            <Button size="small" type="text" onClick={() => setShowFullMatrix((v) => !v)}>
+              {showFullMatrix ? '收起矩阵' : '展开全部 15 游'}
+            </Button>
+          </Space>
+        </div>
+
+        {showFullMatrix && (
+          <div className="fb-matrix-grid">
+            {(overview?.games || []).map(renderGameCell)}
+          </div>
+        )}
+      </div>
 
       {/* 若当前选中游戏尚未绑定游戏圈官方账号，给出清晰 1 步操作提示 */}
       {activeGameRow?.channels.some((c) => c.status === 'needs_bind') && (
         <Alert
           type="warning"
           showIcon
-          message={`「${activeGameRow.display_name}」微信游戏圈尚未绑定官方管理账号`}
-          description="前往微信公众平台「功能 → 游戏能力地图 → 游戏圈 → 基础设置」绑定一次官方账号后，本系统将自动拉取该游戏全部玩家帖子与评论（无需任何开发改动）。当前微信官方「用户反馈」通道已正常工作。"
+          message={`「${activeGameRow.display_name}」微信游戏圈尚未绑定官方管理号`}
+          description="前往微信公众平台「功能 → 游戏能力地图 → 游戏圈 → 基础设置」绑定一次官方号后，无需任何二次开发或额外扫码，本系统跨全游网关将在下个 30 分钟周期自动拉取该游戏全部玩家帖子与评论。"
         />
       )}
 
-      {/* 主工作区：左 15 列玩家原声流 + 右 9 列 AI 版本规划洞察 */}
+      {/* 4. 渠道来源 + 5 大根因结构化分类分布条 */}
+      <div className="fb-panel" style={{ padding: '13px 18px' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div className="fb-chip-row">
+            <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--ga-text-muted)', marginRight: 2 }}>
+              渠道 ({windowLabel})
+            </span>
+            <button
+              type="button"
+              className={`fb-chip-btn ${sourceFilter === 'all' ? 'is-on' : ''}`}
+              onClick={() => setSourceFilter('all')}
+            >
+              <span>全部渠道</span>
+              <span className="fb-chip-cnt">{displayKpi.playerItems}</span>
+            </button>
+            {CHANNEL_ORDER.map((ch) => {
+              const cnt = Number(overview?.source_counts?.[ch.key] || 0);
+              return (
+                <button
+                  key={ch.key}
+                  type="button"
+                  className={`fb-chip-btn ${sourceFilter === ch.key ? 'is-on' : ''}`}
+                  onClick={() => setSourceFilter(ch.key)}
+                >
+                  <span className="fb-chip-dot" style={{ background: ch.dot }} />
+                  <span>{ch.label}</span>
+                  <span className="fb-chip-cnt">{cnt}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div>
+            <div className="fb-dist-bar">
+              {totalSubstantiveCat > 0 ? (
+                CORE_CATEGORIES.map((c) => {
+                  const cnt = Number(overview?.category_counts?.[c.key] || 0);
+                  if (!cnt) return null;
+                  return (
+                    <Tooltip key={c.key} title={`${c.label}：${cnt} 条 (${Math.round((cnt / totalSubstantiveCat) * 100)}%)`}>
+                      <div
+                        className="fb-dist-seg"
+                        style={{
+                          width: `${(cnt / totalSubstantiveCat) * 100}%`,
+                          background: c.color,
+                        }}
+                      />
+                    </Tooltip>
+                  );
+                })
+              ) : (
+                <div className="fb-dist-seg" style={{ width: '100%', background: 'var(--ga-border)' }} />
+              )}
+            </div>
+
+            <div className="fb-chip-row">
+              <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--ga-text-muted)', marginRight: 2 }}>
+                5大根因
+              </span>
+              <button
+                type="button"
+                className={`fb-chip-btn ${categoryFilter === 'all' ? 'is-on' : ''}`}
+                onClick={() => setCategoryFilter('all')}
+              >
+                <span>全部分类</span>
+              </button>
+              {CORE_CATEGORIES.map((c) => {
+                const cnt = Number(overview?.category_counts?.[c.key] || 0);
+                return (
+                  <button
+                    key={c.key}
+                    type="button"
+                    className={`fb-chip-btn ${categoryFilter === c.key ? 'is-on' : ''}`}
+                    onClick={() => setCategoryFilter(c.key)}
+                  >
+                    <span className="fb-chip-dot" style={{ background: c.color }} />
+                    <span>{c.label}</span>
+                    <span className="fb-chip-cnt">{cnt}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* 5. 主工作区：左 15 列玩家原声流 + 右 9 列 AI 版本规划洞察 */}
       <Row gutter={[16, 16]} align="top">
         <Col xs={24} lg={15}>
           <Card
             size="small"
             title={
               <Space>
-                <FilterOutlined />
+                <FilterOutlined style={{ color: 'var(--ga-accent)' }} />
                 <span>
                   {selectedGameName} · 玩家原声反馈池 ({totalItems})
                 </span>
               </Space>
             }
             extra={
-              <Space size={12}>
-                <Space size={4}>
+              <Space size={14}>
+                <Space size={5}>
                   <Switch size="small" checked={valuableOnly} onChange={setValuableOnly} />
                   <Text style={{ fontSize: 12 }}>仅看高价值</Text>
                 </Space>
-                <Space size={4}>
+                <Space size={5}>
                   <Switch size="small" checked={includeOfficial} onChange={setIncludeOfficial} />
                   <Text style={{ fontSize: 12 }}>含官方帖</Text>
                 </Space>
               </Space>
             }
           >
-            {/* 筛选工具栏 */}
+            {/* 精细筛选栏 */}
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 14 }}>
               <Select
                 size="small"
@@ -666,13 +1004,13 @@ export function FeedbackPage() {
                 value={selectedGame}
                 onChange={handleSelectGame}
                 options={[
-                  { value: 'all', label: '全部游戏' },
+                  { value: 'all', label: '全部 15 款游戏' },
                   ...ALL_GAMES.map((g) => ({ value: g.gameKey, label: g.displayName })),
                 ]}
               />
               <Select
                 size="small"
-                style={{ width: 126 }}
+                style={{ width: 132 }}
                 value={sourceFilter}
                 onChange={setSourceFilter}
                 options={[
@@ -703,7 +1041,7 @@ export function FeedbackPage() {
               <Input
                 size="small"
                 allowClear
-                style={{ width: 190 }}
+                style={{ width: 200 }}
                 prefix={<SearchOutlined />}
                 placeholder="搜正文/作者/机型…"
                 value={searchText}
@@ -713,29 +1051,68 @@ export function FeedbackPage() {
 
             <Spin spinning={loading}>
               {items.length === 0 ? (
-                <div style={{ textAlign: 'center', padding: '18px 0' }}>
+                <div style={{ textAlign: 'center', padding: '26px 12px' }}>
                   <Empty
                     image={Empty.PRESENTED_IMAGE_SIMPLE}
                     description={
-                      windowDays > 0 && (summary?.archive_player_items || 0) > 0
-                        ? `${windowLabel}暂无新增玩家反馈（早期历史归档共 ${summary?.archive_player_items} 条，通常旧版问题已修复）`
-                        : '当前筛选条件下暂无反馈记录'
+                      valuableOnly && displayKpi.playerItems > 0
+                        ? `${windowLabel}共有 ${displayKpi.playerItems} 条玩家动态，其中高价值反馈 0 条（其余为普通打卡/短评）`
+                        : windowDays > 0 && displayKpi.archivePlayerItems > 0
+                          ? `${windowLabel}暂无新增玩家反馈（早期历史归档共 ${displayKpi.archivePlayerItems} 条）`
+                          : '当前筛选条件下暂无反馈记录'
                     }
                   />
-                  {windowDays > 0 && (summary?.archive_player_items || 0) > 0 && (
-                    <Button size="small" onClick={() => setWindowDays(0)}>
-                      查看全部历史归档 ({summary?.archive_player_items})
-                    </Button>
-                  )}
+                  <Space wrap style={{ marginTop: 8 }}>
+                    {valuableOnly && displayKpi.playerItems > 0 && (
+                      <Button size="small" onClick={() => setValuableOnly(false)}>
+                        显示全部 {displayKpi.playerItems} 条原声（含打卡）
+                      </Button>
+                    )}
+                    {windowDays > 0 && displayKpi.archivePlayerItems > 0 && (
+                      <Button size="small" type="primary" ghost onClick={() => setWindowDays(0)}>
+                        查看全部历史归档 ({displayKpi.archivePlayerItems})
+                      </Button>
+                    )}
+                    {(sourceFilter !== 'all' || categoryFilter !== 'all' || statusFilter !== 'all' || searchText) && (
+                      <Button
+                        size="small"
+                        onClick={() => {
+                          setSourceFilter('all');
+                          setCategoryFilter('all');
+                          setStatusFilter('all');
+                          setSearchText('');
+                        }}
+                      >
+                        重置筛选
+                      </Button>
+                    )}
+                  </Space>
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                   {items.map((item) => {
                     const gameName = getGameDescriptor(item.game_key)?.displayName || item.game_key;
-                    const srcMeta = FEEDBACK_SOURCE_META[item.source as FeedbackSource] || { label: item.source, color: 'default' };
+                    const srcMeta = FEEDBACK_SOURCE_META[item.source as FeedbackSource] || {
+                      label: item.source,
+                      color: 'default',
+                    };
                     const catMeta = item.ai_category ? FEEDBACK_CATEGORY_META[item.ai_category as FeedbackCategory] : null;
-                    const stMeta = FEEDBACK_STATUS_META[item.triage_status] || { label: item.triage_status, color: 'default' };
-                    const prioColor = item.ai_priority ? PRIORITY_COLORS[item.ai_priority as FeedbackPriority] : '#64748B';
+                    const stMeta = FEEDBACK_STATUS_META[item.triage_status] || {
+                      label: item.triage_status,
+                      color: 'default',
+                    };
+                    const prioColor = item.ai_priority ? PRIORITY_COLORS[item.ai_priority as FeedbackPriority] : '#475569';
+                    const ageTxt = ageTagText(item.published_at);
+                    const isArchive = Boolean(ageTxt);
+                    const prioCls =
+                      !isArchive && item.ai_priority === 'P0' && item.triage_status !== 'resolved'
+                        ? 'prio-p0'
+                        : item.ai_priority === 'P1'
+                          ? 'prio-p1'
+                          : item.ai_is_valuable
+                            ? 'prio-p2'
+                            : '';
+
                     const typeLabel =
                       item.item_type === 'comment'
                         ? '评论'
@@ -744,6 +1121,7 @@ export function FeedbackPage() {
                           : item.item_type === 'review'
                             ? '评价'
                             : '主帖';
+
                     const devText = item.device_info
                       ? [
                           [item.device_info.brand, item.device_info.model].filter(Boolean).join(' '),
@@ -757,36 +1135,12 @@ export function FeedbackPage() {
                       : '';
 
                     return (
-                      <div
-                        key={item.id}
-                        style={{
-                          padding: '14px 16px',
-                          borderRadius: 12,
-                          border:
-                            item.ai_priority === 'P0' && item.triage_status !== 'resolved'
-                              ? '1px solid #FCA5A5'
-                              : item.ai_is_valuable
-                                ? '1px solid #BFDBFE'
-                                : '1px solid var(--border-subtle, #E2E8F0)',
-                          background: 'var(--bg-card, #FFFFFF)',
-                        }}
-                      >
+                      <div key={item.id} className={`fb-item-card ${prioCls} ${isArchive ? 'is-archive' : ''}`}>
                         {/* 顶部标签行 */}
-                        <div
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            flexWrap: 'wrap',
-                            gap: 8,
-                            marginBottom: 8,
-                          }}
-                        >
+                        <div className="fb-item-head">
                           <Space size={6} wrap>
-                            <GameIcon gameKey={item.game_key} name={gameName} size={18} />
-                            <Text strong style={{ fontSize: 13 }}>
-                              {gameName}
-                            </Text>
+                            <GameIcon gameKey={item.game_key} name={gameName} size={20} />
+                            <span className="fb-item-gname">{gameName}</span>
                             <Tag color={srcMeta.color} style={{ margin: 0 }}>
                               {srcMeta.label}·{typeLabel}
                             </Tag>
@@ -800,8 +1154,8 @@ export function FeedbackPage() {
                                 style={{
                                   margin: 0,
                                   color: '#FFFFFF',
-                                  backgroundColor: prioColor,
-                                  borderColor: prioColor,
+                                  backgroundColor: isArchive ? '#475569' : prioColor,
+                                  borderColor: isArchive ? '#64748b' : prioColor,
                                   fontWeight: 700,
                                 }}
                               >
@@ -817,23 +1171,17 @@ export function FeedbackPage() {
                               {stMeta.label}
                               {item.target_version ? ` → ${item.target_version}` : ''}
                             </Tag>
-                            {ageTagText(item.published_at) && (
-                              <Tag style={{ margin: 0, color: '#64748B', background: '#F1F5F9', borderColor: '#E2E8F0' }}>
-                                {ageTagText(item.published_at)}
-                              </Tag>
-                            )}
+                            {ageTxt && <span className="fb-age-pill">{ageTxt}</span>}
                           </Space>
-                          <Text type="secondary" style={{ fontSize: 12 }}>
-                            {formatTime(item.published_at)}
-                          </Text>
+                          <span className="fb-item-time">{formatTime(item.published_at)}</span>
                         </div>
 
-                        {/* 作者与老玩家/设备标签行 */}
-                        <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+                        {/* 作者与老玩家/星级/设备标签行 */}
+                        <div className="fb-item-author-row">
                           <Avatar size={22} src={item.author_avatar || undefined}>
                             {(item.author_name || '玩').slice(0, 1)}
                           </Avatar>
-                          <Text style={{ fontSize: 12, fontWeight: 600 }}>{item.author_name || '匿名玩家'}</Text>
+                          <span className="fb-item-author">{item.author_name || '匿名玩家'}</span>
                           {item.author_tags.map((t) => (
                             <Tag key={t} icon={<StarOutlined />} color="gold" style={{ margin: 0, fontSize: 11 }}>
                               {t}
@@ -847,17 +1195,9 @@ export function FeedbackPage() {
                         </div>
 
                         {/* 原文标题与正文 */}
-                        {item.title && (
-                          <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 4 }}>{item.title}</div>
-                        )}
+                        {item.title && <div className="fb-item-title">{item.title}</div>}
                         <Paragraph
-                          style={{
-                            marginBottom: 8,
-                            fontSize: 13,
-                            whiteSpace: 'pre-wrap',
-                            lineHeight: 1.6,
-                            color: 'var(--text-primary, #0F172A)',
-                          }}
+                          className="fb-item-content"
                           ellipsis={{ rows: 5, expandable: true, symbol: '展开全文' }}
                         >
                           {item.content}
@@ -872,9 +1212,9 @@ export function FeedbackPage() {
                                   <Image
                                     key={`${item.id}-img-${idx}`}
                                     src={u}
-                                    width={72}
-                                    height={72}
-                                    style={{ objectFit: 'cover', borderRadius: 8 }}
+                                    width={76}
+                                    height={76}
+                                    style={{ objectFit: 'cover', borderRadius: 8, border: '1px solid var(--ga-border)' }}
                                   />
                                 ))}
                               </Space>
@@ -882,33 +1222,22 @@ export function FeedbackPage() {
                           </div>
                         )}
 
-                        {/* AI 提炼摘要与可执行建议 */}
+                        {/* AI 提炼摘要与可执行建议（暗/亮双主题高对比度） */}
                         {!item.is_official && (item.ai_summary || item.ai_action_suggestion) && (
-                          <div
-                            style={{
-                              padding: '8px 10px',
-                              borderRadius: 8,
-                              background: item.ai_is_valuable ? '#F0F9FF' : '#F8FAFC',
-                              border: item.ai_is_valuable ? '1px solid #BAE6FD' : '1px solid #E2E8F0',
-                              fontSize: 12,
-                              marginBottom: 10,
-                            }}
-                          >
-                            <div>
-                              <RobotOutlined style={{ color: '#0284C7', marginRight: 6 }} />
-                              <Text strong style={{ fontSize: 12 }}>
-                                AI 提炼：
-                              </Text>
+                          <div className={`fb-ai-callout ${item.ai_is_valuable ? 'is-val' : ''}`}>
+                            <div className="fb-ai-callout-sum">
+                              <RobotOutlined style={{ color: 'var(--ga-info)', marginRight: 6 }} />
+                              <strong>AI 提炼：</strong>
                               <span>{item.ai_summary}</span>
                             </div>
                             {item.ai_action_suggestion && (
-                              <div style={{ marginTop: 3, color: '#0F766E' }}>
+                              <div className="fb-ai-callout-act">
                                 <ThunderboltOutlined style={{ marginRight: 5 }} />
                                 <span>建议动作：{item.ai_action_suggestion}</span>
                               </div>
                             )}
                             {item.owner_note && (
-                              <div style={{ marginTop: 3, color: '#6D28D9' }}>
+                              <div className="fb-ai-callout-note">
                                 <span>制作人备注：{item.owner_note}</span>
                               </div>
                             )}
@@ -916,16 +1245,8 @@ export function FeedbackPage() {
                         )}
 
                         {/* 底部互动指标 + 快速流转动作 */}
-                        <div
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            flexWrap: 'wrap',
-                            gap: 8,
-                          }}
-                        >
-                          <Space size={14} style={{ fontSize: 12, color: '#64748B' }}>
+                        <div className="fb-item-foot">
+                          <div className="fb-item-metrics">
                             {item.view_count > 0 && (
                               <span>
                                 <EyeOutlined /> {item.view_count}
@@ -941,7 +1262,7 @@ export function FeedbackPage() {
                                 <MessageOutlined /> {item.reply_count}
                               </span>
                             )}
-                          </Space>
+                          </div>
                           {!item.is_official && (
                             <Space size={6}>
                               <Button
@@ -989,7 +1310,7 @@ export function FeedbackPage() {
             style={{ position: 'sticky', top: 72 }}
             title={
               <Space>
-                <BulbOutlined style={{ color: '#2563EB' }} />
+                <BulbOutlined style={{ color: 'var(--ga-accent)' }} />
                 <span>AI 下版本规划建议 · {selectedGameName}</span>
               </Space>
             }
@@ -1031,29 +1352,33 @@ export function FeedbackPage() {
               </div>
             ) : (
               <div>
-                <Alert
-                  type="info"
-                  showIcon
-                  style={{ marginBottom: 14 }}
-                  message={
-                    <span style={{ fontWeight: 600, fontSize: 13 }}>
-                      制作人摘要（分析 {roadmap.total_analyzed} 条 · 高价值 {roadmap.valuable_count} 条）
+                <div className="fb-exec-banner">
+                  <div className="fb-exec-banner-title">
+                    <span>制作人摘要</span>
+                    <span className="mono" style={{ fontSize: 11.5 }}>
+                      分析 {roadmap.total_analyzed} 条 · 高价值 {roadmap.valuable_count} 条
                     </span>
-                  }
-                  description={roadmap.executive_summary}
-                />
+                  </div>
+                  <div className="fb-exec-banner-body">{roadmap.executive_summary}</div>
+                </div>
 
-                {renderBucket('P0 必修体验 / 兼容性缺陷', '#DC2626', <BugOutlined />, roadmap.p0_fixes || [])}
-                {renderBucket('P1 数值 / 玩法 / 变现体验调优', '#D97706', <ThunderboltOutlined />, roadmap.p1_improvements || [])}
-                {renderBucket('P2 新内容与玩家愿望单', '#2563EB', <RocketOutlined />, roadmap.p2_wishlist || [])}
+                {renderBucket('P0 必修体验 / 兼容性缺陷', 'p0', 'var(--ga-danger)', <BugOutlined />, roadmap.p0_fixes || [])}
+                {renderBucket(
+                  'P1 数值 / 玩法 / 变现体验调优',
+                  'p1',
+                  'var(--ga-warning)',
+                  <ThunderboltOutlined />,
+                  roadmap.p1_improvements || [],
+                )}
+                {renderBucket('P2 新内容与玩家愿望单', 'p2', 'var(--ga-info)', <RocketOutlined />, roadmap.p2_wishlist || [])}
 
                 {roadmap.community_highlights?.length > 0 && (
-                  <div style={{ marginTop: 12 }}>
-                    <div style={{ fontWeight: 700, fontSize: 13, color: '#059669', marginBottom: 6 }}>
+                  <div className="fb-highlights-box">
+                    <div className="fb-highlights-title">
                       <StarOutlined style={{ marginRight: 6 }} />
                       高价值玩家口碑亮点
                     </div>
-                    <ul style={{ paddingLeft: 18, margin: 0, fontSize: 12, color: '#334155', lineHeight: 1.7 }}>
+                    <ul className="fb-highlights-list">
                       {roadmap.community_highlights.map((h, i) => (
                         <li key={i}>{h}</li>
                       ))}
@@ -1061,7 +1386,10 @@ export function FeedbackPage() {
                   </div>
                 )}
 
-                <div style={{ marginTop: 14, fontSize: 11, color: '#94A3B8', textAlign: 'right' }}>
+                <div
+                  className="mono"
+                  style={{ marginTop: 14, fontSize: 11, color: 'var(--ga-text-muted)', textAlign: 'right' }}
+                >
                   生成于 {formatTime(roadmap.created_at)} · 引擎：{roadmap.model}
                 </div>
               </div>
@@ -1070,7 +1398,7 @@ export function FeedbackPage() {
         </Col>
       </Row>
 
-      {/* 纳入版本规划弹窗 */}
+      {/* 弹窗 1：纳入版本规划 */}
       <Modal
         open={Boolean(planModalItem)}
         title="纳入版本迭代规划"
@@ -1081,9 +1409,9 @@ export function FeedbackPage() {
       >
         {planModalItem && (
           <Space direction="vertical" size={12} style={{ width: '100%' }}>
-            <div style={{ padding: '10px 12px', borderRadius: 8, background: '#F8FAFC', fontSize: 12 }}>
-              <Text strong>玩家原声：</Text>
-              <div>{planModalItem.content.slice(0, 220)}</div>
+            <div className="fb-modal-quote">
+              <strong style={{ color: 'var(--ga-text)' }}>玩家原声：</strong>
+              <div>{planModalItem.content.slice(0, 260)}</div>
             </div>
             <div>
               <Text style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>计划落地的目标版本号（选填）</Text>
@@ -1103,6 +1431,112 @@ export function FeedbackPage() {
               />
             </div>
           </Space>
+        )}
+      </Modal>
+
+      {/* 弹窗 2：快速录入外部渠道舆情（抖音/小红书/视频号/玩家群/客服） */}
+      <Modal
+        open={manualOpen}
+        title="快速录入外部玩家舆情（自动 AI 评分与归类）"
+        confirmLoading={savingManual}
+        onOk={() => void handleSaveManual()}
+        onCancel={() => setManualOpen(false)}
+        okText="入库并 AI 评分"
+      >
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <Row gutter={10}>
+            <Col span={12}>
+              <Text style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>所属游戏</Text>
+              <Select
+                style={{ width: '100%' }}
+                value={manualGame}
+                onChange={setManualGame}
+                options={ALL_GAMES.map((g) => ({ value: g.gameKey, label: g.displayName }))}
+              />
+            </Col>
+            <Col span={12}>
+              <Text style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>来源渠道</Text>
+              <Select
+                style={{ width: '100%' }}
+                value={manualSource}
+                onChange={(v) => setManualSource(v as FeedbackSource)}
+                options={[
+                  { value: 'douyin_comment', label: '抖音评论 / 私信' },
+                  { value: 'wechat_channels_comment', label: '微信视频号评论' },
+                  { value: 'taptap_review', label: 'TapTap 评价 / 论坛' },
+                  { value: 'in_game_feedback', label: '玩家群 / 小红书 / 客服录入' },
+                  { value: 'wechat_mp_feedback', label: '微信官方用户反馈' },
+                ]}
+              />
+            </Col>
+          </Row>
+          <Row gutter={10}>
+            <Col span={12}>
+              <Text style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>玩家昵称（选填）</Text>
+              <Input placeholder="例如：抖音热评玩家" value={manualAuthor} onChange={(e) => setManualAuthor(e.target.value)} />
+            </Col>
+            <Col span={12}>
+              <Text style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>设备/版本信息（选填）</Text>
+              <Input placeholder="例如：iPhone 15 / Android 14" value={manualDevice} onChange={(e) => setManualDevice(e.target.value)} />
+            </Col>
+          </Row>
+          <div>
+            <Text style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>简短标题（选填）</Text>
+            <Input placeholder="一句话概括问题或建议" value={manualTitle} onChange={(e) => setManualTitle(e.target.value)} />
+          </div>
+          <div>
+            <Text style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>玩家原声内容（必填）</Text>
+            <Input.TextArea
+              rows={4}
+              placeholder="直接粘贴玩家评论、私信、客服记录或吐槽原文，入库后 DeepSeek 将自动打分并归纳进版本规划…"
+              value={manualContent}
+              onChange={(e) => setManualContent(e.target.value)}
+            />
+          </div>
+        </Space>
+      </Modal>
+
+      {/* 弹窗 3：本页直接扫码接入微信 MP 官方用户反馈工单 */}
+      <Modal
+        open={Boolean(scanModal)}
+        title={scanModal ? `扫码接入「${scanModal.gameName}」微信官方反馈工单` : '扫码接入'}
+        footer={[
+          <Button key="close" type="primary" onClick={() => setScanModal(null)}>
+            关闭
+          </Button>,
+        ]}
+        onCancel={() => setScanModal(null)}
+      >
+        {scanModal && (
+          <div style={{ textAlign: 'center', padding: '8px 0' }}>
+            <div style={{ marginBottom: 12, fontSize: 13, color: 'var(--ga-text)' }}>{scanModal.stepText}</div>
+            {scanModal.qrImage && (
+              <div
+                style={{
+                  display: 'inline-block',
+                  padding: 12,
+                  borderRadius: 12,
+                  background: '#FFFFFF',
+                  marginBottom: 12,
+                }}
+              >
+                <img
+                  src={scanModal.qrImage.startsWith('data:') ? scanModal.qrImage : `data:image/png;base64,${scanModal.qrImage}`}
+                  alt="微信扫码登录"
+                  style={{ width: 220, height: 220, display: 'block' }}
+                />
+              </div>
+            )}
+            {scanModal.status === 'succeeded' && (
+              <Alert type="success" showIcon message={`「${scanModal.gameName}」MP 登录态已保活并开始自动拉取官方故障工单！`} />
+            )}
+            {scanModal.error && <Alert type="error" showIcon message={scanModal.error} />}
+            {!scanModal.qrImage && scanModal.status !== 'succeeded' && !scanModal.error && (
+              <div style={{ padding: '24px 0' }}>
+                <Spin tip="正在联系本机执行器生成官方二维码…" />
+              </div>
+            )}
+          </div>
         )}
       </Modal>
     </div>

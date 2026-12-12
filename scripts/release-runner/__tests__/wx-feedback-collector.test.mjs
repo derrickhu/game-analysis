@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  isLowSignalPostText,
   parseMpFeedbackDevice,
   stripHtmlToText,
 } from '../wx-feedback-collector.mjs';
@@ -37,4 +38,12 @@ test('parseMpFeedbackDevice extracts hardware & WeChat metadata from ext_json', 
 test('parseMpFeedbackDevice returns null cleanly for invalid JSON', () => {
   assert.equal(parseMpFeedbackDevice(''), null);
   assert.equal(parseMpFeedbackDevice('{bad'), null);
+});
+
+test('isLowSignalPostText skips empty check-ins while preserving real player feedback', () => {
+  assert.equal(isLowSignalPostText('', '打卡'), true);
+  assert.equal(isLowSignalPostText('', '[强]'), true);
+  assert.equal(isLowSignalPostText('', '1'), true);
+  assert.equal(isLowSignalPostText('', '这游戏攻略好少啊'), false);
+  assert.equal(isLowSignalPostText('黑屏', '进去玩不了'), false);
 });

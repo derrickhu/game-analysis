@@ -77,6 +77,8 @@ export interface GameDescriptor {
   wechatAppId?: string;
   /** 抖音小游戏 AppID（tt*，用于抖音版本管理、正式码拉取与第三方服务商授权） */
   douyinAppId?: string;
+  /** TapTap 商店数字 AppID（用于自动采集 TapTap 玩家评价与评分舆情，零登录） */
+  taptapAppId?: number;
   /** 对应工作区子工程目录名（相对于 dk_proj 根目录，如 code_2 / game2D_duanju），用于本地构建自动提取图标 */
   workspaceDir?: string;
   /** 显式指定的远程正方形图标 URL（最高优先级兜底拉取源） */
@@ -100,6 +102,7 @@ export const ALL_GAMES: GameDescriptor[] = [
     displayName: '花花妙屋',
     wechatAppId: 'wx67b4d58810df8bba',
     douyinAppId: 'ttdcecaa51428b884502',
+    taptapAppId: 941565,
     workspaceDir: 'game2D_huahua',
     hasAnalyticsSdk: true,
     // 2026-05-10 接入 @gp/analytics-sdk 通用层（session/login/ad/share/tutorial/app_error）。
@@ -129,6 +132,7 @@ export const ALL_GAMES: GameDescriptor[] = [
     displayName: '灵宠消消塔',
     wechatAppId: 'wx53b03390106eff65',
     douyinAppId: 'tt64d6126bfab7cc5502',
+    taptapAppId: 859665,
     workspaceDir: 'xiaochu2',
     hasAnalyticsSdk: true,
     hasSnapshotIngest: false,

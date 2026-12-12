@@ -29,6 +29,7 @@ import { recomputeFactTablesForGame } from './fact-tables';
 import { runStudioDataQualityAudit } from './data-governance';
 import { runLoggedTask } from './process-lifecycle';
 import { ensureAllGameIcons } from './game-icons';
+import { syncTapTapFeedbackForStudio } from './taptap-feedback';
 
 let started = false;
 
@@ -440,6 +441,25 @@ export function startScheduler(): void {
   setTimeout(() => {
     runLoggedTask('scheduler/data-quality-startup', () => runDqAudit('startup'));
   }, 25_000);
+
+  // 13) TapTap 公网玩家评价自动发现与定时采集（每 2 小时第 18 分运行，启动后 40s 首跑）
+  const taptapFeedbackCron = process.env.TAPTAP_FEEDBACK_CRON || '18 */2 * * *';
+  const runTapTapFeedbackSync = async (trigger: 'cron' | 'startup') => {
+    try {
+      const res = await syncTapTapFeedbackForStudio('all');
+      console.log(
+        `[scheduler] taptap_feedback(${trigger}): games=${res.games_scanned}, fetched=${res.total_fetched}, inserted=${res.total_inserted}`,
+      );
+    } catch (error) {
+      console.error(`[scheduler] taptap_feedback 采集失败 (${trigger}):`, error);
+    }
+  };
+  cron.schedule(taptapFeedbackCron, () => {
+    runLoggedTask('scheduler/taptap-feedback', () => runTapTapFeedbackSync('cron'));
+  }, { timezone: 'Asia/Shanghai' });
+  setTimeout(() => {
+    runLoggedTask('scheduler/taptap-feedback-startup', () => runTapTapFeedbackSync('startup'));
+  }, 40_000);
 
   const enabledKeys = getEnabledAnalyticsGames().map((g) => g.gameKey);
   console.log(

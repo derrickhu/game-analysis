@@ -39,7 +39,11 @@ import {
   summarizeWxCookieTtl,
   waitForWechatVersionPageReady,
 } from './wx-mp-session.mjs';
-import { collectWechatFeedbackForSession } from './wx-feedback-collector.mjs';
+import {
+  collectGameCircleForApp,
+  collectMpUserFeedbackForSession,
+  initGamempGateway,
+} from './wx-feedback-collector.mjs';
 import {
   WX_CHANNELS_SESSION_DIR,
   pollSavedWxChannelsSessions,
@@ -2182,44 +2186,82 @@ async function syncFeedbackForSavedWechatGames({ targetGameKey = '', verbose = f
   let totalInserted = 0;
   try {
     const allSaved = listSavedMpSessions();
-    const targets = targetGameKey
-      ? allSaved.filter((s) => s.gameKey === targetGameKey)
-      : allSaved.filter((s) => s.alive !== false && s.token);
-    if (!targets.length) {
-      if (verbose) console.log('[wx-feedback] 暂无已登录的微信 MP 会话可供拉取游戏圈与用户反馈');
+    const aliveSaved = allSaved.filter((s) => s.alive !== false && s.token);
+    if (!aliveSaved.length) {
+      if (verbose) console.log('[wx-feedback] 暂无已登录的微信 MP 会话可供建立跨全游游戏圈网关');
       return { gamesScanned: 0, totalFetched: 0, totalInserted: 0, results };
     }
-    for (const meta of targets) {
-      const saved = loadMpSession(meta.gameKey);
-      if (!saved?.token) continue;
-      const gInfo = findStudioWxGame(meta.gameKey);
-      const name = saved.displayName || gInfo?.displayName || meta.gameKey;
+
+    // 使用任意 1 个存活 MP 会话建立全局 gamemp 网关（可跨全工作室 15 款微信小游戏拉取游戏圈！）
+    let gateway = null;
+    for (const candidate of aliveSaved) {
+      const savedFull = loadMpSession(candidate.gameKey);
+      if (!savedFull) continue;
+      const g = await initGamempGateway(savedFull);
+      if (g.ok) {
+        gateway = g;
+        break;
+      }
+    }
+
+    const activeStudioGames = STUDIO_WX_GAMES.filter((g) => g.gameKey !== 'train' && Boolean(g.appId));
+    const targetGames = targetGameKey
+      ? activeStudioGames.filter((g) => g.gameKey === targetGameKey)
+      : activeStudioGames;
+
+    if (!targetGames.length) {
+      return { gamesScanned: 0, totalFetched: 0, totalInserted: 0, results };
+    }
+
+    for (const gInfo of targetGames) {
+      const ownSaved = loadMpSession(gInfo.gameKey);
+      const name = gInfo.displayName || gInfo.gameKey;
       try {
-        const collected = await collectWechatFeedbackForSession(saved, {
-          appId: gInfo?.appId || '',
-          maxPages: 3,
-          pageSize: 20,
-          maxDetailPosts: 15,
-        });
+        const items = [];
+        const channels = [];
+
+        // 1) 微信游戏圈（跨全游统一网关，覆盖全部 15 款游戏！）
+        if (gateway?.ok) {
+          const gc = await collectGameCircleForApp({
+            gateway,
+            appId: gInfo.appId,
+            displayName: name,
+            maxPages: 4,
+            pageSize: 25,
+            maxDetailPosts: 10,
+          });
+          items.push(...gc.items);
+          channels.push(gc.channel);
+        }
+
+        // 2) 微信公众平台官方「用户反馈」（仅对有独立 MP 会话的游戏同步，含机型与异常工单）
+        if (ownSaved) {
+          const mp = await collectMpUserFeedbackForSession(ownSaved, { maxPages: 2 });
+          items.push(...mp.items);
+          channels.push(mp.channel);
+        }
+
+        if (!channels.length) continue;
+
         const ingestRes = await apiReq('POST', '/api/manage/feedback/ingest', {
-          game_key: meta.gameKey,
-          items: collected.items,
-          channels: collected.channels,
+          game_key: gInfo.gameKey,
+          items,
+          channels,
           auto_ai_triage: true,
         });
-        const fetched = collected.items.length;
+        const fetched = items.length;
         const inserted = Number(ingestRes?.inserted || 0);
         totalFetched += fetched;
         totalInserted += inserted;
-        const chSummary = collected.channels
+        const chSummary = channels
           .map((c) => `${c.source === 'wechat_game_circle' ? '游戏圈' : '用户反馈'}:${c.status}(${c.fetched_count})`)
           .join(' | ');
         console.log(
-          `[wx-feedback] ✅ ${name}(${meta.gameKey}) 同步完成 | ${chSummary} | 新增=${inserted} 更新=${ingestRes?.updated || 0}`,
+          `[wx-feedback] ✅ ${name}(${gInfo.gameKey}) 同步完成 | ${chSummary} | 新增=${inserted} 更新=${ingestRes?.updated || 0}`,
         );
-        results.push({ gameKey: meta.gameKey, name, fetched, inserted, channels: collected.channels });
+        results.push({ gameKey: gInfo.gameKey, name, fetched, inserted, channels });
       } catch (err) {
-        console.warn(`[wx-feedback] ⚠️ ${name}(${meta.gameKey}) 同步异常: ${err.message}`);
+        console.warn(`[wx-feedback] ⚠️ ${name}(${gInfo.gameKey}) 同步异常: ${err.message}`);
       }
     }
     return { gamesScanned: results.length, totalFetched, totalInserted, results };

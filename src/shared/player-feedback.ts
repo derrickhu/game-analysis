@@ -7,8 +7,9 @@
 export type FeedbackSource =
   | 'wechat_game_circle'
   | 'wechat_mp_feedback'
-  | 'douyin_comment'
+  | 'wechat_channels_comment'
   | 'taptap_review'
+  | 'douyin_comment'
   | 'in_game_feedback';
 
 export type FeedbackItemType = 'post' | 'comment' | 'bug_ticket' | 'review';
@@ -148,9 +149,10 @@ export interface FeedbackRoadmapDigest {
 export const FEEDBACK_SOURCE_META: Record<FeedbackSource, { label: string; color: string }> = {
   wechat_game_circle: { label: '微信游戏圈', color: 'green' },
   wechat_mp_feedback: { label: '微信用户反馈', color: 'volcano' },
-  douyin_comment: { label: '抖音评论', color: 'magenta' },
+  wechat_channels_comment: { label: '微信视频号', color: 'purple' },
   taptap_review: { label: 'TapTap评价', color: 'cyan' },
-  in_game_feedback: { label: '游戏内反馈', color: 'blue' },
+  douyin_comment: { label: '抖音评论', color: 'magenta' },
+  in_game_feedback: { label: '游戏内/外部录入', color: 'blue' },
 };
 
 export const FEEDBACK_CATEGORY_META: Record<FeedbackCategory, { label: string; color: string }> = {

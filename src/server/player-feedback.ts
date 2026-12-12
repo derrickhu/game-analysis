@@ -582,8 +582,9 @@ export async function getPlayerFeedbackOverview(opts?: {
   const sourceCounts: Record<FeedbackSource, number> = {
     wechat_game_circle: 0,
     wechat_mp_feedback: 0,
-    douyin_comment: 0,
+    wechat_channels_comment: 0,
     taptap_review: 0,
+    douyin_comment: 0,
     in_game_feedback: 0,
   };
   for (const r of srcRows as Array<{ source?: string; cnt?: number }>) {
@@ -866,8 +867,26 @@ async function callDeepSeekJson<T>(systemPrompt: string, userPrompt: string): Pr
   return { ok: false, model: 'heuristic', error: lastErr || 'DeepSeek 调用失败' };
 }
 
+function isObviousCheckinNoise(item: PlayerFeedbackItemRecord): boolean {
+  if (item.source === 'wechat_mp_feedback' || item.source === 'taptap_review' || item.source === 'in_game_feedback') {
+    return false;
+  }
+  if (item.device_info) return false;
+  const raw = `${item.title || ''} ${item.content || ''}`.trim();
+  const stripped = raw
+    .replace(/\[(?:图片\/视频帖|视频帖|图片帖|强|旺柴|捂脸|偷笑|微笑|呲牙|赞|玫瑰|鼓掌|加油|抱拳|握手|合十|咖啡|啤酒|爱心|心碎|菜刀|西瓜|转发|打卡)\]/g, '')
+    .replace(/[\s\p{P}\p{S}\d]+/gu, '')
+    .trim();
+  if (!stripped) return true;
+  if (/^(打卡|签到|冒泡|路过|顶|顶一下|好|不错|加油|来了|第一|沙发|每日打卡|打卡一天)$/.test(stripped)) {
+    return true;
+  }
+  return stripped.length < 3 && item.reply_count === 0;
+}
+
 /**
  * 使用 DeepSeek AI 对某款游戏（或全盘）的玩家反馈逐条深度筛选打分、分类与提炼行动建议。
+ * 对纯打卡/空白表情帖直接 0ms 规则判定为 noise_spam，实质性玩家发声按每批 20 条分块送 DeepSeek 深度分析。
  */
 export async function runAiTriageForFeedback(opts: {
   game_key?: string;
@@ -889,7 +908,7 @@ export async function runAiTriageForFeedback(opts: {
   if (!opts.force_recheck) {
     where.push('ai_triaged_at IS NULL');
   }
-  const limit = Math.max(1, Math.min(60, Number(opts.limit || 40)));
+  const limit = Math.max(1, Math.min(120, Number(opts.limit || 60)));
 
   const [rows] = await pool.query(
     `SELECT * FROM player_feedback_items
@@ -903,29 +922,51 @@ export async function runAiTriageForFeedback(opts: {
     return { ok: true, triaged_count: 0, valuable_count: 0, model: 'noop' };
   }
 
-  const compactInput = items.map((x) => ({
-    id: x.id,
-    game: getGameDescriptor(x.game_key)?.displayName || x.game_key,
-    source: x.source,
-    type: x.item_type,
-    author: x.author_name,
-    author_tags: x.author_tags,
-    title: x.title,
-    content: x.content.slice(0, 420),
-    device: x.device_info
-      ? [x.device_info.brand, x.device_info.model, x.device_info.system, x.device_info.cpuType].filter(Boolean).join(' / ')
-      : '',
-    stats: { views: x.view_count, likes: x.like_count, replies: x.reply_count },
-  }));
+  const now = Date.now();
+  const noiseItems: PlayerFeedbackItemRecord[] = [];
+  const substantiveItems: PlayerFeedbackItemRecord[] = [];
+  for (const item of items) {
+    if (isObviousCheckinNoise(item)) {
+      noiseItems.push(item);
+    } else {
+      substantiveItems.push(item);
+    }
+  }
 
-  const systemPrompt = `你是顶级微信/抖音小游戏制作人兼资深社区运营总监，负责从杂乱的游戏圈帖子、评论与用户反馈工单中，精准筛出对「下版本研发规划」真正有价值的玩家声音。
+  let triaged = 0;
+  let valuable = 0;
+
+  // 1) 纯打卡/表情水帖 0ms 规则归档，不浪费 LLM Token 与超时预算
+  for (const item of noiseItems) {
+    await pool.query(
+      `UPDATE player_feedback_items
+          SET ai_triaged_at = ?,
+              ai_category = 'noise_spam',
+              ai_sentiment = 'neutral',
+              ai_value_score = 8,
+              ai_is_valuable = 0,
+              ai_summary = '日常打卡或表情互动，无具体研发诉求',
+              ai_action_suggestion = '无需研发处理',
+              ai_priority = 'P3',
+              updated_at = ?
+        WHERE id = ?`,
+      [now, now, item.id],
+    );
+    triaged += 1;
+  }
+
+  if (!substantiveItems.length) {
+    return { ok: true, triaged_count: triaged, valuable_count: 0, model: 'fast-noise-filter' };
+  }
+
+  const systemPrompt = `你是顶级微信/抖音/TapTap小游戏制作人兼资深社区运营总监，负责从杂乱的游戏圈帖子、评论、TapTap评价、视频号评论与用户反馈工单中，精准筛出对「下版本研发规划」真正有价值的玩家声音。
 
 请严格按 JSON 返回：{"items":[{ "id": number, "category": "bug_crash"|"save_ad_issue"|"balance_monetization"|"expectation_gap"|"feature_praise"|"noise_spam", "sentiment": "negative"|"neutral"|"positive", "value_score": 0-100, "is_valuable": boolean, "priority": "P0"|"P1"|"P2"|"P3", "summary": "25字以内直击本质的一句话摘要", "action_suggestion": "具体可执行的研发/数值/运营动作建议（50字以内）" }]}
 
 打分铁律：
-- 85-100 (P0): 明确可复现的黑屏/闪退/闪烁/丢档/广告未发奖（尤其带具体机型或系统信息）
-- 65-84 (P1): 明确指出卡关/数值失衡/广告太密/引导误解，或来自核心老玩家（如已玩数百小时/通关顶层）的具体玩法改进建议
-- 60-64 (P2): 有真实玩家体验洞察的夸赞或轻量建议（如明确提到哪个关卡/玩法很爽、核心亮点值得放大）
+- 85-100 (P0): 明确可复现的黑屏/闪退/闪烁/丢档/广告未发奖（尤其带具体机型或系统信息）或 1-2星严重负面体验
+- 65-84 (P1): 明确指出卡关/数值失衡/找不到道具或攻略缺失/广告太密/引导误解，或来自核心老玩家（如已玩数百小时/通关顶层）的具体玩法改进建议
+- 60-64 (P2): 有真实玩家体验洞察的夸赞、提问或轻量建议（如明确提到哪个关卡/玩法/题材很爽、值得放大）
 - 0-59 (P3, is_valuable=false): 纯打卡、表情包（[强]）、无信息量分享转发、泛泛的“一起来玩”`;
 
   interface AiTriageRow {
@@ -939,27 +980,47 @@ export async function runAiTriageForFeedback(opts: {
     action_suggestion?: string;
   }
 
-  const llm = await callDeepSeekJson<{ items?: AiTriageRow[] }>(
-    systemPrompt,
-    JSON.stringify({ feedback_items: compactInput }),
-  );
-
-  const now = Date.now();
   const validCats = new Set<string>(['bug_crash', 'save_ad_issue', 'balance_monetization', 'expectation_gap', 'feature_praise', 'noise_spam']);
   const validSent = new Set<string>(['negative', 'neutral', 'positive']);
   const validPrio = new Set<string>(['P0', 'P1', 'P2', 'P3']);
 
   const aiMap = new Map<number, AiTriageRow>();
-  if (llm.ok && Array.isArray(llm.data?.items)) {
-    for (const row of llm.data.items) {
-      if (row && Number(row.id) > 0) aiMap.set(Number(row.id), row);
+  let usedModel = 'heuristic';
+  let fallbackReason: string | undefined;
+
+  const CHUNK_SIZE = 20;
+  for (let i = 0; i < substantiveItems.length; i += CHUNK_SIZE) {
+    const chunk = substantiveItems.slice(i, i + CHUNK_SIZE);
+    const compactInput = chunk.map((x) => ({
+      id: x.id,
+      game: getGameDescriptor(x.game_key)?.displayName || x.game_key,
+      source: x.source,
+      type: x.item_type,
+      author: x.author_name,
+      author_tags: x.author_tags,
+      title: x.title,
+      content: x.content.slice(0, 420),
+      device: x.device_info
+        ? [x.device_info.brand, x.device_info.model, x.device_info.system, x.device_info.cpuType].filter(Boolean).join(' / ')
+        : '',
+      stats: { views: x.view_count, likes: x.like_count, replies: x.reply_count },
+    }));
+
+    const llm = await callDeepSeekJson<{ items?: AiTriageRow[] }>(
+      systemPrompt,
+      JSON.stringify({ feedback_items: compactInput }),
+    );
+    if (llm.ok && Array.isArray(llm.data?.items)) {
+      usedModel = llm.model;
+      for (const row of llm.data.items) {
+        if (row && Number(row.id) > 0) aiMap.set(Number(row.id), row);
+      }
+    } else if (!fallbackReason && llm.error) {
+      fallbackReason = llm.error;
     }
   }
 
-  let triaged = 0;
-  let valuable = 0;
-
-  for (const item of items) {
+  for (const item of substantiveItems) {
     const ai = aiMap.get(item.id);
     const h = evaluateFeedbackHeuristic(item);
     const category = ai?.category && validCats.has(ai.category) ? ai.category : h.category;
@@ -994,8 +1055,8 @@ export async function runAiTriageForFeedback(opts: {
     ok: true,
     triaged_count: triaged,
     valuable_count: valuable,
-    model: llm.ok ? llm.model : 'heuristic',
-    fallback_reason: llm.ok ? undefined : llm.error,
+    model: usedModel,
+    fallback_reason: usedModel === 'heuristic' ? fallbackReason : undefined,
   };
 }
 

@@ -1,6 +1,11 @@
 /**
- * 微信游戏圈（帖子 + 评论 + 老玩家游玩时长标签）与微信官方「用户反馈」（含机型/系统/CPU）
- * 纯 HTTP 采集模块：直接复用 wx-mp-sessions/<gameKey>.json 持久化 Cookie，零浏览器冷启、单游 ~2-4 秒。
+ * 微信游戏圈（跨全 15 游统一网关：帖子 + 评论 + 二级回复 + 老玩家游玩时长标签）
+ * + 微信公众平台官方「用户反馈」（含精确机型/系统/CPU/内存/附件）
+ *
+ * 突破性实证能力：
+ *   任意 1 个已保活的微信 MP 会话（如 petTower / biehuang）经 `plugin_redirect(1029) -> mpadminlogin`
+ *   登录后，可凭 `gamemp.weixin.qq.com/cgi-bin/gameopenmpwap/binduseridentity` 依次切换至工作室
+ *   **全部 15 款微信小游戏 AppID** 拉取各自的游戏圈主帖、评论与老玩家时长标签（零浏览器冷启、零重复扫码）！
  */
 
 import { DEFAULT_MAC_CHROME_UA } from './wx-mp-session.mjs';
@@ -44,6 +49,16 @@ export function parseMpFeedbackDevice(extJsonRaw) {
     benchmarkLevel: Number.isFinite(Number(obj.benchmarkLevel)) ? Number(obj.benchmarkLevel) : undefined,
   };
   return Object.values(info).some((v) => v !== undefined && v !== '') ? info : null;
+}
+
+export function isLowSignalPostText(title, text) {
+  const combined = `${title || ''} ${text || ''}`
+    .replace(/\[(?:图片\/视频帖|视频帖|图片帖|强|旺柴|捂脸|偷笑|微笑|呲牙|赞|玫瑰|鼓掌|加油|打卡)\]/g, '')
+    .replace(/[\s\p{P}\p{S}\d]+/gu, '')
+    .trim();
+  if (!combined) return true;
+  if (/^(打卡|签到|冒泡|路过|顶|来了|第一|沙发|每日打卡)$/.test(combined)) return true;
+  return combined.length < 3;
 }
 
 function buildCookieJar(storageState) {
@@ -91,304 +106,372 @@ async function fetchJsonSafe(url, opts = {}, jar = null) {
 }
 
 /**
- * 为单款已登录 MP 会话的小游戏采集：
- *   1) 微信游戏圈全部最新帖子 + 评论/子回复 + 玩家游玩时长标签
- *   2) 微信公众平台官方「用户反馈」工单（含设备机型/CPU/系统/内存）
+ * 使用任意 1 个存活的微信 MP 会话初始化全局 `gamemp.weixin.qq.com` 网关（单次认证，全 15 游复用）。
  */
-export async function collectWechatFeedbackForSession(saved, opts = {}) {
-  const maxPages = Math.max(1, Math.min(5, Number(opts.maxPages || 3)));
-  const pageSize = Math.max(5, Math.min(30, Number(opts.pageSize || 20)));
-  const maxDetailPosts = Math.max(0, Math.min(20, Number(opts.maxDetailPosts ?? 12)));
-  const ua = saved?.userAgent || DEFAULT_MAC_CHROME_UA;
-
-  if (!saved?.token || !saved?.storageState?.cookies?.length) {
+export async function initGamempGateway(masterSession) {
+  const ua = masterSession?.userAgent || DEFAULT_MAC_CHROME_UA;
+  if (!masterSession?.token || !masterSession?.storageState?.cookies?.length) {
+    return { ok: false, expired: true, message: '尚未保存存活的微信 MP 登录态' };
+  }
+  const jar = buildCookieJar(masterSession.storageState);
+  const pPath = encodeURIComponent(
+    `/wxopen/frame?action=plugin_redirect&plugin_uin=1029&f=json&token=${masterSession.token}&lang=zh_CN`,
+  );
+  const r1 = await fetchJsonSafe(
+    `https://mp.weixin.qq.com/wxamp/cgi/route?path=${pPath}&token=${masterSession.token}&lang=zh_CN`,
+    { headers: { Cookie: jar.header(), Referer: 'https://mp.weixin.qq.com/', 'User-Agent': ua } },
+    jar,
+  );
+  const thirdUrl = r1.json?.plugin_login_info?.third_url || '';
+  if (!thirdUrl) {
+    const expired = r1.json?.ret === 200003 || r1.json?.base_resp?.ret === 200003 || r1.status === 401;
     return {
       ok: false,
-      items: [],
-      channels: [
-        { source: 'wechat_game_circle', status: 'cookie_expired', fetched_count: 0, total_remote: 0, message: '尚未保存微信 MP 登录态' },
-        { source: 'wechat_mp_feedback', status: 'cookie_expired', fetched_count: 0, total_remote: 0, message: '尚未保存微信 MP 登录态' },
-      ],
+      expired,
+      message: expired
+        ? '微信 MP Cookie 已过期，请重新扫码续期'
+        : `获取游戏圈插件票据失败 (ret=${r1.json?.ret ?? r1.status})`,
+    };
+  }
+  const u = new URL(thirdUrl);
+  const appid = u.searchParams.get('appid') || masterSession.appId || '';
+  const openid = u.searchParams.get('openid') || '';
+  const plugin_token = u.searchParams.get('plugin_token') || '';
+
+  const rLogin = await fetchJsonSafe(
+    'https://gamemp.weixin.qq.com/cgi-bin/gamewxagdatawap/mpadminlogin',
+    {
+      method: 'POST',
+      headers: {
+        Cookie: jar.header(),
+        Referer: 'https://gamemp.weixin.qq.com/',
+        Origin: 'https://gamemp.weixin.qq.com',
+        'Content-Type': 'application/json',
+        'User-Agent': ua,
+      },
+      body: JSON.stringify({ appid, openid, plugin_token }),
+    },
+    jar,
+  );
+  if (rLogin.json && rLogin.json.errcode && rLogin.json.errcode !== 0) {
+    return {
+      ok: false,
+      expired: false,
+      message: `gamemp 登录失败 (${rLogin.json.errcode}: ${rLogin.json.errmsg || ''})`,
+    };
+  }
+  return {
+    ok: true,
+    jar,
+    ua,
+    masterGameKey: masterSession.gameKey || '',
+  };
+}
+
+/**
+ * 复用已认证的 `gamemp` 网关，为任意一款工作室微信小游戏 AppID 拉取微信游戏圈全部最新主帖、评论与老玩家时长标签。
+ */
+export async function collectGameCircleForApp({
+  gateway,
+  appId,
+  displayName = '',
+  maxPages = 4,
+  pageSize = 25,
+  maxDetailPosts = 12,
+}) {
+  const items = [];
+  if (!gateway?.ok || !appId) {
+    return {
+      items,
+      channel: {
+        source: 'wechat_game_circle',
+        status: gateway?.expired ? 'cookie_expired' : 'error',
+        fetched_count: 0,
+        total_remote: 0,
+        message: gateway?.message || '缺少有效 AppID 或 gamemp 网关',
+      },
     };
   }
 
-  const jar = buildCookieJar(saved.storageState);
-  const items = [];
-  const channels = [];
-
-  // =========================================================================
-  // 渠道 1：微信游戏圈（plugin_uin=1029 -> gamemp.weixin.qq.com 纯 HTTP）
-  // =========================================================================
+  const { jar, ua } = gateway;
   try {
-    const pPath = encodeURIComponent(
-      `/wxopen/frame?action=plugin_redirect&plugin_uin=1029&f=json&token=${saved.token}&lang=zh_CN`,
-    );
-    const r1 = await fetchJsonSafe(
-      `https://mp.weixin.qq.com/wxamp/cgi/route?path=${pPath}&token=${saved.token}&lang=zh_CN`,
-      { headers: { Cookie: jar.header(), Referer: 'https://mp.weixin.qq.com/', 'User-Agent': ua } },
+    const rBind = await fetchJsonSafe(
+      'https://gamemp.weixin.qq.com/cgi-bin/gameopenmpwap/binduseridentity?auth_type=4',
+      {
+        method: 'POST',
+        headers: {
+          Cookie: jar.header(),
+          Referer: 'https://gamemp.weixin.qq.com/',
+          Origin: 'https://gamemp.weixin.qq.com',
+          'Content-Type': 'application/json',
+          'User-Agent': ua,
+        },
+        body: JSON.stringify({ biz_type: 1, identity: { mini_game_identity: { appid: appId } }, scene: 1 }),
+      },
       jar,
     );
-    const thirdUrl = r1.json?.plugin_login_info?.third_url || '';
-    if (!thirdUrl) {
-      const expired = r1.json?.ret === 200003 || r1.json?.base_resp?.ret === 200003 || r1.status === 401;
-      channels.push({
-        source: 'wechat_game_circle',
-        status: expired ? 'cookie_expired' : 'error',
-        fetched_count: 0,
-        total_remote: 0,
-        message: expired ? '微信 MP Cookie 已过期，请重新扫码续期' : `获取游戏圈插件票据失败 (ret=${r1.json?.ret ?? r1.status})`,
-      });
-    } else {
-      const u = new URL(thirdUrl);
-      const appid = u.searchParams.get('appid') || opts.appId || '';
-      const openid = u.searchParams.get('openid') || '';
-      const plugin_token = u.searchParams.get('plugin_token') || '';
 
-      await fetchJsonSafe(
-        'https://gamemp.weixin.qq.com/cgi-bin/gamewxagdatawap/mpadminlogin',
-        {
-          method: 'POST',
-          headers: {
-            Cookie: jar.header(),
-            Referer: 'https://gamemp.weixin.qq.com/',
-            Origin: 'https://gamemp.weixin.qq.com',
-            'Content-Type': 'application/json',
-            'User-Agent': ua,
-          },
-          body: JSON.stringify({ appid, openid, plugin_token }),
-        },
-        jar,
-      );
-
-      const rBind = await fetchJsonSafe(
-        'https://gamemp.weixin.qq.com/cgi-bin/gameopenmpwap/binduseridentity?auth_type=4',
-        {
-          method: 'POST',
-          headers: {
-            Cookie: jar.header(),
-            Referer: 'https://gamemp.weixin.qq.com/',
-            Origin: 'https://gamemp.weixin.qq.com',
-            'Content-Type': 'application/json',
-            'User-Agent': ua,
-          },
-          body: JSON.stringify({ biz_type: 1, identity: { mini_game_identity: { appid } }, scene: 1 }),
-        },
-        jar,
-      );
-
-      const gToken = rBind.json?.data?.token || '';
-      if (!gToken) {
-        channels.push({
+    const gToken = rBind.json?.data?.token || '';
+    if (!gToken) {
+      return {
+        items,
+        channel: {
           source: 'wechat_game_circle',
           status: 'error',
           fetched_count: 0,
           total_remote: 0,
           message: `换取 gamemp token 失败 (${rBind.json?.errcode}: ${rBind.json?.errmsg || 'unknown'})`,
-        });
-      } else {
-        // 获取官方账号 openid 列表，精准识别自家官方公告贴，避免污染玩家痛点统计
-        const officialOpenids = new Set();
-        const acctData = encodeURIComponent(JSON.stringify({ need_manage_account: true, need_operate_account: true }));
-        const rAcct = await fetchJsonSafe(
-          `https://gamemp.weixin.qq.com/cgi-bin/gamewxagcirclemanageweb/getuseraccountinfo?token=${encodeURIComponent(gToken)}&auth_type=4&data=${acctData}`,
+        },
+      };
+    }
+
+    // 识别官方账号 openid，避免把自家官方公告混入玩家痛点
+    const officialOpenids = new Set();
+    const acctData = encodeURIComponent(JSON.stringify({ need_manage_account: true, need_operate_account: true }));
+    const rAcct = await fetchJsonSafe(
+      `https://gamemp.weixin.qq.com/cgi-bin/gamewxagcirclemanageweb/getuseraccountinfo?token=${encodeURIComponent(gToken)}&auth_type=4&data=${acctData}`,
+      { headers: { Cookie: jar.header(), Referer: 'https://gamemp.weixin.qq.com/', 'User-Agent': ua } },
+      jar,
+    );
+    for (const uInfo of rAcct.json?.view_user_info_list || []) {
+      if (uInfo?.user_openid) officialOpenids.add(String(uInfo.user_openid));
+    }
+
+    const allPosts = [];
+    let totalRemote = 0;
+    let circleErr = null;
+    const boundedPages = Math.max(1, Math.min(6, Number(maxPages || 4)));
+    const boundedSize = Math.max(5, Math.min(30, Number(pageSize || 25)));
+
+    for (let pageIdx = 0; pageIdx < boundedPages; pageIdx++) {
+      const reqData = encodeURIComponent(
+        JSON.stringify({
+          req: { page: pageIdx, page_size: boundedSize, skip_check_author: true, order_by: 1, is_desc: true },
+        }),
+      );
+      const rList = await fetchJsonSafe(
+        `https://gamemp.weixin.qq.com/cgi-bin/gamecircleopenmpweb/gettopiclist?token=${encodeURIComponent(gToken)}&auth_type=4&data=${reqData}`,
+        { headers: { Cookie: jar.header(), Referer: 'https://gamemp.weixin.qq.com/', 'User-Agent': ua } },
+        jar,
+      );
+      if (!rList.json || rList.json.errcode !== 0) {
+        circleErr = rList.json || { errcode: rList.status, errmsg: rList.error || '请求失败' };
+        break;
+      }
+      totalRemote = Number(rList.json?.rsp?.total || 0);
+      const batch = rList.json?.rsp?.topic_list || [];
+      allPosts.push(...batch);
+      if (batch.length < boundedSize || allPosts.length >= totalRemote) break;
+    }
+
+    if (circleErr && allPosts.length === 0) {
+      const needsBind = circleErr.errcode === 2024040001 || /绑定官方账号/.test(String(circleErr.errmsg || ''));
+      return {
+        items,
+        channel: {
+          source: 'wechat_game_circle',
+          status: needsBind ? 'needs_bind' : 'error',
+          fetched_count: 0,
+          total_remote: 0,
+          message: needsBind
+            ? '游戏圈尚未绑定官方管理号：在微信公众平台「游戏能力地图 → 游戏圈 → 基础设置」绑定一次即可自动同步全部玩家帖'
+            : `拉取游戏圈失败 (${circleErr.errcode}: ${circleErr.errmsg || ''})`,
+        },
+      };
+    }
+
+    let circleItemCount = 0;
+    let cardEnriched = 0;
+
+    for (const t of allPosts) {
+      if (!t || !t.topic_id || t.deleted) continue;
+      const topicId = String(t.topic_id);
+      const creator = t.creater || {};
+      const authorOpenid = String(creator.openid || '');
+      const authorName = String(creator.nick_name || '').trim();
+      const isOfficial = Boolean(
+        (authorOpenid && officialOpenids.has(authorOpenid)) ||
+          (displayName && authorName === displayName),
+      );
+      const title = String(t.title || '').trim();
+      const cleanText = stripHtmlToText(t.content) || String(t.brief_content || '').trim();
+      const mediaUrls = [
+        ...(Array.isArray(t.preview_pic_list) ? t.preview_pic_list : []),
+        ...(Array.isArray(t.cover_pic_list) ? t.cover_pic_list : []),
+      ].filter(Boolean);
+
+      // 仅对实质发声帖补查老玩家游玩时长标签，跳过纯空白打卡帖提速 3x
+      let authorTags = [];
+      if (!isOfficial && t.content_id && cardEnriched < maxDetailPosts && !isLowSignalPostText(title, cleanText)) {
+        cardEnriched += 1;
+        const rCard = await fetchJsonSafe(
+          `https://gamemp.weixin.qq.com/cgi-bin/gamecircleopenmpweb/getcontentcarddetail?need_comment=false&content_id=${encodeURIComponent(t.content_id)}&preview_key=&token=${encodeURIComponent(gToken)}&auth_type=4`,
           { headers: { Cookie: jar.header(), Referer: 'https://gamemp.weixin.qq.com/', 'User-Agent': ua } },
           jar,
         );
-        for (const uInfo of rAcct.json?.view_user_info_list || []) {
-          if (uInfo?.user_openid) officialOpenids.add(String(uInfo.user_openid));
-        }
+        const tagList = rCard.json?.data?.content_card?.base_info?.author?.tag_list || [];
+        authorTags = tagList.map((x) => String(x?.tag_name || '').trim()).filter(Boolean);
+      }
 
-        const allPosts = [];
-        let totalRemote = 0;
-        let circleErr = null;
+      items.push({
+        source: 'wechat_game_circle',
+        item_type: 'post',
+        external_id: `gc_post_${topicId}`,
+        parent_external_id: '',
+        title,
+        content: cleanText || (mediaUrls.length ? '[图片/视频帖]' : '[打卡/动态帖]'),
+        author_name: authorName,
+        author_openid: authorOpenid,
+        author_avatar: String(creator.head_img_url || ''),
+        author_tags: authorTags,
+        is_official: isOfficial,
+        media_urls: mediaUrls,
+        device_info: null,
+        view_count: Number(t.view_count || 0),
+        like_count: Number(t.love_count || 0),
+        reply_count: Number(t.reply_count || 0),
+        published_at: Number(t.publish_time || t.create_time || 0) * 1000,
+      });
+      circleItemCount += 1;
 
-        for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
-          const reqData = encodeURIComponent(
-            JSON.stringify({
-              req: { page: pageIdx, page_size: pageSize, skip_check_author: true, order_by: 1, is_desc: true },
-            }),
-          );
-          const rList = await fetchJsonSafe(
-            `https://gamemp.weixin.qq.com/cgi-bin/gamecircleopenmpweb/gettopiclist?token=${encodeURIComponent(gToken)}&auth_type=4&data=${reqData}`,
-            { headers: { Cookie: jar.header(), Referer: 'https://gamemp.weixin.qq.com/', 'User-Agent': ua } },
-            jar,
-          );
-          if (!rList.json || rList.json.errcode !== 0) {
-            circleErr = rList.json || { errcode: rList.status, errmsg: rList.error || '请求失败' };
-            break;
-          }
-          totalRemote = Number(rList.json?.rsp?.total || 0);
-          const batch = rList.json?.rsp?.topic_list || [];
-          allPosts.push(...batch);
-          if (batch.length < pageSize || allPosts.length >= totalRemote) break;
-        }
-
-        if (circleErr && allPosts.length === 0) {
-          const needsBind = circleErr.errcode === 2024040001 || /绑定官方账号/.test(String(circleErr.errmsg || ''));
-          channels.push({
+      if (Number(t.reply_count || 0) > 0) {
+        const detData = encodeURIComponent(
+          JSON.stringify({ topic_id: Number(t.topic_id), page_type: 1, cur_page: 0, limit: 30, need_topic: false }),
+        );
+        const rDet = await fetchJsonSafe(
+          `https://gamemp.weixin.qq.com/cgi-bin/gamecircleopenmpweb/topicsearchgetdetail?token=${encodeURIComponent(gToken)}&auth_type=4&data=${detData}`,
+          { headers: { Cookie: jar.header(), Referer: 'https://gamemp.weixin.qq.com/', 'User-Agent': ua } },
+          jar,
+        );
+        const replies = [
+          ...(Array.isArray(rDet.json?.data?.reply_list) ? rDet.json.data.reply_list : []),
+          ...(Array.isArray(rDet.json?.data?.child_reply_list) ? rDet.json.data.child_reply_list : []),
+        ];
+        for (const rep of replies) {
+          const rid = String(rep?.reply_id || rep?.local_reply_id || '').trim();
+          const repText = stripHtmlToText(rep?.content || '');
+          if (!rid || !repText) continue;
+          const rc = rep.creator || {};
+          const rcOpenid = String(rc.openid || '');
+          items.push({
             source: 'wechat_game_circle',
-            status: needsBind ? 'needs_bind' : 'error',
-            fetched_count: 0,
-            total_remote: 0,
-            message: needsBind
-              ? '该游戏圈尚未绑定官方管理账号：前往微信公众平台「游戏能力地图 → 游戏圈 → 基础设置」绑定一次后即可自动同步全部玩家帖'
-              : `拉取游戏圈失败 (${circleErr.errcode}: ${circleErr.errmsg || ''})`,
+            item_type: 'comment',
+            external_id: `gc_reply_${topicId}_${rid}`,
+            parent_external_id: `gc_post_${topicId}`,
+            title: title || cleanText.slice(0, 40) || `回复帖子 #${topicId}`,
+            content: repText,
+            author_name: String(rc.nick_name || '').trim(),
+            author_openid: rcOpenid,
+            author_avatar: String(rc.head_img_url || ''),
+            author_tags: [],
+            is_official: Boolean(rcOpenid && officialOpenids.has(rcOpenid)),
+            media_urls: Array.isArray(rep.pic_url_list) ? rep.pic_url_list.filter(Boolean) : [],
+            device_info: null,
+            view_count: 0,
+            like_count: Number(rep.love_count || 0),
+            reply_count: 0,
+            published_at: Number(rep.create_time || t.publish_time || 0) * 1000,
           });
-        } else {
-          let circleItemCount = 0;
-          let cardEnriched = 0;
-
-          for (const t of allPosts) {
-            if (!t || !t.topic_id || t.deleted) continue;
-            const topicId = String(t.topic_id);
-            const creator = t.creater || {};
-            const authorOpenid = String(creator.openid || '');
-            const authorName = String(creator.nick_name || '').trim();
-            const isOfficial = Boolean(
-              (authorOpenid && officialOpenids.has(authorOpenid)) ||
-                (saved.displayName && authorName === saved.displayName),
-            );
-            const cleanText = stripHtmlToText(t.content) || String(t.brief_content || '').trim();
-            const mediaUrls = [
-              ...(Array.isArray(t.preview_pic_list) ? t.preview_pic_list : []),
-              ...(Array.isArray(t.cover_pic_list) ? t.cover_pic_list : []),
-            ].filter(Boolean);
-
-            let authorTags = [];
-            if (!isOfficial && t.content_id && cardEnriched < maxDetailPosts) {
-              cardEnriched += 1;
-              const rCard = await fetchJsonSafe(
-                `https://gamemp.weixin.qq.com/cgi-bin/gamecircleopenmpweb/getcontentcarddetail?need_comment=false&content_id=${encodeURIComponent(t.content_id)}&preview_key=&token=${encodeURIComponent(gToken)}&auth_type=4`,
-                { headers: { Cookie: jar.header(), Referer: 'https://gamemp.weixin.qq.com/', 'User-Agent': ua } },
-                jar,
-              );
-              const tagList = rCard.json?.data?.content_card?.base_info?.author?.tag_list || [];
-              authorTags = tagList.map((x) => String(x?.tag_name || '').trim()).filter(Boolean);
-            }
-
-            items.push({
-              source: 'wechat_game_circle',
-              item_type: 'post',
-              external_id: `gc_post_${topicId}`,
-              parent_external_id: '',
-              title: String(t.title || '').trim(),
-              content: cleanText || (mediaUrls.length ? '[图片/视频帖]' : ''),
-              author_name: authorName,
-              author_openid: authorOpenid,
-              author_avatar: String(creator.head_img_url || ''),
-              author_tags: authorTags,
-              is_official: isOfficial,
-              media_urls: mediaUrls,
-              device_info: null,
-              view_count: Number(t.view_count || 0),
-              like_count: Number(t.love_count || 0),
-              reply_count: Number(t.reply_count || 0),
-              published_at: Number(t.publish_time || t.create_time || 0) * 1000,
-            });
-            circleItemCount += 1;
-
-            // 拉取带评论帖子的全部一级/二级回复
-            if (Number(t.reply_count || 0) > 0) {
-              const detData = encodeURIComponent(
-                JSON.stringify({ topic_id: Number(t.topic_id), page_type: 1, cur_page: 0, limit: 30, need_topic: false }),
-              );
-              const rDet = await fetchJsonSafe(
-                `https://gamemp.weixin.qq.com/cgi-bin/gamecircleopenmpweb/topicsearchgetdetail?token=${encodeURIComponent(gToken)}&auth_type=4&data=${detData}`,
-                { headers: { Cookie: jar.header(), Referer: 'https://gamemp.weixin.qq.com/', 'User-Agent': ua } },
-                jar,
-              );
-              const replies = [
-                ...(Array.isArray(rDet.json?.data?.reply_list) ? rDet.json.data.reply_list : []),
-                ...(Array.isArray(rDet.json?.data?.child_reply_list) ? rDet.json.data.child_reply_list : []),
-              ];
-              for (const rep of replies) {
-                const rid = String(rep?.reply_id || rep?.local_reply_id || '').trim();
-                const repText = stripHtmlToText(rep?.content || '');
-                if (!rid || !repText) continue;
-                const rc = rep.creator || {};
-                const rcOpenid = String(rc.openid || '');
-                items.push({
-                  source: 'wechat_game_circle',
-                  item_type: 'comment',
-                  external_id: `gc_reply_${topicId}_${rid}`,
-                  parent_external_id: `gc_post_${topicId}`,
-                  title: String(t.title || cleanText.slice(0, 40) || `回复帖子 #${topicId}`),
-                  content: repText,
-                  author_name: String(rc.nick_name || '').trim(),
-                  author_openid: rcOpenid,
-                  author_avatar: String(rc.head_img_url || ''),
-                  author_tags: [],
-                  is_official: Boolean(rcOpenid && officialOpenids.has(rcOpenid)),
-                  media_urls: Array.isArray(rep.pic_url_list) ? rep.pic_url_list.filter(Boolean) : [],
-                  device_info: null,
-                  view_count: 0,
-                  like_count: Number(rep.love_count || 0),
-                  reply_count: 0,
-                  published_at: Number(rep.create_time || t.publish_time || 0) * 1000,
-                });
-                circleItemCount += 1;
-              }
-            }
-          }
-
-          channels.push({
-            source: 'wechat_game_circle',
-            status: 'ok',
-            fetched_count: circleItemCount,
-            total_remote: totalRemote,
-            message: `已同步 ${allPosts.length} 篇主帖及评论（圈内累计 ${totalRemote} 帖）`,
-          });
+          circleItemCount += 1;
         }
       }
     }
-  } catch (err) {
-    channels.push({
-      source: 'wechat_game_circle',
-      status: 'error',
-      fetched_count: 0,
-      total_remote: 0,
-      message: err instanceof Error ? err.message : String(err),
-    });
-  }
 
-  // =========================================================================
-  // 渠道 2：微信公众平台官方「用户反馈」（黑屏/闪退/异常工单 + 精确机型参数）
-  // =========================================================================
-  try {
-    const fbPath = encodeURIComponent(
-      `/wxopen/reportwxadevlog?action=get_list&f=json&types=1_2_3_4_5_6_7_8&page=1&num=30&del_flag=0&ignore_tran=1&token=${saved.token}&lang=zh_CN`,
-    );
-    const rFb = await fetchJsonSafe(
-      `https://mp.weixin.qq.com/wxamp/cgi/route?path=${fbPath}&token=${saved.token}&lang=zh_CN`,
-      {
-        headers: {
-          Cookie: jar.header(),
-          Referer: `https://mp.weixin.qq.com/wxamp/manage/feedback?token=${saved.token}&lang=zh_CN`,
-          'User-Agent': ua,
-        },
+    return {
+      items,
+      channel: {
+        source: 'wechat_game_circle',
+        status: 'ok',
+        fetched_count: circleItemCount,
+        total_remote: totalRemote,
+        message: `已同步 ${allPosts.length} 篇主帖及评论（圈内累计 ${totalRemote} 帖）`,
       },
-      jar,
-    );
-    if (!rFb.json || rFb.json.ret !== 0) {
-      const expired = rFb.json?.ret === 200003 || rFb.status === 401;
-      channels.push({
-        source: 'wechat_mp_feedback',
-        status: expired ? 'cookie_expired' : 'error',
+    };
+  } catch (err) {
+    return {
+      items,
+      channel: {
+        source: 'wechat_game_circle',
+        status: 'error',
         fetched_count: 0,
         total_remote: 0,
-        message: expired ? '微信 MP Cookie 已过期' : `拉取用户反馈失败 (ret=${rFb.json?.ret ?? rFb.status})`,
-      });
-    } else {
+        message: err instanceof Error ? err.message : String(err),
+      },
+    };
+  }
+}
+
+/**
+ * 为已保存独立 MP Cookie 的小游戏拉取微信官方「用户反馈」（黑屏/闪退/异常工单 + 精确机型/CPU/系统/内存）。
+ */
+export async function collectMpUserFeedbackForSession(saved, opts = {}) {
+  const items = [];
+  const ua = saved?.userAgent || DEFAULT_MAC_CHROME_UA;
+  if (!saved?.token || !saved?.storageState?.cookies?.length || saved?.alive === false) {
+    return {
+      items,
+      channel: {
+        source: 'wechat_mp_feedback',
+        status: 'cookie_expired',
+        fetched_count: 0,
+        total_remote: 0,
+        message: 'MP 登录态待扫码接入/续期（接入后自动拉取黑屏闪退工单与机型参数）',
+      },
+    };
+  }
+
+  const jar = buildCookieJar(saved.storageState);
+  const maxPages = Math.max(1, Math.min(3, Number(opts.maxPages || 2)));
+  let totalRemote = 0;
+
+  try {
+    for (let page = 1; page <= maxPages; page++) {
+      const fbPath = encodeURIComponent(
+        `/wxopen/reportwxadevlog?action=get_list&f=json&types=1_2_3_4_5_6_7_8&page=${page}&num=30&del_flag=0&ignore_tran=1&token=${saved.token}&lang=zh_CN`,
+      );
+      const rFb = await fetchJsonSafe(
+        `https://mp.weixin.qq.com/wxamp/cgi/route?path=${fbPath}&token=${saved.token}&lang=zh_CN`,
+        {
+          headers: {
+            Cookie: jar.header(),
+            Referer: `https://mp.weixin.qq.com/wxamp/manage/feedback?token=${saved.token}&lang=zh_CN`,
+            'User-Agent': ua,
+          },
+        },
+        jar,
+      );
+      if (!rFb.json || rFb.json.ret !== 0) {
+        const expired = rFb.json?.ret === 200003 || rFb.status === 401;
+        if (page === 1) {
+          return {
+            items,
+            channel: {
+              source: 'wechat_mp_feedback',
+              status: expired ? 'cookie_expired' : 'error',
+              fetched_count: 0,
+              total_remote: 0,
+              message: expired ? '微信 MP Cookie 已过期，请扫码续期' : `拉取用户反馈失败 (ret=${rFb.json?.ret ?? rFb.status})`,
+            },
+          };
+        }
+        break;
+      }
+
       let parsed = { record_list: [], total_num: 0 };
       try {
         parsed = JSON.parse(rFb.json.data || '{}');
       } catch {}
       const list = Array.isArray(parsed.record_list) ? parsed.record_list : [];
+      totalRemote = Number(parsed.total_num || totalRemote || list.length);
+
       for (const rec of list) {
         const d = rec?.detail || {};
         const recId = String(rec?.record_id || '').trim();
         if (!recId) continue;
         const dev = parseMpFeedbackDevice(d.ext_json);
+        const mediaUrls = Array.isArray(d.pic_list)
+          ? d.pic_list.filter((u) => typeof u === 'string' && /^https?:\/\//.test(u))
+          : [];
         items.push({
           source: 'wechat_mp_feedback',
           item_type: 'bug_ticket',
@@ -401,7 +484,7 @@ export async function collectWechatFeedbackForSession(saved, opts = {}) {
           author_avatar: String(d.head_url || ''),
           author_tags: dev?.brand && dev?.model ? [`${dev.brand} ${dev.model}`] : [],
           is_official: false,
-          media_urls: [],
+          media_urls: mediaUrls,
           device_info: dev,
           view_count: 0,
           like_count: 0,
@@ -409,23 +492,50 @@ export async function collectWechatFeedbackForSession(saved, opts = {}) {
           published_at: Number(rec.create_time || 0) * 1000,
         });
       }
-      channels.push({
+      if (list.length < 30 || items.length >= totalRemote) break;
+    }
+
+    return {
+      items,
+      channel: {
         source: 'wechat_mp_feedback',
         status: 'ok',
-        fetched_count: list.length,
-        total_remote: Number(parsed.total_num || list.length),
-        message: list.length > 0 ? `已同步 ${list.length} 条微信用户反馈工单` : '暂无新的用户异常反馈',
-      });
-    }
+        fetched_count: items.length,
+        total_remote: totalRemote,
+        message: items.length > 0 ? `已同步 ${items.length} 条微信用户反馈工单` : '暂无新的用户异常反馈',
+      },
+    };
   } catch (err) {
-    channels.push({
-      source: 'wechat_mp_feedback',
-      status: 'error',
-      fetched_count: 0,
-      total_remote: 0,
-      message: err instanceof Error ? err.message : String(err),
-    });
+    return {
+      items,
+      channel: {
+        source: 'wechat_mp_feedback',
+        status: 'error',
+        fetched_count: 0,
+        total_remote: 0,
+        message: err instanceof Error ? err.message : String(err),
+      },
+    };
   }
+}
 
-  return { ok: true, items, channels };
+/**
+ * 向下兼容的单游采集入口（单游游戏圈 + 官方用户反馈）
+ */
+export async function collectWechatFeedbackForSession(saved, opts = {}) {
+  const gateway = await initGamempGateway(saved);
+  const gc = await collectGameCircleForApp({
+    gateway,
+    appId: opts.appId || saved?.appId || '',
+    displayName: saved?.displayName || '',
+    maxPages: opts.maxPages || 4,
+    pageSize: opts.pageSize || 25,
+    maxDetailPosts: opts.maxDetailPosts ?? 12,
+  });
+  const mp = await collectMpUserFeedbackForSession(saved, { maxPages: 2 });
+  return {
+    ok: gateway.ok || mp.channel.status === 'ok',
+    items: [...gc.items, ...mp.items],
+    channels: [gc.channel, mp.channel],
+  };
 }
