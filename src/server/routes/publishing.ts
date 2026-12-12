@@ -43,6 +43,11 @@ import {
   type UpdateWxChannelsJobProgressInput,
   type UpsertWxChannelsAccountInput,
 } from '../wx-channels-db';
+import {
+  getWxCpsOverview,
+  upsertWxCpsSyncBatch,
+  type WxCpsSyncGamePayload,
+} from '../wx-cps-db';
 
 function pickGameKey(queryOrBody: { game_key?: string; game?: string } | undefined): string {
   const raw = queryOrBody?.game_key || queryOrBody?.game || '';
@@ -526,6 +531,47 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
       const body = (request.body || {}) as UpsertWxChannelsAccountInput;
       const account = await upsertWxChannelsAccountSync(body);
       return { ok: true, account };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // ── 微信小游戏 CPS 合作（全 16 游服务商/短视频/公众号表现）────────────────────
+  app.get('/api/publishing/cps/overview', async (request, reply) => {
+    const q = (request.query || {}) as {
+      game_key?: string;
+      game?: string;
+      from?: string;
+      to?: string;
+      days?: string;
+    };
+    const gameKey = pickGameKey(q);
+    try {
+      return await getWxCpsOverview({
+        gameKey,
+        fromDate: q.from,
+        toDate: q.to,
+        days: q.days ? Number(q.days) : undefined,
+      });
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/cps/sync', async (request, reply) => {
+    const body = (request.body || {}) as { games?: WxCpsSyncGamePayload[] };
+    try {
+      if (!Array.isArray(body.games) || body.games.length === 0) {
+        return reply.code(400).send({ ok: false, error: '请提供非空 games 数组' });
+      }
+      const res = await upsertWxCpsSyncBatch(body.games);
+      return { ok: true, ...res };
     } catch (error) {
       return reply.code(400).send({
         ok: false,

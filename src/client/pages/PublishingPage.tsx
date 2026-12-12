@@ -14,7 +14,6 @@ import {
   Segmented,
   Select,
   Space,
-  Statistic,
   Table,
   Tabs,
   Tag,
@@ -50,10 +49,14 @@ import {
   type PublishingCodeBackfillRow,
   type PublishingCreativeRankRow,
   type PublishingDigestResponse,
+  type WxChannelsOverviewResponse,
+  type WxCpsOverviewResponse,
 } from '../../shared/publishing';
 import { GameIcon } from '../components/GameIcon';
 import { PublishingChannelsAutoPanel } from '../components/PublishingChannelsAutoPanel';
+import { PublishingCpsPanel } from '../components/PublishingCpsPanel';
 import { PublishingCreativeReviewPanel } from '../components/PublishingCreativeReviewPanel';
+import { PublishingExecutiveHero } from '../components/PublishingExecutiveHero';
 import {
   PublishingDecisionCardsPanel,
   StudioMatrixConsolePanel,
@@ -108,12 +111,19 @@ export function PublishingPage() {
     const preferred = ALL_GAMES.find((g) => g.gameKey === 'biehuang') || ALL_GAMES[0];
     return preferred?.gameKey || 'biehuang';
   });
-  const [daysPreset, setDaysPreset] = useState<number>(7);
+  const [daysPreset, setDaysPreset] = useState<number>(30);
   const [customRange, setCustomRange] = useState<[Dayjs, Dayjs] | null>(null);
   const [loading, setLoading] = useState(false);
   const [backfilling, setBackfilling] = useState(false);
 
+  const [activeTab, setActiveTab] = useState<string>('cps_hub');
+  const [officialSubTab, setOfficialSubTab] = useState<'auto' | 'review'>('auto');
+  const [trafficSubTab, setTrafficSubTab] = useState<'channels' | 'codes' | 'costs'>('channels');
+  const [matrixSubTab, setMatrixSubTab] = useState<'matrix' | 'creatives' | 'cards'>('matrix');
+
   const [digest, setDigest] = useState<PublishingDigestResponse | null>(null);
+  const [cpsOverview, setCpsOverview] = useState<WxCpsOverviewResponse | null>(null);
+  const [channelsOverview, setChannelsOverview] = useState<WxChannelsOverviewResponse | null>(null);
   const [creatives, setCreatives] = useState<PromoCreativeRecord[]>([]);
   const [costs, setCosts] = useState<ChannelCostRecord[]>([]);
   const [giftCodes, setGiftCodes] = useState<GiftCodeAttributionRecord[]>([]);
@@ -150,7 +160,7 @@ export function PublishingPage() {
     setLoading(true);
     try {
       const qs = `game_key=${encodeURIComponent(gameKey)}&from=${dateQuery.from}&to=${dateQuery.to}`;
-      const [digestRes, creativeRes, costRes, codeRes] = await Promise.all([
+      const [digestRes, creativeRes, costRes, codeRes, cpsRes, chRes] = await Promise.all([
         fetchJson<PublishingDigestResponse>(`/api/publishing/digest?${qs}`),
         fetchJson<{ ok: boolean; creatives: PromoCreativeRecord[] }>(
           `/api/publishing/creatives?game_key=${encodeURIComponent(gameKey)}`,
@@ -159,11 +169,17 @@ export function PublishingPage() {
         fetchJson<{ ok: boolean; gift_codes: GiftCodeAttributionRecord[] }>(
           `/api/publishing/gift-codes?game_key=${encodeURIComponent(gameKey)}`,
         ),
+        fetchJson<WxCpsOverviewResponse>(`/api/publishing/cps/overview?${qs}`).catch(() => null),
+        fetchJson<WxChannelsOverviewResponse>(
+          `/api/publishing/channels/overview?game_key=${encodeURIComponent(gameKey)}`,
+        ).catch(() => null),
       ]);
       setDigest(digestRes);
       setCreatives(creativeRes.creatives || []);
       setCosts(costRes.costs || []);
       setGiftCodes(codeRes.gift_codes || []);
+      if (cpsRes) setCpsOverview(cpsRes);
+      if (chRes) setChannelsOverview(chRes);
     } catch (err) {
       message.error(err instanceof Error ? err.message : '加载发行数据失败');
     } finally {
@@ -744,87 +760,16 @@ export function PublishingPage() {
         </Row>
       </Card>
 
-      {/* 核心 Blended KPI 总览 */}
-      <Row gutter={[12, 12]}>
-        <Col xs={24} sm={12} lg={5}>
-          <Card size="small" loading={loading && !digest}>
-            <Statistic
-              title="窗口归因新增用户"
-              value={summary?.total_new_users ?? 0}
-              suffix="人"
-            />
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              已知渠道 {summary?.known_channel_users ?? 0} · 口令染色 {summary?.code_backfill_users ?? 0} · 自然{' '}
-              {summary?.organic_users ?? 0}
-            </Text>
-          </Card>
-        </Col>
-        <Col xs={24} sm={12} lg={5}>
-          <Card size="small" loading={loading && !digest}>
-            <Statistic
-              title="全渠道总成本"
-              value={summary?.total_cost_cny ?? 0}
-              precision={2}
-              prefix="¥"
-            />
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              广告消耗 ¥{(summary?.paid_ad_spend_cny ?? 0).toFixed(2)} + 渠道台账 ¥
-              {(summary?.ledger_cost_cny ?? 0).toFixed(2)}
-            </Text>
-          </Card>
-        </Col>
-        <Col xs={24} sm={12} lg={4}>
-          <Card size="small" loading={loading && !digest}>
-            <Statistic
-              title="综合 Blended CPI"
-              value={summary?.blended_cpi_cny !== null && summary?.blended_cpi_cny !== undefined ? summary.blended_cpi_cny : '—'}
-              precision={summary?.blended_cpi_cny !== null && summary?.blended_cpi_cny !== undefined ? 2 : undefined}
-              prefix={summary?.blended_cpi_cny !== null && summary?.blended_cpi_cny !== undefined ? '¥' : undefined}
-            />
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              {dateQuery.from} ~ {dateQuery.to}
-            </Text>
-          </Card>
-        </Col>
-        <Col xs={24} sm={12} lg={5}>
-          <Card size="small" loading={loading && !digest}>
-            <Statistic
-              title="窗口变现收入"
-              value={summary?.total_revenue_cny ?? 0}
-              precision={2}
-              prefix="¥"
-            />
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              流量主真值 ¥{(summary?.real_publisher_revenue_cny ?? 0).toFixed(2)} · 估算 ¥
-              {(summary?.estimated_cohort_revenue_cny ?? 0).toFixed(2)}
-            </Text>
-          </Card>
-        </Col>
-        <Col xs={24} sm={12} lg={5}>
-          <Card size="small" loading={loading && !digest}>
-            <Statistic
-              title="综合 Blended ROAS（现金）"
-              value={
-                summary?.blended_roas !== null && summary?.blended_roas !== undefined
-                  ? Number((summary.blended_roas * 100).toFixed(1))
-                  : '—'
-              }
-              suffix={summary?.blended_roas !== null && summary?.blended_roas !== undefined ? '%' : undefined}
-              valueStyle={{
-                color:
-                  summary?.blended_roas !== null && summary?.blended_roas !== undefined
-                    ? summary.blended_roas >= 1
-                      ? '#059669'
-                      : '#d97706'
-                    : undefined,
-              }}
-            />
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              含 180 天激励 (1.35×): {fmtPct(summary?.blended_roas_with_incentive)}
-            </Text>
-          </Card>
-        </Col>
-      </Row>
+      {/* 5 秒看懂发行驾驶舱（AI 体检 + 白话北极星 KPI + 双栏交互图表） */}
+      <PublishingExecutiveHero
+        gameName={ALL_GAMES.find((g) => g.gameKey === gameKey)?.displayName || gameKey}
+        digest={digest}
+        cps={cpsOverview}
+        channels={channelsOverview}
+        loading={loading}
+        dateRangeLabel={`${dateQuery.from} ~ ${dateQuery.to}`}
+        onJumpTab={(tabKey) => setActiveTab(tabKey)}
+      />
 
       {digest?.meta.data_source === 'analytics_fallback' && (
         <Alert
@@ -835,254 +780,290 @@ export function PublishingPage() {
         />
       )}
 
-      {/* 五大功能工作台 */}
+      {/* 四大闭环主工作台 */}
       <Card>
         <Tabs
-          defaultActiveKey="wx_channels_auto"
+          activeKey={activeTab}
+          onChange={setActiveTab}
           items={[
             {
-              key: 'wx_channels_auto',
-              label: '🚀 视频号自动发行',
-              children: <PublishingChannelsAutoPanel gameKey={gameKey} />,
-            },
-            {
-              key: 'channels',
-              label: '七大渠道组总账',
+              key: 'cps_hub',
+              label: `🤝 CPS 达人 & 全游表现 (${cpsOverview?.studio_totals?.total_reg_new ?? 0}人)`,
               children: (
-                <Space direction="vertical" size={12} style={{ width: '100%' }}>
-                  <Text type="secondary">
-                    口径对齐四轨归因规范（轨 A 付费点击 → 轨 B 标准化 UTM/矩阵/CPS → 轨 C 微信 scene 语义字典 → 轨 D 7
-                    天口令码反向染色）。外部 Agent 与 <code>generate_pub_review.py</code> 直连{' '}
-                    <code>/api/publishing/digest</code> 消费同一份真值。
-                  </Text>
-                  <Table
-                    rowKey="channel_group"
-                    columns={channelCols}
-                    dataSource={digest?.channel_groups || []}
-                    loading={loading}
-                    pagination={false}
-                    size="middle"
-                    scroll={{ x: 1020 }}
-                  />
-                </Space>
-              ),
-            },
-            {
-              key: 'creative_review',
-              label: `🎬 素材审阅台 (${previewableCreativeCount})`,
-              children: (
-                <PublishingCreativeReviewPanel
-                  gameKey={gameKey}
-                  creatives={creatives}
-                  onUpdated={loadAll}
+                <PublishingCpsPanel
+                  cps={cpsOverview}
+                  loading={loading}
+                  selectedGameKey={gameKey}
+                  onSelectGame={(gk) => setGameKey(gk)}
                 />
               ),
             },
             {
-              key: 'creatives',
-              label: `创意基因库 (${creatives.length})`,
+              key: 'official_studio',
+              label: `📣 官号发片 & 审片 (${previewableCreativeCount})`,
               children: (
-                <Space direction="vertical" size={12} style={{ width: '100%' }}>
-                  <Row justify="space-between" align="middle">
-                    <Col>
-                      <Text type="secondary">
-                        统一登记 3×3 买量视频、可玩广告、图文与达人脚本基因（<code>creative_id</code> 对齐{' '}
-                        <code>utm_content</code>），实时关联进游 D1 与估算 LTV。
-                      </Text>
-                    </Col>
-                    <Col>
-                      <Space>
-                        <Button icon={<CloudUploadOutlined />} onClick={() => setCreativeImportOpen(true)}>
-                          批量导入 creative_registry.json
-                        </Button>
-                        <Button
-                          type="primary"
-                          icon={<PlusOutlined />}
-                          onClick={() => {
-                            creativeForm.setFieldsValue({
-                              channel_group: 'paid_ua',
-                              format: 'video_9x16',
-                              status: 'fresh',
-                            });
-                            setCreativeModalOpen(true);
-                          }}
-                        >
-                          登记创意基因
-                        </Button>
-                      </Space>
-                    </Col>
-                  </Row>
-                  <Table
-                    rowKey="creative_id"
-                    columns={creativeCols}
-                    dataSource={digest?.creative_rankings || []}
-                    loading={loading}
-                    pagination={{ pageSize: 15 }}
-                    size="middle"
-                    scroll={{ x: 1050 }}
+                <Space direction="vertical" size={14} style={{ width: '100%' }}>
+                  <Segmented
+                    value={officialSubTab}
+                    onChange={(v) => setOfficialSubTab(v as 'auto' | 'review')}
+                    options={[
+                      { label: '🚀 视频号自动发片流水线', value: 'auto' },
+                      { label: `🎬 高清素材审阅台 (${previewableCreativeCount})`, value: 'review' },
+                    ]}
                   />
+                  {officialSubTab === 'auto' ? (
+                    <PublishingChannelsAutoPanel gameKey={gameKey} />
+                  ) : (
+                    <PublishingCreativeReviewPanel
+                      gameKey={gameKey}
+                      creatives={creatives}
+                      onUpdated={loadAll}
+                    />
+                  )}
                 </Space>
               ),
             },
             {
-              key: 'gift_codes',
-              label: `口令码反向染色 (${giftCodes.length})`,
+              key: 'traffic_ledger',
+              label: '🎯 流量来源与回本总账',
               children: (
-                <Space direction="vertical" size={12} style={{ width: '100%' }}>
-                  <Row justify="space-between" align="middle">
-                    <Col>
-                      <Text type="secondary">
-                        针对小红书、B站、抖音/直播口播等无参数搜一搜场景：玩家兑换口令码上报{' '}
-                        <code>redeem_attribution</code> 后，对注册 7 天内非付费点击用户自动反向染色（绝不覆盖付费买量用户）。
-                      </Text>
-                    </Col>
-                    <Col>
-                      <Space>
-                        <Button
-                          icon={<SyncOutlined spin={backfilling} />}
-                          loading={backfilling}
-                          onClick={() => void handleRunBackfill(false)}
-                        >
-                          立即扫描染色
-                        </Button>
-                        <Button icon={<CloudUploadOutlined />} onClick={() => setCodeImportOpen(true)}>
-                          批量导入 JSON
-                        </Button>
-                        <Button
-                          type="primary"
-                          icon={<PlusOutlined />}
-                          onClick={() => {
-                            codeForm.setFieldsValue({
-                              channel_group: 'creator_content',
-                              provider: 'xiaohongshu',
-                              channel: 'xhs_koc',
-                              cost_cny: 0,
-                            });
-                            setCodeModalOpen(true);
-                          }}
-                        >
-                          登记口令码
-                        </Button>
-                      </Space>
-                    </Col>
-                  </Row>
-                  <Table
-                    rowKey="gift_code"
-                    columns={backfillCols}
-                    dataSource={digest?.code_backfills || []}
-                    loading={loading}
-                    pagination={{ pageSize: 15 }}
-                    size="middle"
-                    scroll={{ x: 1000 }}
+                <Space direction="vertical" size={14} style={{ width: '100%' }}>
+                  <Segmented
+                    value={trafficSubTab}
+                    onChange={(v) => setTrafficSubTab(v as 'channels' | 'codes' | 'costs')}
+                    options={[
+                      { label: '📊 七大渠道组总账', value: 'channels' },
+                      { label: `🎁 口令码跨平台染色 (${giftCodes.length})`, value: 'codes' },
+                      { label: `💰 成本台账 (${costs.length}) & oCPX 门禁`, value: 'costs' },
+                    ]}
                   />
-                </Space>
-              ),
-            },
-            {
-              key: 'costs_ocpx',
-              label: `成本总账 (${costs.length}) & oCPX 门禁`,
-              children: (
-                <Space direction="vertical" size={16} style={{ width: '100%' }}>
-                  {/* oCPX 生产放行三项硬门禁 */}
-                  <Card
-                    size="small"
-                    title={
-                      <Space>
-                        <SafetyCertificateOutlined />
-                        <span>广点通 oCPX 转化回传生产切换门禁（近 {ocpx?.window_days ?? 7} 天）</span>
-                        <Tag color={ocpx?.mode === 'live' ? 'green' : 'gold'}>
-                          当前模式：{ocpx?.mode === 'live' ? 'LIVE 生产回传' : 'DRY_RUN 演练模式'}
-                        </Tag>
-                        <Tag color={ocpx?.ready_for_live ? 'success' : 'error'}>
-                          {ocpx?.ready_for_live ? '三项门禁全绿 · 具备切换条件' : '未达标 · 禁止开启生产回传'}
-                        </Tag>
-                      </Space>
-                    }
-                  >
-                    <Row gutter={[12, 12]}>
-                      {(ocpx?.checks || []).map((ck: OcpxGateCheckItem) => (
-                        <Col xs={24} md={8} key={ck.key}>
-                          <Card
-                            size="small"
-                            style={{
-                              borderColor: ck.passed ? '#bbf7d0' : '#fecaca',
-                              background: ck.passed ? '#f0fdf4' : '#fef2f2',
+
+                  {trafficSubTab === 'channels' && (
+                    <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                      <Text type="secondary">
+                        大白话汇总全部七大流量来源（付费买量 / 微信官池搜一搜 / 视频号达人 / CPS 联运 / 矩阵互推 / 社交裂变 / 自然复访）的新增、次留与估算回本。
+                      </Text>
+                      <Table
+                        rowKey="channel_group"
+                        columns={channelCols}
+                        dataSource={digest?.channel_groups || []}
+                        loading={loading}
+                        pagination={false}
+                        size="middle"
+                        scroll={{ x: 1020 }}
+                      />
+                    </Space>
+                  )}
+
+                  {trafficSubTab === 'codes' && (
+                    <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                      <Row justify="space-between" align="middle">
+                        <Col>
+                          <Text type="secondary">
+                            针对小红书、B站、抖音/直播口播等无参数搜一搜场景：玩家兑换口令码上报{' '}
+                            <code>redeem_attribution</code> 后，对注册 7 天内非付费点击用户自动反向染色（绝不覆盖付费买量用户）。
+                          </Text>
+                        </Col>
+                        <Col>
+                          <Space>
+                            <Button
+                              icon={<SyncOutlined spin={backfilling} />}
+                              loading={backfilling}
+                              onClick={() => void handleRunBackfill(false)}
+                            >
+                              立即扫描染色
+                            </Button>
+                            <Button icon={<CloudUploadOutlined />} onClick={() => setCodeImportOpen(true)}>
+                              批量导入 JSON
+                            </Button>
+                            <Button
+                              type="primary"
+                              icon={<PlusOutlined />}
+                              onClick={() => {
+                                codeForm.setFieldsValue({
+                                  channel_group: 'creator_content',
+                                  provider: 'xiaohongshu',
+                                  channel: 'xhs_koc',
+                                  cost_cny: 0,
+                                });
+                                setCodeModalOpen(true);
+                              }}
+                            >
+                              登记口令码
+                            </Button>
+                          </Space>
+                        </Col>
+                      </Row>
+                      <Table
+                        rowKey="gift_code"
+                        columns={backfillCols}
+                        dataSource={digest?.code_backfills || []}
+                        loading={loading}
+                        pagination={{ pageSize: 15 }}
+                        size="middle"
+                        scroll={{ x: 1000 }}
+                      />
+                    </Space>
+                  )}
+
+                  {trafficSubTab === 'costs' && (
+                    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+                      <Card
+                        size="small"
+                        title={
+                          <Space>
+                            <SafetyCertificateOutlined />
+                            <span>广点通 oCPX 转化回传生产切换门禁（近 {ocpx?.window_days ?? 7} 天）</span>
+                            <Tag color={ocpx?.mode === 'live' ? 'green' : 'gold'}>
+                              当前模式：{ocpx?.mode === 'live' ? 'LIVE 生产回传' : 'DRY_RUN 演练模式'}
+                            </Tag>
+                            <Tag color={ocpx?.ready_for_live ? 'success' : 'error'}>
+                              {ocpx?.ready_for_live ? '三项门禁全绿 · 具备切换条件' : '未达标 · 禁止开启生产回传'}
+                            </Tag>
+                          </Space>
+                        }
+                      >
+                        <Row gutter={[12, 12]}>
+                          {(ocpx?.checks || []).map((ck: OcpxGateCheckItem) => (
+                            <Col xs={24} md={8} key={ck.key}>
+                              <Card
+                                size="small"
+                                style={{
+                                  borderColor: ck.passed ? '#bbf7d0' : '#fecaca',
+                                  background: ck.passed ? '#f0fdf4' : '#fef2f2',
+                                }}
+                              >
+                                <Space direction="vertical" size={4} style={{ width: '100%' }}>
+                                  <Space>
+                                    {ck.passed ? (
+                                      <CheckCircleFilled style={{ color: '#16a34a' }} />
+                                    ) : (
+                                      <CloseCircleFilled style={{ color: '#dc2626' }} />
+                                    )}
+                                    <Text strong>{ck.label}</Text>
+                                  </Space>
+                                  <Space>
+                                    <Text strong style={{ fontSize: 18 }}>
+                                      {fmtPct(ck.actual_value)}
+                                    </Text>
+                                    <Text type="secondary" style={{ fontSize: 12 }}>
+                                      门槛 {ck.threshold_label}
+                                    </Text>
+                                  </Space>
+                                  <Text type="secondary" style={{ fontSize: 12 }}>
+                                    {ck.detail}
+                                  </Text>
+                                </Space>
+                              </Card>
+                            </Col>
+                          ))}
+                        </Row>
+                      </Card>
+
+                      <Row justify="space-between" align="middle">
+                        <Col>
+                          <Text strong>非广告平台渠道成本台账</Text>
+                          <Text type="secondary" style={{ marginLeft: 8, fontSize: 12 }}>
+                            （腾讯广告消耗已自动从大盘汇总，此处补充视频号加热金、达人费、KOC、CPS 应付分成）
+                          </Text>
+                        </Col>
+                        <Col>
+                          <Button
+                            type="primary"
+                            icon={<PlusOutlined />}
+                            onClick={() => {
+                              costForm.setFieldsValue({
+                                date: dayjs(),
+                                channel_group: 'creator_content',
+                                cost_type: 'kol_fee',
+                                cost_cny: 0,
+                              });
+                              setCostModalOpen(true);
                             }}
                           >
-                            <Space direction="vertical" size={4} style={{ width: '100%' }}>
-                              <Space>
-                                {ck.passed ? (
-                                  <CheckCircleFilled style={{ color: '#16a34a' }} />
-                                ) : (
-                                  <CloseCircleFilled style={{ color: '#dc2626' }} />
-                                )}
-                                <Text strong>{ck.label}</Text>
-                              </Space>
-                              <Space>
-                                <Text strong style={{ fontSize: 18 }}>
-                                  {fmtPct(ck.actual_value)}
-                                </Text>
-                                <Text type="secondary" style={{ fontSize: 12 }}>
-                                  门槛 {ck.threshold_label}
-                                </Text>
-                              </Space>
-                              <Text type="secondary" style={{ fontSize: 12 }}>
-                                {ck.detail}
-                              </Text>
-                            </Space>
-                          </Card>
+                            记一笔渠道成本
+                          </Button>
                         </Col>
-                      ))}
-                    </Row>
-                  </Card>
-
-                  {/* 渠道成本总账 */}
-                  <Row justify="space-between" align="middle">
-                    <Col>
-                      <Text strong>非广告平台渠道成本台账</Text>
-                      <Text type="secondary" style={{ marginLeft: 8, fontSize: 12 }}>
-                        （腾讯广告消耗已自动从大盘汇总，此处补充视频号加热金、达人费、KOC、CPS 应付分成）
-                      </Text>
-                    </Col>
-                    <Col>
-                      <Button
-                        type="primary"
-                        icon={<PlusOutlined />}
-                        onClick={() => {
-                          costForm.setFieldsValue({
-                            date: dayjs(),
-                            channel_group: 'creator_content',
-                            cost_type: 'kol_fee',
-                            cost_cny: 0,
-                          });
-                          setCostModalOpen(true);
-                        }}
-                      >
-                        记一笔渠道成本
-                      </Button>
-                    </Col>
-                  </Row>
-                  <Table
-                    rowKey="id"
-                    columns={costCols}
-                    dataSource={costs}
-                    loading={loading}
-                    pagination={{ pageSize: 15 }}
-                    size="middle"
-                    scroll={{ x: 960 }}
-                  />
+                      </Row>
+                      <Table
+                        rowKey="id"
+                        columns={costCols}
+                        dataSource={costs}
+                        loading={loading}
+                        pagination={{ pageSize: 15 }}
+                        size="middle"
+                        scroll={{ x: 960 }}
+                      />
+                    </Space>
+                  )}
                 </Space>
               ),
             },
             {
-              key: 'matrix',
-              label: '15 游矩阵中控台',
-              children: <StudioMatrixConsolePanel targetGameKey={gameKey} days={daysPreset} />,
-            },
-            {
-              key: 'decision_cards',
-              label: 'AI 48h 作战决策卡',
-              children: <PublishingDecisionCardsPanel gameKey={gameKey} />,
+              key: 'matrix_evolution',
+              label: '🌐 15 游矩阵 & 创意进化',
+              children: (
+                <Space direction="vertical" size={14} style={{ width: '100%' }}>
+                  <Segmented
+                    value={matrixSubTab}
+                    onChange={(v) => setMatrixSubTab(v as 'matrix' | 'creatives' | 'cards')}
+                    options={[
+                      { label: '🌐 15 游矩阵中控台', value: 'matrix' },
+                      { label: `🧬 创意基因库 (${creatives.length})`, value: 'creatives' },
+                      { label: '🧠 AI 48h 作战决策卡', value: 'cards' },
+                    ]}
+                  />
+
+                  {matrixSubTab === 'matrix' && (
+                    <StudioMatrixConsolePanel targetGameKey={gameKey} days={daysPreset} />
+                  )}
+
+                  {matrixSubTab === 'creatives' && (
+                    <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                      <Row justify="space-between" align="middle">
+                        <Col>
+                          <Text type="secondary">
+                            统一登记短视频、可玩广告、图文与达人脚本基因（<code>creative_id</code> 对齐{' '}
+                            <code>utm_content</code>），实时关联进游 D1 与估算 LTV。
+                          </Text>
+                        </Col>
+                        <Col>
+                          <Space>
+                            <Button icon={<CloudUploadOutlined />} onClick={() => setCreativeImportOpen(true)}>
+                              批量导入 creative_registry.json
+                            </Button>
+                            <Button
+                              type="primary"
+                              icon={<PlusOutlined />}
+                              onClick={() => {
+                                creativeForm.setFieldsValue({
+                                  channel_group: 'paid_ua',
+                                  format: 'video_9x16',
+                                  status: 'fresh',
+                                });
+                                setCreativeModalOpen(true);
+                              }}
+                            >
+                              登记创意基因
+                            </Button>
+                          </Space>
+                        </Col>
+                      </Row>
+                      <Table
+                        rowKey="creative_id"
+                        columns={creativeCols}
+                        dataSource={digest?.creative_rankings || []}
+                        loading={loading}
+                        pagination={{ pageSize: 15 }}
+                        size="middle"
+                        scroll={{ x: 1050 }}
+                      />
+                    </Space>
+                  )}
+
+                  {matrixSubTab === 'cards' && <PublishingDecisionCardsPanel gameKey={gameKey} />}
+                </Space>
+              ),
             },
           ]}
         />

@@ -62,6 +62,7 @@ import {
   runWxChannelsAccountJob,
   runWxChannelsPublishJob,
 } from './wx-channels-publisher.mjs';
+import { collectAllGamesWxCps } from './wx-cps-collector.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER_VERSION = '1.0.0';
@@ -118,6 +119,8 @@ const WX_MP_IDLE_POLL_INTERVAL_MS = Math.max(5 * 60_000, Number(process.env.WX_M
 const WX_HELPER_SYNC_INTERVAL_MS = Math.max(5 * 60_000, Number(process.env.WX_HELPER_SYNC_INTERVAL_MS || 15 * 60_000));
 const WX_FEEDBACK_POLL_INTERVAL_MS = Math.max(5 * 60_000, Number(process.env.WX_FEEDBACK_POLL_INTERVAL_MS || 30 * 60_000));
 const WX_CHANNELS_POLL_INTERVAL_MS = Math.max(3 * 60_000, Number(process.env.WX_CHANNELS_POLL_INTERVAL_MS || 10 * 60_000));
+const WX_CPS_POLL_INTERVAL_MS = Math.max(15 * 60_000, Number(process.env.WX_CPS_POLL_INTERVAL_MS || 60 * 60_000));
+let wxCpsPolling = false;
 let busyJobId = null;
 let wxMpPolling = false;
 let wxHelperSyncing = false;
@@ -2590,6 +2593,28 @@ async function pollWxChannelsBackground({ verbose = false } = {}) {
   }
 }
 
+async function syncWxCpsForAllGames({ days = 30, verbose = false } = {}) {
+  if (wxCpsPolling) return null;
+  wxCpsPolling = true;
+  try {
+    const res = await collectAllGamesWxCps({ days, verbose });
+    if (!res.ok || !res.games?.length) {
+      if (verbose) console.warn(`[wx-cps] ⚠️ 采集未成功: ${res.error || 'empty'}`);
+      return res;
+    }
+    const pushed = await apiReq('POST', '/api/publishing/cps/sync', { games: res.games });
+    console.log(
+      `[wx-cps] ✅ 已同步 ${pushed.games_upserted || res.games.length} 款游戏 CPS 数据（日级 ${pushed.daily_rows_upserted || 0} 条 · 合作方 ${pushed.partners_upserted || 0} 条 · 锚点=${res.master_game}）`,
+    );
+    return { ...res, pushed };
+  } catch (err) {
+    console.warn(`[wx-cps] ⚠️ 同步全游 CPS 数据异常: ${err.message}`);
+    return null;
+  } finally {
+    wxCpsPolling = false;
+  }
+}
+
 async function processWxChannelsJob(job) {
   busyJobId = job.id;
   await sendHeartbeat();
@@ -2684,6 +2709,10 @@ async function main() {
     await syncFeedbackForSavedWechatGames({ targetGameKey: resolved, verbose: true });
     return;
   }
+  if (argv.includes('--wx-cps')) {
+    await syncWxCpsForAllGames({ days: 30, verbose: true });
+    return;
+  }
 
   console.log('══════════════════════════════════════════════════════════════');
   console.log(`🚀 LuckyGua 双端发版 + 视频号全流程发行执行器已启动 (runner_id=${RUNNER_ID})`);
@@ -2713,6 +2742,10 @@ async function main() {
   setTimeout(() => {
     void syncFeedbackForSavedWechatGames().catch(() => {});
   }, 55_000);
+  // 启动 75 秒后首轮静默同步全 16 游微信 CPS 表现数据，之后每 60 分钟自动刷新
+  setTimeout(() => {
+    void syncWxCpsForAllGames().catch(() => {});
+  }, 75_000);
   setInterval(() => {
     void sendHeartbeat();
   }, 10_000);
@@ -2728,6 +2761,9 @@ async function main() {
   setInterval(() => {
     void syncFeedbackForSavedWechatGames().catch(() => {});
   }, WX_FEEDBACK_POLL_INTERVAL_MS);
+  setInterval(() => {
+    void syncWxCpsForAllGames().catch(() => {});
+  }, WX_CPS_POLL_INTERVAL_MS);
   // 休眠唤醒立即抢救保活：若 macOS 休眠导致时钟跳变 > 90 秒，醒来第一时间立刻刷新所有微信 MP / 视频号会话
   setInterval(() => {
     const now = Date.now();

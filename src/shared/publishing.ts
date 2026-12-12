@@ -641,3 +641,140 @@ export interface WxChannelsOverviewResponse {
   accounts: WxChannelsAccountRecord[];
   jobs: WxChannelsPublishJobRecord[];
 }
+
+// ── 微信小游戏 CPS 合作（服务商 / 短视频 / 公众号）跨游表现协议 ───────────────────
+
+export type WxCpsSceneType = 'all' | 'fuwu' | 'shortvideo' | 'public_account';
+
+export interface WxCpsSceneConfig {
+  open: boolean;
+  reg_pct: number;
+  backflow_pct: number;
+  last_update_time: number;
+  effective_from: string;
+}
+
+export interface WxCpsGameScenesStatus {
+  fuwu: WxCpsSceneConfig;
+  shortvideo: WxCpsSceneConfig;
+  public_account: WxCpsSceneConfig;
+}
+
+export interface WxCpsDailyMetricRecord {
+  game_key: string;
+  date_key: string;
+  scene: WxCpsSceneType;
+  active_users: number;
+  reg_active_users: number;
+  reg_new_users: number;
+  backflow_active_users: number;
+  backflow_new_users: number;
+  iap_revenue_cny: number;
+  ad_revenue_cny: number;
+  ad_impressions: number;
+  ad_ecpm_cny: number;
+  total_revenue_cny: number;
+  ltv1_cny: number;
+  ltv7_cny: number;
+  video_authors: number;
+  video_count: number;
+  video_plays: number;
+  video_likes: number;
+  video_shares: number;
+  video_completes: number;
+  component_exposures: number;
+  component_clicks: number;
+  half_layer_exposures: number;
+  half_layer_clicks: number;
+  article_reads: number;
+  article_clicks: number;
+}
+
+export interface WxCpsPartnerRecord {
+  game_key: string;
+  scene: 'fuwu' | 'shortvideo' | 'public_account';
+  partner_id: string;
+  partner_name: string;
+  first_seen_date: string;
+  last_seen_date: string;
+  active_days: number;
+  video_count: number;
+  video_plays: number;
+  component_clicks: number;
+  reg_new_users: number;
+  ad_revenue_cny: number;
+  iap_revenue_cny: number;
+  total_revenue_cny: number;
+}
+
+export interface WxCpsGameSummaryRow {
+  game_key: string;
+  display_name: string;
+  app_id: string;
+  scenes: WxCpsGameScenesStatus;
+  last_synced_at: number;
+  sync_status: string;
+  reg_new_users: number;
+  reg_active_users: number;
+  backflow_new_users: number;
+  iap_revenue_cny: number;
+  ad_revenue_cny: number;
+  total_revenue_cny: number;
+  ad_impressions: number;
+  avg_ecpm_cny: number;
+  rev_per_new_user_cny: number;
+  sv_video_authors: number;
+  sv_video_count: number;
+  sv_video_plays: number;
+  sv_component_clicks: number;
+  sv_half_layer_clicks: number;
+  sv_reg_new_users: number;
+  fuwu_reg_new_users: number;
+  fuwu_revenue_cny: number;
+  oa_reads: number;
+  oa_clicks: number;
+  oa_reg_new_users: number;
+  partner_count: number;
+  top_partners: string[];
+  dominant_scene: WxCpsSceneType | 'none';
+}
+
+export interface WxCpsInsightItem {
+  level: 'success' | 'warning' | 'info';
+  title: string;
+  detail: string;
+  action: string;
+}
+
+export interface WxCpsOverviewResponse {
+  ok: true;
+  game_key: string;
+  from_date: string;
+  to_date: string;
+  last_synced_at: number;
+  current_game: WxCpsGameSummaryRow | null;
+  daily_series: WxCpsDailyMetricRecord[];
+  partners: WxCpsPartnerRecord[];
+  studio_partners: Array<WxCpsPartnerRecord & { display_name: string }>;
+  studio_games: WxCpsGameSummaryRow[];
+  studio_totals: {
+    synced_games: number;
+    enabled_games: number;
+    active_games: number;
+    total_reg_new: number;
+    total_reg_active: number;
+    total_backflow_new: number;
+    total_ad_rev: number;
+    total_iap_rev: number;
+    total_rev: number;
+    total_ad_impressions: number;
+    avg_ecpm_cny: number;
+    total_sv_plays: number;
+    total_sv_clicks: number;
+    total_sv_reg_new: number;
+    total_fuwu_reg_new: number;
+    total_oa_reads: number;
+    total_partners: number;
+  };
+  insights: WxCpsInsightItem[];
+}
