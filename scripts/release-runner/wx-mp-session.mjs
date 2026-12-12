@@ -134,6 +134,207 @@ export function buildWechatVersionPageUrl(token) {
   return `https://mp.weixin.qq.com/wxamp/wacodepage/getcodepage?token=${encodeURIComponent(token)}&lang=zh_CN`;
 }
 
+export function buildWechatCodeDataApiUrl(token) {
+  const innerPath = encodeURIComponent(`/wxopen/wacodepage?action=getcodepage&f=json&token=${token}&lang=zh_CN`);
+  return `https://mp.weixin.qq.com/wxamp/cgi/route?path=${innerPath}&token=${encodeURIComponent(token)}&lang=zh_CN`;
+}
+
+function formatUnixSecShanghai(sec) {
+  const n = Number(sec || 0);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const d = new Date(n * 1000 + 8 * 3600_000);
+  const pad = (v) => String(v).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
+}
+
+export function mergeSetCookiesIntoStorageState(storageState, setCookieLines = [], nowMs = Date.now()) {
+  const baseCookies = Array.isArray(storageState?.cookies) ? storageState.cookies.map((c) => ({ ...c })) : [];
+  const lines = Array.isArray(setCookieLines) ? setCookieLines : [];
+  let updatedCount = 0;
+
+  for (const rawLine of lines) {
+    const parts = String(rawLine || '')
+      .split(';')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) continue;
+    const eqIdx = parts[0].indexOf('=');
+    if (eqIdx <= 0) continue;
+    const name = parts[0].slice(0, eqIdx).trim();
+    const value = parts[0].slice(eqIdx + 1).trim();
+    if (!name) continue;
+
+    let domain = 'mp.weixin.qq.com';
+    let cookiePath = '/';
+    let expires = -1;
+    let httpOnly = false;
+    let secure = true;
+
+    for (let i = 1; i < parts.length; i++) {
+      const attr = parts[i];
+      const lower = attr.toLowerCase();
+      if (lower === 'httponly') {
+        httpOnly = true;
+      } else if (lower === 'secure') {
+        secure = true;
+      } else if (lower.startsWith('domain=')) {
+        domain = attr.slice(7).trim() || domain;
+      } else if (lower.startsWith('path=')) {
+        cookiePath = attr.slice(5).trim() || cookiePath;
+      } else if (lower.startsWith('max-age=')) {
+        const secs = Number(attr.slice(8).trim());
+        if (Number.isFinite(secs)) expires = Math.floor(nowMs / 1000) + secs;
+      } else if (lower.startsWith('expires=')) {
+        const ts = Date.parse(attr.slice(8).trim());
+        if (Number.isFinite(ts)) expires = Math.floor(ts / 1000);
+      }
+    }
+
+    const idx = baseCookies.findIndex(
+      (c) => c && c.name === name && /weixin\.qq\.com$/i.test(String(c.domain || '')),
+    );
+    if (idx >= 0) {
+      baseCookies[idx] = {
+        ...baseCookies[idx],
+        value,
+        domain: domain || baseCookies[idx].domain,
+        path: cookiePath || baseCookies[idx].path,
+        expires: expires > 0 ? expires : baseCookies[idx].expires,
+        httpOnly: httpOnly || Boolean(baseCookies[idx].httpOnly),
+        secure: secure || Boolean(baseCookies[idx].secure),
+      };
+    } else {
+      baseCookies.push({
+        name,
+        value,
+        domain,
+        path: cookiePath,
+        expires,
+        httpOnly,
+        secure,
+        sameSite: 'Lax',
+      });
+    }
+    updatedCount += 1;
+  }
+
+  return {
+    storageState: {
+      ...(storageState || {}),
+      cookies: baseCookies,
+    },
+    updatedCount,
+  };
+}
+
+/**
+ * 纯函数解析微信公众平台 `/wxopen/wacodepage?action=getcodepage&f=json` 返回的结构化 JSON，
+ * 支持 0 无头浏览器、~300ms 极速后台保活与精准三态提取；
+ * 对尚未实证锁定的审核状态码采用 Fail-Closed 策略（返回 needsHeadless=true 交由无头页面二次确认）。
+ */
+export function parseWechatMpCodeDataJson(apiJson) {
+  if (!apiJson || typeof apiJson !== 'object') {
+    return { ok: false, expired: false, unknown: true, reason: '微信 MP 接口返回非 JSON 响应' };
+  }
+  const ret = Number(apiJson.ret ?? apiJson.base_resp?.ret ?? -1);
+  if (ret === 200003 || ret === 200040) {
+    return {
+      ok: false,
+      expired: true,
+      reason: `微信公众平台提示登录态已过期 (ret=${ret})，请重新扫码一次`,
+    };
+  }
+  if (ret !== 0 || !apiJson.code_data) {
+    return {
+      ok: false,
+      expired: false,
+      unknown: true,
+      reason: `微信 MP 版本接口返回异常 (ret=${ret})`,
+    };
+  }
+
+  let cd = null;
+  try {
+    cd = typeof apiJson.code_data === 'string' ? JSON.parse(apiJson.code_data) : apiJson.code_data;
+  } catch {
+    return { ok: false, expired: false, unknown: true, reason: 'code_data JSON 解析失败' };
+  }
+
+  const cleanVer = (v) => String(v || '').trim().replace(/^v/i, '');
+  const accountName = String(apiJson.user_nick_name || apiJson.name_content || '').trim();
+  const onlineVer = cleanVer(cd?.online_info?.basic_info?.version);
+
+  const rawDevList = Array.isArray(cd?.develop_info?.info_list) ? cd.develop_info.info_list : [];
+  let experVer = '';
+  const draftVersions = rawDevList
+    .map((item) => {
+      const b = item?.basic_info || {};
+      const ver = cleanVer(b.version);
+      if (!ver) return null;
+      if (item?.is_exper && !experVer) experVer = ver;
+      return {
+        version: ver,
+        desc: String(b.describe || '').trim().slice(0, 180),
+        uploader: String(b.nick_name || '').trim().slice(0, 64),
+        submit_time: formatUnixSecShanghai(b.time),
+        _timeNum: Number(b.time || 0),
+      };
+    })
+    .filter(Boolean)
+    .sort((a, b) => compareSemver(b.version, a.version) || b._timeNum - a._timeNum)
+    .map(({ _timeNum, ...rest }) => rest);
+
+  if (!experVer && draftVersions.length > 0) {
+    experVer = draftVersions[0].version;
+  }
+
+  const expBasic = cd?.experience_info?.basic_info || null;
+  const expAuditVer = cleanVer(expBasic?.version);
+  const expStatus = Number(expBasic?.status ?? 0);
+  const expAuditStatus = expBasic?.audit_status != null ? Number(expBasic.audit_status) : null;
+  const failReason = String(expBasic?.fail_reason || '').trim();
+
+  let auditVer = undefined;
+  let auditLabel = undefined;
+  let auditRejectReason = undefined;
+
+  if (!expAuditVer || expStatus === 0 || expStatus === 6) {
+    // 实证（biehuang/cunkou/songjiang）：status=6 表示上次审核版本已上线，当前审核区为空
+  } else if (failReason) {
+    auditVer = expAuditVer;
+    auditLabel = '审核被驳回';
+    auditRejectReason = failReason.slice(0, 500);
+  } else if (expStatus === 3) {
+    // 实证（petTower/hotpot）：status=3 且无 fail_reason 表示「审核通过，待提交发布」
+    auditVer = expAuditVer;
+    auditLabel = '过审待发外网';
+  } else {
+    // Fail-Closed：遇到其它审核态（如审核中 / 分阶段发布中 / 未知码）无缝回落无头页面渲染确认，绝不误判！
+    return {
+      ok: false,
+      expired: false,
+      needsHeadless: true,
+      rawStatus: expStatus,
+      rawAuditStatus: expAuditStatus,
+      reason: `发现需页面精确核验的审核态 (status=${expStatus}, audit_status=${expAuditStatus ?? 'null'}, ver=${expAuditVer})`,
+    };
+  }
+
+  return {
+    ok: true,
+    snapshot: {
+      session_alive: true,
+      account_name: accountName,
+      online_version: onlineVer || undefined,
+      audit_version: auditVer,
+      audit_status_label: auditLabel,
+      audit_reject_reason: auditRejectReason,
+      exp_version: experVer || undefined,
+      draft_versions: draftVersions,
+    },
+  };
+}
+
 export function buildWechatFilingGuideUrl(token) {
   return `https://mp.weixin.qq.com/wxamp/subApp/game/minigame_new_setting/record/step?token=${encodeURIComponent(token)}&lang=zh_CN`;
 }
@@ -544,6 +745,141 @@ export async function waitForWechatVersionPageReady(page, timeoutMs = 12_000) {
 }
 
 /**
+ * 纯后台轻量 HTTP 探测与保活（零无头浏览器、~300ms 完成）：
+ *   - 直接复用该游戏已持久化的 MP Cookie + token 请求 `/wxopen/wacodepage?action=getcodepage&f=json`；
+ *   - 自动捕获并回写响应中的 Set-Cookie，避免反复启动 Chromium 渲染整页；
+ *   - 遇到未实证锁定的审核中/灰度状态码时返回 `needsHeadless: true`，由上层无缝回退无头页面核验（Fail-Closed）。
+ */
+export async function probeWechatMpSessionHttp(gameKey, expectedDisplayName = '') {
+  const saved = loadMpSession(gameKey);
+  if (!saved || !saved.token || !saved.storageState?.cookies?.length) {
+    return { ok: false, alive: false, mode: 'http', reason: '本地尚未保存该游戏的微信 MP 登录会话' };
+  }
+
+  const ua = normalizeChromeUserAgent(saved.userAgent);
+  const cookieHeader = saved.storageState.cookies
+    .filter((c) => c && /weixin\.qq\.com$/i.test(String(c.domain || '')))
+    .map((c) => `${c.name}=${c.value}`)
+    .join('; ');
+  if (!cookieHeader) {
+    return { ok: false, alive: false, mode: 'http', reason: '本地 MP 会话缺少有效 Cookie' };
+  }
+
+  const url = buildWechatCodeDataApiUrl(saved.token);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 14_000);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Cookie: cookieHeader,
+        'User-Agent': ua,
+        Referer: buildWechatVersionPageUrl(saved.token),
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+
+    const setCookies = typeof res.headers?.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+    const { storageState: mergedState, updatedCount: setCookieCount } = mergeSetCookiesIntoStorageState(
+      saved.storageState,
+      setCookies,
+    );
+
+    if (res.status === 302 || res.status === 301 || res.status === 401 || res.status === 403) {
+      const fails = Number(saved.consecutiveAuthFails || 0) + 1;
+      const reason = `微信 MP HTTP 接口返回鉴权重定向/拒绝 (HTTP ${res.status})`;
+      if (fails >= 2) {
+        markMpSessionExpired(gameKey, reason);
+        return { ok: false, alive: false, mode: 'http', reason };
+      }
+      saveMpSession(gameKey, { consecutiveAuthFails: fails, lastError: reason });
+      return { ok: false, alive: true, transient: true, mode: 'http', reason: `疑似临时抖动(${fails}/2): ${reason}` };
+    }
+
+    const json = await res.json().catch(() => null);
+    const parsed = parseWechatMpCodeDataJson(json);
+
+    if (parsed.needsHeadless) {
+      // 顺手先落盘任何新收到的 Set-Cookie，再交由无头浏览器精确渲染核验审核态
+      if (setCookieCount > 0) {
+        saveMpSession(gameKey, { storageState: mergedState });
+      }
+      return {
+        ok: false,
+        alive: true,
+        needsHeadless: true,
+        mode: 'http',
+        rawStatus: parsed.rawStatus,
+        rawAuditStatus: parsed.rawAuditStatus,
+        reason: parsed.reason,
+      };
+    }
+
+    if (!parsed.ok) {
+      if (parsed.expired) {
+        markMpSessionExpired(gameKey, parsed.reason);
+        return { ok: false, alive: false, mode: 'http', reason: parsed.reason };
+      }
+      const fails = Number(saved.consecutiveAuthFails || 0) + 1;
+      if (fails >= 2) {
+        return { ok: false, alive: true, needsHeadless: true, mode: 'http', reason: parsed.reason };
+      }
+      saveMpSession(gameKey, { consecutiveAuthFails: fails, lastError: parsed.reason });
+      return { ok: false, alive: true, transient: true, mode: 'http', reason: `疑似临时抖动(${fails}/2): ${parsed.reason}` };
+    }
+
+    const snapshot = parsed.snapshot;
+    // 校验防串号：确认接口返回的 user_nick_name 确实属于目标游戏
+    if (expectedDisplayName && snapshot.account_name) {
+      const matched = STUDIO_WX_GAMES.find((g) => g.displayName === snapshot.account_name);
+      if (matched && matched.gameKey !== gameKey) {
+        const err = `MP 会话账号不匹配：期望 ${expectedDisplayName}，实得 ${matched.displayName}`;
+        markMpSessionExpired(gameKey, err);
+        return { ok: false, alive: false, mode: 'http', reason: err };
+      }
+    }
+
+    const cookieTtl = summarizeWxCookieTtl(mergedState);
+    saveMpSession(gameKey, {
+      displayName: expectedDisplayName || snapshot.account_name || saved.displayName,
+      token: saved.token,
+      userAgent: ua,
+      storageState: mergedState,
+      alive: true,
+      consecutiveAuthFails: 0,
+      lastAliveAt: Date.now(),
+      lastProbeMode: 'http',
+      lastSetCookieRefreshes: setCookieCount,
+      cookieTtlSummary: cookieTtl.summary,
+      lastError: '',
+      lastSnapshot: snapshot,
+    });
+
+    return {
+      ok: true,
+      alive: true,
+      mode: 'http',
+      token: saved.token,
+      setCookieCount,
+      cookieTtl,
+      snapshot,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      alive: saved.alive !== false,
+      transient: true,
+      mode: 'http',
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * 使用指定游戏已保存的独立 MP Cookie 在无头浏览器中刷新一次会话 & 抓取真实三态。
  * 返回：
  *   - `{ ok: true, alive: true, snapshot, token }`（同时自动把最新 Set-Cookie 回写磁盘保活！）
@@ -552,7 +888,7 @@ export async function waitForWechatVersionPageReady(page, timeoutMs = 12_000) {
 export async function probeWechatMpSessionHeadless(browser, gameKey, expectedDisplayName = '') {
   const saved = loadMpSession(gameKey);
   if (!saved || !saved.token || !saved.storageState) {
-    return { ok: false, alive: false, reason: '本地尚未保存该游戏的微信 MP 登录会话' };
+    return { ok: false, alive: false, mode: 'headless', reason: '本地尚未保存该游戏的微信 MP 登录会话' };
   }
   // 严格复用登录时的同一 Chrome User-Agent，避免 HeadlessChrome UA 与微信 ua_id Cookie 冲突触发风控踢下线！
   const ua = normalizeChromeUserAgent(saved.userAgent);
@@ -565,11 +901,12 @@ export async function probeWechatMpSessionHeadless(browser, gameKey, expectedDis
   let setCookieCount = 0;
   try {
     const page = await ctx.newPage();
-    page.on('response', (resp) => {
+    page.on('response', async (resp) => {
       try {
-        if (resp.url().includes('mp.weixin.qq.com') && resp.headers()['set-cookie']) {
-          setCookieCount++;
-        }
+        if (!resp.url().includes('mp.weixin.qq.com')) return;
+        const allH = await resp.headersArray().catch(() => []);
+        const scCnt = allH.filter((h) => String(h.name || '').toLowerCase() === 'set-cookie').length;
+        if (scCnt > 0) setCookieCount += scCnt;
       } catch {}
     });
 
@@ -618,6 +955,7 @@ export async function probeWechatMpSessionHeadless(browser, gameKey, expectedDis
       alive: true,
       consecutiveAuthFails: 0,
       lastAliveAt: Date.now(),
+      lastProbeMode: 'headless',
       lastSetCookieRefreshes: setCookieCount,
       cookieTtlSummary: cookieTtl.summary,
       lastError: '',
@@ -627,6 +965,7 @@ export async function probeWechatMpSessionHeadless(browser, gameKey, expectedDis
     return {
       ok: true,
       alive: true,
+      mode: 'headless',
       token: auth.token,
       setCookieCount,
       cookieTtl,

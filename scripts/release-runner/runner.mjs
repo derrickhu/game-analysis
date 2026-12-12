@@ -20,6 +20,8 @@ import {
   findStudioWxGame,
   keepaliveAllBoundGames,
   submitWechatAuditViaHelper,
+  syncAllStudioGamesViaHelper,
+  syncWechatStatusViaHelper,
 } from './wx-helper-registry.mjs';
 import {
   DEFAULT_MAC_CHROME_UA,
@@ -35,6 +37,7 @@ import {
   pickWechatDevSubmitCard,
   probeWechatMpFilingHeadless,
   probeWechatMpSessionHeadless,
+  probeWechatMpSessionHttp,
   saveMpSession,
   scrapeWechatMpVersionPage,
   summarizeWxCookieTtl,
@@ -109,16 +112,33 @@ function resolveApiConfig() {
 
 const API = resolveApiConfig();
 const WX_MP_POLL_INTERVAL_MS = Math.max(60_000, Number(process.env.WX_MP_POLL_INTERVAL_MS || 3 * 60_000));
+const WX_MP_IDLE_POLL_INTERVAL_MS = Math.max(5 * 60_000, Number(process.env.WX_MP_IDLE_POLL_INTERVAL_MS || 15 * 60_000));
+const WX_HELPER_SYNC_INTERVAL_MS = Math.max(5 * 60_000, Number(process.env.WX_HELPER_SYNC_INTERVAL_MS || 15 * 60_000));
 const WX_FEEDBACK_POLL_INTERVAL_MS = Math.max(5 * 60_000, Number(process.env.WX_FEEDBACK_POLL_INTERVAL_MS || 30 * 60_000));
 const WX_CHANNELS_POLL_INTERVAL_MS = Math.max(3 * 60_000, Number(process.env.WX_CHANNELS_POLL_INTERVAL_MS || 10 * 60_000));
 let busyJobId = null;
 let wxMpPolling = false;
+let wxHelperSyncing = false;
 let wxFeedbackPolling = false;
 let wxChannelsPolling = false;
 let lastWakeWatchAt = Date.now();
 let sharedContext = null;
 let headlessBrowser = null;
 let wxInteractiveBrowser = null;
+
+/**
+ * 优先使用纯后台轻量 HTTP JSON 接口探测并保活 MP 会话（~300ms、0 无头浏览器）；
+ * 仅在遇到审核中/灰度等需页面精确渲染的审核态时自动无缝回退无头浏览器（Fail-Closed）。
+ */
+async function probeWechatMpSessionSmart(gameKey, expectedDisplayName = '') {
+  const httpRes = await probeWechatMpSessionHttp(gameKey, expectedDisplayName);
+  if (httpRes.ok || !httpRes.needsHeadless) {
+    return httpRes;
+  }
+  console.log(`[wx-mp-http] ${expectedDisplayName || gameKey} ${httpRes.reason} -> 自动回退无头页面核验`);
+  const browser = await ensureHeadlessBrowser();
+  return probeWechatMpSessionHeadless(browser, gameKey, expectedDisplayName);
+}
 
 async function ensureHeadlessBrowser() {
   if (headlessBrowser && headlessBrowser.isConnected()) return headlessBrowser;
@@ -1202,18 +1222,24 @@ async function executeWechatJob(job) {
     return;
   }
 
-  // 1. sync_status：优先使用本游戏已保存的独立 MP Cookie 在后台无头秒查真实三态（线上/审核通过/驳回/草稿），零弹窗零扫码！
+  // 1. sync_status：
+  //   - 有已保存 MP 会话：优先走纯后台 HTTP 秒查三态（~300ms、零无头浏览器、零扫码）；
+  //   - 无 MP 会话且未要求强制绑定 MP（!force_mp_login）：直接走全局 1 次登录的 minigame-helper 查开发版（覆盖全 16 款、零弹窗零扫码！）；
+  //   - 仅在用户显式点击「扫码接入 MP 盯审」(force_mp_login=true) 或全局助手离线时，才弹出 MP 登录二维码。
   if (job.action === 'sync_status') {
+    const forceMpLogin = Boolean(job.options?.force_mp_login);
     await reportProgress(job.id, {
       status: 'running',
-      step_text: `正在用持久化会话刷新「${job.display_name}」微信后台三态…`,
+      step_text: forceMpLogin
+        ? `正在接入「${job.display_name}」微信 MP 实时盯审会话…`
+        : `正在刷新「${job.display_name}」微信最新版本状态…`,
     });
     const saved = loadMpSession(job.game_key);
     if (saved?.token && saved?.storageState?.cookies?.length) {
-      const browser = await ensureHeadlessBrowser();
-      const probed = await probeWechatMpSessionHeadless(browser, job.game_key, job.display_name);
+      const probed = await probeWechatMpSessionSmart(job.game_key, job.display_name);
       if (probed.ok && probed.alive && probed.snapshot) {
         const s = probed.snapshot;
+        const modeTag = probed.mode === 'http' ? '后台HTTP' : '无头页';
         const summary = [
           s.online_version ? `线上 v${s.online_version}` : '',
           s.audit_status_label ? `审核:${s.audit_status_label}${s.audit_version ? ` v${s.audit_version}` : ''}` : '无在审版本',
@@ -1223,12 +1249,34 @@ async function executeWechatJob(job) {
           .join(' · ');
         await reportProgress(job.id, {
           status: 'succeeded',
-          step_text: `✅ 已免扫码同步微信三态（${summary}）`,
-          live_snapshot: s,
+          step_text: `✅ 已免扫码同步微信三态 [${modeTag}]（${summary}）`,
+          live_snapshot: { ...s, sync_source: 'mp_session' },
         });
         return;
       }
-      console.log(`[wx-mp] ${job.display_name} 本地会话已过期 (${probed.reason})，切换扫码登录并自动续期 Cookie`);
+      console.log(`[wx-mp] ${job.display_name} 本地会话已过期 (${probed.reason})${forceMpLogin ? '，切换扫码续期' : '，尝试全局免扫码通道同步开发版'}`);
+    }
+
+    if (!forceMpLogin) {
+      const helperRes = await syncWechatStatusViaHelper(job, { keepRunning: job.game_key === 'petTower' }).catch((err) => ({
+        available: false,
+        ok: false,
+        reason: err?.message || String(err),
+      }));
+      if (helperRes?.available && helperRes?.ok) {
+        const snap = {
+          ...(helperRes.live_snapshot || {}),
+          session_alive: false,
+          sync_source: 'wx_helper',
+        };
+        await reportProgress(job.id, {
+          status: 'succeeded',
+          step_text: helperRes.step_text,
+          live_snapshot: snap,
+        });
+        return;
+      }
+      console.log(`[wx-helper] ${job.display_name} 全局免扫码通道不可用 (${helperRes?.reason || 'unknown'})，回退 MP 扫码同步`);
     }
   }
 
@@ -2013,13 +2061,15 @@ async function runInteractiveDouyinLogin(resetDouyin = false) {
 }
 
 /**
- * 后台定时无头保活 + 自动同步所有已登录微信 MP 会话的真实三态（每 4 分钟静默跑一次，绝不弹窗口抢焦点）。
+ * 后台定时纯 HTTP 轻量保活 + 分级巡检所有已登录微信 MP 会话的真实三态：
+ *   - 审核中 / 待发外网高优游戏：每 3 分钟极速巡检（优先纯 HTTP ~300ms、0 浏览器）；
+ *   - 已上线无在审稳态游戏：每 15 分钟轻巡检 1 次（大幅降低频次与资源占用）。
  */
-async function pollSavedWechatMpSessions({ includeExpired = false, verbose = false } = {}) {
+async function pollSavedWechatMpSessions({ includeExpired = false, verbose = false, forceAll = false } = {}) {
   if (wxMpPolling || busyJobId) return;
   const savedList = listSavedMpSessions().filter((s) => includeExpired || s.alive !== false);
   if (savedList.length === 0) {
-    if (verbose) console.log(`[wx-mp-poll] 当前尚无已保存的微信 MP 会话（可运行 npm run runner:wx-login 扫码登录 1 次）`);
+    if (verbose) console.log(`[wx-mp-poll] 当前尚无已保存的微信 MP 会话（日常查开发版与提审已由 1 次全局登录覆盖全 16 款；仅需自动盯审/发外网时按需扫码）`);
     return;
   }
 
@@ -2036,19 +2086,34 @@ async function pollSavedWechatMpSessions({ includeExpired = false, verbose = fal
       }
     } catch {}
 
-    const ordered = [...savedList].sort((a, b) => {
-      const pa = priorityKeys.has(a.gameKey) ? 0 : 1;
-      const pb = priorityKeys.has(b.gameKey) ? 0 : 1;
+    const now = Date.now();
+    const dueList = savedList.filter((s) => {
+      if (forceAll) return true;
+      const isPriority = priorityKeys.has(s.gameKey) || Boolean(s.lastSnapshot?.audit_status_label);
+      if (isPriority) return true;
+      const lastAt = Number(s.lastAliveAt || 0);
+      return !lastAt || now - lastAt >= WX_MP_IDLE_POLL_INTERVAL_MS;
+    });
+
+    if (dueList.length === 0) {
+      if (verbose) console.log(`[wx-mp-poll] 本轮无到期需巡检的 MP 会话（稳态游戏每 ${Math.round(WX_MP_IDLE_POLL_INTERVAL_MS / 60000)} 分钟巡检一次）`);
+      return;
+    }
+
+    const ordered = [...dueList].sort((a, b) => {
+      const pa = priorityKeys.has(a.gameKey) || a.lastSnapshot?.audit_status_label ? 0 : 1;
+      const pb = priorityKeys.has(b.gameKey) || b.lastSnapshot?.audit_status_label ? 0 : 1;
       return pa - pb || (a.lastAliveAt || 0) - (b.lastAliveAt || 0);
     });
 
-    const browser = await ensureHeadlessBrowser();
     for (const s of ordered) {
       if (busyJobId) break;
-      const res = await probeWechatMpSessionHeadless(browser, s.gameKey, s.displayName);
+      const res = await probeWechatMpSessionSmart(s.gameKey, s.displayName);
       if (res.ok && res.alive && res.snapshot) {
         const snap = res.snapshot;
+        const modeTag = res.mode === 'http' ? 'HTTP' : 'HEADLESS';
         const syncRes = await pushWechatMpSyncToServer(s.gameKey, {
+          sync_source: 'mp_session',
           session_alive: true,
           account_name: snap.account_name || s.displayName,
           online_version: snap.online_version || '',
@@ -2061,10 +2126,11 @@ async function pollSavedWechatMpSessions({ includeExpired = false, verbose = fal
         const trans = (syncRes?.transitions || []).join(', ');
         const ttlInfo = res.cookieTtl?.summary ? ` | Cookie(${res.cookieTtl.summary}, Set-Cookie=${res.setCookieCount || 0})` : '';
         console.log(
-          `[wx-mp-poll] ✅ ${s.displayName}(${s.gameKey}) 保活成功 | 线上=${snap.online_version || '-'} 审核=${snap.audit_status_label || '无'}${snap.audit_version ? ` v${snap.audit_version}` : ''} 草稿=${snap.exp_version || '-'}${ttlInfo}${trans ? ` | 🚀 状态推进: ${trans}` : ''}`,
+          `[wx-mp-poll][${modeTag}] ✅ ${s.displayName}(${s.gameKey}) 保活成功 | 线上=${snap.online_version || '-'} 审核=${snap.audit_status_label || '无'}${snap.audit_version ? ` v${snap.audit_version}` : ''} 草稿=${snap.exp_version || '-'}${ttlInfo}${trans ? ` | 🚀 状态推进: ${trans}` : ''}`,
         );
       } else if (!res.transient) {
         await pushWechatMpSyncToServer(s.gameKey, {
+          sync_source: 'mp_session',
           session_alive: false,
           error: res.reason || '微信 MP 会话已过期',
         });
@@ -2075,6 +2141,49 @@ async function pollSavedWechatMpSessions({ includeExpired = false, verbose = fal
     }
   } finally {
     wxMpPolling = false;
+  }
+}
+
+/**
+ * 复用 1 次全局 Keychain 登录（minigame-helper），无头批量同步全部 16 款微信小游戏的最新开发版/草稿列表到经分云端。
+ * 彻底解决「不逐个扫码登 MP 就查不到其它游戏开发版本」的痛点！
+ */
+async function pollAllGamesViaWxHelper({ targetGameKey = '', verbose = false } = {}) {
+  if (wxHelperSyncing || busyJobId) return null;
+  wxHelperSyncing = true;
+  try {
+    const t0 = Date.now();
+    const res = await syncAllStudioGamesViaHelper({
+      targetGameKey,
+      shouldAbort: () => Boolean(busyJobId),
+      onGameSynced: async (item) => {
+        const snap = item.live_snapshot || {};
+        await pushWechatMpSyncToServer(item.gameKey, {
+          sync_source: 'wx_helper',
+          session_alive: false,
+          account_name: snap.account_name || item.displayName,
+          exp_version: snap.exp_version || '',
+          draft_versions: snap.draft_versions || [],
+          actor: '全局免扫码同步',
+        });
+        if (verbose) {
+          console.log(
+            `[wx-helper-sync] ✅ ${item.displayName}(${item.gameKey}) 最新开发版=${snap.exp_version || '无'} (草稿${(snap.draft_versions || []).length}个)`,
+          );
+        }
+      },
+    });
+    if (!res.globalOnline) {
+      if (verbose) console.warn(`[wx-helper-sync] ⚠️ 全局登录态未激活：${res.reason}`);
+      return res;
+    }
+    const sec = ((Date.now() - t0) / 1000).toFixed(1);
+    console.log(
+      `[wx-helper-sync] ✅ 全局 1 登免扫码批量同步完成：${res.synced}/${res.synced + res.failed} 款微信小游戏开发版已入库（耗时 ${sec}s）`,
+    );
+    return res;
+  } finally {
+    wxHelperSyncing = false;
   }
 }
 
@@ -2394,8 +2503,14 @@ async function main() {
     return;
   }
   if (argv.includes('--wx-status')) {
-    await pollSavedWechatMpSessions({ includeExpired: true, verbose: true });
+    await pollSavedWechatMpSessions({ includeExpired: true, verbose: true, forceAll: true });
     if (headlessBrowser) await headlessBrowser.close().catch(() => {});
+    return;
+  }
+  if (argv.includes('--wx-helper-sync')) {
+    const gameArg = argv.find((a) => a !== '--wx-helper-sync' && !a.startsWith('-')) || '';
+    const resolved = gameArg ? findStudioWxGame(gameArg)?.gameKey || gameArg : '';
+    await pollAllGamesViaWxHelper({ targetGameKey: resolved, verbose: true });
     return;
   }
   if (argv.includes('--wx-filing')) {
@@ -2440,30 +2555,37 @@ async function main() {
   console.log(`   支持平台: ${PLATFORMS.join(', ')}, wx_channels`);
   console.log(`   Chrome:   ${fs.existsSync(CHROME_PATH) ? CHROME_PATH : 'Playwright default'}`);
   console.log(`   抖音 Profile: ${PROFILE_DIR}`);
-  console.log(`   微信会话仓:   ${WX_MP_SESSION_DIR} (每 ${Math.round(WX_MP_POLL_INTERVAL_MS / 60000)} 分钟保活 · 每 ${Math.round(WX_FEEDBACK_POLL_INTERVAL_MS / 60000)} 分钟拉取游戏圈与用户反馈)`);
+  console.log(`   微信会话仓:   ${WX_MP_SESSION_DIR} (在审每 ${Math.round(WX_MP_POLL_INTERVAL_MS / 60000)}m 纯HTTP盯盘 · 稳态每 ${Math.round(WX_MP_IDLE_POLL_INTERVAL_MS / 60000)}m 轻保活 · 全16游每 ${Math.round(WX_HELPER_SYNC_INTERVAL_MS / 60000)}m 全局1登同步开发版)`);
   console.log(`   视频号会话仓: ${WX_CHANNELS_SESSION_DIR} (每 ${Math.round(WX_CHANNELS_POLL_INTERVAL_MS / 60000)} 分钟保活与同步播放数据)`);
   console.log('══════════════════════════════════════════════════════════════');
 
   await sendHeartbeat();
   void keepaliveAllBoundGames().catch(() => {});
-  // 启动 15 秒后首轮静默保活并同步已登录的微信 MP 会话，之后每 3 分钟自动巡检
+  // 启动 10 秒后首轮纯 HTTP 静默保活并同步已登录的微信 MP 会话（按需分级频率）
   setTimeout(() => {
-    void pollSavedWechatMpSessions().catch(() => {});
-  }, 15_000);
-  // 启动 25 秒后首轮静默保活并同步已绑定的微信视频号会话与作品播放数据
+    void pollSavedWechatMpSessions({ forceAll: true }).catch(() => {});
+  }, 10_000);
+  // 启动 20 秒后使用全局 1 次登录（minigame-helper）批量同步全部 16 款游戏最新开发版到云端
+  setTimeout(() => {
+    void pollAllGamesViaWxHelper().catch(() => {});
+  }, 20_000);
+  // 启动 35 秒后首轮静默保活并同步已绑定的微信视频号会话与作品播放数据
   setTimeout(() => {
     void pollWxChannelsBackground().catch(() => {});
-  }, 25_000);
-  // 启动 45 秒后首轮静默拉取游戏圈与用户反馈，之后每 30 分钟自动拉取入库并触发 AI 价值筛选
+  }, 35_000);
+  // 启动 55 秒后首轮静默拉取游戏圈与用户反馈，之后每 30 分钟自动拉取入库并触发 AI 价值筛选
   setTimeout(() => {
     void syncFeedbackForSavedWechatGames().catch(() => {});
-  }, 45_000);
+  }, 55_000);
   setInterval(() => {
     void sendHeartbeat();
   }, 10_000);
   setInterval(() => {
     void pollSavedWechatMpSessions().catch(() => {});
   }, WX_MP_POLL_INTERVAL_MS);
+  setInterval(() => {
+    void pollAllGamesViaWxHelper().catch(() => {});
+  }, WX_HELPER_SYNC_INTERVAL_MS);
   setInterval(() => {
     void pollWxChannelsBackground().catch(() => {});
   }, WX_CHANNELS_POLL_INTERVAL_MS);
@@ -2477,7 +2599,8 @@ async function main() {
     lastWakeWatchAt = now;
     if (gap > 90_000) {
       console.log(`[runner] ⏰ 检测到系统休眠唤醒（间隔 ${Math.round(gap / 1000)}s），立即抢救保活全部微信与视频号会话…`);
-      void pollSavedWechatMpSessions().catch(() => {});
+      void pollSavedWechatMpSessions({ forceAll: true }).catch(() => {});
+      void pollAllGamesViaWxHelper().catch(() => {});
       void pollWxChannelsBackground().catch(() => {});
       void keepaliveAllBoundGames().catch(() => {});
     }

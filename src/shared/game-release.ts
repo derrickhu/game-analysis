@@ -78,6 +78,7 @@ export interface ReleaseAutomationLiveSnapshot {
   draft_versions?: WechatMpDraftItem[];
   session_alive?: boolean;
   account_name?: string;
+  sync_source?: 'mp_session' | 'wx_helper';
 }
 
 export interface WechatMpSessionSnapshot {
@@ -113,6 +114,7 @@ export interface ReleaseAutomationJobRecord {
     target_version?: string;
     reason?: string;
     sync_all_games?: boolean;
+    force_mp_login?: boolean;
   };
   status: ReleaseAutomationJobStatus;
   runner_id: string;

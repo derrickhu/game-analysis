@@ -2145,25 +2145,37 @@ async function mapWithConcurrency<T, R>(
 }
 
 /**
- * 将本机受托浏览器持久化 MP 会话最近抓取到的真实三态融合进 wechatLive，
- * 让 Web 与经分小程序在无微信第三方授权的情况下也能直接看到真实线上/过审/审核中/驳回/草稿版本。
+ * 将本机受托 Runner 采集的微信实时版本快照融合进 wechatLive：
+ *   1) 全局 1 登免扫码通道（minigame-helper）同步的开发版/草稿列表，无需 MP 登录即可覆盖全部 16 款游戏；
+ *   2) 独立 MP 会话在线时，纯后台 HTTP/无头抓取的线上/审核/草稿三态为最高权威真源。
  */
 function hydrateWechatLiveWithMpSession(
   wechatLive: WechatLiveVersionSnapshot,
   mpSnap: WechatMpSessionSnapshot | null | undefined,
 ): void {
   if (!mpSnap) return;
-  const freshEnough = mpSnap.session_alive || (mpSnap.last_alive_at != null && Date.now() - mpSnap.last_alive_at < 24 * 3600_000);
-  if (!freshEnough) return;
+  const now = Date.now();
+  const freshMpAlive =
+    mpSnap.session_alive || (mpSnap.last_alive_at != null && now - mpSnap.last_alive_at < 24 * 3600_000);
+  const freshHelperExp = mpSnap.last_synced_at > 0 && now - mpSnap.last_synced_at < 24 * 3600_000;
+  if (!freshMpAlive && !freshHelperExp) return;
 
-  // 当实时 MP 会话在线时，微信公众平台页面直接抓取的线上/开发/审核三态为最高权威真源，优先覆盖本地台账或历史回退估算
+  // 即使该游戏未扫独立 MP，只要全局 1 登免扫码通道 24h 内同步了开发版/草稿，也直接填充体验版信息
+  if (mpSnap.exp_version && (mpSnap.session_alive || !wechatLive.exp_version)) {
+    wechatLive.exp_version = mpSnap.exp_version;
+    if (!wechatLive.exp_desc && Array.isArray(mpSnap.draft_versions) && mpSnap.draft_versions.length > 0) {
+      const matchedDraft =
+        mpSnap.draft_versions.find((d) => d.version === mpSnap.exp_version) || mpSnap.draft_versions[0];
+      if (matchedDraft?.desc) wechatLive.exp_desc = matchedDraft.desc;
+    }
+  }
+  if (!freshMpAlive) return;
+
+  // 当实时 MP 会话在线时，微信公众平台直接抓取的线上/开发/审核三态为最高权威真源，优先覆盖本地台账或历史回退估算
   if (mpSnap.online_version && isValidReleaseSemver(mpSnap.online_version)) {
     if (mpSnap.session_alive || !wechatLive.online_version || compareSemverStr(mpSnap.online_version, wechatLive.online_version) > 0) {
       wechatLive.online_version = mpSnap.online_version;
     }
-  }
-  if (mpSnap.exp_version && (mpSnap.session_alive || !wechatLive.exp_version)) {
-    wechatLive.exp_version = mpSnap.exp_version;
   }
   if (mpSnap.session_alive || !wechatLive.audit_status) {
     const lbl = mpSnap.audit_status_label || '';

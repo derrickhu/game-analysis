@@ -249,6 +249,7 @@ export async function enqueueReleaseAutomationJob(input: {
     target_version?: string;
     reason?: string;
     sync_all_games?: boolean;
+    force_mp_login?: boolean;
   };
   actor?: string;
   source?: ReleaseActionSource;
@@ -585,10 +586,12 @@ async function syncLedgerOnRunnerSuccess(
     );
   } else if (job.action === 'sync_status' && snapshot) {
     if (job.platform === 'wechat') {
+      const syncSource = snapshot.sync_source || (snapshot.session_alive === false ? 'wx_helper' : 'mp_session');
       await recordWechatMpSessionSync({
         runner_id: job.runner_id || 'runner',
         game_key: job.game_key,
-        session_alive: snapshot.session_alive !== false,
+        sync_source: syncSource,
+        session_alive: syncSource === 'wx_helper' ? false : snapshot.session_alive !== false,
         account_name: snapshot.account_name || job.display_name || '',
         online_version: snapshot.online_version || '',
         audit_version: snapshot.audit_version || '',
@@ -754,6 +757,7 @@ function compareSemverStr(a: string, b: string): number {
 export async function recordWechatMpSessionSync(input: {
   runner_id?: string;
   game_key: string;
+  sync_source?: 'mp_session' | 'wx_helper';
   session_alive: boolean;
   account_name?: string;
   online_version?: string;
@@ -773,17 +777,12 @@ export async function recordWechatMpSessionSync(input: {
   const pool = await getMysqlPool();
   const now = Date.now();
   const runnerId = String(input.runner_id || 'runner').trim().slice(0, 96);
-  const alive = Boolean(input.session_alive);
+  const isHelperOnly = input.sync_source === 'wx_helper';
   const prev = await getWechatMpSessionSnapshot(gameKey);
+  const alive = isHelperOnly ? Boolean(prev?.session_alive) : Boolean(input.session_alive);
 
   const cleanVer = (v?: string) => String(v || '').trim().replace(/^v/i, '').slice(0, 32);
-  const onlineVer = alive ? cleanVer(input.online_version) : prev?.online_version || '';
-  const auditVer = alive ? cleanVer(input.audit_version) : prev?.audit_version || '';
-  const auditLabel = alive ? String(input.audit_status_label || '').trim().slice(0, 64) : prev?.audit_status_label || '';
-  const auditReason = alive ? String(input.audit_reject_reason || '').trim().slice(0, 500) : prev?.audit_reject_reason || '';
-  const expVer = alive ? cleanVer(input.exp_version) : prev?.exp_version || '';
-  const accountName = String(input.account_name || prev?.account_name || '').trim().slice(0, 128);
-  const drafts: WechatMpDraftItem[] = alive && Array.isArray(input.draft_versions)
+  const incomingDrafts: WechatMpDraftItem[] = Array.isArray(input.draft_versions)
     ? input.draft_versions
         .filter((d) => d && d.version)
         .slice(0, 10)
@@ -793,9 +792,46 @@ export async function recordWechatMpSessionSync(input: {
           uploader: String(d.uploader || '').slice(0, 64),
           submit_time: String(d.submit_time || '').slice(0, 48),
         }))
-    : prev?.draft_versions || [];
-  const lastError = alive ? '' : String(input.error || '微信公众平台会话已过期，请重新扫码登录一次').trim().slice(0, 500);
-  const lastAliveAt = alive ? now : prev?.last_alive_at ?? null;
+    : [];
+
+  let onlineVer: string;
+  let auditVer: string;
+  let auditLabel: string;
+  let auditReason: string;
+  let expVer: string;
+  let drafts: WechatMpDraftItem[];
+  let lastError: string;
+  let lastAliveAt: number | null;
+  const accountName = String(input.account_name || prev?.account_name || '').trim().slice(0, 128);
+
+  if (isHelperOnly) {
+    // 全局 1 登免扫码通道（minigame-helper）：仅补充更新开发版与草稿列表，绝不覆盖/破坏独立 MP 会话状态与线上/审核态
+    onlineVer = prev?.online_version || '';
+    auditVer = prev?.audit_version || '';
+    auditLabel = prev?.audit_status_label || '';
+    auditReason = prev?.audit_reject_reason || '';
+    const incomingExp = cleanVer(input.exp_version);
+    const prevExp = prev?.exp_version || '';
+    expVer =
+      incomingExp && (!prev?.session_alive || !prevExp || compareSemverStr(incomingExp, prevExp) > 0)
+        ? incomingExp
+        : prevExp;
+    drafts =
+      incomingDrafts.length > 0 && (!prev?.session_alive || !(prev?.draft_versions?.length))
+        ? incomingDrafts
+        : prev?.draft_versions || [];
+    lastError = prev?.last_error || '';
+    lastAliveAt = prev?.last_alive_at ?? null;
+  } else {
+    onlineVer = alive ? cleanVer(input.online_version) : prev?.online_version || '';
+    auditVer = alive ? cleanVer(input.audit_version) : prev?.audit_version || '';
+    auditLabel = alive ? String(input.audit_status_label || '').trim().slice(0, 64) : prev?.audit_status_label || '';
+    auditReason = alive ? String(input.audit_reject_reason || '').trim().slice(0, 500) : prev?.audit_reject_reason || '';
+    expVer = alive ? cleanVer(input.exp_version) : prev?.exp_version || '';
+    drafts = alive && Array.isArray(input.draft_versions) ? incomingDrafts : prev?.draft_versions || [];
+    lastError = alive ? '' : String(input.error || '微信公众平台会话已过期，请重新扫码登录一次').trim().slice(0, 500);
+    lastAliveAt = alive ? now : prev?.last_alive_at ?? null;
+  }
 
   await pool.query(
     `INSERT INTO wx_mp_session_snapshots (
@@ -836,7 +872,7 @@ export async function recordWechatMpSessionSync(input: {
   );
 
   const transitions: string[] = [];
-  if (alive && !input.skipLedgerReconcile) {
+  if (!isHelperOnly && alive && !input.skipLedgerReconcile) {
     const actor = String(input.actor || 'MP自动巡检').trim().slice(0, 64);
     const src = input.source || 'runner';
 

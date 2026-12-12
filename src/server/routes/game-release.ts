@@ -661,7 +661,12 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
 
   app.post('/api/manage/releases/:gameKey/runner-sync', async (request, reply) => {
     const { gameKey } = request.params as { gameKey: string };
-    const b = (request.body || {}) as { platform?: string; actor?: string; source?: string };
+    const b = (request.body || {}) as {
+      platform?: string;
+      actor?: string;
+      source?: string;
+      force_mp_login?: boolean;
+    };
     const platform = normalizeReleasePlatform(b.platform);
     try {
       const status = await getRunnerStatusSummary();
@@ -672,10 +677,12 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
           error: '本机双端发版执行器当前离线，请先在本机启动 luckygua-release-runner',
         });
       }
+      const forceMpLogin = Boolean(b.force_mp_login);
       const job = await enqueueReleaseAutomationJob({
         game_key: gameKey,
         platform,
         action: 'sync_status',
+        options: forceMpLogin ? { force_mp_login: true } : {},
         actor: b.actor || '管理员',
         source: parseSource(b.source),
       });
@@ -683,18 +690,24 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
         ok: true,
         executed_via: 'runner_queued',
         job,
-        message: `已派发${platform === 'douyin' ? '抖音' : '微信'}后台实时状态同步指令`,
+        message:
+          platform === 'douyin'
+            ? '已派发抖音后台实时状态同步指令'
+            : forceMpLogin
+              ? '已派发微信 MP 扫码盯审接入指令'
+              : '已派发微信版本状态免扫码极速同步指令',
       };
     } catch (error) {
       return reply.code(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
     }
   });
 
-  // 本机受托 Runner 定时保活/自动巡检回传微信 MP Cookie 会话真实三态（审核通过/驳回/草稿/线上）
+  // 本机受托 Runner 定时保活/自动巡检回传微信 MP Cookie 会话真实三态（或全局 1 登免扫码开发版快照）
   app.post('/api/manage/releases/runner/wx-mp-sync', async (request, reply) => {
     const b = (request.body || {}) as {
       runner_id?: string;
       game_key?: string;
+      sync_source?: 'mp_session' | 'wx_helper';
       session_alive?: boolean;
       account_name?: string;
       online_version?: string;
@@ -713,6 +726,7 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
       return await recordWechatMpSessionSync({
         runner_id: b.runner_id,
         game_key: b.game_key,
+        sync_source: b.sync_source,
         session_alive: Boolean(b.session_alive),
         account_name: b.account_name,
         online_version: b.online_version,
@@ -722,7 +736,7 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
         exp_version: b.exp_version,
         draft_versions: b.draft_versions,
         error: b.error,
-        actor: b.actor || 'MP自动巡检',
+        actor: b.actor || (b.sync_source === 'wx_helper' ? '全局免扫码同步' : 'MP自动巡检'),
         source: 'runner',
       });
     } catch (error) {

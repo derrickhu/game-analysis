@@ -424,26 +424,118 @@ function pickLatestDevItem(list) {
   return best;
 }
 
-/**
- * 零扫码同步微信小游戏官方状态（通过腾讯官方 @weadmin/minigame-helper）。
- */
-export async function syncWechatStatusViaHelper(job) {
-  return withWxHelperSession(job.game_key || job.app_id, async ({ ws }) => {
-    const devRes = await runMinigameHelper(
-      ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify({ action: 'get_dev_version_list' })],
-      15_000,
-    );
-    const devList = Array.isArray(devRes.data?.list) ? devRes.data.list : [];
-    const latestDev = pickLatestDevItem(devList);
-    return {
-      available: true,
-      ok: true,
-      step_text: latestDev ? `最新开发版 v${latestDev.user_version}` : '暂无开发版',
-      live_snapshot: {
-        exp_version: latestDev?.user_version || undefined,
-      },
-    };
+function formatHelperUnixSec(sec) {
+  const n = Number(sec || 0);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const d = new Date(n * 1000 + 8 * 3600_000);
+  const pad = (v) => String(v).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+}
+
+function sortDevListBySemverDesc(list) {
+  const parseSemver = (v) => {
+    const m = String(v || '').trim().match(/^v?(\d+\.\d+(?:\.\d+)*)/i);
+    return m ? m[1].split('.').map((n) => Number(n) || 0) : [];
+  };
+  return [...(Array.isArray(list) ? list : [])].sort((a, b) => {
+    const pa = parseSemver(a?.user_version);
+    const pb = parseSemver(b?.user_version);
+    const len = Math.max(pa.length, pb.length);
+    for (let i = 0; i < len; i++) {
+      const d = (pb[i] || 0) - (pa[i] || 0);
+      if (d !== 0) return d;
+    }
+    return Number(b?.submit_time || b?.upload_time || 0) - Number(a?.submit_time || a?.upload_time || 0);
   });
+}
+
+/**
+ * 零扫码同步单款微信小游戏开发版列表与账号基础信息（复用 Mac Keychain 1 次全局登录，覆盖全部 16 款游戏）。
+ */
+export async function syncWechatStatusViaHelper(job, { keepRunning = false } = {}) {
+  const key = typeof job === 'string' ? job : job?.game_key || job?.app_id;
+  return withWxHelperSession(
+    key,
+    async ({ resolved, ws, status }) => {
+      const devRes = await runMinigameHelper(
+        ['onboarding', 'api', '--workspace', ws, '--params', JSON.stringify({ action: 'get_dev_version_list' })],
+        15_000,
+      );
+      const devList = sortDevListBySemverDesc(devRes.data?.list);
+      const latestDev = devList[0] || null;
+      const draftVersions = devList
+        .filter((d) => d && d.user_version)
+        .slice(0, 8)
+        .map((d) => ({
+          version: String(d.user_version || '').trim().replace(/^v/i, ''),
+          desc: String(d.desc || '').trim().slice(0, 180),
+          submit_time: formatHelperUnixSec(d.submit_time || d.upload_time || d.create_time),
+        }));
+      const expVer = latestDev?.user_version ? String(latestDev.user_version).trim().replace(/^v/i, '') : '';
+      const accountName = status.boundName || resolved.displayName;
+      return {
+        available: true,
+        ok: true,
+        gameKey: resolved.gameKey,
+        displayName: resolved.displayName,
+        account_name: accountName,
+        first_release_at: Number(status.account?.first_release_at || 0),
+        step_text: expVer
+          ? `✅ 已通过全局免扫码通道同步最新开发版 v${expVer}（共 ${draftVersions.length} 个开发草稿，无需单独扫 MP）`
+          : '✅ 已通过全局免扫码通道同步（当前暂无已上传开发版）',
+        live_snapshot: {
+          account_name: accountName,
+          exp_version: expVer || undefined,
+          draft_versions: draftVersions,
+        },
+      };
+    },
+    { keepRunning },
+  );
+}
+
+/**
+ * 复用 1 次全局 Keychain 登录，批量无头同步全部 16 款微信小游戏的最新开发版/草稿列表，
+ * 彻底解决「不扫 15 次 MP 就查不到其它游戏开发版本」的痛点。
+ */
+export async function syncAllStudioGamesViaHelper({ targetGameKey = '', onGameSynced, shouldAbort } = {}) {
+  const anchor = await getWxHelperStatus('petTower', { autoStart: true, stopAfter: false }).catch(() => null);
+  if (!anchor?.running || !anchor?.loggedIn || !anchor?.matchedAppId) {
+    return {
+      globalOnline: false,
+      synced: 0,
+      failed: 0,
+      reason: anchor?.error || '本机腾讯官方助手全局登录态未激活',
+      results: [],
+    };
+  }
+
+  const list = targetGameKey
+    ? STUDIO_WX_GAMES.filter((g) => g.gameKey === targetGameKey || g.appId === targetGameKey)
+    : STUDIO_WX_GAMES;
+  const results = [];
+  let synced = 0;
+  let failed = 0;
+
+  for (const g of list) {
+    if (shouldAbort && shouldAbort()) break;
+    const res = await syncWechatStatusViaHelper(g.gameKey, { keepRunning: g.gameKey === 'petTower' }).catch((err) => ({
+      available: false,
+      ok: false,
+      error: err?.message || String(err),
+    }));
+    if (res?.available && res?.ok) {
+      synced += 1;
+      results.push(res);
+      if (onGameSynced) {
+        await onGameSynced(res).catch(() => {});
+      }
+    } else {
+      failed += 1;
+    }
+  }
+
+  return { globalOnline: true, synced, failed, results };
 }
 
 /**

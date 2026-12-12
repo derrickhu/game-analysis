@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 import {
   extractMpToken,
   buildWechatVersionPageUrl,
+  buildWechatCodeDataApiUrl,
   buildWechatFilingGuideUrl,
+  mergeSetCookiesIntoStorageState,
   parseWechatFilingGuideText,
+  parseWechatMpCodeDataJson,
   parseWechatMpVersionText,
   normalizeChromeUserAgent,
   pickWechatDevSubmitCard,
@@ -245,4 +248,100 @@ test('buildWechatFilingGuideUrl and parseWechatFilingGuideText parse all 4 WeCha
   assert.equal(r2.game_filing_status, '已完成');
   assert.equal(r2.icp_filing_status, '可开始备案');
   assert.equal(r2.icp_unlocked, true);
+});
+
+test('parseWechatMpCodeDataJson parses pure HTTP getcodepage JSON accurately & fails closed on unknown audit status', () => {
+  assert.ok(buildWechatCodeDataApiUrl('123456').includes('action%3Dgetcodepage'));
+
+  // 1. 稳态已上线（status=6 无在审）
+  const idleRes = parseWechatMpCodeDataJson({
+    ret: 0,
+    user_nick_name: '宋江别慌张',
+    code_data: JSON.stringify({
+      online_info: { basic_info: { version: '1.5.0', time: 1797036862 } },
+      experience_info: { basic_info: { version: '1.5.0', status: 6, fail_reason: '' } },
+      develop_info: {
+        info_list: [
+          { basic_info: { version: '1.0.2', nick_name: '艳', time: 1795781446, describe: '旧版' } },
+          { basic_info: { version: '1.5.4', nick_name: 'dk', time: 1797050516, describe: '新版' }, is_exper: true },
+        ],
+      },
+    }),
+  });
+  assert.equal(idleRes.ok, true);
+  assert.equal(idleRes.snapshot.account_name, '宋江别慌张');
+  assert.equal(idleRes.snapshot.online_version, '1.5.0');
+  assert.equal(idleRes.snapshot.audit_version, undefined);
+  assert.equal(idleRes.snapshot.audit_status_label, undefined);
+  assert.equal(idleRes.snapshot.exp_version, '1.5.4');
+  assert.equal(idleRes.snapshot.draft_versions.length, 2);
+  assert.equal(idleRes.snapshot.draft_versions[0].version, '1.5.4');
+
+  // 2. 过审待发外网（status=3 且无 fail_reason）
+  const approvedRes = parseWechatMpCodeDataJson({
+    ret: 0,
+    user_nick_name: '灵宠消消塔',
+    code_data: JSON.stringify({
+      online_info: { basic_info: { version: '2.36.0' } },
+      experience_info: { basic_info: { version: '2.40.0', status: 3, audit_status: 2, fail_reason: '' } },
+      develop_info: { info_list: [{ basic_info: { version: '2.40.0' }, is_exper: true }] },
+    }),
+  });
+  assert.equal(approvedRes.ok, true);
+  assert.equal(approvedRes.snapshot.audit_version, '2.40.0');
+  assert.equal(approvedRes.snapshot.audit_status_label, '过审待发外网');
+
+  // 3. 审核被驳回（带 fail_reason）
+  const rejectedRes = parseWechatMpCodeDataJson({
+    ret: 0,
+    user_nick_name: '别捞水果',
+    code_data: JSON.stringify({
+      online_info: { basic_info: { version: '1.0.13' } },
+      experience_info: { basic_info: { version: '1.0.30', status: 2, fail_reason: '广告文案需规范' } },
+      develop_info: { info_list: [] },
+    }),
+  });
+  assert.equal(rejectedRes.ok, true);
+  assert.equal(rejectedRes.snapshot.audit_status_label, '审核被驳回');
+  assert.equal(rejectedRes.snapshot.audit_reject_reason, '广告文案需规范');
+
+  // 4. 未实证锁定的审核中状态（如 status=1）必须 Fail-Closed 交由无头页核验，绝不瞎猜
+  const unknownAuditRes = parseWechatMpCodeDataJson({
+    ret: 0,
+    user_nick_name: '测试游',
+    code_data: JSON.stringify({
+      online_info: { basic_info: { version: '1.0.0' } },
+      experience_info: { basic_info: { version: '1.0.1', status: 1, fail_reason: '' } },
+      develop_info: { info_list: [] },
+    }),
+  });
+  assert.equal(unknownAuditRes.ok, false);
+  assert.equal(unknownAuditRes.needsHeadless, true);
+
+  // 5. 登录态失效 ret=200003
+  const expiredRes = parseWechatMpCodeDataJson({ ret: 200003 });
+  assert.equal(expiredRes.ok, false);
+  assert.equal(expiredRes.expired, true);
+});
+
+test('mergeSetCookiesIntoStorageState updates existing cookies and appends new ones', () => {
+  const now = 1_700_000_000_000;
+  const { storageState, updatedCount } = mergeSetCookiesIntoStorageState(
+    {
+      cookies: [
+        { name: 'slave_sid', value: 'old', domain: 'mp.weixin.qq.com', path: '/', expires: -1 },
+      ],
+    },
+    [
+      'slave_sid=new_sid; Path=/; Domain=mp.weixin.qq.com; Max-Age=345600; HttpOnly; Secure',
+      'data_ticket=new_ticket; Path=/; Max-Age=3600',
+    ],
+    now,
+  );
+  assert.equal(updatedCount, 2);
+  const sid = storageState.cookies.find((c) => c.name === 'slave_sid');
+  const dt = storageState.cookies.find((c) => c.name === 'data_ticket');
+  assert.equal(sid.value, 'new_sid');
+  assert.equal(sid.expires, Math.floor(now / 1000) + 345600);
+  assert.equal(dt.value, 'new_ticket');
 });
