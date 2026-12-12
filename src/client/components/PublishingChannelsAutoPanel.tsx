@@ -3267,49 +3267,110 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                   <div
                     style={{
                       padding: 18,
-                      background: 'rgba(15, 23, 42, 0.9)',
+                      background: 'linear-gradient(155deg, rgba(15, 23, 42, 0.96), rgba(10, 16, 30, 0.98))',
                       borderRadius: 14,
-                      border: '1px solid rgba(56, 189, 248, 0.4)',
+                      border: '1px solid rgba(56, 189, 248, 0.45)',
                     }}
                   >
-                    <Space direction="vertical" size={12} style={{ width: '100%' }}>
-                      <div style={{ fontWeight: 700, fontSize: 15, color: '#f8fafc' }}>
-                        📱 {activeModalPlatformMeta.label}手机短信验证放行（只需首次验证一次）
+                    <Space direction="vertical" size={14} style={{ width: '100%' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                        <div style={{ fontWeight: 800, fontSize: 15, color: '#f8fafc' }}>
+                          📱 {activeModalPlatformMeta.label}安全验证放行（验证通过后自动记住本机设备）
+                        </div>
+                        <span
+                          style={{
+                            fontSize: 11,
+                            color: '#7dd3fc',
+                            padding: '2px 8px',
+                            borderRadius: 999,
+                            background: 'rgba(14, 165, 233, 0.16)',
+                            border: '1px solid rgba(56, 189, 248, 0.35)',
+                          }}
+                        >
+                          实时放大画面 · 每 3.5 秒刷新
+                        </span>
                       </div>
-                      <Space wrap style={{ width: '100%' }}>
+
+                      <div
+                        style={{
+                          display: 'flex',
+                          flexWrap: 'wrap',
+                          alignItems: 'center',
+                          gap: 8,
+                          padding: 12,
+                          borderRadius: 10,
+                          background: 'rgba(2, 6, 23, 0.55)',
+                          border: '1px solid rgba(148, 163, 184, 0.22)',
+                        }}
+                      >
                         <Button
                           loading={smsSending}
                           onClick={() => void handleSubmitSmsVerify('send_sms')}
+                          style={{
+                            background: 'rgba(14, 165, 233, 0.18)',
+                            borderColor: 'rgba(56, 189, 248, 0.65)',
+                            color: '#e0f2fe',
+                            fontWeight: 700,
+                          }}
                         >
-                          📩 1. 点击发送短信验证码
+                          📩 1. 发送短信验证码
                         </Button>
                         <Input
                           value={smsCodeInput}
                           onChange={(e) => setSmsCodeInput(e.target.value)}
                           onPressEnter={() => void handleSubmitSmsVerify('submit_code')}
                           maxLength={8}
-                          placeholder="2. 输入手机收到的 6 位验证码"
-                          style={{ width: 220 }}
+                          placeholder="输入 6 位验证码"
+                          style={{
+                            width: 175,
+                            background: '#0f172a',
+                            borderColor: 'rgba(56, 189, 248, 0.6)',
+                            color: '#f8fafc',
+                            fontWeight: 700,
+                            fontSize: 15,
+                            letterSpacing: 3,
+                            textAlign: 'center',
+                          }}
                         />
                         <Button
                           type="primary"
                           loading={smsSubmitting}
                           disabled={!smsCodeInput.trim()}
                           onClick={() => void handleSubmitSmsVerify('submit_code')}
+                          style={
+                            !smsCodeInput.trim()
+                              ? {
+                                  background: 'rgba(148, 163, 184, 0.18)',
+                                  borderColor: 'rgba(148, 163, 184, 0.35)',
+                                  color: '#94a3b8',
+                                  fontWeight: 700,
+                                }
+                              : { fontWeight: 700 }
+                          }
                         >
-                          ✅ 3. 提交并继续自动发布
+                          ✅ 2. 提交并自动发片
                         </Button>
-                      </Space>
+                      </div>
+
                       {activeModalJob.qr_image_data_url && (
-                        <img
-                          src={activeModalJob.qr_image_data_url}
-                          alt={`${activeModalPlatformMeta.label}官方验证弹窗现场`}
-                          style={{
-                            width: '100%',
-                            borderRadius: 10,
-                            border: '1px solid rgba(148, 163, 184, 0.3)',
-                          }}
-                        />
+                        <div style={{ textAlign: 'center' }}>
+                          <img
+                            src={activeModalJob.qr_image_data_url}
+                            alt={`${activeModalPlatformMeta.label}官方验证弹窗放大现场`}
+                            style={{
+                              width: '100%',
+                              maxWidth: 480,
+                              borderRadius: 12,
+                              border: '1px solid rgba(148, 163, 184, 0.38)',
+                              boxShadow: '0 10px 28px rgba(0, 0, 0, 0.4)',
+                              display: 'block',
+                              margin: '0 auto',
+                            }}
+                          />
+                          <div style={{ marginTop: 8, fontSize: 11, color: '#94a3b8' }}>
+                            已自动聚焦放大官方验证弹窗（含绑定手机掩码、倒计时与官方报错提示；点「发送」或「提交」后 2 秒内实时刷新）
+                          </div>
+                        </div>
                       )}
                     </Space>
                   </div>
@@ -3348,22 +3409,23 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
               ) : null;
             })()}
 
-            {activeModalJob.result_screenshot_data_url && (
-              <div>
-                <Text strong style={{ display: 'block', marginBottom: 8 }}>
-                  📸 {activeModalPlatformMeta.label}后台现场回执截图：
-                </Text>
-                <img
-                  src={activeModalJob.result_screenshot_data_url}
-                  alt="执行回执"
-                  style={{
-                    width: '100%',
-                    borderRadius: 10,
-                    border: '1px solid rgba(148, 163, 184, 0.3)',
-                  }}
-                />
-              </div>
-            )}
+            {activeModalJob.result_screenshot_data_url &&
+              ['succeeded', 'failed'].includes(activeModalJob.status) && (
+                <div>
+                  <Text strong style={{ display: 'block', marginBottom: 8 }}>
+                    📸 {activeModalPlatformMeta.label}后台现场回执截图：
+                  </Text>
+                  <img
+                    src={activeModalJob.result_screenshot_data_url}
+                    alt="执行回执"
+                    style={{
+                      width: '100%',
+                      borderRadius: 10,
+                      border: '1px solid rgba(148, 163, 184, 0.3)',
+                    }}
+                  />
+                </div>
+              )}
 
             {['queued', 'running'].includes(activeModalJob.status) && (
               <div style={{ textAlign: 'center', padding: '12px 0' }}>

@@ -8,12 +8,15 @@ import {
   SOCIAL_PLATFORMS,
   cleanSocialAccountKey,
   clickFirstVisible,
+  computeVerifyModalClip,
   computeXhsPublishBtnClickPoint,
   evaluateDouyinEditorReadiness,
   evaluateDouyinPostSubmit,
   formatPlatformCaption,
+  inspectVerifyModalText,
   matchesFileInputAccept,
   normalizePublisherPlatform,
+  pickVerifyLeafCandidate,
   sanitizePlatformTitle,
   splitDouyinCaptionAndTags,
   summarizeSocialCookieTtl,
@@ -235,4 +238,56 @@ test('splitDouyinCaptionAndTags extracts trailing hashtag lines and deduplicates
   );
   assert.equal(res.body, '高俅堵门？满星武松一拳清屏！');
   assert.deepEqual(res.nativeTags, ['宋江别慌张', '肉鸽塔防', '小游戏推荐', '摸鱼神器', '解压游戏']);
+});
+
+test('pickVerifyLeafCandidate rejects outer modal wrapper divs and picks the exact clickable leaf button', () => {
+  const candidates = [
+    // 外层整块弹窗容器 div（曾被 div:has-text("确定") 误命中）
+    { text: '请完成短信验证 183******** 确定 获取验证码', width: 380, height: 320, cx: 683, cy: 450, depth: 4, disabled: false, hasMatchingChild: true },
+    // 父容器包着粉色按钮
+    { text: '确定', width: 320, height: 48, cx: 683, cy: 520, depth: 7, disabled: false, hasMatchingChild: true },
+    // 真正的粉色「确定」叶子按钮
+    { text: '确定', width: 260, height: 40, cx: 683, cy: 520, depth: 8, disabled: false, hasMatchingChild: false },
+    // 底部「获取验证码」链接
+    { text: '获取验证码', width: 92, height: 22, cx: 683, cy: 568, depth: 8, disabled: false, hasMatchingChild: false },
+  ];
+
+  const confirmLeaf = pickVerifyLeafCandidate(candidates, /^(确定|确认|验证|提交)$/);
+  assert.equal(confirmLeaf?.text, '确定');
+  assert.equal(confirmLeaf?.depth, 8);
+  assert.equal(confirmLeaf?.width, 260);
+
+  const sendLeaf = pickVerifyLeafCandidate(candidates, /^(获取验证码|发送验证码|重新获取)$/);
+  assert.equal(sendLeaf?.text, '获取验证码');
+  assert.equal(sendLeaf?.cy, 568);
+});
+
+test('inspectVerifyModalText parses masked phone, countdown, error toast, and graphic captcha honestly', () => {
+  const normal = inspectVerifyModalText('请完成短信验证 发送到 183******** 56s后重新获取');
+  assert.equal(normal.maskedPhone, '183********');
+  assert.equal(normal.countdownSec, 56);
+  assert.equal(normal.hasGraphicCaptcha, false);
+
+  const err = inspectVerifyModalText('请完成短信验证 183******** 验证码错误 请核对');
+  assert.match(err.errorToast, /验证码错误/);
+
+  const geetest = inspectVerifyModalText('请完成短信验证', { hasGeetestDom: true });
+  assert.equal(geetest.hasGraphicCaptcha, true);
+});
+
+test('computeVerifyModalClip ignores full-screen backdrop and crops tightly around inner dialog with toast padding', () => {
+  const clip = computeVerifyModalClip(
+    [
+      // 全屏暗色遮罩 .base-verify-bg（必须忽略）
+      { x: 0, y: 0, width: 1366, height: 900, priority: 'dialog' },
+      // 中央白色验证卡片
+      { x: 493, y: 295, width: 380, height: 310, priority: 'dialog' },
+    ],
+    { width: 1366, height: 900 },
+  );
+  assert.ok(clip);
+  assert.equal(clip.x, 445);
+  assert.equal(clip.y, 219);
+  assert.equal(clip.width, 476);
+  assert.equal(clip.height, 434);
 });
