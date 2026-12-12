@@ -1672,11 +1672,14 @@ export async function getStudioMatrixOverview(params?: {
     }
   }
 
-  // 1b) 源游 D1 防自噬对比基线：近 7 日已成熟队列 [toDate-7..toDate-1] vs 前 7 日基线 [toDate-14..toDate-8]
-  const recentD1End = addDays(toDate, -1);
-  const recentD1Start = addDays(toDate, -7);
-  const baseD1End = addDays(toDate, -8);
-  const baseD1Start = addDays(toDate, -14);
+  // 1b) 源游 D1 防自噬对比基线：严格取已完整度过 24h 次日的成熟队列
+  //     近 7 日成熟队列 [toDate-8 .. toDate-2]（其 D1 落在 [toDate-7 .. toDate-1] 已满 24h）
+  //     vs 前 7 日基线 [toDate-15 .. toDate-9]，避免凌晨/上午因「昨天新客今天尚未回访」触发假红警
+  const recentD1End = addDays(toDate, -2);
+  const recentD1Start = addDays(toDate, -8);
+  const baseD1End = addDays(toDate, -9);
+  const baseD1Start = addDays(toDate, -15);
+  const d1UpperBound = addDays(toDate, -1);
   const sourceD1Map = new Map<
     string,
     { recentCohort: number; recentRetained: number; baseCohort: number; baseRetained: number }
@@ -1711,7 +1714,7 @@ export async function getStudioMatrixOverview(params?: {
         baseD1Start,
         recentD1End,
         baseD1Start,
-        toDate,
+        d1UpperBound,
       ],
     );
     for (const r of d1Rows) {
