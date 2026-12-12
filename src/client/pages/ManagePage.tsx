@@ -66,6 +66,7 @@ import { ALL_GAMES, getGameDescriptor } from '../../shared/games';
 import { GameIcon } from '../components/GameIcon';
 import { ReleaseManagePanel } from '../components/ReleaseManagePanel';
 import { TesterManagePanel } from '../components/TesterManagePanel';
+import { WxMpMemberManagePanel } from '../components/WxMpMemberManagePanel';
 import { fetchJson } from '../fetchJson';
 
 const { Text, Paragraph } = Typography;
@@ -1475,10 +1476,15 @@ const claim = await GameManageClient.requestClaimCode({
               label: (
                 <Space size={6}>
                   <TeamOutlined />
-                  <span>体验成员矩阵（全游生效）</span>
+                  <span>成员管理（MP 全权 + 体验）</span>
                 </Space>
               ),
-              children: <TesterManagePanel />,
+              children: (
+                <Space direction="vertical" size={20} style={{ width: '100%' }}>
+                  <WxMpMemberManagePanel />
+                  <TesterManagePanel />
+                </Space>
+              ),
             },
             {
               key: 'gm',

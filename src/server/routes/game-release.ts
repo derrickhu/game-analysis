@@ -33,6 +33,17 @@ import {
   upsertTesterAndSync,
 } from '../game-testers';
 import {
+  cancelSingleWxMpMemberJob,
+  cancelWxMpMemberJobs,
+  claimNextWxMpMemberJob,
+  createOrGrantWxMpMember,
+  deleteWxMpMemberRecord,
+  getWxMpMemberJobById,
+  getWxMpMembersOverview,
+  retryWxMpMemberGrants,
+  updateWxMpMemberJobProgress,
+} from '../wx-mp-members';
+import {
   buildRawWechatAuthUrls,
   completeOpenPlatformAuthCode,
   createOpenPlatformAuthUrl,
@@ -888,6 +899,138 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
         error: error instanceof Error ? error.message : String(error),
       });
     }
+  });
+
+  // =========================================================================
+  // 一（再续）、微信 MP 全权限项目成员批量扫码授权（1 个微信号一键全游开放全部权限）
+  // =========================================================================
+
+  app.get('/api/manage/mp-members', async () => {
+    return getWxMpMembersOverview();
+  });
+
+  app.post('/api/manage/mp-members', async (request, reply) => {
+    const b = (request.body || {}) as {
+      wechat_id?: string;
+      label?: string;
+      authority_mask?: number | number[];
+      scope_mode?: string;
+      game_keys?: string[];
+      force_resync?: boolean;
+    };
+    try {
+      return await createOrGrantWxMpMember({
+        wechat_id: String(b.wechat_id || ''),
+        label: b.label,
+        authority_mask: b.authority_mask,
+        scope_mode: b.scope_mode,
+        game_keys: Array.isArray(b.game_keys) ? b.game_keys : undefined,
+        force_resync: Boolean(b.force_resync),
+      });
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/manage/mp-members/:id/retry', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const memberId = Number(id);
+    if (!Number.isInteger(memberId) || memberId <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的成员 ID' });
+    }
+    const b = (request.body || {}) as { game_keys?: string[]; force_resync?: boolean };
+    try {
+      return await retryWxMpMemberGrants(memberId, {
+        game_keys: Array.isArray(b.game_keys) ? b.game_keys : undefined,
+        force_resync: Boolean(b.force_resync),
+      });
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/manage/mp-members/:id/cancel', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const memberId = Number(id);
+    if (!Number.isInteger(memberId) || memberId <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的成员 ID' });
+    }
+    try {
+      return await cancelWxMpMemberJobs(memberId);
+    } catch (error) {
+      return reply.code(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.delete('/api/manage/mp-members/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const memberId = Number(id);
+    if (!Number.isInteger(memberId) || memberId <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的成员 ID' });
+    }
+    try {
+      return await deleteWxMpMemberRecord(memberId);
+    } catch (error) {
+      return reply.code(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.get('/api/manage/mp-members/jobs/:jobId', async (request, reply) => {
+    const { jobId } = request.params as { jobId: string };
+    const id = Number(jobId);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的任务 ID' });
+    }
+    const job = await getWxMpMemberJobById(id);
+    if (!job) return reply.code(404).send({ ok: false, error: '未找到该成员授权任务' });
+    return { ok: true, job };
+  });
+
+  app.post('/api/manage/mp-members/jobs/:jobId/cancel', async (request, reply) => {
+    const { jobId } = request.params as { jobId: string };
+    const id = Number(jobId);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的任务 ID' });
+    }
+    return cancelSingleWxMpMemberJob(id);
+  });
+
+  app.post('/api/manage/mp-members/runner/claim', async (request, reply) => {
+    const b = (request.body || {}) as { runner_id?: string };
+    const runnerId = String(b.runner_id || '').trim();
+    if (!runnerId) return reply.code(400).send({ ok: false, error: '缺少 runner_id' });
+    const job = await claimNextWxMpMemberJob(runnerId);
+    return { ok: true, job };
+  });
+
+  app.post('/api/manage/mp-members/runner/jobs/:jobId/progress', async (request, reply) => {
+    const { jobId } = request.params as { jobId: string };
+    const id = Number(jobId);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的任务 ID' });
+    }
+    const b = (request.body || {}) as {
+      status?: 'pending' | 'running' | 'awaiting_scan' | 'succeeded' | 'failed' | 'cancelled';
+      scan_phase?: '' | 'login' | 'confirm';
+      step_text?: string;
+      scan_hint?: string;
+      qr_image_data_url?: string | null;
+      result_screenshot_data_url?: string | null;
+      granted_authority?: number;
+      member_nickname?: string;
+      member_openid?: string;
+      already_bound_role?: '' | 'admin' | 'member';
+      error_message?: string;
+    };
+    const job = await updateWxMpMemberJobProgress(id, b);
+    if (!job) return reply.code(404).send({ ok: false, error: '未找到该成员授权任务' });
+    return { ok: true, job };
   });
 
   // =========================================================================

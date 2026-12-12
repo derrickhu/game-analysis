@@ -48,6 +48,7 @@ import {
   summarizeWxCookieTtl,
   waitForWechatVersionPageReady,
 } from './wx-mp-session.mjs';
+import { runWechatMpMemberGrant } from './wx-mp-member-grant.mjs';
 import {
   collectGameCircleForApp,
   collectMpUserFeedbackForSession,
@@ -132,6 +133,7 @@ const WX_CPS_POLL_INTERVAL_MS = Math.max(15 * 60_000, Number(process.env.WX_CPS_
 const MAX_CONCURRENT_SOCIAL_JOBS = Math.max(1, Math.min(4, Number(process.env.SOCIAL_PUBLISH_CONCURRENCY || 4)));
 let wxCpsPolling = false;
 let busyJobId = null;
+let busyMpMemberJobId = null;
 /** 四平台内容发行并发车道表：key=`${platform}::${account_key}`，跨平台最多 4 车道并行，同平台同账号严格串行 */
 const activeSocialLanes = new Map();
 let wxMpPolling = false;
@@ -152,6 +154,7 @@ function makeSocialLaneKey(platform, accountKey) {
 
 function getReportedBusyJobId() {
   if (busyJobId) return busyJobId;
+  if (busyMpMemberJobId) return busyMpMemberJobId;
   const first = activeSocialLanes.values().next().value;
   return first ? first.jobId : null;
 }
@@ -2429,6 +2432,200 @@ async function processWxChannelsJob(job, laneKey) {
   }
 }
 
+async function reportWxMpMemberProgress(jobId, patch) {
+  await apiReq('POST', `/api/manage/mp-members/runner/jobs/${jobId}/progress`, patch).catch((err) => {
+    console.warn(`[wx-mp-member] progress report warn (#${jobId}): ${err.message}`);
+  });
+}
+
+async function isWxMpMemberJobCancelled(jobId) {
+  try {
+    const res = await apiReq('GET', `/api/manage/mp-members/jobs/${jobId}`);
+    return res?.job?.status === 'cancelled';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 在隔离的无头浏览器上下文中完成单个游戏的「微信 MP 登录（命中持久会话则免扫码）→ 全权限项目成员授权」。
+ */
+async function processWxMpMemberJob(job) {
+  const displayName = job.display_name || job.game_key;
+  console.log(`[wx-mp-member] ▶ Claimed job #${job.id}: game=${displayName}(${job.game_key}) wechat_id=${job.wechat_id} mask=${job.target_authority}`);
+  const { ctx, saved } = await openIsolatedWechatContext(job.game_key, { headless: true });
+  const page = await ctx.newPage();
+
+  const report = (patch) => reportWxMpMemberProgress(job.id, patch);
+  const isCancelled = () => isWxMpMemberJobCancelled(job.id);
+
+  try {
+    let token = '';
+
+    // 1) 快路径：优先复用该游戏已持久化的 MP Cookie + token（零登录扫码！）
+    if (saved?.token) {
+      try {
+        await page.goto(buildWechatVersionPageUrl(saved.token), { waitUntil: 'domcontentloaded', timeout: 25_000 });
+        await page.waitForTimeout(2000);
+        const auth = await isMpSessionLoggedIn(page);
+        if (auth.ok && auth.token) {
+          const detected = await detectLoggedInWxGame(page);
+          const mismatch = Boolean(detected.matched && job.game_key && detected.matched.gameKey !== job.game_key);
+          if (!mismatch) {
+            token = auth.token;
+            await persistWxContextSession(ctx, job.game_key, {
+              displayName: displayName || detected.accountName,
+              token,
+            });
+            console.log(`[wx-mp-member] ✅ 命中「${displayName}」本地持久 Cookie，免登录直达成员管理页`);
+          }
+        }
+        if (!token) {
+          markMpSessionExpired(job.game_key, 'MP 登录态已失效');
+          await ctx.clearCookies().catch(() => {});
+        }
+      } catch {
+        await ctx.clearCookies().catch(() => {});
+      }
+    }
+
+    // 2) 若无有效持久会话，推送官方 MP 登录二维码到连续扫码台（扫完后同时为该游戏持久化 MP 会话）
+    if (!token) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (await isCancelled()) throw new Error('__CANCELLED__');
+        await page.goto('https://mp.weixin.qq.com/', { waitUntil: 'domcontentloaded', timeout: 30_000 });
+        await page.waitForTimeout(1800);
+
+        let auth = await isMpSessionLoggedIn(page);
+        if (!auth.ok) {
+          const hasScanQr = await page
+            .locator('img[src*="scanloginqrcode"], .login__type__container__scan__qrcode')
+            .first()
+            .isVisible({ timeout: 1200 })
+            .catch(() => false);
+          if (!hasScanQr) {
+            await clickFirstVisible(page, ['text=扫码登录', 'text=使用微信扫码登录', '.login__type__container__scan'], 1500);
+            await page.waitForTimeout(1200);
+          }
+
+          const loginDeadline = Date.now() + 8 * 60_000;
+          let lastShotAt = 0;
+          while (Date.now() < loginDeadline) {
+            if (await isCancelled()) throw new Error('__CANCELLED__');
+            auth = await isMpSessionLoggedIn(page);
+            if (auth.ok && auth.token) break;
+
+            await clickFirstVisible(page, ['text=刷新', 'text=重新加载', 'text=点击刷新'], 500);
+            if (Date.now() - lastShotAt >= 3500) {
+              lastShotAt = Date.now();
+              const qr = await captureQrCodeDataUrl(page);
+              await report({
+                status: 'awaiting_scan',
+                scan_phase: 'login',
+                step_text: `① 请用管理员微信扫码登录「${displayName}」公众平台（扫完将自动保存会话并直达成员授权）`,
+                scan_hint: `请打开「${displayName}」超级管理员微信「扫一扫」并选择「${displayName}」登录；登录一次后会持久保活，后续发版和授权均免登录`,
+                qr_image_data_url: qr,
+              });
+            }
+            await page.waitForTimeout(1200);
+          }
+          if (!auth.ok || !auth.token) {
+            throw new Error(`等待扫码登录「${displayName}」公众平台超时（8 分钟）`);
+          }
+          await report({
+            status: 'running',
+            scan_phase: '',
+            step_text: `✅ 已登录，正在校验目标游戏「${displayName}」…`,
+            scan_hint: '',
+            qr_image_data_url: null,
+          });
+          await page.waitForTimeout(1200);
+        }
+
+        const detected = await detectLoggedInWxGame(page);
+        const loggedBody = await page.locator('body').innerText().catch(() => '');
+        const matchedTarget =
+          (detected.matched && detected.matched.gameKey === job.game_key) ||
+          !displayName ||
+          loggedBody.includes(displayName);
+
+        if (matchedTarget) {
+          token = auth.token;
+          await persistWxContextSession(ctx, job.game_key, {
+            displayName: displayName || detected.accountName,
+            token,
+          });
+          break;
+        }
+
+        // 若顺手扫进了工作室其他游戏，先替那款保存独立持久会话再清空重扫目标游戏
+        if (detected.matched) {
+          await persistWxContextSession(ctx, detected.matched.gameKey, {
+            displayName: detected.matched.displayName,
+            token: auth.token,
+          });
+          console.log(`[wx-mp-member] 顺手保存了「${detected.matched.displayName}」MP 会话，继续等待登录「${displayName}」`);
+        }
+        await ctx.clearCookies().catch(() => {});
+      }
+
+      if (!token) {
+        throw new Error(`扫码登录的小游戏与目标「${displayName}」不一致，请在微信账号列表中选择「${displayName}」`);
+      }
+    }
+
+    // 3) 执行「成员管理 → 添加全权限项目成员」闭环
+    const result = await runWechatMpMemberGrant(page, job, {
+      token,
+      reportProgress: report,
+      isCancelled,
+      fallbackCaptureQr: captureQrCodeDataUrl,
+      screenshotDataUrl: async (p) => {
+        const buf = await p.screenshot({ type: 'jpeg', quality: 68 }).catch(() => null);
+        return buf ? `data:image/jpeg;base64,${buf.toString('base64')}` : '';
+      },
+    });
+
+    await persistWxContextSession(ctx, job.game_key, { displayName, token });
+    await report({
+      status: 'succeeded',
+      scan_phase: '',
+      step_text: result.step_text,
+      scan_hint: '',
+      qr_image_data_url: null,
+      granted_authority: result.granted_authority,
+      already_bound_role: result.already_bound_role || '',
+      member_nickname: result.member_nickname || '',
+      member_openid: result.member_openid || '',
+      result_screenshot_data_url: result.result_screenshot_data_url || null,
+      error_message: '',
+    });
+    console.log(`[wx-mp-member] ✅ Job #${job.id} (${displayName}) completed!`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg === '__CANCELLED__') {
+      console.log(`[wx-mp-member] ⏭️ Job #${job.id} (${displayName}) skipped/cancelled by user`);
+      return;
+    }
+    console.error(`[wx-mp-member] ❌ Job #${job.id} (${displayName}) failed: ${msg}`);
+    const failBuf = await page.screenshot({ type: 'jpeg', quality: 62 }).catch(() => null);
+    const failShot = failBuf ? `data:image/jpeg;base64,${failBuf.toString('base64')}` : null;
+    await report({
+      status: 'failed',
+      scan_phase: '',
+      step_text: `授权失败：${msg.slice(0, 180)}`,
+      scan_hint: '',
+      qr_image_data_url: null,
+      error_message: msg,
+      result_screenshot_data_url: failShot,
+    });
+  } finally {
+    await ctx.close().catch(() => {});
+    busyMpMemberJobId = null;
+    await sendHeartbeat();
+  }
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   if (argv.includes('--queue-status')) {
@@ -2583,8 +2780,8 @@ async function main() {
 
   while (true) {
     try {
-      // 轨道 A：小游戏提审/发外网任务（单通道串行，异步派发不阻塞四平台内容发片）
-      if (!busyJobId) {
+      // 轨道 A：小游戏提审/发外网任务（单通道串行，与微信 MP 成员授权互斥防争抢，不阻塞四平台内容发片）
+      if (!busyJobId && !busyMpMemberJobId) {
         const res = await apiReq('POST', '/api/manage/releases/runner/claim', {
           runner_id: RUNNER_ID,
           platforms: PLATFORMS,
@@ -2592,6 +2789,17 @@ async function main() {
         if (res && res.ok && res.job) {
           busyJobId = res.job.id;
           void processJob(res.job);
+        }
+      }
+
+      // 轨道 C：微信 MP 全权限项目成员批量授权（串行单游推进，配合经分连续扫码台无缝逐款放行）
+      if (!busyJobId && !busyMpMemberJobId) {
+        const memRes = await apiReq('POST', '/api/manage/mp-members/runner/claim', {
+          runner_id: RUNNER_ID,
+        }).catch(() => null);
+        if (memRes && memRes.ok && memRes.job) {
+          busyMpMemberJobId = memRes.job.id;
+          void processWxMpMemberJob(memRes.job);
         }
       }
 

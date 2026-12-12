@@ -35,6 +35,7 @@ import { ensureFactTables } from './fact-tables';
 import { ensureGovernanceTables } from './data-governance';
 import { ensurePublishingTables } from './publishing-db';
 import { ensureWxChannelsTables } from './wx-channels-db';
+import { ensureWxMpMemberTables } from './wx-mp-members';
 import { ensureWxCpsTables } from './wx-cps-db';
 import { ensurePlayerFeedbackTables } from './player-feedback';
 import { findAnalyticsGame } from './config/analytics-games';
@@ -224,6 +225,7 @@ async function start(): Promise<void> {
     await ensureGovernanceTables();
     await ensurePublishingTables();
     await ensureWxChannelsTables();
+    await ensureWxMpMemberTables();
     await ensureWxCpsTables();
     await ensurePlayerFeedbackTables();
   } catch (error) {
