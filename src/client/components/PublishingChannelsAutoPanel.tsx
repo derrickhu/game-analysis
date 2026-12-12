@@ -179,6 +179,7 @@ interface ContentPieceRow {
 
 interface Props {
   gameKey: string;
+  onSelectGame?: (gameKey: string) => void;
   onContentChanged?: () => Promise<void> | void;
 }
 
@@ -293,7 +294,7 @@ async function buildTier0PlatformDraft(
  * - 主舞台：每一行 = 1 支母片（视频或 4 图精排），横向 4 列直观展示「视频号 / 抖音 / 小红书 / B 站」各自的发布态；
  * - 点击任意平台格子 → 右侧抽出清爽单平台审核抽屉（只显示该平台相关字段），或一键补齐未发平台！
  */
-export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props) {
+export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentChanged }: Props) {
   const [notifyApi, notifyContextHolder] = notification.useNotification();
   const [overview, setOverview] = useState<WxChannelsOverviewResponse | null>(null);
   const [creatives, setCreatives] = useState<PromoCreativeRecord[]>([]);
@@ -1480,6 +1481,39 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                 <Tag color="geekblue" icon={<RocketOutlined />} style={{ fontSize: 12, padding: '2px 10px' }}>
                   AI 内容发行工作台 · {gameDisplayName}
                 </Tag>
+                {onSelectGame && (
+                  <Space size={4} wrap>
+                    {[
+                      { key: 'biehuang', label: '宋江别慌张' },
+                      { key: 'songjiang', label: '营救宋江' },
+                      { key: 'blackrosa', label: '墨字防线' },
+                    ].map((g) => (
+                      <Button
+                        key={g.key}
+                        size="small"
+                        type={gameKey === g.key ? 'primary' : 'default'}
+                        ghost={gameKey !== g.key}
+                        onClick={() => onSelectGame(g.key)}
+                        style={{
+                          fontSize: 12,
+                          borderRadius: 999,
+                          paddingInline: 10,
+                          borderColor: gameKey === g.key ? undefined : 'rgba(148, 163, 184, 0.35)',
+                          color: gameKey === g.key ? undefined : '#cbd5e1',
+                        }}
+                      >
+                        {g.label}
+                      </Button>
+                    ))}
+                    <Select
+                      size="small"
+                      value={gameKey}
+                      onChange={(v) => onSelectGame(v)}
+                      style={{ width: 132 }}
+                      options={ALL_GAMES.map((g) => ({ value: g.gameKey, label: g.displayName }))}
+                    />
+                  </Space>
+                )}
                 {overview?.runner_online ? (
                   <Badge
                     status="success"

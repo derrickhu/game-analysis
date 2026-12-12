@@ -834,7 +834,7 @@ export function PublishingPage() {
           onDrillGame={handleDrillGame}
         />
       ) : viewMode === 'auto_publish' ? (
-        <PublishingChannelsAutoPanel gameKey={gameKey} />
+        <PublishingChannelsAutoPanel gameKey={gameKey} onSelectGame={setGameKey} />
       ) : (
         <>
           {/* 5 秒看懂发行驾驶舱（AI 体检 + 白话北极星 KPI + 双栏交互图表） */}
@@ -889,7 +889,7 @@ export function PublishingPage() {
                     ]}
                   />
                   {officialSubTab === 'auto' ? (
-                    <PublishingChannelsAutoPanel gameKey={gameKey} onContentChanged={loadAll} />
+                    <PublishingChannelsAutoPanel gameKey={gameKey} onSelectGame={setGameKey} onContentChanged={loadAll} />
                   ) : (
                     <PublishingCreativeReviewPanel
                       gameKey={gameKey}

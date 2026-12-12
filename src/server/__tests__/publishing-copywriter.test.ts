@@ -84,3 +84,40 @@ test('5 大爆款钩子角度 × 4 平台（20 套）通用引擎均达 S 级零
     }
   }
 });
+
+test('M2.3 多游戏 10 支 S 级 v4 母片（biehuang 4 + songjiang 3 + blackrosa 3）× 4 平台（40 套）均达到 S 级 100 分且零串台', async () => {
+  const cases: Array<{ game_key: string; creative_id: string; expectGiftCode: boolean }> = [
+    { game_key: 'biehuang', creative_id: 'biehuang_sgrade_h1_v4', expectGiftCode: true },
+    { game_key: 'biehuang', creative_id: 'biehuang_sgrade_h2_v4', expectGiftCode: true },
+    { game_key: 'biehuang', creative_id: 'biehuang_sgrade_h3_v4', expectGiftCode: true },
+    { game_key: 'biehuang', creative_id: 'biehuang_sgrade_h4_v4', expectGiftCode: true },
+    { game_key: 'songjiang', creative_id: 'songjiang_sgrade_h1_v4', expectGiftCode: false },
+    { game_key: 'songjiang', creative_id: 'songjiang_sgrade_h2_v4', expectGiftCode: false },
+    { game_key: 'songjiang', creative_id: 'songjiang_sgrade_h3_v4', expectGiftCode: false },
+    { game_key: 'blackrosa', creative_id: 'blackrosa_sgrade_h1_v4', expectGiftCode: false },
+    { game_key: 'blackrosa', creative_id: 'blackrosa_sgrade_h2_v4', expectGiftCode: false },
+    { game_key: 'blackrosa', creative_id: 'blackrosa_sgrade_h3_v4', expectGiftCode: false },
+  ];
+
+  for (const c of cases) {
+    for (const platform of ALL_PLATFORMS) {
+      const res = await generateTier0PlatformCopy({
+        game_key: c.game_key,
+        platform,
+        creative_id: c.creative_id,
+        prefer_fast: true,
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.lint.grade, 'S', `${c.creative_id}/${platform}: ${JSON.stringify(res.lint)}`);
+      assert.equal(res.lint.score, 100, `${c.creative_id}/${platform} issues: ${JSON.stringify(res.lint.issues)}`);
+      if (c.expectGiftCode) {
+        assert.ok(res.gift_code.length > 0 && res.pinned_comment.includes(res.gift_code));
+      } else {
+        assert.equal(res.gift_code, '', `${c.creative_id}/${platform} must not fabricate biehuang gift codes`);
+      }
+      if (platform !== 'wx_channels') {
+        assert.ok(!res.pinned_comment.includes('左下角'), `${c.creative_id}/${platform} leaked 左下角`);
+      }
+    }
+  }
+});
