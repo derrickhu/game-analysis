@@ -22,6 +22,7 @@ import {
   message,
 } from 'antd';
 import {
+  ArrowLeftOutlined,
   CheckCircleFilled,
   CloseCircleFilled,
   CloudUploadOutlined,
@@ -49,6 +50,7 @@ import {
   type PublishingCodeBackfillRow,
   type PublishingCreativeRankRow,
   type PublishingDigestResponse,
+  type PublishingPortfolioResponse,
   type WxChannelsOverviewResponse,
   type WxCpsOverviewResponse,
 } from '../../shared/publishing';
@@ -57,6 +59,7 @@ import { PublishingChannelsAutoPanel } from '../components/PublishingChannelsAut
 import { PublishingCpsPanel } from '../components/PublishingCpsPanel';
 import { PublishingCreativeReviewPanel } from '../components/PublishingCreativeReviewPanel';
 import { PublishingExecutiveHero } from '../components/PublishingExecutiveHero';
+import { PublishingPortfolioPanel } from '../components/PublishingPortfolioPanel';
 import {
   PublishingDecisionCardsPanel,
   StudioMatrixConsolePanel,
@@ -107,6 +110,7 @@ function fmtCny(v: number | null | undefined): string {
 }
 
 export function PublishingPage() {
+  const [viewMode, setViewMode] = useState<'portfolio' | 'single'>('portfolio');
   const [gameKey, setGameKey] = useState<string>(() => {
     const preferred = ALL_GAMES.find((g) => g.gameKey === 'biehuang') || ALL_GAMES[0];
     return preferred?.gameKey || 'biehuang';
@@ -114,6 +118,7 @@ export function PublishingPage() {
   const [daysPreset, setDaysPreset] = useState<number>(30);
   const [customRange, setCustomRange] = useState<[Dayjs, Dayjs] | null>(null);
   const [loading, setLoading] = useState(false);
+  const [portfolioLoading, setPortfolioLoading] = useState(false);
   const [backfilling, setBackfilling] = useState(false);
 
   const [activeTab, setActiveTab] = useState<string>('cps_hub');
@@ -121,6 +126,7 @@ export function PublishingPage() {
   const [trafficSubTab, setTrafficSubTab] = useState<'channels' | 'codes' | 'costs'>('channels');
   const [matrixSubTab, setMatrixSubTab] = useState<'matrix' | 'creatives' | 'cards'>('matrix');
 
+  const [portfolio, setPortfolio] = useState<PublishingPortfolioResponse | null>(null);
   const [digest, setDigest] = useState<PublishingDigestResponse | null>(null);
   const [cpsOverview, setCpsOverview] = useState<WxCpsOverviewResponse | null>(null);
   const [channelsOverview, setChannelsOverview] = useState<WxChannelsOverviewResponse | null>(null);
@@ -156,6 +162,20 @@ export function PublishingPage() {
     return { from, to };
   }, [daysPreset, customRange]);
 
+  const loadPortfolio = useCallback(async () => {
+    setPortfolioLoading(true);
+    try {
+      const res = await fetchJson<PublishingPortfolioResponse>(
+        `/api/publishing/portfolio?from=${dateQuery.from}&to=${dateQuery.to}`,
+      );
+      setPortfolio(res);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '加载全公司发行总览失败');
+    } finally {
+      setPortfolioLoading(false);
+    }
+  }, [dateQuery.from, dateQuery.to]);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
@@ -188,8 +208,18 @@ export function PublishingPage() {
   }, [gameKey, dateQuery.from, dateQuery.to]);
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    if (viewMode === 'portfolio') {
+      void loadPortfolio();
+    } else {
+      void loadAll();
+    }
+  }, [viewMode, loadPortfolio, loadAll]);
+
+  const handleDrillGame = useCallback((targetGameKey: string, targetTab?: string) => {
+    setGameKey(targetGameKey);
+    if (targetTab) setActiveTab(targetTab);
+    setViewMode('single');
+  }, []);
 
   const handleRunBackfill = async (recomputeAttr: boolean) => {
     setBackfilling(true);
@@ -684,30 +714,48 @@ export function PublishingPage() {
               <Title level={4} style={{ margin: 0 }}>
                 全渠道发行中心
               </Title>
-              <Select
-                value={gameKey}
-                onChange={setGameKey}
-                style={{ width: 220 }}
-                showSearch
-                optionFilterProp="label"
-                options={ALL_GAMES.map((g) => ({
-                  value: g.gameKey,
-                  label: `${g.displayName} (${g.gameKey})`,
-                }))}
-                optionRender={(opt) => {
-                  const gk = String(opt.value);
-                  const g = ALL_GAMES.find((item) => item.gameKey === gk);
-                  return (
-                    <Space size={8}>
-                      <GameIcon gameKey={gk} name={g?.displayName || gk} className="pub-game-icon" />
-                      <span>{g?.displayName || gk}</span>
-                      <Text type="secondary" style={{ fontSize: 11 }}>
-                        {gk}
-                      </Text>
-                    </Space>
-                  );
-                }}
+              <Segmented
+                value={viewMode}
+                onChange={(val) => setViewMode(val as 'portfolio' | 'single')}
+                options={[
+                  { label: '🌐 全盘 15 游总览', value: 'portfolio' },
+                  { label: '🎮 单款游戏深挖', value: 'single' },
+                ]}
               />
+              {viewMode === 'single' && (
+                <>
+                  <Button
+                    icon={<ArrowLeftOutlined />}
+                    onClick={() => setViewMode('portfolio')}
+                  >
+                    返回全盘总览
+                  </Button>
+                  <Select
+                    value={gameKey}
+                    onChange={setGameKey}
+                    style={{ width: 220 }}
+                    showSearch
+                    optionFilterProp="label"
+                    options={ALL_GAMES.map((g) => ({
+                      value: g.gameKey,
+                      label: `${g.displayName} (${g.gameKey})`,
+                    }))}
+                    optionRender={(opt) => {
+                      const gk = String(opt.value);
+                      const g = ALL_GAMES.find((item) => item.gameKey === gk);
+                      return (
+                        <Space size={8}>
+                          <GameIcon gameKey={gk} name={g?.displayName || gk} className="pub-game-icon" />
+                          <span>{g?.displayName || gk}</span>
+                          <Text type="secondary" style={{ fontSize: 11 }}>
+                            {gk}
+                          </Text>
+                        </Space>
+                      );
+                    }}
+                  />
+                </>
+              )}
               <Segmented
                 value={customRange ? 'custom' : daysPreset}
                 onChange={(val) => {
@@ -734,25 +782,33 @@ export function PublishingPage() {
           </Col>
           <Col>
             <Space wrap>
+              {viewMode === 'single' && (
+                <>
+                  <Button
+                    type="primary"
+                    ghost
+                    icon={<ExportOutlined />}
+                    href={`https://726f-rosa-env-d7grf78r5dbd37323-1414200063.tcb.qcloud.la/publishing/review/${encodeURIComponent(gameKey)}/index.html`}
+                    target="_blank"
+                  >
+                    高清素材审阅大厅
+                  </Button>
+                  <Tooltip title="基于最新埋点重新执行四轨归因与 7 天口令码防串账反向染色">
+                    <Button
+                      icon={<SyncOutlined spin={backfilling} />}
+                      loading={backfilling}
+                      onClick={() => void handleRunBackfill(true)}
+                    >
+                      重算归因 & 口令码染色
+                    </Button>
+                  </Tooltip>
+                </>
+              )}
               <Button
-                type="primary"
-                ghost
-                icon={<ExportOutlined />}
-                href={`https://726f-rosa-env-d7grf78r5dbd37323-1414200063.tcb.qcloud.la/publishing/review/${encodeURIComponent(gameKey)}/index.html`}
-                target="_blank"
+                icon={<ReloadOutlined />}
+                loading={viewMode === 'portfolio' ? portfolioLoading : loading}
+                onClick={() => void (viewMode === 'portfolio' ? loadPortfolio() : loadAll())}
               >
-                高清素材审阅大厅
-              </Button>
-              <Tooltip title="基于最新埋点重新执行四轨归因与 7 天口令码防串账反向染色">
-                <Button
-                  icon={<SyncOutlined spin={backfilling} />}
-                  loading={backfilling}
-                  onClick={() => void handleRunBackfill(true)}
-                >
-                  重算归因 & 口令码染色
-                </Button>
-              </Tooltip>
-              <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void loadAll()}>
                 刷新
               </Button>
             </Space>
@@ -760,28 +816,36 @@ export function PublishingPage() {
         </Row>
       </Card>
 
-      {/* 5 秒看懂发行驾驶舱（AI 体检 + 白话北极星 KPI + 双栏交互图表） */}
-      <PublishingExecutiveHero
-        gameName={ALL_GAMES.find((g) => g.gameKey === gameKey)?.displayName || gameKey}
-        digest={digest}
-        cps={cpsOverview}
-        channels={channelsOverview}
-        loading={loading}
-        dateRangeLabel={`${dateQuery.from} ~ ${dateQuery.to}`}
-        onJumpTab={(tabKey) => setActiveTab(tabKey)}
-      />
-
-      {digest?.meta.data_source === 'analytics_fallback' && (
-        <Alert
-          type="info"
-          showIcon
-          message="当前游戏暂无 user_attribution 历史归因记录，已自动按 analytics_user_daily 展示新增大盘"
-          description="点击右上角「重算归因 & 口令码染色」即可按四轨协议（gdt_vid / UTM / 微信 scene 语义字典 / 口令码）完成归因拆解。"
+      {viewMode === 'portfolio' ? (
+        <PublishingPortfolioPanel
+          portfolio={portfolio}
+          loading={portfolioLoading}
+          onDrillGame={handleDrillGame}
         />
-      )}
+      ) : (
+        <>
+          {/* 5 秒看懂发行驾驶舱（AI 体检 + 白话北极星 KPI + 双栏交互图表） */}
+          <PublishingExecutiveHero
+            gameName={ALL_GAMES.find((g) => g.gameKey === gameKey)?.displayName || gameKey}
+            digest={digest}
+            cps={cpsOverview}
+            channels={channelsOverview}
+            loading={loading}
+            dateRangeLabel={`${dateQuery.from} ~ ${dateQuery.to}`}
+            onJumpTab={(tabKey) => setActiveTab(tabKey)}
+          />
 
-      {/* 四大闭环主工作台 */}
-      <Card>
+          {digest?.meta.data_source === 'analytics_fallback' && (
+            <Alert
+              type="info"
+              showIcon
+              message="当前游戏暂无 user_attribution 历史归因记录，已自动按 analytics_user_daily 展示新增大盘"
+              description="点击右上角「重算归因 & 口令码染色」即可按四轨协议（gdt_vid / UTM / 微信 scene 语义字典 / 口令码）完成归因拆解。"
+            />
+          )}
+
+          {/* 四大闭环主工作台 */}
+          <Card>
         <Tabs
           activeKey={activeTab}
           onChange={setActiveTab}
@@ -1068,6 +1132,8 @@ export function PublishingPage() {
           ]}
         />
       </Card>
+        </>
+      )}
 
       {/* Modal 1: 登记单条创意基因 */}
       <Modal

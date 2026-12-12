@@ -9,6 +9,7 @@ import {
   deletePromoCreative,
   getOcpxGateStatus,
   getPublishingDigest,
+  getPublishingPortfolioOverview,
   getStudioMatrixOverview,
   insertChannelCosts,
   listChannelCosts,
@@ -68,6 +69,27 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
     ),
     scenes: WECHAT_SCENE_MAP,
   }));
+
+  // 0.5) 全公司 15 游发行大盘总览（老板视角默认入口：一次汇总全公司新增/活跃/实结收入/每百名新客产值/CPS/渠道结构）
+  app.get('/api/publishing/portfolio', async (request, reply) => {
+    const q = (request.query || {}) as {
+      from?: string;
+      to?: string;
+      days?: string;
+    };
+    try {
+      return await getPublishingPortfolioOverview({
+        fromDate: q.from,
+        toDate: q.to,
+        days: q.days ? Number(q.days) : undefined,
+      });
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
 
   // 1) 全渠道发行总账（7 大渠道组 Blended ROAS + 创意基因排行 + 口令码染色 + oCPX 门禁）
   app.get('/api/publishing/digest', async (request, reply) => {

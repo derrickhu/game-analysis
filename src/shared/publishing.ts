@@ -778,3 +778,133 @@ export interface WxCpsOverviewResponse {
   };
   insights: WxCpsInsightItem[];
 }
+
+// ── 全公司 15 游发行大盘总览（老板视角默认首页，GET /api/publishing/portfolio）───
+
+export type PortfolioExposureVerdict = 'scale_now' | 'fix_monetization' | 'cold_start' | 'watch';
+
+export interface PublishingPortfolioGameRow {
+  game_key: string;
+  display_name: string;
+  galaxy: StudioGalaxyId;
+  galaxy_label: string;
+  wechat_app_id: string;
+  new_users: number;
+  prev_new_users: number;
+  new_users_delta_pct: number | null;
+  avg_daily_new: number;
+  active_users: number;
+  d1_cohort_users: number;
+  d1_retained_users: number;
+  d1_retention_rate: number | null;
+  ad_show_cnt: number;
+  share_cnt: number;
+  wechat_revenue_cny: number;
+  douyin_revenue_cny: number;
+  real_revenue_cny: number;
+  estimated_revenue_cny: number;
+  total_revenue_cny: number;
+  revenue_source: 'real' | 'estimated' | 'none';
+  /** 每 100 名新客赚多少钱（大白话盈利效率：窗口总收入 ÷ 窗口新增 × 100，样本 < 5 记 null） */
+  rev_per_100_new_cny: number | null;
+  /** 纯新客群组估算每 100 名新客广告变现（辅助验证新客变现力） */
+  cohort_est_per_100_new_cny: number | null;
+  total_cost_cny: number;
+  cps_enabled: boolean;
+  cps_pending_tomorrow: boolean;
+  cps_effective_from: string;
+  cps_new_users: number;
+  cps_revenue_cny: number;
+  cps_sv_plays: number;
+  dominant_channel_group: ChannelGroup;
+  dominant_channel_label: string;
+  dominant_channel_share: number | null;
+  pending_video_reviews: number;
+  active_outbound_matrix_rules: number;
+  active_inbound_matrix_rules: number;
+  exposure_verdict: PortfolioExposureVerdict;
+  verdict_label: string;
+  verdict_reason: string;
+}
+
+export interface PublishingPortfolioDailyPoint {
+  date_key: string;
+  new_users: number;
+  active_users: number;
+  wechat_revenue_cny: number;
+  douyin_revenue_cny: number;
+  real_revenue_cny: number;
+  total_cost_cny: number;
+}
+
+export interface PublishingPortfolioChannelRow {
+  channel_group: ChannelGroup;
+  label: string;
+  short_label: string;
+  color: string;
+  new_users: number;
+  share_pct: number;
+  cost_cny: number;
+}
+
+export interface PublishingPortfolioActionItem {
+  level: 'success' | 'warning' | 'info';
+  tag: string;
+  title: string;
+  detail: string;
+  target_game_key?: string;
+  target_tab?: string;
+}
+
+export interface PublishingPortfolioResponse {
+  ok: true;
+  from_date: string;
+  to_date: string;
+  window_days: number;
+  generated_at: number;
+  summary: {
+    total_games: number;
+    active_games: number;
+    total_new_users: number;
+    prev_total_new_users: number;
+    new_users_delta_pct: number | null;
+    avg_daily_new: number;
+    total_active_users: number;
+    weighted_d1_retention: number | null;
+    total_share_cnt: number;
+    wechat_revenue_cny: number;
+    douyin_revenue_cny: number;
+    real_revenue_cny: number;
+    estimated_revenue_cny: number;
+    total_revenue_cny: number;
+    avg_rev_per_100_new_cny: number | null;
+    total_cost_cny: number;
+    paid_ad_spend_cny: number;
+    ledger_cost_cny: number;
+    blended_roas: number | null;
+    blended_roas_with_incentive: number | null;
+    cps_enabled_games: number;
+    cps_active_games: number;
+    cps_new_users: number;
+    cps_revenue_cny: number;
+    cps_sv_plays: number;
+    official_account_alive: boolean;
+    official_fans_count: number;
+    official_feeds_count: number;
+    official_video_plays: number;
+    pending_video_reviews: number;
+    active_matrix_rules: number;
+    scale_now_count: number;
+    fix_monetization_count: number;
+    cold_start_count: number;
+  };
+  headline: {
+    type: 'success' | 'info' | 'warning';
+    title: string;
+    detail: string;
+  };
+  executive_actions: PublishingPortfolioActionItem[];
+  daily_series: PublishingPortfolioDailyPoint[];
+  channel_breakdown: PublishingPortfolioChannelRow[];
+  games: PublishingPortfolioGameRow[];
+}
