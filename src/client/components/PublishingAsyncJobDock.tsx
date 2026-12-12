@@ -21,6 +21,7 @@ const { Text } = Typography;
 const PLATFORM_ACCENT: Record<PublisherPlatform, string> = {
   wx_channels: '#22c55e',
   douyin: '#a855f7',
+  kuaishou: '#ff4906',
   xiaohongshu: '#fb7185',
   bilibili: '#38bdf8',
 };

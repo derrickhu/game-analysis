@@ -11,6 +11,7 @@ import {
   Space,
   Statistic,
   Table,
+  Tabs,
   Tag,
   Tooltip,
   Typography,
@@ -19,22 +20,28 @@ import {
   ArrowDownOutlined,
   ArrowRightOutlined,
   ArrowUpOutlined,
+  ClockCircleOutlined,
   CompassOutlined,
   FireOutlined,
   FundOutlined,
   QuestionCircleOutlined,
   RocketOutlined,
+  SearchOutlined,
   TeamOutlined,
   ThunderboltOutlined,
   VideoCameraOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
+import dayjs from 'dayjs';
 
 import {
   CHANNEL_GROUP_META,
+  PUBLISHER_PLATFORM_META,
   type PortfolioExposureVerdict,
+  type PublishingGamePulse48hRow,
   type PublishingPortfolioGameRow,
   type PublishingPortfolioResponse,
+  type PublishingRecentPostRow,
 } from '../../shared/publishing';
 import { AnalyticsChart } from './AnalyticsChart';
 import { GameIcon } from './GameIcon';
@@ -106,8 +113,10 @@ function fmtDelta(v: number | null | undefined) {
  */
 export function PublishingPortfolioPanel({ portfolio, loading, onDrillGame }: Props) {
   const [verdictFilter, setVerdictFilter] = useState<'all' | PortfolioExposureVerdict>('all');
+  const [sourceViewMode, setSourceViewMode] = useState<'granular' | 'group'>('granular');
 
   const s = portfolio?.summary;
+  const pulse = portfolio?.realtime_pulse;
   const games = portfolio?.games || [];
 
   const filteredGames = useMemo(() => {
@@ -117,6 +126,295 @@ export function PublishingPortfolioPanel({ portfolio, loading, onDrillGame }: Pr
 
   const totalContentPlays = (s?.official_video_plays ?? 0) + (s?.cps_sv_plays ?? 0);
   const isPureFree = (s?.total_cost_cny ?? 0) <= 0;
+
+  // 近 48h 按小时新增 & 微信主动搜一搜转化脉冲图
+  const hourlyPulseOption = useMemo(() => {
+    const rows = pulse?.hourly_series || [];
+    if (!rows.length) return null;
+    return {
+      tooltip: {
+        trigger: 'axis',
+        axisPointer: { type: 'cross' },
+        formatter: (params: Array<{ dataIndex: number }>) => {
+          const r = rows[params?.[0]?.dataIndex ?? 0];
+          if (!r) return '';
+          return [
+            `<strong>${r.label} (${r.hour_key})</strong>`,
+            `全游新增：<b>${r.new_users} 人</b>`,
+            `🔍 主动搜一搜：<b>${r.wx_search_users} 人</b>`,
+            `🎬 视频号/口令：<b>${r.creator_or_code_users} 人</b>`,
+            `🤝 CPS/矩阵：<b>${r.cps_matrix_users} 人</b>`,
+          ].join('<br/>');
+        },
+      },
+      legend: { top: 0, data: ['每小时全游新增', '🔍 主动搜一搜', '🎬 视频号/口令'] },
+      grid: { left: 42, right: 24, top: 34, bottom: 28 },
+      xAxis: {
+        type: 'category',
+        data: rows.map((r) => r.label),
+        axisLabel: { fontSize: 10, interval: Math.max(1, Math.floor(rows.length / 10)) },
+      },
+      yAxis: { type: 'value', minInterval: 1 },
+      series: [
+        {
+          name: '每小时全游新增',
+          type: 'bar',
+          barMaxWidth: 16,
+          itemStyle: { borderRadius: [4, 4, 0, 0], color: 'rgba(59, 130, 246, 0.72)' },
+          data: rows.map((r) => r.new_users),
+        },
+        {
+          name: '🔍 主动搜一搜',
+          type: 'line',
+          smooth: true,
+          symbolSize: 6,
+          lineStyle: { width: 2.5, color: '#10b981' },
+          itemStyle: { color: '#10b981' },
+          data: rows.map((r) => r.wx_search_users),
+        },
+        {
+          name: '🎬 视频号/口令',
+          type: 'line',
+          smooth: true,
+          symbolSize: 5,
+          lineStyle: { width: 2, color: '#8b5cf6' },
+          itemStyle: { color: '#8b5cf6' },
+          data: rows.map((r) => r.creator_or_code_users),
+        },
+      ],
+    };
+  }, [pulse?.hourly_series]);
+
+  // 右图：所选窗口 10 维细分新客来源（独立拆出「主动搜一搜」「视频号/口令」「扫码」「缺scene」）
+  const granularSourceOption = useMemo(() => {
+    const rows = [...(portfolio?.granular_sources || [])]
+      .filter((r) => r.new_users > 0)
+      .sort((a, b) => a.new_users - b.new_users);
+    if (!rows.length) return null;
+    return {
+      tooltip: {
+        trigger: 'axis',
+        axisPointer: { type: 'shadow' },
+        formatter: (params: Array<{ dataIndex: number }>) => {
+          const r = rows[params?.[0]?.dataIndex ?? 0];
+          if (!r) return '';
+          const topHtml = r.top_games.length
+            ? `<div style="margin-top:4px;color:#94a3b8">主要流入：${r.top_games
+                .map((g) => `${g.display_name}(${g.users}人)`)
+                .join('、')}</div>`
+            : '';
+          return [
+            `<strong>${r.label}</strong>`,
+            `<span style="color:#64748b">${r.description}</span>`,
+            `新增玩家：<b>${r.new_users.toLocaleString()} 人</b>（占比 ${(r.share_pct * 100).toFixed(1)}%）`,
+            topHtml,
+          ].join('<br/>');
+        },
+      },
+      grid: { left: 112, right: 86, top: 10, bottom: 22 },
+      xAxis: { type: 'value', minInterval: 1 },
+      yAxis: {
+        type: 'category',
+        data: rows.map((r) => r.short_label),
+        axisLabel: { fontSize: 12 },
+      },
+      series: [
+        {
+          name: '细分来源新增',
+          type: 'bar',
+          barMaxWidth: 20,
+          label: {
+            show: true,
+            position: 'right',
+            fontSize: 11,
+            formatter: (p: { dataIndex: number }) => {
+              const row = rows[p.dataIndex];
+              if (!row) return '';
+              return `${row.new_users.toLocaleString()}人 (${(row.share_pct * 100).toFixed(0)}%)`;
+            },
+          },
+          data: rows.map((r) => ({
+            value: r.new_users,
+            itemStyle: { borderRadius: [0, 6, 6, 0], color: r.color || '#3b82f6' },
+          })),
+        },
+      ],
+    };
+  }, [portfolio?.granular_sources]);
+
+  const pulseGameCols: ColumnsType<PublishingGamePulse48hRow> = [
+    {
+      title: '游戏',
+      dataIndex: 'display_name',
+      width: 150,
+      render: (_, r) => (
+        <Space size={6}>
+          <GameIcon gameKey={r.game_key} name={r.display_name} className="pub-game-icon" />
+          <Text strong>{r.display_name}</Text>
+        </Space>
+      ),
+    },
+    {
+      title: '今日新增(实时)',
+      dataIndex: 'today_new',
+      width: 115,
+      align: 'right',
+      sorter: (a, b) => a.today_new - b.today_new,
+      render: (v: number) => (
+        <Text strong style={{ color: v > 0 ? '#38bdf8' : undefined }}>
+          {v} 人
+        </Text>
+      ),
+    },
+    {
+      title: '昨日新增',
+      dataIndex: 'yesterday_new',
+      width: 92,
+      align: 'right',
+      sorter: (a, b) => a.yesterday_new - b.yesterday_new,
+      render: (v: number) => `${v} 人`,
+    },
+    {
+      title: '🔍 主动搜一搜(今/昨)',
+      key: 'wx_search',
+      width: 150,
+      align: 'right',
+      sorter: (a, b) => a.today_wx_search + a.yesterday_wx_search - (b.today_wx_search + b.yesterday_wx_search),
+      render: (_, r) => (
+        <Text strong style={{ color: r.today_wx_search + r.yesterday_wx_search > 0 ? '#10b981' : undefined }}>
+          今 {r.today_wx_search} / 昨 {r.yesterday_wx_search}
+        </Text>
+      ),
+    },
+    {
+      title: '48h 口令/CPS/矩阵',
+      key: 'channels_48h',
+      width: 168,
+      render: (_, r) => (
+        <Space size={4} wrap>
+          {r.code_or_creator_48h > 0 && <Tag color="purple">口令/视频号 {r.code_or_creator_48h}</Tag>}
+          {r.cps_48h > 0 && <Tag color="gold">CPS {r.cps_48h}</Tag>}
+          {r.matrix_48h > 0 && <Tag color="cyan">矩阵 {r.matrix_48h}</Tag>}
+          {r.code_or_creator_48h === 0 && r.cps_48h === 0 && r.matrix_48h === 0 && (
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              —
+            </Text>
+          )}
+        </Space>
+      ),
+    },
+    {
+      title: '48h 最大细分来源',
+      dataIndex: 'top_source_label',
+      width: 136,
+      render: (v: string, r) => (
+        <Space size={4}>
+          <Text style={{ fontSize: 12 }}>{v}</Text>
+          {r.missing_scene_48h > 0 && (
+            <Tooltip title={`近 48h 有 ${r.missing_scene_48h} 名新客未上报 launch_scene`}>
+              <Tag color="default" style={{ fontSize: 10, margin: 0 }}>
+                缺scene {r.missing_scene_48h}
+              </Tag>
+            </Tooltip>
+          )}
+        </Space>
+      ),
+    },
+    {
+      title: '今估收 / 昨实结(T+1)',
+      key: 'rev_48h',
+      width: 152,
+      align: 'right',
+      render: (_, r) => (
+        <Text style={{ fontSize: 12 }}>
+          估 ¥{r.est_rev_today_cny.toFixed(2)} /{' '}
+          <Text strong style={{ color: r.real_rev_yesterday_cny > 0 ? '#10b981' : undefined }}>
+            实 ¥{r.real_rev_yesterday_cny.toFixed(2)}
+          </Text>
+        </Text>
+      ),
+    },
+  ];
+
+  const recentPostCols: ColumnsType<PublishingRecentPostRow> = [
+    {
+      title: '平台与账号',
+      key: 'plat',
+      width: 150,
+      render: (_, r) => {
+        const meta = PUBLISHER_PLATFORM_META[r.platform];
+        return (
+          <Space size={6}>
+            <Tag color={meta?.tagColor || 'blue'} style={{ margin: 0 }}>
+              {meta?.shortLabel || r.platform}
+            </Tag>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              {r.account_nickname}
+            </Text>
+          </Space>
+        );
+      },
+    },
+    {
+      title: '近期已发作品',
+      dataIndex: 'title',
+      ellipsis: true,
+      render: (t: string, r) => (
+        <div>
+          <Text strong style={{ fontSize: 12 }}>{t || r.feed_id}</Text>
+          <div>
+            <Text type="secondary" style={{ fontSize: 11 }}>
+              {r.create_time > 0 ? dayjs(r.create_time).format('MM-DD HH:mm') : '—'} · {r.status_label}
+            </Text>
+          </div>
+        </div>
+      ),
+    },
+    {
+      title: '播放 / 赞 / 评',
+      key: 'stats',
+      width: 135,
+      align: 'right',
+      render: (_, r) => (
+        <Text style={{ fontSize: 12 }}>
+          <b>{r.play_count.toLocaleString()}</b> / {r.like_count} / {r.comment_count}
+        </Text>
+      ),
+    },
+    {
+      title: '关联游戏',
+      dataIndex: 'inferred_game_name',
+      width: 125,
+      render: (name: string, r) =>
+        r.inferred_game_key ? (
+          <Button
+            type="link"
+            size="small"
+            style={{ padding: 0 }}
+            onClick={() => onDrillGame(r.inferred_game_key)}
+          >
+            {name}
+          </Button>
+        ) : (
+          <Text type="secondary">待识别</Text>
+        ),
+    },
+    {
+      title: '该游 48h 搜一搜 / 总新增',
+      key: 'conv',
+      width: 165,
+      align: 'right',
+      render: (_, r) =>
+        r.inferred_game_key ? (
+          <Text style={{ fontSize: 12 }}>
+            🔍 <b style={{ color: '#10b981' }}>{r.game_wx_search_48h}</b> / 总{' '}
+            <b>{r.game_new_48h}</b> 人
+          </Text>
+        ) : (
+          <Text type="secondary">—</Text>
+        ),
+    },
+  ];
 
   // 左图：全公司 15 游每日新增玩家 vs 每日实结收入（双轴趋势）
   const dailyTrendOption = useMemo(() => {
@@ -469,9 +767,207 @@ export function PublishingPortfolioPanel({ portfolio, loading, onDrillGame }: Pr
   ];
 
   const topScaleGame = games.find((g) => g.exposure_verdict === 'scale_now') || games[0];
+  const lastSyncLabel = pulse?.last_event_ts
+    ? dayjs(pulse.last_event_ts).format('MM-DD HH:mm')
+    : '等待同步';
+  const todaySameHourDelta =
+    pulse && pulse.yesterday_same_hour_new_users >= 3
+      ? (pulse.today_new_users - pulse.yesterday_same_hour_new_users) /
+        pulse.yesterday_same_hour_new_users
+      : null;
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      {/* 0) ⚡ 准实时发片转化脉搏驾驶舱（永远锚定今天 + 昨天 48h，不受 30 天均值稀释） */}
+      {pulse && (
+        <Card
+          size="small"
+          style={{
+            borderColor: 'rgba(16, 185, 129, 0.35)',
+            background: 'linear-gradient(135deg, rgba(16, 185, 129, 0.08), rgba(15, 23, 42, 0.92))',
+          }}
+          title={
+            <Space wrap>
+              <ThunderboltOutlined style={{ color: '#10b981' }} />
+              <Title level={5} style={{ margin: 0 }}>
+                今日 / 近 48h 实时新客与发片转化脉搏
+              </Title>
+              <Tag color="green" icon={<ClockCircleOutlined />}>
+                最新事件 {lastSyncLabel}（5分钟拉取 · 15分钟归因）
+              </Tag>
+              {pulse.scene_coverage_48h !== null && (
+                <Tooltip title={`近 48h 共 ${pulse.total_users_48h} 名新客，其中 ${pulse.missing_scene_users_48h} 人缺少 launch_scene`}>
+                  <Tag color={pulse.scene_coverage_48h >= 0.85 ? 'cyan' : 'orange'}>
+                    场景识别率 {(pulse.scene_coverage_48h * 100).toFixed(0)}%
+                  </Tag>
+                </Tooltip>
+              )}
+            </Space>
+          }
+          extra={
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              发片后 15 分钟看「搜一搜/口令」脉冲 · 次日 09:00 看流量主实结
+            </Text>
+          }
+        >
+          <Row gutter={[12, 12]}>
+            <Col xs={12} sm={12} lg={6}>
+              <Card size="small" style={{ background: 'rgba(17, 25, 45, 0.78)' }}>
+                <Statistic
+                  title={`今日全游新增（${pulse.today_date.slice(5)} 00:00~${String(pulse.current_hour_cst).padStart(2, '0')}:59）`}
+                  value={pulse.today_new_users}
+                  suffix="人"
+                  valueStyle={{ color: '#38bdf8' }}
+                />
+                <Space size={8} style={{ marginTop: 4 }} wrap>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    昨同时段 {pulse.yesterday_same_hour_new_users} 人 · 昨全天 {pulse.yesterday_full_new_users} 人
+                  </Text>
+                  {fmtDelta(todaySameHourDelta)}
+                </Space>
+              </Card>
+            </Col>
+            <Col xs={12} sm={12} lg={6}>
+              <Card size="small" style={{ background: 'rgba(17, 25, 45, 0.78)', borderColor: 'rgba(16, 185, 129, 0.35)' }}>
+                <Statistic
+                  title={
+                    <Tooltip title="发完抖音/小红书/B站/快手视频后，玩家去微信主动搜索游戏名进入的人数（scene 1005/1006/1042/1053/1106），是最直接的实时转化风向标">
+                      <span>
+                        🔍 微信主动搜一搜（今 / 昨） <QuestionCircleOutlined />
+                      </span>
+                    </Tooltip>
+                  }
+                  value={pulse.today_wx_search_users}
+                  prefix={<SearchOutlined style={{ color: '#10b981' }} />}
+                  suffix={`/ 昨 ${pulse.yesterday_wx_search_users} 人`}
+                  valueStyle={{ color: '#10b981' }}
+                />
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  发完短视频后直接看此项是否拉升
+                </Text>
+              </Card>
+            </Col>
+            <Col xs={12} sm={12} lg={6}>
+              <Card size="small" style={{ background: 'rgba(17, 25, 45, 0.78)' }}>
+                <Statistic
+                  title="🎬 视频号/口令精准染色（今 / 昨）"
+                  value={pulse.today_creator_or_code_users}
+                  suffix={`/ 昨 ${pulse.yesterday_creator_or_code_users} 人`}
+                  valueStyle={{ color: '#a78bfa' }}
+                />
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  今日活跃 {pulse.today_active_users} 人 · 昨日活跃 {pulse.yesterday_active_users} 人
+                </Text>
+              </Card>
+            </Col>
+            <Col xs={12} sm={12} lg={6}>
+              <Card size="small" style={{ background: 'rgba(17, 25, 45, 0.78)' }}>
+                <Statistic
+                  title="💰 昨日实结(T+1) / 今日实时估收"
+                  value={pulse.yesterday_real_rev_cny}
+                  precision={2}
+                  prefix="¥"
+                  valueStyle={{ color: '#10b981' }}
+                />
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  今日实时估算广告 ¥{pulse.today_estimated_rev_cny.toFixed(2)}
+                </Text>
+              </Card>
+            </Col>
+          </Row>
+
+          <Row gutter={[12, 12]} style={{ marginTop: 12 }}>
+            <Col xs={24} lg={14}>
+              <Card
+                size="small"
+                title="⏱️ 近 48 小时按小时新增 & 微信主动搜一搜脉冲（发片后几点起量一眼可见）"
+                style={{ background: 'rgba(15, 23, 42, 0.65)' }}
+              >
+                {hourlyPulseOption ? (
+                  <AnalyticsChart option={hourlyPulseOption} height={220} />
+                ) : (
+                  <Empty description="近 48h 暂无按小时新增数据" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+                )}
+              </Card>
+            </Col>
+            <Col xs={24} lg={10}>
+              <Card
+                size="small"
+                title={
+                  <Space size={6}>
+                    <CompassOutlined />
+                    <span>新客从哪来（{portfolio?.from_date} ~ {portfolio?.to_date}）</span>
+                  </Space>
+                }
+                extra={
+                  <Segmented
+                    size="small"
+                    value={sourceViewMode}
+                    onChange={(v) => setSourceViewMode(v as 'granular' | 'group')}
+                    options={[
+                      { label: '细分10源', value: 'granular' },
+                      { label: '7大渠道', value: 'group' },
+                    ]}
+                  />
+                }
+                style={{ background: 'rgba(15, 23, 42, 0.65)' }}
+              >
+                {sourceViewMode === 'granular' ? (
+                  granularSourceOption ? (
+                    <AnalyticsChart option={granularSourceOption} height={220} />
+                  ) : (
+                    <Empty description="所选窗口暂无细分来源数据" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+                  )
+                ) : channelChartOption ? (
+                  <AnalyticsChart option={channelChartOption} height={220} />
+                ) : (
+                  <Empty description="所选窗口暂无渠道来源数据" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+                )}
+              </Card>
+            </Col>
+          </Row>
+
+          <Tabs
+            size="small"
+            style={{ marginTop: 10 }}
+            items={[
+              {
+                key: 'games_48h',
+                label: `🎮 分游戏今/昨实时转化明细 (${pulse.game_pulse_48h.length}款活跃)`,
+                children: (
+                  <Table
+                    rowKey="game_key"
+                    size="small"
+                    columns={pulseGameCols}
+                    dataSource={pulse.game_pulse_48h}
+                    pagination={false}
+                    scroll={{ x: 960 }}
+                    onRow={(record) => ({
+                      onClick: () => onDrillGame(record.game_key),
+                      style: { cursor: 'pointer' },
+                    })}
+                  />
+                ),
+              },
+              {
+                key: 'posts_48h',
+                label: `📺 近 7 天五平台发片播放 ↔ 同期搜一搜转化 (${pulse.recent_posts_48h.length}条)`,
+                children: (
+                  <Table
+                    rowKey={(r) => `${r.platform}_${r.feed_id || r.title}`}
+                    size="small"
+                    columns={recentPostCols}
+                    dataSource={pulse.recent_posts_48h}
+                    pagination={{ pageSize: 8, hideOnSinglePage: true }}
+                    scroll={{ x: 820 }}
+                  />
+                ),
+              },
+            ]}
+          />
+        </Card>
+      )}
+
       {/* 1) 全公司一句话白话诊断 + 今日最该干的 3 件获曝光动作 */}
       {portfolio?.headline && (
         <Alert
@@ -784,10 +1280,10 @@ export function PublishingPortfolioPanel({ portfolio, loading, onDrillGame }: Pr
             <Card size="small" style={{ height: '100%', background: 'rgba(17, 25, 45, 0.82)', borderColor: 'rgba(168, 85, 247, 0.28)' }}>
               <Space direction="vertical" size={6} style={{ width: '100%' }}>
                 <Tag color="purple" style={{ width: 'fit-content' }}>王牌 2 · 短视频赛马</Tag>
-                <Text strong>一鱼四吃（视频号/抖音/小红书/B站）</Text>
+                <Text strong>一鱼五吃（视频号/抖音/快手/小红书/B站）</Text>
                 <Text type="secondary" style={{ fontSize: 12 }}>
                   官号已发 <b>{s?.official_feeds_count ?? 0} 条</b>（播放 <b>{(s?.official_video_plays ?? 0).toLocaleString()}</b>），待审核成片{' '}
-                  <b>{s?.pending_video_reviews ?? 0} 条</b>；同片 4 平台分发 + 挂直链/口令码。
+                  <b>{s?.pending_video_reviews ?? 0} 条</b>；同片 5 平台分发 + 挂直链/口令码。
                 </Text>
                 <Button
                   size="small"
@@ -795,7 +1291,7 @@ export function PublishingPortfolioPanel({ portfolio, loading, onDrillGame }: Pr
                   style={{ padding: 0 }}
                   onClick={() => onDrillGame(topScaleGame?.game_key || 'biehuang', 'official_studio')}
                 >
-                  去四平台自动发片 →
+                  去五平台自动发片 →
                 </Button>
               </Space>
             </Card>

@@ -388,7 +388,7 @@ export function PublishingCreativeReviewPanel({ gameKey, creatives, onUpdated }:
                           </Button>
                           <Popconfirm
                             title={`确认彻底删除「${item.title || item.creative_id}」？`}
-                            description="审核不通过可直接删除：将同时从素材库与四平台发片矩阵中移除（不影响已发布到第三方平台的作品）。"
+                            description="审核不通过可直接删除：将同时从素材库与五平台发片矩阵中移除（不影响已发布到第三方平台的作品）。"
                             okText="确认删除"
                             cancelText="取消"
                             okButtonProps={{ danger: true }}

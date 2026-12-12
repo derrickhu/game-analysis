@@ -246,6 +246,150 @@ export function classifyChannelGroup(input: {
   return 'organic_other';
 }
 
+// ── 发行实时转化细分流量来源（把「主动搜一搜」和「扫码/口令/缺scene」从大桶里拆出来） ──
+
+export type GranularTrafficSourceKey =
+  | 'wx_search'
+  | 'creator_and_code'
+  | 'cps_partner'
+  | 'studio_matrix'
+  | 'wx_game_pool'
+  | 'wx_qrcode'
+  | 'social_viral'
+  | 'paid_ua'
+  | 'revisit_bar'
+  | 'unknown_missing_scene';
+
+export const GRANULAR_SOURCE_ORDER: GranularTrafficSourceKey[] = [
+  'wx_search',
+  'creator_and_code',
+  'cps_partner',
+  'studio_matrix',
+  'wx_game_pool',
+  'wx_qrcode',
+  'social_viral',
+  'paid_ua',
+  'revisit_bar',
+  'unknown_missing_scene',
+];
+
+export const GRANULAR_SOURCE_META: Record<
+  GranularTrafficSourceKey,
+  { label: string; shortLabel: string; color: string; description: string; highlight?: boolean }
+> = {
+  wx_search: {
+    label: '微信/抖音主动搜一搜',
+    shortLabel: '🔍 主动搜一搜',
+    color: '#10B981',
+    description: '玩家看完短视频/口碑推荐后主动在微信顶部/搜一搜检索游戏名进入（scene 1005/1006/1042/1053/1106）',
+    highlight: true,
+  },
+  creator_and_code: {
+    label: '视频号挂链 / 达人 / 专属口令',
+    shortLabel: '🎬 视频号/口令',
+    color: '#8B5CF6',
+    description: '视频号直挂小游戏、抖音/小红书/B站/快手专属口令码反向染色、公众号跳转',
+    highlight: true,
+  },
+  cps_partner: {
+    label: 'CPS 联运与生态互跳',
+    shortLabel: '🤝 CPS/互跳',
+    color: '#F59E0B',
+    description: '微信 CPS 推荐组件、第三方分销、其他小程序/App 跳转',
+  },
+  studio_matrix: {
+    label: '工作室跨游矩阵互推',
+    shortLabel: '🔁 矩阵互推',
+    color: '#14B8A6',
+    description: '工作室自有 15 款小游戏互推浮窗/任务墙导流',
+  },
+  wx_game_pool: {
+    label: '微信官方推广池与游戏中心',
+    shortLabel: '🎯 官方推荐池',
+    color: '#06B6D4',
+    description: '微信发现流推荐卡片、游戏中心、游戏圈官方自然分配',
+  },
+  wx_qrcode: {
+    label: '扫码 / 识别小程序码',
+    shortLabel: '📱 扫码进游',
+    color: '#6366F1',
+    description: '线下/海报/评论区二维码与小程序码识别进入（scene 1011-1013/1047-1049）',
+  },
+  social_viral: {
+    label: '好友单聊/群聊/朋友圈裂变',
+    shortLabel: '💬 好友分享',
+    color: '#EC4899',
+    description: '战败求助卡、炫耀战绩卡、朋友圈单页打开',
+  },
+  paid_ua: {
+    label: '付费买量广告',
+    shortLabel: '💰 付费买量',
+    color: '#2563EB',
+    description: '腾讯广告朋友圈/视频号/优量汇、巨量引擎付费投放',
+  },
+  revisit_bar: {
+    label: '下拉最近使用 / 发现页 / 桌面复访',
+    shortLabel: '📌 入口复访',
+    color: '#94A3B8',
+    description: '微信下拉最近使用、我的小程序、发现栏入口、抖音侧边栏、开发测试入口',
+  },
+  unknown_missing_scene: {
+    label: '未上报 scene / 未知自然量',
+    shortLabel: '❓ 缺scene自然',
+    color: '#CBD5E1',
+    description: '老版 SDK 未上报 launch_scene 或无任何归因参数的自然新客',
+  },
+};
+
+const SEARCH_SCENES = new Set(['1005', '1006', '1027', '1042', '1053', '1106', '021043']);
+const QRCODE_SCENES = new Set(['1011', '1012', '1013', '1047', '1048', '1049']);
+const REVISIT_SCENES = new Set(['1001', '1023', '1030', '1089', '1103', '1104', '1131', '022001']);
+
+/**
+ * 将归因新客细拆为 10 类高可读来源：
+ * - 优先识别口令码反染色 / 视频号挂链（creator_and_code）与付费点击 / 矩阵互推；
+ * - 单独把「微信/抖音主动搜一搜（wx_search）」从官方大池里拆出来，便于发片后 15 分钟观察搜索转化脉冲；
+ * - 单独标识「缺 launch_scene」方便定位埋点盲区。
+ */
+export function classifyGranularTrafficSource(input: {
+  channelGroup?: string;
+  provider?: string;
+  channel?: string;
+  launchScene?: string;
+  clickId?: string;
+  gdtVid?: string;
+  attributionType?: string;
+}): GranularTrafficSourceKey {
+  const scene = String(input.launchScene || '').trim().replace(/^scene_/i, '');
+  const ch = String(input.channel || '').trim().toLowerCase();
+  const attrType = String(input.attributionType || '').trim().toLowerCase();
+  const group = classifyChannelGroup(input);
+
+  if (group === 'paid_ua') return 'paid_ua';
+  if (group === 'studio_matrix') return 'studio_matrix';
+  if (attrType === 'code_backfill' || group === 'creator_content') return 'creator_and_code';
+  if (SEARCH_SCENES.has(scene) || ch === 'wx_search' || ch === 'wx_search_recent' || ch === 'dy_search') {
+    return 'wx_search';
+  }
+  if (group === 'cps_partner') return 'cps_partner';
+  if (group === 'social_viral') return 'social_viral';
+  if (group === 'official_pool') return 'wx_game_pool';
+  if (QRCODE_SCENES.has(scene) || ch === 'wx_qrcode' || ch === 'wx_wxacode') return 'wx_qrcode';
+  if (
+    REVISIT_SCENES.has(scene) ||
+    ch === 'wx_revisit_bar' ||
+    ch === 'wx_discover_recent' ||
+    ch === 'wx_desktop_revisit' ||
+    ch === 'wx_revisit_float' ||
+    ch === 'wx_test_entry' ||
+    ch === 'dy_sidebar_revisit'
+  ) {
+    return 'revisit_bar';
+  }
+  if (!scene || scene === '0') return 'unknown_missing_scene';
+  return 'revisit_bar';
+}
+
 export type CreativeFormat =
   | 'video_9x16'
   | 'video_16x9'
@@ -567,15 +711,16 @@ export interface PublishingDecisionCardRecord {
   updated_at: number;
 }
 
-// ── 全平台（视频号 / 抖音 / 小红书 / B站）AI 原生全流程自动发行管线协议 ───────────
+// ── 全平台（视频号 / 抖音 / 快手 / 小红书 / B站）AI 原生全流程自动发行管线协议 ───────────
 
-export type PublisherPlatform = 'wx_channels' | 'douyin' | 'xiaohongshu' | 'bilibili';
+export type PublisherPlatform = 'wx_channels' | 'douyin' | 'kuaishou' | 'xiaohongshu' | 'bilibili';
 
 export type PublisherMediaType = 'video' | 'images';
 
 export const PUBLISHER_PLATFORM_ORDER: PublisherPlatform[] = [
   'wx_channels',
   'douyin',
+  'kuaishou',
   'xiaohongshu',
   'bilibili',
 ];
@@ -613,6 +758,17 @@ export const PUBLISHER_PLATFORM_META: Record<
     defaultAccountKey: 'luckygua_douyin',
     scanAppName: '抖音 App',
     creatorHomeUrl: 'https://creator.douyin.com/creator-micro/content/manage',
+    supportsImages: false,
+    supportsMiniGameMount: false,
+  },
+  kuaishou: {
+    label: '快手创作者',
+    shortLabel: '快手',
+    color: '#FF4906',
+    tagColor: 'volcano',
+    defaultAccountKey: 'luckygua_kuaishou',
+    scanAppName: '快手 App',
+    creatorHomeUrl: 'https://cp.kuaishou.com/article/manage/video',
     supportsImages: false,
     supportsMiniGameMount: false,
   },
@@ -953,6 +1109,86 @@ export interface PublishingPortfolioActionItem {
   target_tab?: string;
 }
 
+export interface PublishingGranularSourceRow {
+  source_key: GranularTrafficSourceKey;
+  label: string;
+  short_label: string;
+  color: string;
+  description: string;
+  highlight?: boolean;
+  new_users: number;
+  share_pct: number;
+  top_games: Array<{ game_key: string; display_name: string; users: number }>;
+}
+
+export interface PublishingHourlyPulsePoint {
+  hour_key: string; // YYYY-MM-DDTHH (Asia/Shanghai)
+  label: string; // MM-DD HH:00
+  new_users: number;
+  wx_search_users: number;
+  creator_or_code_users: number;
+  cps_matrix_users: number;
+}
+
+export interface PublishingGamePulse48hRow {
+  game_key: string;
+  display_name: string;
+  today_new: number;
+  yesterday_new: number;
+  today_active: number;
+  yesterday_active: number;
+  today_wx_search: number;
+  yesterday_wx_search: number;
+  code_or_creator_48h: number;
+  cps_48h: number;
+  matrix_48h: number;
+  missing_scene_48h: number;
+  top_source_label: string;
+  est_rev_today_cny: number;
+  real_rev_yesterday_cny: number;
+}
+
+export interface PublishingRecentPostRow {
+  platform: PublisherPlatform;
+  account_nickname: string;
+  feed_id: string;
+  title: string;
+  create_time: number;
+  status_label: string;
+  play_count: number;
+  like_count: number;
+  comment_count: number;
+  inferred_game_key: string;
+  inferred_game_name: string;
+  game_wx_search_48h: number;
+  game_new_48h: number;
+}
+
+export interface PublishingRealtimePulse {
+  last_event_ts: number | null;
+  last_attr_ts: number | null;
+  today_date: string;
+  yesterday_date: string;
+  current_hour_cst: number;
+  today_new_users: number;
+  yesterday_same_hour_new_users: number;
+  yesterday_full_new_users: number;
+  today_active_users: number;
+  yesterday_active_users: number;
+  today_wx_search_users: number;
+  yesterday_wx_search_users: number;
+  today_creator_or_code_users: number;
+  yesterday_creator_or_code_users: number;
+  today_estimated_rev_cny: number;
+  yesterday_real_rev_cny: number;
+  missing_scene_users_48h: number;
+  total_users_48h: number;
+  scene_coverage_48h: number | null;
+  hourly_series: PublishingHourlyPulsePoint[];
+  game_pulse_48h: PublishingGamePulse48hRow[];
+  recent_posts_48h: PublishingRecentPostRow[];
+}
+
 export interface PublishingPortfolioResponse {
   ok: true;
   from_date: string;
@@ -1003,6 +1239,8 @@ export interface PublishingPortfolioResponse {
   executive_actions: PublishingPortfolioActionItem[];
   daily_series: PublishingPortfolioDailyPoint[];
   channel_breakdown: PublishingPortfolioChannelRow[];
+  granular_sources: PublishingGranularSourceRow[];
+  realtime_pulse: PublishingRealtimePulse;
   games: PublishingPortfolioGameRow[];
 }
 

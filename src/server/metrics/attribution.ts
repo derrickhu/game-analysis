@@ -459,19 +459,30 @@ async function listFirstSeen(gameKey: string): Promise<FirstSeenRow[]> {
   }));
 }
 
-async function listTouchpointsByUser(gameKey: string): Promise<Map<string, AttributionTouchpointRow[]>> {
+async function listTouchpointsIndex(gameKey: string): Promise<{
+  byUserKey: Map<string, AttributionTouchpointRow[]>;
+  byAnonId: Map<string, AttributionTouchpointRow[]>;
+}> {
   const pool = await getMysqlPool();
   const [rows] = await pool.query(
     `SELECT * FROM attribution_touchpoints WHERE game_key = ? ORDER BY user_key, event_ts ASC`,
     [gameKey],
   );
-  const out = new Map<string, AttributionTouchpointRow[]>();
+  const byUserKey = new Map<string, AttributionTouchpointRow[]>();
+  const byAnonId = new Map<string, AttributionTouchpointRow[]>();
   for (const row of rows as AttributionTouchpointRow[]) {
-    const list = out.get(row.user_key) || [];
-    list.push(row);
-    out.set(row.user_key, list);
+    if (row.user_key) {
+      const list = byUserKey.get(row.user_key) || [];
+      list.push(row);
+      byUserKey.set(row.user_key, list);
+    }
+    if (row.anonymous_id) {
+      const anonList = byAnonId.get(row.anonymous_id) || [];
+      anonList.push(row);
+      byAnonId.set(row.anonymous_id, anonList);
+    }
   }
-  return out;
+  return { byUserKey, byAnonId };
 }
 
 function touchSignalScore(t: AttributionTouchpointRow): number {
@@ -483,16 +494,36 @@ function touchSignalScore(t: AttributionTouchpointRow): number {
   return 0;
 }
 
-/** 首触只认「注册当天」的启动触点，避免老用户投流后回流污染历史 cohort；同一天优先选高信息量触点（如 attribution_touchpoint > 裸 session_start） */
-function selectRegistrationDayFirstTouch(
-  firstSeenTs: number,
-  touches: AttributionTouchpointRow[] | undefined,
+/**
+ * 首触只认「注册当天」的启动触点，避免老用户投流后回流污染历史 cohort；
+ * 同一天优先选高信息量触点（如 attribution_touchpoint > 裸 session_start）；
+ * 同时自动合并 user_key 与 anonymous_id 下的触点（解决客户端 init() 先于 setUserId(openid) 触发归因埋点导致的匿名串号丢失 launch_scene）。
+ */
+export function selectUserRegistrationDayTouch(
+  user: { user_key: string; anonymous_id?: string; first_seen_ts: number },
+  byUserKey: Map<string, AttributionTouchpointRow[]>,
+  byAnonId: Map<string, AttributionTouchpointRow[]>,
 ): AttributionTouchpointRow | undefined {
-  if (!touches || touches.length === 0) return undefined;
-  const firstSeenDate = toLocalDateKey(firstSeenTs);
+  const seenTouchIds = new Set<string>();
+  const merged: AttributionTouchpointRow[] = [];
+  const appendList = (list: AttributionTouchpointRow[] | undefined) => {
+    if (!list) return;
+    for (const item of list) {
+      const dedupeKey = item.touch_id || item.event_id;
+      if (dedupeKey && seenTouchIds.has(dedupeKey)) continue;
+      if (dedupeKey) seenTouchIds.add(dedupeKey);
+      merged.push(item);
+    }
+  };
+  appendList(byUserKey.get(user.user_key));
+  if (user.anonymous_id) {
+    appendList(byAnonId.get(user.anonymous_id));
+  }
+  if (merged.length === 0) return undefined;
+  const firstSeenDate = toLocalDateKey(user.first_seen_ts);
   const dayStart = dateStartTs(firstSeenDate);
   const dayEnd = dateEndTs(firstSeenDate);
-  const onRegistrationDay = touches.filter((t) => t.event_ts >= dayStart && t.event_ts <= dayEnd);
+  const onRegistrationDay = merged.filter((t) => t.event_ts >= dayStart && t.event_ts <= dayEnd);
   if (onRegistrationDay.length === 0) return undefined;
   return onRegistrationDay.reduce((best, t) => {
     const scoreDiff = touchSignalScore(t) - touchSignalScore(best);
@@ -503,15 +534,20 @@ function selectRegistrationDayFirstTouch(
 
 export async function resolveUserAttribution(gameKey: string): Promise<number> {
   await initAttributionStorage();
-  const [firstSeen, touchpointsByUser] = await Promise.all([
+  const [firstSeen, touchpointsIndex] = await Promise.all([
     listFirstSeen(gameKey),
-    listTouchpointsByUser(gameKey),
+    listTouchpointsIndex(gameKey),
   ]);
   const now = Date.now();
   const rows: UserAttributionRow[] = firstSeen.map((user) => {
-    const touch = selectRegistrationDayFirstTouch(
-      Number(user.first_seen_ts || 0),
-      touchpointsByUser.get(user.user_key),
+    const touch = selectUserRegistrationDayTouch(
+      {
+        user_key: user.user_key,
+        anonymous_id: user.anonymous_id,
+        first_seen_ts: Number(user.first_seen_ts || 0),
+      },
+      touchpointsIndex.byUserKey,
+      touchpointsIndex.byAnonId,
     );
     const raw = touch ? parseJsonObject(touch.raw_json) : {};
     const sceneSem = resolveWechatSceneSemantic(touch?.launch_scene);

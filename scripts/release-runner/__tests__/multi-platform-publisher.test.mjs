@@ -366,6 +366,33 @@ test('evaluatePlatformAuthTruth validates Bilibili and Xiaohongshu against offic
     }).loggedIn,
     false,
   );
+
+  // 快手创作者平台鉴权真值
+  assert.equal(normalizePublisherPlatform('kuaishou'), 'kuaishou');
+  assert.equal(
+    evaluatePlatformAuthTruth('kuaishou', {
+      url: 'https://cp.kuaishou.com/profile',
+      apiJson: { result: 1, data: { userId: '888888', userName: '幸运呱游记' } },
+      hasAuthCookie: true,
+    }).loggedIn,
+    true,
+  );
+  assert.equal(
+    evaluatePlatformAuthTruth('kuaishou', {
+      url: 'https://passport.kuaishou.com/pc/account/login/',
+      bodyText: '扫码登录 快手APP扫一扫',
+      hasAuthCookie: false,
+    }).loggedIn,
+    false,
+  );
+  assert.equal(
+    evaluatePlatformAuthTruth('kuaishou', {
+      url: 'https://cp.kuaishou.com/profile',
+      apiJson: { result: 109, message: '登录失效' },
+      hasAuthCookie: true,
+    }).loggedIn,
+    false,
+  );
 });
 
 test('dedupeStorageCookies & summarizeSocialCookieTtl eliminate duplicate Bilibili cookies cleanly', () => {

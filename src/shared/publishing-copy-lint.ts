@@ -67,6 +67,7 @@ export const PLATFORM_COPY_LIMITS: Record<
 > = {
   wx_channels: { titleMin: 6, titleMax: 16, bodyIdealMin: 22, bodyIdealMax: 78, tagMin: 3, tagMax: 5 },
   douyin: { titleMin: 8, titleMax: 30, bodyIdealMin: 18, bodyIdealMax: 65, tagMin: 3, tagMax: 5 },
+  kuaishou: { titleMin: 8, titleMax: 30, bodyIdealMin: 18, bodyIdealMax: 75, tagMin: 3, tagMax: 5 },
   xiaohongshu: { titleMin: 10, titleMax: 20, bodyIdealMin: 70, bodyIdealMax: 220, tagMin: 4, tagMax: 6 },
   bilibili: { titleMin: 12, titleMax: 42, bodyIdealMin: 45, bodyIdealMax: 180, tagMin: 4, tagMax: 6 },
 };
@@ -209,7 +210,7 @@ export function lintPublishingCopy(
       category: 'cross_platform',
       severity: 'error',
       match: '左下角',
-      reason: '只有微信视频号支持左下角挂载小游戏卡片，抖音/小红书/B站不可提“点左下角”',
+      reason: '只有微信视频号支持左下角挂载小游戏卡片，抖音/快手/小红书/B站不可提“点左下角”',
     });
     penalty += 25;
   }

@@ -22,7 +22,7 @@ import { generateTier0PlatformCopy } from './publishing-copywriter';
 import { deletePromoCreative } from './publishing-db';
 import { getRunnerStatusSummary } from './release-runner';
 
-const VALID_PLATFORMS = new Set<PublisherPlatform>(['wx_channels', 'douyin', 'xiaohongshu', 'bilibili']);
+const VALID_PLATFORMS = new Set<PublisherPlatform>(['wx_channels', 'douyin', 'kuaishou', 'xiaohongshu', 'bilibili']);
 const VALID_MEDIA_TYPES = new Set<PublisherMediaType>(['video', 'images']);
 const VALID_ACTIONS = new Set<WxChannelsJobAction>(['bind_login', 'sync_account', 'publish_video']);
 

@@ -2713,7 +2713,7 @@ async function main() {
   console.log('══════════════════════════════════════════════════════════════');
   console.log(`🚀 LuckyGua 双端发版 + 视频号全流程发行执行器已启动 (runner_id=${RUNNER_ID})`);
   console.log(`   后端地址: ${API.baseUrl}`);
-  console.log(`   支持平台: ${PLATFORMS.join(', ')}, wx_channels`);
+  console.log(`   支持平台: ${PLATFORMS.join(', ')}, wx_channels, douyin_creator, kuaishou, xiaohongshu, bilibili`);
   console.log(`   Chrome:   ${fs.existsSync(CHROME_PATH) ? CHROME_PATH : 'Playwright default'}`);
   console.log(`   抖音 Profile: ${PROFILE_DIR}`);
   console.log(`   微信会话仓:   ${WX_MP_SESSION_DIR} (在审每 ${Math.round(WX_MP_POLL_INTERVAL_MS / 60000)}m 纯HTTP盯盘 · 稳态每 ${Math.round(WX_MP_IDLE_POLL_INTERVAL_MS / 60000)}m 轻保活 · 全16游每 ${Math.round(WX_HELPER_SYNC_INTERVAL_MS / 60000)}m 全局1登同步开发版)`);

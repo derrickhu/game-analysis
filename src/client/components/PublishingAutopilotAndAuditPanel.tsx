@@ -531,7 +531,7 @@ export function PublishingAutopilotAndAuditPanel({
           showIcon
           style={{ marginBottom: 12 }}
           message="财务红线守护：必须同时满足「click_id 覆盖率 ≥90%」「首关通关率 ≥75%」「广告曝光率 ≥85%」三绿门禁，才允许产出 ¥300/天 × 2天演练草稿"
-          description="测算已同步计入微信 180 天新游激励（×1.35）与 48h 止损规则；未满三绿的游戏继续锁定零现金免费放量（四平台发片 + 20 达人纯 CPS + 15 游矩阵互推）。"
+          description="测算已同步计入微信 180 天新游激励（×1.35）与 48h 止损规则；未满三绿的游戏继续锁定零现金免费放量（五平台发片 + 20 达人纯 CPS + 15 游矩阵互推）。"
         />
         <Table
           rowKey="game_key"

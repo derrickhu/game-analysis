@@ -119,6 +119,7 @@ const JOB_STATUS_META: Record<WxChannelsJobStatus, { label: string; color: strin
 const PLATFORM_ACCENT: Record<PublisherPlatform, string> = {
   wx_channels: '#22c55e',
   douyin: '#a855f7',
+  kuaishou: '#ff4906',
   xiaohongshu: '#fb7185',
   bilibili: '#38bdf8',
 };
@@ -126,6 +127,7 @@ const PLATFORM_ACCENT: Record<PublisherPlatform, string> = {
 const PLATFORM_TITLE_LIMIT: Record<PublisherPlatform, { max: number; label: string }> = {
   wx_channels: { max: 16, label: '视频号短标题（6–16 字，自动去符号）' },
   douyin: { max: 30, label: '抖音作品标题（≤ 30 字）' },
+  kuaishou: { max: 30, label: '快手作品标题（≤ 30 字）' },
   xiaohongshu: { max: 20, label: '小红书笔记标题（≤ 20 字）' },
   bilibili: { max: 80, label: 'B 站稿件标题（≤ 80 字）' },
 };
@@ -207,6 +209,7 @@ async function buildTier0PlatformDraft(
   let giftCode = '';
   if (gameKey === 'biehuang') {
     if (platform === 'wx_channels') giftCode = `WXC${slotNum}`;
+    else if (platform === 'kuaishou') giftCode = `KS${slotNum}`;
     else if (platform === 'xiaohongshu') giftCode = `XHS${slotNum}`;
     else if (platform === 'bilibili') giftCode = `BILI${slotNum}`;
     else giftCode = 'SONGJIANG666';
@@ -512,7 +515,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
       });
     } catch (err) {
       if (!silent) {
-        message.error(err instanceof Error ? err.message : '加载四平台自动发行台失败');
+        message.error(err instanceof Error ? err.message : '加载五平台自动发行台失败');
       }
     } finally {
       if (!silent) setLoading(false);
@@ -1723,7 +1726,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
         title={
           <Space wrap size={10}>
             <span style={{ fontSize: 15, fontWeight: 700, color: '#f8fafc' }}>
-              🎬 内容母片 × 四平台分发与数据总览（按片子管理）
+              🎬 内容母片 × 五平台分发与数据总览（按片子管理）
             </span>
             <Tag color="blue" style={{ margin: 0 }}>共 {matrixStats.totalPieces} 支母片</Tag>
             <Tag color="green" style={{ margin: 0 }}>🟢 已完成 {matrixStats.publishedSlots}</Tag>
@@ -2560,7 +2563,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
         items={[
           {
             key: 'recent_posts',
-            label: `📈 四平台已发作品实时数据回流（共 ${allRecentPosts.length} 条 · 每 10 分钟自动更新）`,
+            label: `📈 五平台已发作品实时数据回流（共 ${allRecentPosts.length} 条 · 每 10 分钟自动更新）`,
             children:
               allRecentPosts.length > 0 ? (
                 <Table

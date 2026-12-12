@@ -7,10 +7,13 @@ import {
   PLATFORM_COPY_LIMITS,
   type CopyAngle,
 } from '../../shared/publishing-copy-lint';
-import type { PublisherPlatform } from '../../shared/publishing';
-import { generateTier0PlatformCopy } from '../publishing-copywriter';
+import {
+  classifyGranularTrafficSource,
+  type PublisherPlatform,
+} from '../../shared/publishing';
+import { generateTier0PlatformCopy, inferDefaultGiftCode } from '../publishing-copywriter';
 
-const ALL_PLATFORMS: PublisherPlatform[] = ['wx_channels', 'douyin', 'xiaohongshu', 'bilibili'];
+const ALL_PLATFORMS: PublisherPlatform[] = ['wx_channels', 'douyin', 'kuaishou', 'xiaohongshu', 'bilibili'];
 const CURATED_CREATIVES = [
   'biehuang_cinema_h1_wxc01_v3',
   'biehuang_cinema_h2_wxc02_v3',
@@ -122,4 +125,18 @@ test('M2.3 多游戏 10 支 S 级 v4 母片（biehuang 4 + songjiang 3 + blackro
       }
     }
   }
+});
+
+test('P0/P1: 快手口令推断 KS01-KS04 与 10 维实时细分流量来源归类器（主动搜一搜独立拆出）', () => {
+  assert.equal(inferDefaultGiftCode('kuaishou', 'biehuang_cinema_h1_wxc01_v3', 'biehuang'), 'KS01');
+  assert.equal(inferDefaultGiftCode('kuaishou', 'biehuang_cinema_h3_workplace_v3', 'biehuang'), 'KS03');
+  assert.equal(inferDefaultGiftCode('kuaishou', 'biehuang_cinema_h4_devlog_v3', 'biehuang'), 'KS04');
+
+  assert.equal(classifyGranularTrafficSource({ launchScene: '1106', channel: 'wx_search', channelGroup: 'official_pool' }), 'wx_search');
+  assert.equal(classifyGranularTrafficSource({ launchScene: '1005', channelGroup: 'official_pool' }), 'wx_search');
+  assert.equal(classifyGranularTrafficSource({ launchScene: '1106', attributionType: 'code_backfill', channelGroup: 'creator_content', provider: 'kuaishou' }), 'creator_and_code');
+  assert.equal(classifyGranularTrafficSource({ launchScene: '1281', channel: 'wx_game_pool', channelGroup: 'official_pool' }), 'wx_game_pool');
+  assert.equal(classifyGranularTrafficSource({ launchScene: '1049', channelGroup: 'organic_other' }), 'wx_qrcode');
+  assert.equal(classifyGranularTrafficSource({ launchScene: '1089', channelGroup: 'organic_other' }), 'revisit_bar');
+  assert.equal(classifyGranularTrafficSource({ launchScene: '', channel: 'unknown', channelGroup: 'organic_other' }), 'unknown_missing_scene');
 });

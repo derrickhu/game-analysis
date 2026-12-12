@@ -114,9 +114,10 @@ function getGameCopyProfile(gameKey: string): GameCopyProfile {
 export function inferDefaultGiftCode(platform: PublisherPlatform, creativeId = '', gameKey = 'biehuang'): string {
   const canonical = resolveCanonicalGameKey(gameKey || 'biehuang');
   if (canonical !== 'biehuang') return '';
-  const num = creativeId.match(/h(\d)|wxc0(\d)|xhs0(\d)|bili0(\d)/i);
-  const idx = num ? (num[1] || num[2] || num[3] || num[4] || '1') : '1';
+  const num = creativeId.match(/h(\d)|wxc0(\d)|xhs0(\d)|bili0(\d)|ks0(\d)/i);
+  const idx = num ? (num[1] || num[2] || num[3] || num[4] || num[5] || '1') : '1';
   if (platform === 'wx_channels') return `WXC0${idx}`;
+  if (platform === 'kuaishou') return `KS0${idx}`;
   if (platform === 'xiaohongshu') return `XHS0${idx}`;
   if (platform === 'bilibili') return `BILI0${idx}`;
   return 'SONGJIANG666';
@@ -132,18 +133,22 @@ function inferAngle(creativeId = '', title = '', summary = ''): Exclude<CopyAngl
   return 'oddly_satisfying';
 }
 
+interface CuratedPlatformPiece {
+  short_title: string;
+  description: string;
+  tags: string[];
+  pinned_comment: (code: string) => string;
+}
+
 interface CuratedBundle {
   angle: Exclude<CopyAngle, 'auto'>;
   rationale: string;
-  byPlatform: Record<
-    PublisherPlatform,
-    {
-      short_title: string;
-      description: string;
-      tags: string[];
-      pinned_comment: (code: string) => string;
-    }
-  >;
+  byPlatform: Partial<Record<PublisherPlatform, CuratedPlatformPiece>> & {
+    wx_channels: CuratedPlatformPiece;
+    douyin: CuratedPlatformPiece;
+    xiaohongshu: CuratedPlatformPiece;
+    bilibili: CuratedPlatformPiece;
+  };
 }
 
 /**
@@ -762,7 +767,7 @@ function buildDeterministicFallback(
       BIEHUANG_CURATED_PIECES[input.creative_id.replace(/_v\d+$/i, '_v4')]
     : undefined;
   if (curated && (!input.angle || input.angle === 'auto' || input.angle === curated.angle)) {
-    const p = curated.byPlatform[plat];
+    const p = curated.byPlatform[plat] || curated.byPlatform.douyin;
     const short_title = clampTitle(p.short_title, plat);
     const pinned_comment = p.pinned_comment(giftCode);
     const lint = lintPublishingCopy(plat, {
@@ -807,6 +812,13 @@ function buildDeterministicFallback(
           : `前面有多憋屈，后面反杀清场就有多解气😂 专治周一不想上班`,
         tags: isBiehuang ? ['打工人日常', '水浒', '职场搞笑', '解压', name] : ['打工人日常', '反转', '解压', name],
       },
+      kuaishou: {
+        title: isBiehuang ? '高俅来梁山查KPI，武松直接把桌掀了' : `这波反转太解气了！玩${name}直接笑出声`,
+        body: isBiehuang
+          ? '天天被画大饼谁受得了？武松满星一拳清场看着太痛快了，换你先派谁上？'
+          : `前几秒还在憋屈，后几秒一拳反杀全屏清空，下班来一把真解气！`,
+        tags: isBiehuang ? ['搞笑日常', '水浒', '解压小游戏', name] : ['搞笑反转', '解压', '小游戏推荐', name],
+      },
       xiaohongshu: {
         title: isBiehuang ? '梁山也有KPI的话，武松能忍几秒' : `笑出声！玩${name}居然治好了周一烦躁`,
         body: isBiehuang
@@ -836,6 +848,13 @@ function buildDeterministicFallback(
           ? '攒了半局就为了最后这 3 秒三好汉齐射，满屏暴击炸开的瞬间脑子彻底放空了。'
           : '前面攒了半天就为了最后这 3 秒满屏清空，看着数字一串炸开真的停不下来。',
         tags: isBiehuang ? ['强迫症舒适', '极度解压', '水浒', name] : ['强迫症舒适', '极度解压', '视觉享受', name],
+      },
+      kuaishou: {
+        title: isBiehuang ? '看着真解压！三好汉满星3秒清屏' : `强迫症必看！3秒清空一整屏太舒服了`,
+        body: isBiehuang
+          ? '两个同名好汉一拖升星，攒满大招 3 秒把满屏官军清得干干净净，越玩越上头。'
+          : '不用费脑子，攒满大招一瞬间把整屏清干净，下班放空刷两把太舒坦了。',
+        tags: isBiehuang ? ['极度解压', '强迫症舒适', '水浒', name] : ['极度解压', '强迫症舒适', '休闲游戏', name],
       },
       xiaohongshu: {
         title: isBiehuang ? '下班脑子不想转，看这3秒直接解压' : `睡前刷两把《${name}》，强迫症彻底治好了`,
@@ -867,6 +886,13 @@ function buildDeterministicFallback(
           : `一只手就能玩，三分钟推完一局随时可停，午休刷两把刚好续命。`,
         tags: isBiehuang ? ['通勤日常', '单手游戏', '解压', '水浒', name] : ['通勤日常', '单手游戏', '午休', name],
       },
+      kuaishou: {
+        title: isBiehuang ? '单手三分钟一局，午休刷两把太顺手' : `不占内存单手玩，三分钟刚好推一局`,
+        body: isBiehuang
+          ? '不用下大包，单手拖两个同名好汉就能升星清场，坐车午休打发时间刚刚好。'
+          : `不用下大包也不挑手机，单手点两下就能开局，三分钟推完一局随时能停。`,
+        tags: isBiehuang ? ['休闲小游戏', '单手操作', '水浒', name] : ['休闲小游戏', '单手游戏', '打发时间', name],
+      },
       xiaohongshu: {
         title: isBiehuang ? '地铁坐过两站…这单手水浒塔防太上头' : `通勤差点坐过站…这单手小游戏有点上头`,
         body: isBiehuang
@@ -897,6 +923,13 @@ function buildDeterministicFallback(
           : '眼看要翻车，最后 1 秒压哨清屏手心全是汗。这关有一次过的吗？评论区报个战绩。',
         tags: isBiehuang ? ['极限反杀', '水浒', '塔防', name] : ['极限翻盘', '小游戏挑战', name],
       },
+      kuaishou: {
+        title: isBiehuang ? '城墙剩一丝血反杀！第8波你能过吗' : `最后1秒残血翻盘，这关真有意思`,
+        body: isBiehuang
+          ? '高俅大军都堵门口了，硬靠最后 1 秒合出满星武松一拳清场！你们第 8 波怎么过的？'
+          : '差一点就守不住了，压哨一招清屏直接翻盘！有一次过关的兄弟评论区亮个战绩。',
+        tags: isBiehuang ? ['极限翻盘', '水浒', '塔防游戏', name] : ['极限翻盘', '塔防', '游戏挑战', name],
+      },
       xiaohongshu: {
         title: isBiehuang ? '第8波卡了三把！换这套阵容秒过' : `卡了三把终于无伤过了！这配阵真顺手`,
         body: isBiehuang
@@ -926,6 +959,13 @@ function buildDeterministicFallback(
           ? '扈三娘、林冲、鲁智深摆一桌真有点想收实体了。动起来打架更离谱，二合升满星直接满屏剑气。'
           : '本来是被角色质感硬控进来的，结果上手一玩，这满屏清场的手感比画风还上头。',
         tags: isBiehuang ? ['水浒', '盲盒手办', '国风', '解压瞬间', name] : ['国风', '手办质感', '解压', name],
+      },
+      kuaishou: {
+        title: isBiehuang ? '32位水浒好汉做成手办，打架还这么爽' : `这国风画风配满屏清场，越玩越上头`,
+        body: isBiehuang
+          ? '扈三娘、林冲、鲁智深个个像手办摆件，合成满星之后满屏大招特效看着真带劲！你最喜欢哪位好汉？'
+          : '本来是冲着画风点进来的，没想到二合清场的手感这么干脆，三分钟一局停不下来。',
+        tags: isBiehuang ? ['水浒', '国风', '解压游戏', name] : ['国风', '手办画风', '休闲游戏', name],
       },
       xiaohongshu: {
         title: isBiehuang ? '谁把水浒好汉做成桌面盲盒手办了！！' : `被这组国风手办画风硬控了十秒！！`,
@@ -999,6 +1039,13 @@ const PLATFORM_STYLE_BRIEF: Record<PublisherPlatform, string> = {
 - 正文：极短！严格 18-52 字（最多 2 句），像真玩家随手发的神吐槽或反问，**绝不推销游戏、绝不提微信搜、绝不放口令、绝不提左下角、绝不提B站**！
 - 置顶首评：像被评论区问爆后的自然回复——「微信搜《游戏名》直接可玩，左上角头像 → 口令兑换输【口令】有开局补给」。
 - 标签：3-5 个大流量情绪/垂类标签（如 水浒/打工人日常/解压瞬间/强迫症舒适 + 游戏名）。`,
+
+  kuaishou: `目标平台：【快手】
+- 核心受众：下沉及泛娱乐休闲玩家，极度喜欢直接爽快、接地气、不绕弯子的反差搞笑与满屏解压，反感端着装高级和硬广推销。
+- 标题：严格 8-28 个字，直给爽点、反差冲突或挑战悬念（如“城墙剩一丝血翻盘”“3秒清屏真解压”）。
+- 正文：短而有力！严格 18-65 字，接地气口语 + 末尾抛出接地气互动问句（如“换你先派谁上？”“这关你能过吗？”），**绝不提左下角、绝不在正文写微信搜和口令明细**！
+- 置顶首评：真诚实在的回复——「问游戏名的兄弟看这里：微信搜《游戏名》免下载直接玩，左上角头像 → 口令兑换输【口令】领开局补给」。
+- 标签：3-5 个接地气高流量标签（如 搞笑日常/极度解压/水浒/塔防游戏 + 游戏名）。`,
 
   xiaohongshu: `目标平台：【小红书】
 - 核心受众：看重真实生活切片、审美细节、搭子安利，极度反感官方硬广与“新宠/挖到宝/神器/求试玩”。

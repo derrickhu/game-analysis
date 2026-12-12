@@ -439,8 +439,8 @@ export async function runDailyStudioAutopilotBrief(options?: {
       id: `dispatch_${dateKey}`,
       category: 'channel_dispatch',
       priority: 'P1',
-      title: `🎬 待审批四平台视频队列：${portfolio.summary.pending_video_reviews} 条就绪`,
-      rationale: '一键批准即可由本机无头 Runner 自动分发至视频号 / 抖音 / 小红书 / B站，日审片耗时 <5 分钟。',
+      title: `🎬 待审批五平台视频队列：${portfolio.summary.pending_video_reviews} 条就绪`,
+      rationale: '一键批准即可由本机无头 Runner 自动分发至视频号 / 抖音 / 快手 / 小红书 / B站，日审片耗时 <5 分钟。',
       owner: '老板 / 发行负责人',
     });
   }
@@ -481,7 +481,7 @@ export async function runDailyStudioAutopilotBrief(options?: {
     rationale:
       readyOcpx.length > 0
         ? readyOcpx.map((d) => `${d.display_name}: ${d.stop_loss_48h_rule}`).join('；')
-        : '继续优先执行四平台免费内容分发 + 20 位高匹配达人纯 CPS + 15 游零成本矩阵互推，绝不盲目烧钱买量。',
+        : '继续优先执行五平台免费内容分发 + 20 位高匹配达人纯 CPS + 15 游零成本矩阵互推，绝不盲目烧钱买量。',
     owner: '负责人拍板（Draft-Only）',
   });
 

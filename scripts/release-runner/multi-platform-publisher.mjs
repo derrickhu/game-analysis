@@ -37,6 +37,18 @@ export const SOCIAL_PLATFORMS = {
     keyCookies: ['sessionid', 'sessionid_ss', 'uid_tt', 'passport_csrf_token'],
     maxTitleLen: 30,
   },
+  kuaishou: {
+    id: 'kuaishou',
+    label: '快手创作者',
+    scanAppName: '快手 App',
+    defaultAccountKey: 'luckygua_kuaishou',
+    loginUrl: 'https://cp.kuaishou.com/profile',
+    homeUrl: 'https://cp.kuaishou.com/profile',
+    publishUrl: 'https://cp.kuaishou.com/article/publish/video',
+    manageUrl: 'https://cp.kuaishou.com/article/manage/video',
+    keyCookies: ['kuaishou.web.cp.api_st', 'kuaishou.web.cp.api_ph', 'userId', 'passToken'],
+    maxTitleLen: 30,
+  },
   xiaohongshu: {
     id: 'xiaohongshu',
     label: '小红书创作号',
@@ -65,7 +77,7 @@ export const SOCIAL_PLATFORMS = {
 
 export function normalizePublisherPlatform(raw) {
   const s = String(raw || '').trim().toLowerCase();
-  if (s === 'douyin' || s === 'xiaohongshu' || s === 'bilibili') return s;
+  if (s === 'douyin' || s === 'kuaishou' || s === 'xiaohongshu' || s === 'bilibili') return s;
   return 'wx_channels';
 }
 
@@ -606,6 +618,39 @@ export function evaluatePlatformAuthTruth(platform, probe = {}) {
     };
   }
 
+  if (platform === 'kuaishou') {
+    const onPassport = url.includes('passport.kuaishou.com') || url.includes('/login');
+    const hasLoginDom =
+      /(?:扫码登录|快手APP扫一扫|短信登录[\s\S]{0,80}获取验证码|立即登录)/.test(bodyText) &&
+      !/(?:发布作品|作品管理|高清发布|创作者服务平台[\s\S]{0,200}首页)/.test(bodyText);
+    if (onPassport || hasLoginDom) {
+      return { loggedIn: false, reason: '快手创作者页面处于未登录/扫码登录态' };
+    }
+    if (apiJson) {
+      const resCode = Number(apiJson.result ?? apiJson.code ?? -1);
+      if (resCode === 1 || resCode === 0) {
+        const hasUser = Boolean(
+          apiJson.data?.userId ||
+            apiJson.data?.userName ||
+            apiJson.userId ||
+            apiJson.userInfo?.userId ||
+            apiJson.userInfo?.userName,
+        );
+        if (hasUser || resCode === 1) return { loggedIn: true, reason: '' };
+      }
+      const msg = String(apiJson.message || apiJson.error_msg || apiJson.msg || '').trim();
+      return {
+        loggedIn: false,
+        reason: msg ? `快手服务端鉴权未通过：${msg} (result=${resCode})` : `快手服务端鉴权未通过 (result=${resCode})`,
+      };
+    }
+    const onCreator = url.includes('cp.kuaishou.com') && !onPassport;
+    return {
+      loggedIn: onCreator && hasAuthCookie && !hasLoginDom,
+      reason: onCreator ? (hasAuthCookie ? '' : '缺少快手创作者登录 Cookie') : '未处于快手创作者服务平台',
+    };
+  }
+
   if (platform === 'xiaohongshu') {
     const hasLoginDom =
       /APP扫一扫登录|打开小红书.*扫一扫|短信登录[\s\S]{0,80}获取验证码/.test(bodyText) &&
@@ -720,6 +765,10 @@ async function checkPlatformLoggedIn(platform, page, context) {
     apiJson =
       (await fetchAuthJson('https://creator.douyin.com/web/api/media/user/info/')) ||
       (await fetchAuthJson('https://creator.douyin.com/aweme/v1/creator/pc/user/info/'));
+  } else if (platform === 'kuaishou' && url.includes('cp.kuaishou.com')) {
+    apiJson =
+      (await fetchAuthJson('https://cp.kuaishou.com/rest/cp/creator/pc/authority/account/current')) ||
+      (await fetchAuthJson('https://cp.kuaishou.com/rest/pc/authority/account/current'));
   } else if (platform === 'xiaohongshu' && url.includes('creator.xiaohongshu.com')) {
     apiJson = await fetchAuthJson('https://creator.xiaohongshu.com/api/galaxy/user/info');
   } else if (platform === 'bilibili' && url.includes('bilibili.com') && !url.includes('passport.bilibili.com')) {
@@ -735,7 +784,15 @@ async function checkPlatformLoggedIn(platform, page, context) {
             Boolean(c.value) &&
             /^(sessionid|sessionid_ss|sid_tt|uid_tt|sid_guard)$/i.test(c.name),
         )
-      : platform === 'xiaohongshu'
+      : platform === 'kuaishou'
+        ? ttl.hasAuthCookie ||
+          cookies.some(
+            (c) =>
+              c.domain.includes('kuaishou.com') &&
+              Boolean(c.value) &&
+              /^(kuaishou\.web\.cp\.api_st|kuaishou\.web\.cp\.api_ph|userId|passToken)$/i.test(c.name),
+          )
+        : platform === 'xiaohongshu'
         ? ttl.hasAuthCookie ||
           cookies.some(
             (c) => c.domain.includes('xiaohongshu.com') && Boolean(c.value) && /session|token|sid/i.test(c.name),
@@ -904,7 +961,40 @@ async function scrapePlatformAccountStats(platform, page) {
       return stats;
     }
 
-    if (platform === 'xiaohongshu') {
+    if (platform === 'kuaishou') {
+    const onPassport = url.includes('passport.kuaishou.com') || url.includes('/login');
+    const hasLoginDom =
+      /(?:扫码登录|快手APP扫一扫|短信登录[\s\S]{0,80}获取验证码|立即登录)/.test(bodyText) &&
+      !/(?:发布作品|作品管理|高清发布|创作者服务平台[\s\S]{0,200}首页)/.test(bodyText);
+    if (onPassport || hasLoginDom) {
+      return { loggedIn: false, reason: '快手创作者页面处于未登录/扫码登录态' };
+    }
+    if (apiJson) {
+      const resCode = Number(apiJson.result ?? apiJson.code ?? -1);
+      if (resCode === 1 || resCode === 0) {
+        const hasUser = Boolean(
+          apiJson.data?.userId ||
+            apiJson.data?.userName ||
+            apiJson.userId ||
+            apiJson.userInfo?.userId ||
+            apiJson.userInfo?.userName,
+        );
+        if (hasUser || resCode === 1) return { loggedIn: true, reason: '' };
+      }
+      const msg = String(apiJson.message || apiJson.error_msg || apiJson.msg || '').trim();
+      return {
+        loggedIn: false,
+        reason: msg ? `快手服务端鉴权未通过：${msg} (result=${resCode})` : `快手服务端鉴权未通过 (result=${resCode})`,
+      };
+    }
+    const onCreator = url.includes('cp.kuaishou.com') && !onPassport;
+    return {
+      loggedIn: onCreator && hasAuthCookie && !hasLoginDom,
+      reason: onCreator ? (hasAuthCookie ? '' : '缺少快手创作者登录 Cookie') : '未处于快手创作者服务平台',
+    };
+  }
+
+  if (platform === 'xiaohongshu') {
       // 1) 首页获取粉丝数
       await page.goto(SOCIAL_PLATFORMS.xiaohongshu.homeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
       await sleep(2500);
@@ -983,6 +1073,80 @@ async function scrapePlatformAccountStats(platform, page) {
       stats.recent_posts = posts;
       return stats;
     }
+
+    if (platform === 'kuaishou') {
+      let ksAccountJson = null;
+      let ksWorksList = [];
+      const onKsResp = async (res) => {
+        const u = res.url();
+        if (res.status() !== 200) return;
+        try {
+          if (/\/rest\/(?:cp\/creator\/)?pc\/authority\/account\/current/i.test(u)) {
+            const j = await res.json();
+            if (j && (j.result === 1 || j.data)) ksAccountJson = j;
+          } else if (/\/rest\/cp\/works\/.*\/list/i.test(u)) {
+            const j = await res.json();
+            const arr = j?.data?.list || j?.data?.works || j?.list || [];
+            if (Array.isArray(arr) && arr.length >= ksWorksList.length) {
+              ksWorksList = arr;
+            }
+          }
+        } catch {}
+      };
+      page.on('response', onKsResp);
+      try {
+        await page.goto(SOCIAL_PLATFORMS.kuaishou.homeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
+        await sleep(2500);
+        const homeData = await page.evaluate(() => {
+          const txt = document.body?.innerText || '';
+          const pickNum = (re) => {
+            const m = txt.match(re);
+            if (!m) return 0;
+            const raw = m[1].replace(/,/g, '');
+            if (raw.includes('w') || raw.includes('万')) return Math.round(parseFloat(raw) * 10000);
+            return Math.round(parseFloat(raw) || 0);
+          };
+          const nameEl = document.querySelector('[class*="user-name"], [class*="nickname"], [class*="name"], .header-user-name');
+          return {
+            nickname: (nameEl?.textContent || '').trim().slice(0, 40),
+            fans: pickNum(/([0-9.,万w]+)\s*粉丝/) || pickNum(/粉丝[^\d]{0,6}([0-9.,万w]+)/),
+            feeds: pickNum(/([0-9.,万w]+)\s*作品/) || pickNum(/全部作品[^\d]{0,6}([0-9.,万w]+)/),
+          };
+        });
+
+        await page.goto(SOCIAL_PLATFORMS.kuaishou.manageUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
+        await sleep(3600);
+
+        const acct = ksAccountJson?.data || ksAccountJson?.userInfo || {};
+        const posts = ksWorksList.slice(0, 20).map((it) => {
+          const ct = Number(it.createTime || it.publishTime || it.timestamp || 0);
+          const caption = String(it.caption || it.title || it.workTitle || '').trim();
+          return {
+            feed_id: String(it.photoId || it.workId || it.id || ''),
+            title: caption.split(/\r?\n/)[0].slice(0, 60),
+            description: caption,
+            create_time: ct > 0 ? (ct > 1e12 ? ct : ct * 1000) : 0,
+            status_label: String(it.statusDesc || it.statusText || (it.isDraft ? '草稿' : '已发布')),
+            play_count: Number(it.playCount || it.viewCount || it.stat?.playCount || 0),
+            like_count: Number(it.likeCount || it.stat?.likeCount || 0),
+            comment_count: Number(it.commentCount || it.stat?.commentCount || 0),
+            forward_count: Number(it.shareCount || it.forwardCount || it.stat?.shareCount || 0),
+            fav_count: Number(it.collectCount || it.stat?.collectCount || 0),
+            cover_url: String(it.coverUrl || it.cover || ''),
+          };
+        });
+
+        stats.nickname = String(acct.userName || acct.nickName || homeData.nickname || '快手创作者').trim();
+        stats.finder_username = String(acct.userId || acct.kwaiId || '');
+        stats.avatar_url = String(acct.avatar || acct.headUrl || '');
+        stats.fans_count = Number(acct.fansCount || homeData.fans || 0);
+        stats.feeds_count = Math.max(Number(acct.workCount || homeData.feeds || 0), posts.length);
+        stats.recent_posts = posts;
+      } finally {
+        page.off('response', onKsResp);
+      }
+      return stats;
+    }
   } catch {
     // 采集指标失败不影响登录态保存
   }
@@ -995,6 +1159,39 @@ async function scrapePlatformAccountStats(platform, page) {
 async function ensurePlatformQrMode(platform, page) {
   const pre = await capturePlatformQrDetail(platform, page);
   if (pre.isRealQr) return pre;
+
+  if (platform === 'kuaishou') {
+    const onPassport = url.includes('passport.kuaishou.com') || url.includes('/login');
+    const hasLoginDom =
+      /(?:扫码登录|快手APP扫一扫|短信登录[\s\S]{0,80}获取验证码|立即登录)/.test(bodyText) &&
+      !/(?:发布作品|作品管理|高清发布|创作者服务平台[\s\S]{0,200}首页)/.test(bodyText);
+    if (onPassport || hasLoginDom) {
+      return { loggedIn: false, reason: '快手创作者页面处于未登录/扫码登录态' };
+    }
+    if (apiJson) {
+      const resCode = Number(apiJson.result ?? apiJson.code ?? -1);
+      if (resCode === 1 || resCode === 0) {
+        const hasUser = Boolean(
+          apiJson.data?.userId ||
+            apiJson.data?.userName ||
+            apiJson.userId ||
+            apiJson.userInfo?.userId ||
+            apiJson.userInfo?.userName,
+        );
+        if (hasUser || resCode === 1) return { loggedIn: true, reason: '' };
+      }
+      const msg = String(apiJson.message || apiJson.error_msg || apiJson.msg || '').trim();
+      return {
+        loggedIn: false,
+        reason: msg ? `快手服务端鉴权未通过：${msg} (result=${resCode})` : `快手服务端鉴权未通过 (result=${resCode})`,
+      };
+    }
+    const onCreator = url.includes('cp.kuaishou.com') && !onPassport;
+    return {
+      loggedIn: onCreator && hasAuthCookie && !hasLoginDom,
+      reason: onCreator ? (hasAuthCookie ? '' : '缺少快手创作者登录 Cookie') : '未处于快手创作者服务平台',
+    };
+  }
 
   if (platform === 'xiaohongshu') {
     const alreadyQrText = await page
@@ -1051,6 +1248,20 @@ async function ensurePlatformQrMode(platform, page) {
     const clickedQr = await clickFirstVisible(page, [
       { text: '扫码登录' },
       '[class*="qrcode-tab"]',
+    ]);
+    if (clickedQr) await sleep(1500);
+  } else if (platform === 'kuaishou') {
+    const clickedLogin = await clickFirstVisible(page, [
+      'button:has-text("立即登录")',
+      { text: '立即登录' },
+      'a:has-text("立即登录")',
+    ]);
+    if (clickedLogin) await sleep(2000);
+    const clickedQr = await clickFirstVisible(page, [
+      { text: '扫码登录' },
+      '[class*="qrcode-tab"]',
+      '[class*="scan-login"]',
+      '[class*="qr-switch"]',
     ]);
     if (clickedQr) await sleep(1500);
   }
@@ -2820,8 +3031,185 @@ export async function runSocialPublishJob(browser, job, helpers) {
       }
     }
 
+    // ── 平台 1.5：快手创作者服务平台（cp.kuaishou.com · 1080p 视频上传 + #话题 + API/列表双验真）───
+    if (platform === 'kuaishou') {
+      const found = await waitUploadInputOrRecover('video', { timeoutMs: 20_000 });
+      stage = 'upload_video';
+      await helpers.reportProgress({ status: 'running', step_text: '正在向快手创作者平台上传 1080p 视频…' });
+      await found.input.setInputFiles(localFiles[0]);
+
+      stage = 'upload_wait';
+      const editorDeadline = Date.now() + 180_000;
+      let ksEditorReady = false;
+      while (Date.now() < editorDeadline) {
+        if (await helpers.isCancelled()) throw new Error('任务已取消');
+        const st = await page
+          .evaluate(() => {
+            const txt = document.body?.innerText || '';
+            const descEl = document.querySelector(
+              '[contenteditable="true"], textarea[placeholder*="描述"], textarea[placeholder*="作品"], textarea[placeholder*="介绍"]',
+            );
+            const vis = (el) => {
+              if (!el) return false;
+              const r = el.getBoundingClientRect();
+              return r.width > 20 && r.height > 15;
+            };
+            const pubBtn = [...document.querySelectorAll('button, [role="button"]')].find((b) => {
+              const t = (b.textContent || '').trim();
+              return (t === '发布' || t === '立即发布') && vis(b);
+            });
+            const pubEnabled = Boolean(
+              pubBtn &&
+                !pubBtn.disabled &&
+                pubBtn.getAttribute('aria-disabled') !== 'true' &&
+                !/disabled/i.test(String(pubBtn.className || '')),
+            );
+            const uploadedHint = /上传成功|上传完成|重新上传|更换视频/.test(txt);
+            const stillUploading = /上传中\s*\d+%|正在上传/.test(txt);
+            const failedHint = /上传失败|格式不支持|视频过大/.test(txt);
+            return { hasDesc: vis(descEl), pubEnabled, uploadedHint, stillUploading, failedHint };
+          })
+          .catch(() => ({ hasDesc: false, pubEnabled: false, uploadedHint: false, stillUploading: false, failedHint: false }));
+
+        if (st.failedHint) throw new Error('快手视频上传失败（格式或大小校验未通过）');
+        if (st.hasDesc && (st.uploadedHint || (st.pubEnabled && !st.stillUploading))) {
+          ksEditorReady = true;
+          break;
+        }
+        await sleep(1800);
+      }
+      if (!ksEditorReady) throw new Error('等待快手视频上传转码超时（3 分钟）');
+
+      for (let i = 0; i < 3; i += 1) {
+        const dismissed = await clickFirstVisible(page, [
+          'button:has-text("我知道了")',
+          { text: '我知道了', exact: true },
+          'button:has-text("跳过")',
+        ]);
+        if (!dismissed) break;
+        await sleep(300);
+      }
+
+      stage = 'fill_form';
+      await helpers.reportProgress({ status: 'running', step_text: '视频上传完成，正在自动填写快手作品文案与话题…' });
+      const ksCaption = [titleText, fullBody].filter(Boolean).join('\n').trim().slice(0, 500);
+      const ksEditor = page
+        .locator('[contenteditable="true"], textarea[placeholder*="描述"], textarea[placeholder*="作品"], textarea')
+        .first();
+      if (!(await ksEditor.isVisible().catch(() => false))) {
+        throw new Error('快手发布页未找到作品描述输入框');
+      }
+      await ksEditor.click();
+      await sleep(200);
+      await page.keyboard.press('Meta+A').catch(() => {});
+      await page.keyboard.press('Backspace').catch(() => {});
+      await page.keyboard.insertText(ksCaption);
+      await sleep(300);
+      await page.keyboard.press('Escape').catch(() => {});
+
+      let ksApiOk = false;
+      let ksApiError = '';
+      let ksPhotoId = '';
+      const onKsPubResp = async (res) => {
+        if (res.request().method() !== 'POST') return;
+        const u = res.url();
+        if (!/\/rest\/cp\/works\/.*(?:submit|publish|draft|save)/i.test(u)) return;
+        try {
+          const j = await res.json();
+          const rc = Number(j?.result ?? j?.code ?? -1);
+          if (rc === 1 || rc === 0 || j?.success === true) {
+            ksApiOk = true;
+            const pid = String(j?.data?.photoId || j?.data?.workId || j?.photoId || '').trim();
+            if (pid) ksPhotoId = pid;
+          } else {
+            const msg = String(j?.message || j?.error_msg || j?.msg || `result=${rc}`);
+            if (!/验证|风控|captcha/i.test(msg)) ksApiError = msg;
+          }
+        } catch {}
+      };
+      page.on('response', onKsPubResp);
+
+      try {
+        const ksBtn = isDraft
+          ? page.locator('button:has-text("存草稿"), button:has-text("保存草稿")').first()
+          : page.locator('button:has-text("发布")').filter({ hasNotText: '发布作品' }).last();
+        if (!(await ksBtn.isVisible().catch(() => false))) {
+          throw new Error(`未找到快手「${isDraft ? '存草稿' : '发布'}」按钮`);
+        }
+        await ksBtn.scrollIntoViewIfNeeded().catch(() => {});
+        await sleep(300);
+        stage = 'submit_click';
+        await helpers.reportProgress({
+          status: 'running',
+          step_text: isDraft ? '正在保存快手草稿…' : '正在提交快手正式发布…',
+        });
+        await ksBtn.click();
+        await sleep(3200);
+
+        stage = 'security_verify';
+        await waitIfSecurityPrompt(platform, page, helpers);
+
+        const verifyDeadline = Date.now() + 25_000;
+        let confirmed = ksApiOk;
+        while (Date.now() < verifyDeadline && !confirmed) {
+          if (ksApiError) throw new Error(`快手发布接口返回拒绝：${ksApiError}`);
+          if (ksApiOk) {
+            confirmed = true;
+            break;
+          }
+          const curUrl = page.url();
+          const txt = await page.evaluate(() => (document.body?.innerText || '').slice(0, 1200)).catch(() => '');
+          if (curUrl.includes('/article/manage') || /发布成功|草稿保存成功|已保存至草稿/.test(txt)) {
+            confirmed = true;
+            break;
+          }
+          await sleep(1000);
+        }
+        if (ksApiError) throw new Error(`快手发布接口返回拒绝：${ksApiError}`);
+        if (!confirmed) {
+          throw new Error('快手点击发布后未收到成功回执或跳转作品管理页，已拒绝误标成功，请检查截图');
+        }
+        if (ksPhotoId) verifiedFeedId = ksPhotoId;
+      } finally {
+        page.off('response', onKsPubResp);
+      }
+    }
+
     // ── 平台 2：小红书创作服务平台（支持视频 + 4 图精排图文 + 闭影 <xhs-publish-btn>）───
-    if (platform === 'xiaohongshu') {
+    if (platform === 'kuaishou') {
+    const onPassport = url.includes('passport.kuaishou.com') || url.includes('/login');
+    const hasLoginDom =
+      /(?:扫码登录|快手APP扫一扫|短信登录[\s\S]{0,80}获取验证码|立即登录)/.test(bodyText) &&
+      !/(?:发布作品|作品管理|高清发布|创作者服务平台[\s\S]{0,200}首页)/.test(bodyText);
+    if (onPassport || hasLoginDom) {
+      return { loggedIn: false, reason: '快手创作者页面处于未登录/扫码登录态' };
+    }
+    if (apiJson) {
+      const resCode = Number(apiJson.result ?? apiJson.code ?? -1);
+      if (resCode === 1 || resCode === 0) {
+        const hasUser = Boolean(
+          apiJson.data?.userId ||
+            apiJson.data?.userName ||
+            apiJson.userId ||
+            apiJson.userInfo?.userId ||
+            apiJson.userInfo?.userName,
+        );
+        if (hasUser || resCode === 1) return { loggedIn: true, reason: '' };
+      }
+      const msg = String(apiJson.message || apiJson.error_msg || apiJson.msg || '').trim();
+      return {
+        loggedIn: false,
+        reason: msg ? `快手服务端鉴权未通过：${msg} (result=${resCode})` : `快手服务端鉴权未通过 (result=${resCode})`,
+      };
+    }
+    const onCreator = url.includes('cp.kuaishou.com') && !onPassport;
+    return {
+      loggedIn: onCreator && hasAuthCookie && !hasLoginDom,
+      reason: onCreator ? (hasAuthCookie ? '' : '缺少快手创作者登录 Cookie') : '未处于快手创作者服务平台',
+    };
+  }
+
+  if (platform === 'xiaohongshu') {
       const switchXhsTab = async () => {
         if (mediaType === 'images') {
           const switchedImg = await clickInViewportExactText(page, '上传图文');
@@ -3775,6 +4163,39 @@ export function evaluatePlatformCommentApiResult(platform, payload) {
       reason: /审核|不可评|关闭|不存在/.test(msg) ? '作品审核中暂不可评' : msg.slice(0, 36),
     };
   }
+  if (platform === 'kuaishou') {
+    const onPassport = url.includes('passport.kuaishou.com') || url.includes('/login');
+    const hasLoginDom =
+      /(?:扫码登录|快手APP扫一扫|短信登录[\s\S]{0,80}获取验证码|立即登录)/.test(bodyText) &&
+      !/(?:发布作品|作品管理|高清发布|创作者服务平台[\s\S]{0,200}首页)/.test(bodyText);
+    if (onPassport || hasLoginDom) {
+      return { loggedIn: false, reason: '快手创作者页面处于未登录/扫码登录态' };
+    }
+    if (apiJson) {
+      const resCode = Number(apiJson.result ?? apiJson.code ?? -1);
+      if (resCode === 1 || resCode === 0) {
+        const hasUser = Boolean(
+          apiJson.data?.userId ||
+            apiJson.data?.userName ||
+            apiJson.userId ||
+            apiJson.userInfo?.userId ||
+            apiJson.userInfo?.userName,
+        );
+        if (hasUser || resCode === 1) return { loggedIn: true, reason: '' };
+      }
+      const msg = String(apiJson.message || apiJson.error_msg || apiJson.msg || '').trim();
+      return {
+        loggedIn: false,
+        reason: msg ? `快手服务端鉴权未通过：${msg} (result=${resCode})` : `快手服务端鉴权未通过 (result=${resCode})`,
+      };
+    }
+    const onCreator = url.includes('cp.kuaishou.com') && !onPassport;
+    return {
+      loggedIn: onCreator && hasAuthCookie && !hasLoginDom,
+      reason: onCreator ? (hasAuthCookie ? '' : '缺少快手创作者登录 Cookie') : '未处于快手创作者服务平台',
+    };
+  }
+
   if (platform === 'xiaohongshu') {
     if (payload.success === true || Number(payload.code) === 0) {
       return { decided: true, ok: true, reason: '' };
@@ -4132,7 +4553,40 @@ export async function tryPostAutoFirstComment({
     }
 
     // ── 3) 小红书：必须携带官方 xsec_token + xsec_source 打开真实详情页并实证验真 ──────
-    if (platform === 'xiaohongshu') {
+    if (platform === 'kuaishou') {
+    const onPassport = url.includes('passport.kuaishou.com') || url.includes('/login');
+    const hasLoginDom =
+      /(?:扫码登录|快手APP扫一扫|短信登录[\s\S]{0,80}获取验证码|立即登录)/.test(bodyText) &&
+      !/(?:发布作品|作品管理|高清发布|创作者服务平台[\s\S]{0,200}首页)/.test(bodyText);
+    if (onPassport || hasLoginDom) {
+      return { loggedIn: false, reason: '快手创作者页面处于未登录/扫码登录态' };
+    }
+    if (apiJson) {
+      const resCode = Number(apiJson.result ?? apiJson.code ?? -1);
+      if (resCode === 1 || resCode === 0) {
+        const hasUser = Boolean(
+          apiJson.data?.userId ||
+            apiJson.data?.userName ||
+            apiJson.userId ||
+            apiJson.userInfo?.userId ||
+            apiJson.userInfo?.userName,
+        );
+        if (hasUser || resCode === 1) return { loggedIn: true, reason: '' };
+      }
+      const msg = String(apiJson.message || apiJson.error_msg || apiJson.msg || '').trim();
+      return {
+        loggedIn: false,
+        reason: msg ? `快手服务端鉴权未通过：${msg} (result=${resCode})` : `快手服务端鉴权未通过 (result=${resCode})`,
+      };
+    }
+    const onCreator = url.includes('cp.kuaishou.com') && !onPassport;
+    return {
+      loggedIn: onCreator && hasAuthCookie && !hasLoginDom,
+      reason: onCreator ? (hasAuthCookie ? '' : '缺少快手创作者登录 Cookie') : '未处于快手创作者服务平台',
+    };
+  }
+
+  if (platform === 'xiaohongshu') {
       let noteId = String(feedId || '').trim();
       let token = String(xhsXsecToken || '').trim();
       let source = String(xhsXsecSource || 'pc_creatormng').trim();

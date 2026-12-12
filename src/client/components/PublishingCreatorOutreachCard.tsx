@@ -420,9 +420,10 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
               options={[
                 { value: 'all', label: '全部平台' },
                 { value: 'wx_channels', label: '视频号' },
+                { value: 'douyin', label: '抖音' },
+                { value: 'kuaishou', label: '快手' },
                 { value: 'xiaohongshu', label: '小红书' },
                 { value: 'bilibili', label: 'B 站' },
-                { value: 'douyin', label: '抖音' },
               ]}
             />
             <Select
@@ -495,7 +496,7 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
             <Col span={12}>
               <Form.Item name="platform" label="平台" rules={[{ required: true }]}>
                 <Select
-                  options={(['wx_channels', 'douyin', 'xiaohongshu', 'bilibili'] as PublisherPlatform[]).map((p) => ({
+                  options={(['wx_channels', 'douyin', 'kuaishou', 'xiaohongshu', 'bilibili'] as PublisherPlatform[]).map((p) => ({
                     value: p,
                     label: PUBLISHER_PLATFORM_META[p].label,
                   }))}

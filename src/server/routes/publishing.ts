@@ -643,7 +643,7 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
   app.post('/api/publishing/channels/copy/generate', async (request, reply) => {
     try {
       const body = (request.body || {}) as Partial<GenerateCopyInput>;
-      const validPlatforms = new Set(['wx_channels', 'douyin', 'xiaohongshu', 'bilibili']);
+      const validPlatforms = new Set(['wx_channels', 'douyin', 'kuaishou', 'xiaohongshu', 'bilibili']);
       const platform = validPlatforms.has(String(body.platform || ''))
         ? (body.platform as GenerateCopyInput['platform'])
         : 'wx_channels';

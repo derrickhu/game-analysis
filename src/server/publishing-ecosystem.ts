@@ -26,7 +26,7 @@ import { toShanghaiDateKey } from './time';
 import { listWxCpsSceneConfigsMap } from './wx-cps-db';
 
 const CREATOR_KIT_BASE = 'https://www.luckygua.cn/game-analysis/creator-kit';
-const VALID_PLATFORMS = new Set<PublisherPlatform>(['wx_channels', 'douyin', 'xiaohongshu', 'bilibili']);
+const VALID_PLATFORMS = new Set<PublisherPlatform>(['wx_channels', 'douyin', 'kuaishou', 'xiaohongshu', 'bilibili']);
 const VALID_OUTREACH_STATUSES = new Set<CreatorOutreachStatus>([
   'queued',
   'contacted',
@@ -867,7 +867,7 @@ export async function getStudioEcosystemAudit(): Promise<StudioEcosystemAuditRes
       },
       {
         key: 'content_ready',
-        label: '四平台成片分发',
+        label: '五平台成片分发',
         score: contentScore,
         max_score: 15,
         status: contentScore === 15 ? 'pass' : contentScore > 0 ? 'partial' : 'missing',
@@ -876,7 +876,7 @@ export async function getStudioEcosystemAudit(): Promise<StudioEcosystemAuditRes
             ? `已实发 ${jobs.published} 条 · 待审 ${jobs.pending} 条 · 创意库 ${creativeCnt} 条`
             : jobs.pending > 0 || creativeCnt > 0
               ? `已有待审 ${jobs.pending} 条 / 创意 ${creativeCnt} 条，待一键批准发片`
-              : '四平台自动发片队列为空',
+              : '五平台自动发片队列为空',
       },
       {
         key: 'community_ready',
@@ -904,7 +904,7 @@ export async function getStudioEcosystemAudit(): Promise<StudioEcosystemAuditRes
       cps_ready: { label: '去开通 CPS', tab: 'cps_hub' },
       matrix_ready: { label: '去连矩阵互推', tab: 'matrix_evolution' },
       creator_kit_ready: { label: '补实机领料包', tab: 'cps_hub' },
-      content_ready: { label: '去四平台发片', tab: 'official_studio' },
+      content_ready: { label: '去五平台发片', tab: 'official_studio' },
       community_ready: { label: '查社交与流量', tab: 'traffic_ledger' },
       monetization_180d: { label: '查营收与回本', tab: 'traffic_ledger' },
     };

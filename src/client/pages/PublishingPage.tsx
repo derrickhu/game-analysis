@@ -110,13 +110,15 @@ function fmtCny(v: number | null | undefined): string {
   return `¥${v.toFixed(2)}`;
 }
 
+type DatePresetKey = 'today' | 'yesterday' | '48h' | '7d' | '14d' | '30d';
+
 export function PublishingPage() {
   const [viewMode, setViewMode] = useState<'portfolio' | 'autopilot' | 'auto_publish' | 'single'>('portfolio');
   const [gameKey, setGameKey] = useState<string>(() => {
     const preferred = ALL_GAMES.find((g) => g.gameKey === 'biehuang') || ALL_GAMES[0];
     return preferred?.gameKey || 'biehuang';
   });
-  const [daysPreset, setDaysPreset] = useState<number>(30);
+  const [datePreset, setDatePreset] = useState<DatePresetKey>('48h');
   const [customRange, setCustomRange] = useState<[Dayjs, Dayjs] | null>(null);
   const [loading, setLoading] = useState(false);
   const [portfolioLoading, setPortfolioLoading] = useState(false);
@@ -156,12 +158,27 @@ export function PublishingPage() {
         to: customRange[1].format('YYYY-MM-DD'),
       };
     }
-    const to = dayjs().format('YYYY-MM-DD');
-    const from = dayjs()
-      .subtract(Math.max(0, daysPreset - 1), 'day')
-      .format('YYYY-MM-DD');
-    return { from, to };
-  }, [daysPreset, customRange]);
+    const today = dayjs();
+    if (datePreset === 'today') {
+      const d = today.format('YYYY-MM-DD');
+      return { from: d, to: d };
+    }
+    if (datePreset === 'yesterday') {
+      const y = today.subtract(1, 'day').format('YYYY-MM-DD');
+      return { from: y, to: y };
+    }
+    const daysMap: Record<Exclude<DatePresetKey, 'today' | 'yesterday'>, number> = {
+      '48h': 2,
+      '7d': 7,
+      '14d': 14,
+      '30d': 30,
+    };
+    const days = daysMap[datePreset];
+    return {
+      from: today.subtract(Math.max(0, days - 1), 'day').format('YYYY-MM-DD'),
+      to: today.format('YYYY-MM-DD'),
+    };
+  }, [datePreset, customRange]);
 
   const loadPortfolio = useCallback(async () => {
     setPortfolioLoading(true);
@@ -725,7 +742,7 @@ export function PublishingPage() {
                 options={[
                   { label: '🌐 全盘 15 游总览', value: 'portfolio' },
                   { label: '🧠 AI 晨报 & 生态体检', value: 'autopilot' },
-                  { label: '🚀 四平台 AI 自动发片', value: 'auto_publish' },
+                  { label: '🚀 五平台 AI 自动发片', value: 'auto_publish' },
                   { label: '🎮 单款游戏深挖', value: 'single' },
                 ]}
               />
@@ -766,17 +783,20 @@ export function PublishingPage() {
               {viewMode !== 'auto_publish' && viewMode !== 'autopilot' && (
                 <>
                   <Segmented
-                    value={customRange ? 'custom' : daysPreset}
+                    value={customRange ? 'custom' : datePreset}
                     onChange={(val) => {
-                      if (typeof val === 'number') {
+                      if (typeof val === 'string' && val !== 'custom') {
                         setCustomRange(null);
-                        setDaysPreset(val);
+                        setDatePreset(val as DatePresetKey);
                       }
                     }}
                     options={[
-                      { label: '近 7 天', value: 7 },
-                      { label: '近 14 天', value: 14 },
-                      { label: '近 30 天', value: 30 },
+                      { label: '今天(实时)', value: 'today' },
+                      { label: '昨天', value: 'yesterday' },
+                      { label: '近 48h', value: '48h' },
+                      { label: '近 7 天', value: '7d' },
+                      { label: '近 14 天', value: '14d' },
+                      { label: '近 30 天', value: '30d' },
                     ]}
                   />
                   <RangePicker
@@ -881,14 +901,14 @@ export function PublishingPage() {
             },
             {
               key: 'official_studio',
-              label: `🚀 四平台自动发片 & 审片 (${previewableCreativeCount})`,
+              label: `🚀 五平台自动发片 & 审片 (${previewableCreativeCount})`,
               children: (
                 <Space direction="vertical" size={14} style={{ width: '100%' }}>
                   <Segmented
                     value={officialSubTab}
                     onChange={(v) => setOfficialSubTab(v as 'auto' | 'review')}
                     options={[
-                      { label: '🚀 四平台 AI 全自动发片中心（视频号/抖音/小红书/B站）', value: 'auto' },
+                      { label: '🚀 五平台 AI 全自动发片中心（视频号/抖音/快手/小红书/B站）', value: 'auto' },
                       { label: `🎬 高清素材审阅台 (${previewableCreativeCount})`, value: 'review' },
                     ]}
                   />
@@ -1096,7 +1116,10 @@ export function PublishingPage() {
                   />
 
                   {matrixSubTab === 'matrix' && (
-                    <StudioMatrixConsolePanel targetGameKey={gameKey} days={daysPreset} />
+                    <StudioMatrixConsolePanel
+                      targetGameKey={gameKey}
+                      days={Math.max(1, dayjs(dateQuery.to).diff(dayjs(dateQuery.from), 'day') + 1)}
+                    />
                   )}
 
                   {matrixSubTab === 'creatives' && (
