@@ -68,6 +68,17 @@ import {
   listPublicCreatorKitCatalog,
   renderPublicCreatorKitHtml,
 } from '../creator-kit';
+import {
+  deleteCreatorOutreach,
+  getCreatorOutreachOverview,
+  getStudioEcosystemAudit,
+  upsertCreatorOutreach,
+  type UpsertCreatorOutreachInput,
+} from '../publishing-ecosystem';
+import {
+  getLatestStudioAutopilotBrief,
+  runDailyStudioAutopilotBrief,
+} from '../publishing-autopilot';
 
 function pickGameKey(queryOrBody: { game_key?: string; game?: string } | undefined): string {
   const raw = queryOrBody?.game_key || queryOrBody?.game || '';
@@ -880,6 +891,102 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
       };
     } catch (error) {
       return reply.code(500).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // ── M3.2 双平台 CPS（微信 + 抖音）与 20 位高匹配达人冷启私信建联 CRM ──────────
+  app.get('/api/publishing/cps/outreach', async (request, reply) => {
+    const q = (request.query || {}) as { platform?: string; status?: string; game_key?: string };
+    try {
+      return await getCreatorOutreachOverview({
+        platform: q.platform,
+        status: q.status,
+        gameKey: q.game_key,
+      });
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/cps/outreach', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as UpsertCreatorOutreachInput;
+      const creator = await upsertCreatorOutreach(body);
+      return { ok: true, creator };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.patch('/api/publishing/cps/outreach/:id', async (request, reply) => {
+    const id = Number((request.params as { id: string }).id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的达人记录 ID' });
+    }
+    try {
+      const body = (request.body || {}) as UpsertCreatorOutreachInput;
+      const creator = await upsertCreatorOutreach({ ...body, id });
+      return { ok: true, creator };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.delete('/api/publishing/cps/outreach/:id', async (request, reply) => {
+    const id = Number((request.params as { id: string }).id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的达人记录 ID' });
+    }
+    const deleted = await deleteCreatorOutreach(id);
+    if (!deleted) return reply.code(404).send({ ok: false, error: '达人建联记录不存在' });
+    return { ok: true, deleted: true, id };
+  });
+
+  // ── M3.3 全工作室 15 游官方生态与 ASO 就绪度体检中心 ─────────────────────────
+  app.get('/api/publishing/ecosystem-audit', async (_request, reply) => {
+    try {
+      return await getStudioEcosystemAudit();
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // ── M4.1 + M4.2 每日 09:00 无人值守 AI 发行晨报 + 48h 进化 + oCPX Draft-Only ──
+  app.get('/api/publishing/autopilot/latest', async (_request, reply) => {
+    try {
+      return await getLatestStudioAutopilotBrief();
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/autopilot/run', async (request, reply) => {
+    const body = (request.body || {}) as { send_webhook?: boolean };
+    try {
+      return await runDailyStudioAutopilotBrief({
+        trigger: 'manual',
+        sendWebhook: Boolean(body.send_webhook),
+      });
+    } catch (error) {
+      return reply.code(400).send({
         ok: false,
         error: error instanceof Error ? error.message : String(error),
       });

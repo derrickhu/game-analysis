@@ -42,6 +42,7 @@ import type {
 import { publicPath } from '../publicBase';
 import { AnalyticsChart } from './AnalyticsChart';
 import { GameIcon } from './GameIcon';
+import { PublishingCreatorOutreachCard } from './PublishingCreatorOutreachCard';
 
 const { Text, Title } = Typography;
 
@@ -922,6 +923,8 @@ export function PublishingCpsPanel({ cps, loading, selectedGameKey, onSelectGame
           }}
         />
       </Card>
+      {/* M3.2 双平台（微信 + 抖音）CPS 联合作战与 20 位高匹配达人冷启私信建联 CRM */}
+      <PublishingCreatorOutreachCard selectedGameKey={selectedGameKey} />
     </Space>
   );
 }

@@ -60,6 +60,7 @@ import { PublishingCpsPanel } from '../components/PublishingCpsPanel';
 import { PublishingCreativeReviewPanel } from '../components/PublishingCreativeReviewPanel';
 import { PublishingExecutiveHero } from '../components/PublishingExecutiveHero';
 import { PublishingPortfolioPanel } from '../components/PublishingPortfolioPanel';
+import { PublishingAutopilotAndAuditPanel } from '../components/PublishingAutopilotAndAuditPanel';
 import {
   PublishingDecisionCardsPanel,
   StudioMatrixConsolePanel,
@@ -110,7 +111,7 @@ function fmtCny(v: number | null | undefined): string {
 }
 
 export function PublishingPage() {
-  const [viewMode, setViewMode] = useState<'portfolio' | 'auto_publish' | 'single'>('portfolio');
+  const [viewMode, setViewMode] = useState<'portfolio' | 'autopilot' | 'auto_publish' | 'single'>('portfolio');
   const [gameKey, setGameKey] = useState<string>(() => {
     const preferred = ALL_GAMES.find((g) => g.gameKey === 'biehuang') || ALL_GAMES[0];
     return preferred?.gameKey || 'biehuang';
@@ -720,14 +721,15 @@ export function PublishingPage() {
               </Title>
               <Segmented
                 value={viewMode}
-                onChange={(val) => setViewMode(val as 'portfolio' | 'auto_publish' | 'single')}
+                onChange={(val) => setViewMode(val as 'portfolio' | 'autopilot' | 'auto_publish' | 'single')}
                 options={[
                   { label: '🌐 全盘 15 游总览', value: 'portfolio' },
+                  { label: '🧠 AI 晨报 & 生态体检', value: 'autopilot' },
                   { label: '🚀 四平台 AI 自动发片', value: 'auto_publish' },
                   { label: '🎮 单款游戏深挖', value: 'single' },
                 ]}
               />
-              {viewMode !== 'portfolio' && (
+              {viewMode !== 'portfolio' && viewMode !== 'autopilot' && (
                 <>
                   <Button
                     icon={<ArrowLeftOutlined />}
@@ -761,7 +763,7 @@ export function PublishingPage() {
                   />
                 </>
               )}
-              {viewMode !== 'auto_publish' && (
+              {viewMode !== 'auto_publish' && viewMode !== 'autopilot' && (
                 <>
                   <Segmented
                     value={customRange ? 'custom' : daysPreset}
@@ -813,7 +815,7 @@ export function PublishingPage() {
                   </Tooltip>
                 </>
               )}
-              {viewMode !== 'auto_publish' && (
+              {viewMode !== 'auto_publish' && viewMode !== 'autopilot' && (
                 <Button
                   icon={<ReloadOutlined />}
                   loading={viewMode === 'portfolio' ? portfolioLoading : loading}
@@ -833,6 +835,8 @@ export function PublishingPage() {
           loading={portfolioLoading}
           onDrillGame={handleDrillGame}
         />
+      ) : viewMode === 'autopilot' ? (
+        <PublishingAutopilotAndAuditPanel onDrillGame={handleDrillGame} />
       ) : viewMode === 'auto_publish' ? (
         <PublishingChannelsAutoPanel gameKey={gameKey} onSelectGame={setGameKey} />
       ) : (

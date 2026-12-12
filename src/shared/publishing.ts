@@ -482,6 +482,21 @@ export interface MatrixCrossPromoRuleRecord {
   updated_at: number;
 }
 
+export type CannibalizationStatus = 'safe' | 'watch' | 'alert' | 'no_data';
+
+export interface MatrixCannibalizationAlertRow {
+  source_game_key: string;
+  source_display_name: string;
+  recent_d1: number | null;
+  baseline_d1: number | null;
+  delta_pp: number | null;
+  recent_sample: number;
+  baseline_sample: number;
+  status: CannibalizationStatus;
+  enabled_rule_count: number;
+  advice: string;
+}
+
 export interface MatrixFunnelRuleRow extends MatrixCrossPromoRuleRecord {
   source_display_name: string;
   target_display_name: string;
@@ -493,6 +508,12 @@ export interface MatrixFunnelRuleRow extends MatrixCrossPromoRuleRecord {
   click_to_install_rate: number | null;
   d1_retention_rate: number | null;
   avg_ltv_estimated_cny: number | null;
+  source_d1_recent: number | null;
+  source_d1_baseline: number | null;
+  source_d1_delta_pp: number | null;
+  source_d1_recent_sample: number;
+  source_d1_baseline_sample: number;
+  cannibalization_status: CannibalizationStatus;
 }
 
 export interface MatrixGamePoolRow {
@@ -515,6 +536,7 @@ export interface StudioMatrixOverviewResponse {
   galaxies: Array<StudioGalaxyMeta & { total_wau: number; games: MatrixGamePoolRow[] }>;
   rules: MatrixFunnelRuleRow[];
   opportunities: MatrixGamePoolRow[];
+  cannibalization_alerts: MatrixCannibalizationAlertRow[];
 }
 
 export interface PublishingDecisionAction {
@@ -982,4 +1004,165 @@ export interface PublishingPortfolioResponse {
   daily_series: PublishingPortfolioDailyPoint[];
   channel_breakdown: PublishingPortfolioChannelRow[];
   games: PublishingPortfolioGameRow[];
+}
+
+// ── M3.2 双平台 CPS + 20 位高匹配达人冷启私信建联台账 ──────────────────────────────
+
+export type CreatorOutreachStatus =
+  | 'queued'
+  | 'contacted'
+  | 'replied'
+  | 'kit_sent'
+  | 'published'
+  | 'declined';
+
+export interface CreatorOutreachRecord {
+  id: number;
+  creator_name: string;
+  platform: PublisherPlatform;
+  vertical: string;
+  follower_tier: string;
+  contact_handle: string;
+  target_game_key: string;
+  target_display_name: string;
+  kit_url: string;
+  dm_template: string;
+  status: CreatorOutreachStatus;
+  published_url: string;
+  notes: string;
+  last_contacted_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface DouyinCpsReadinessRow {
+  game_key: string;
+  display_name: string;
+  douyin_app_id: string;
+  publisher_configured: boolean;
+  rev_7d_cny: number;
+  rev_30d_cny: number;
+  active_users_7d: number;
+  status: 'live_monetizing' | 'configured_ready' | 'pending_bind';
+  next_action: string;
+}
+
+export interface CreatorOutreachOverviewResponse {
+  ok: true;
+  total_creators: number;
+  summary_by_status: Record<CreatorOutreachStatus, number>;
+  creators: CreatorOutreachRecord[];
+  dual_platform_cps: {
+    wechat_enabled_games: number;
+    wechat_active_games: number;
+    wechat_rev_7d_cny: number;
+    douyin_total_apps: number;
+    douyin_configured_games: number;
+    douyin_rev_7d_cny: number;
+    douyin_rev_30d_cny: number;
+    douyin_games: DouyinCpsReadinessRow[];
+  };
+}
+
+// ── M3.3 全工作室 15 游官方生态与 ASO 体检中心 ────────────────────────────────────
+
+export type EcosystemAuditCheckStatus = 'pass' | 'partial' | 'missing';
+
+export interface EcosystemAuditDimension {
+  key: 'cps_ready' | 'matrix_ready' | 'creator_kit_ready' | 'content_ready' | 'community_ready' | 'monetization_180d';
+  label: string;
+  score: number;
+  max_score: number;
+  status: EcosystemAuditCheckStatus;
+  detail: string;
+}
+
+export interface EcosystemAuditGameRow {
+  game_key: string;
+  display_name: string;
+  galaxy: StudioGalaxyId;
+  galaxy_label: string;
+  wechat_app_id: string;
+  douyin_app_id: string;
+  taptap_app_id: number | null;
+  score: number;
+  grade: 'S' | 'A' | 'B' | 'C';
+  wau_7d: number;
+  new_users_7d: number;
+  real_rev_7d_cny: number;
+  checks: EcosystemAuditDimension[];
+  top_gap: string;
+  action_label: string;
+  target_tab: string;
+}
+
+export interface StudioEcosystemAuditResponse {
+  ok: true;
+  generated_at: number;
+  avg_score: number;
+  grade_counts: Record<'S' | 'A' | 'B' | 'C', number>;
+  ready_count: number;
+  total_games: number;
+  games: EcosystemAuditGameRow[];
+}
+
+// ── M4.1 + M4.2 每日 09:00 无人值守 AI 发行晨报 + 48h 基因进化 + oCPX 草稿测算 ──────
+
+export interface CreativeGeneEvolutionAction {
+  game_key: string;
+  display_name: string;
+  creative_id: string;
+  title: string;
+  prev_status: CreativeStatus;
+  next_status: CreativeStatus;
+  reason: string;
+  new_users_7d: number;
+  d1_retention_rate: number | null;
+  avg_ltv_estimated_cny: number | null;
+  applied: boolean;
+}
+
+export interface OcpxPaybackDraft {
+  game_key: string;
+  display_name: string;
+  ready_for_live: boolean;
+  passed_gate_count: number;
+  total_gate_count: number;
+  blocking_reasons: string[];
+  checks: OcpxGateCheckItem[];
+  sample_new_users_7d: number;
+  d1_retention_rate: number | null;
+  avg_ad_per_user_7d: number | null;
+  est_ecpm_cny: number;
+  est_d1_ltv_cny: number | null;
+  est_d7_ltv_cash_cny: number | null;
+  est_d7_ltv_with_incentive_cny: number | null;
+  daily_test_budget_cny: number;
+  recommended_test_days: number;
+  breakeven_cpi_cash_cny: number | null;
+  breakeven_cpi_incentive_cny: number | null;
+  stop_loss_48h_rule: string;
+  draft_mode: 'draft_only';
+  verdict: 'ready_draft_only' | 'blocked_by_gates';
+}
+
+export interface StudioAutopilotBriefResponse {
+  ok: true;
+  date_key: string;
+  generated_at: number;
+  trigger: 'cron' | 'manual' | 'cached';
+  cron_expression: string;
+  webhook_configured: boolean;
+  webhook_sent: boolean;
+  webhook_error: string;
+  card: PublishingDecisionCardRecord | null;
+  gene_evolution: {
+    evaluated: number;
+    promoted_winning: number;
+    flagged_fatiguing: number;
+    actions: CreativeGeneEvolutionAction[];
+  };
+  ocpx_drafts: OcpxPaybackDraft[];
+  cannibalization_alerts: MatrixCannibalizationAlertRow[];
+  recent_cards: PublishingDecisionCardRecord[];
 }

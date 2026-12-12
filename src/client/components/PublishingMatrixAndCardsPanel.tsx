@@ -38,6 +38,7 @@ import dayjs from 'dayjs';
 
 import { ALL_GAMES } from '../../shared/games';
 import {
+  type CannibalizationStatus,
   type MatrixFunnelRuleRow,
   type PublishingDecisionAction,
   type PublishingDecisionCardRecord,
@@ -286,6 +287,56 @@ export function StudioMatrixConsolePanel({
       render: (v: number | null) => fmtPct(v),
     },
     {
+      title: '源游 D1 防自噬（近7d vs 前7d）',
+      key: 'cannibalization',
+      width: 195,
+      render: (_, r) => {
+        const badgeMap: Record<CannibalizationStatus, { color: string; label: string }> = {
+          safe: { color: 'success', label: '安全' },
+          watch: { color: 'warning', label: '观察' },
+          alert: { color: 'error', label: '自噬红警' },
+          no_data: { color: 'default', label: '样本积累' },
+        };
+        const m = badgeMap[r.cannibalization_status] || badgeMap.no_data;
+        const deltaText =
+          r.source_d1_delta_pp !== null
+            ? `${r.source_d1_delta_pp >= 0 ? '+' : ''}${r.source_d1_delta_pp.toFixed(1)}pp`
+            : '—';
+        return (
+          <Tooltip
+            title={`近7日已成熟队列：${fmtPct(r.source_d1_recent)}（样本 ${r.source_d1_recent_sample} 人） vs 前7日基线：${fmtPct(r.source_d1_baseline)}（样本 ${r.source_d1_baseline_sample} 人）；双方 ≥10 人且下滑 ≥2.0pp 触发红警`}
+          >
+            <Space direction="vertical" size={2} style={{ cursor: 'help' }}>
+              <Space size={4}>
+                <Tag color={m.color} style={{ margin: 0 }}>
+                  {m.label}
+                </Tag>
+                <Text
+                  strong
+                  style={{
+                    fontSize: 12,
+                    color:
+                      r.cannibalization_status === 'alert'
+                        ? '#ef4444'
+                        : r.cannibalization_status === 'watch'
+                          ? '#f59e0b'
+                          : r.cannibalization_status === 'safe'
+                            ? '#10b981'
+                            : undefined,
+                  }}
+                >
+                  {deltaText}
+                </Text>
+              </Space>
+              <Text type="secondary" style={{ fontSize: 11 }}>
+                {fmtPct(r.source_d1_recent)} / 基线 {fmtPct(r.source_d1_baseline)}
+              </Text>
+            </Space>
+          </Tooltip>
+        );
+      },
+    },
+    {
       title: '操作',
       key: 'ops',
       width: 72,
@@ -332,6 +383,51 @@ export function StudioMatrixConsolePanel({
           </Card>
         </Col>
       </Row>
+
+      {/* 老游 D1 防自噬对比告警（M3.1 护栏） */}
+      {(() => {
+        const alerts = data?.cannibalization_alerts || [];
+        const red = alerts.filter((a) => a.status === 'alert');
+        const watch = alerts.filter((a) => a.status === 'watch');
+        if (red.length > 0) {
+          return (
+            <Alert
+              type="error"
+              showIcon
+              message={`🚨 老游 D1 防自噬告警：${red.map((a) => `${a.source_display_name}(${a.delta_pp?.toFixed(1)}pp)`).join('、')} 近 7 日 D1 较前 7 日基线下滑超 2.0pp`}
+              description={
+                <Space direction="vertical" size={4}>
+                  {red.map((a) => (
+                    <Text key={a.source_game_key} style={{ fontSize: 12 }}>
+                      • <b>{a.source_display_name}</b>：{a.advice}（近7日 {fmtPct(a.recent_d1)} / 样本 {a.recent_sample} vs 基线 {fmtPct(a.baseline_d1)} / 样本 {a.baseline_sample}）
+                    </Text>
+                  ))}
+                </Space>
+              }
+            />
+          );
+        }
+        if (watch.length > 0) {
+          return (
+            <Alert
+              type="warning"
+              showIcon
+              message={`⚠️ 源游 D1 观察提醒：${watch.map((a) => `${a.source_display_name}(${a.delta_pp?.toFixed(1)}pp)`).join('、')} 轻微回落（-1.0pp ~ -2.0pp），未触及 -2.0pp 止损红线`}
+              description={watch.map((a) => `${a.source_display_name}：${a.advice}`).join('；')}
+            />
+          );
+        }
+        if (alerts.length > 0) {
+          return (
+            <Alert
+              type="success"
+              showIcon
+              message={`✅ 老游 D1 防自噬监控正常：已监控 ${alerts.length} 款在投源游（${alerts.filter((a) => a.status === 'safe').length} 款稳健 / ${alerts.filter((a) => a.status === 'no_data').length} 款待满 10 人样本），零自噬红警`}
+            />
+          );
+        }
+        return null;
+      })()}
 
       {/* 3 大题材星系卡片 */}
       <Row gutter={[12, 12]}>

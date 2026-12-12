@@ -1,0 +1,948 @@
+/**
+ * M3.2 双平台 CPS（微信 + 抖音）& 20 位高匹配达人冷启私信建联台账
+ * M3.3 全工作室 15 游官方生态与 ASO 就绪度体检中心
+ */
+
+import type mysql from 'mysql2/promise';
+
+import { ALL_GAMES, getGameDescriptor, resolveCanonicalGameKey } from '../shared/games';
+import {
+  STUDIO_GALAXIES,
+  resolveGameGalaxy,
+  type CreatorOutreachOverviewResponse,
+  type CreatorOutreachRecord,
+  type CreatorOutreachStatus,
+  type DouyinCpsReadinessRow,
+  type EcosystemAuditDimension,
+  type EcosystemAuditGameRow,
+  type PublisherPlatform,
+  type StudioEcosystemAuditResponse,
+} from '../shared/publishing';
+import { getConfig } from './config';
+import { listPublicCreatorKitCatalog } from './creator-kit';
+import { getMysqlPool, isMysqlMode } from './db';
+import { listMatrixCrossPromoRules } from './publishing-db';
+import { toShanghaiDateKey } from './time';
+import { listWxCpsSceneConfigsMap } from './wx-cps-db';
+
+const CREATOR_KIT_BASE = 'https://www.luckygua.cn/game-analysis/creator-kit';
+const VALID_PLATFORMS = new Set<PublisherPlatform>(['wx_channels', 'douyin', 'xiaohongshu', 'bilibili']);
+const VALID_OUTREACH_STATUSES = new Set<CreatorOutreachStatus>([
+  'queued',
+  'contacted',
+  'replied',
+  'kit_sent',
+  'published',
+  'declined',
+]);
+
+let ecosystemTablesReady = false;
+
+function assertMysql(): void {
+  if (!isMysqlMode()) {
+    throw new Error('发行生态体检与达人建联台账仅支持 MySQL 模式');
+  }
+}
+
+function cleanStr(v: unknown, maxLen = 255): string {
+  if (v === undefined || v === null) return '';
+  const s = String(v).trim();
+  return s.length > maxLen ? s.slice(0, maxLen) : s;
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function addDays(dateKey: string, delta: number): string {
+  const ts = new Date(`${dateKey}T00:00:00+08:00`).getTime();
+  return toShanghaiDateKey(ts + delta * 86_400_000);
+}
+
+// ============================================================================
+// 1. M3.2 20 位高匹配冷启达人私信模板库（零 AI 味 · 严禁对无口令游戏编造假口令）
+// ============================================================================
+
+export interface CreatorOutreachSeedSpec {
+  creator_name: string;
+  platform: PublisherPlatform;
+  vertical: string;
+  follower_tier: string;
+  contact_handle: string;
+  target_game_key: string;
+  dm_template: string;
+  notes: string;
+}
+
+function kitUrl(gameKey: string): string {
+  return `${CREATOR_KIT_BASE}/${gameKey}`;
+}
+
+export const COLD_START_CREATOR_SEEDS: CreatorOutreachSeedSpec[] = [
+  // ── 微信视频号（7 位：直接挂载微信小游戏 CPS 组件，50%-60% 纯分成）────────
+  {
+    creator_name: '工位摸鱼小剧场（视频号）',
+    platform: 'wx_channels',
+    vertical: '打工人摸鱼',
+    follower_tier: '1万-5万',
+    contact_handle: '待填真实视频号ID',
+    target_game_key: 'biehuang',
+    dm_template: `你好，刷到你几条工位摸鱼小剧场节奏很顺。我们是小游戏研发团队「幸运呱」，新上线一款单手可玩的国风 Q 萌水浒割草《宋江别慌张》，3 秒满屏清怪很适合摸鱼反差题材。视频号官方任务中心纯 CPS 给了 50%-60% 新游冲榜分成，不用押金、直接挂组件；无水印 30fps 实机原片和粉丝口令（WXC01）都整理在领料页：${kitUrl('biehuang')} ，有兴趣的话直接拿去二创就行。`,
+    notes: '优先找 1w–5w 职场喜剧/摸鱼短剧视频号，完播与评论互动天然高',
+  },
+  {
+    creator_name: '通勤解压实测君（视频号）',
+    platform: 'wx_channels',
+    vertical: '打工人摸鱼',
+    follower_tier: '5千-3万',
+    contact_handle: '待填真实视频号ID',
+    target_game_key: 'songjiang',
+    dm_template: `你好，看你常做通勤免下载小游戏实测。我们自研的国风合成防线《营救宋江》主打“两拖一合、满屏清兵”，单手地铁 2 分钟一把。目前微信小游戏 CPS 任务中心开着 45%-55% 分佣，直接挂载小游戏组件即可按活跃结算。高清无水印实机母带和 3 套防查重脚本放在这里：${kitUrl('songjiang')} ，方便的话看看合不合适搭一条。`,
+    notes: '《营救宋江》客户端无口令弹窗，私信聚焦组件直挂与单人高变现',
+  },
+  {
+    creator_name: '水浒冷知识杂谈（视频号）',
+    platform: 'wx_channels',
+    vertical: '水浒国风',
+    follower_tier: '1万-10万',
+    contact_handle: '待填真实视频号ID',
+    target_game_key: 'biehuang',
+    dm_template: `你好，你讲梁山好汉那几期评论区特别热闹。我们做了一款手办风 Q 萌水浒塔防小游戏《宋江别慌张》，武松、林冲、鲁智深全做了专属大招特效。现在开放了视频号纯 CPS 50%-60% 分成，挂小游戏链接零门槛；还给观众留了专属兑换码 WXC01。无水印高清实机素材和角色技能片段在这：${kitUrl('biehuang')} ，看有没有机会结合水浒梗玩一期。`,
+    notes: '垂类历史/四大名著讲解号，受众与水浒题材 100% 重叠',
+  },
+  {
+    creator_name: '国风汉字书画馆（视频号）',
+    platform: 'wx_channels',
+    vertical: '水浒国风',
+    follower_tier: '1万-8万',
+    contact_handle: '待填真实视频号ID',
+    target_game_key: 'blackrosa',
+    dm_template: `你好，很喜欢你拍的宣纸毛笔慢镜头。我们做了一款水墨汉字策略塔防《墨字防线》，“火”字灼烧、“冰”字控场、“雷”字清屏，整个战场就是一张动态水墨卷轴。视频号官方小游戏 CPS 目前开 45%-55% 分成，你的国风粉丝转化会很精准。无水印高清技能实机和脚本在这：${kitUrl('blackrosa')} ，欢迎直接取用。`,
+    notes: '书法/国风美学号，与《墨字防线》水墨飞白质感绝配；无口令不提码',
+  },
+  {
+    creator_name: '强迫症清屏实验室（视频号）',
+    platform: 'wx_channels',
+    vertical: '解压割草',
+    follower_tier: '1万-5万',
+    contact_handle: '待填真实视频号ID',
+    target_game_key: 'blackrosa',
+    dm_template: `你好，刷到你做强迫症清屏解压剪辑反馈很好。我们自研的《墨字防线》后期汉字大招一笔横扫几十只妖兽，视觉和音效都很解压，而且微信端单用户变现不错。视频号 CPS 直接挂小游戏组件可拿 45%-55% 分成，无水印 30fps 清屏原片都打包在：${kitUrl('blackrosa')} ，点开就能直接下，有兴趣可以试一条。`,
+    notes: '强迫症/爽游清屏垂直号，主打视觉爽感 3 秒留人',
+  },
+  {
+    creator_name: '早市魔性休闲局（视频号）',
+    platform: 'wx_channels',
+    vertical: '解压割草',
+    follower_tier: '5千-3万',
+    contact_handle: '待填真实视频号ID',
+    target_game_key: 'jiancai',
+    dm_template: `你好，看你平时推全年龄段上头小游戏互动很高。我们有一款菜市场题材的魔性解压消除《扫荡菜场》，上手零门槛、玩家次留很稳，特别适合配搞笑解说。微信视频号官方 CPS 开着 40%-50% 纯分成，免下载挂组件就能结算；素材和参考脚本放在：${kitUrl('jiancai')} ，顺手看下合不合你风格。`,
+    notes: '泛年龄生活搞笑号，承接《扫荡菜场》高次留泛流池',
+  },
+  {
+    creator_name: '晚安治愈小游戏屋（视频号）',
+    platform: 'wx_channels',
+    vertical: '治愈换装',
+    follower_tier: '1万-5万',
+    contact_handle: '待填真实视频号ID',
+    target_game_key: 'dresssort',
+    dm_template: `你好，看你经常分享睡前放松的小游戏。我们做了一款换装整理小游戏《一裙又一裙》，把凌乱衣柜按色系一排排理顺，画风很轻快，女性观众次留和完播都不错。视频号小游戏任务中心开着 45%-55% 纯 CPS 分成，领料页里准备了高清无水印素材与脚本：${kitUrl('dresssort')} ，方便的话可以看看。`,
+    notes: '女性睡前治愈/整理收纳类视频号，匹配《一裙又一裙》高单产特性',
+  },
+
+  // ── 小红书创作号（5 位：治愈换装 / 独立游戏测评 / 摸鱼安利）─────────────
+  {
+    creator_name: '衣橱收纳美学记（小红书）',
+    platform: 'xiaohongshu',
+    vertical: '治愈换装',
+    follower_tier: '5千-3万',
+    contact_handle: '待填真实小红书号',
+    target_game_key: 'dresssort',
+    dm_template: `哈喽，刷到你的强迫症衣橱色系整理笔记好治愈！我们独立团队做了一款微信免下载换装整理小游戏《一裙又一裙》，玩法就是把五颜六色的小裙子按风格排齐解锁新衣帽间，很适合放进“睡前摸鱼合集”。合作走零门槛 CPS / 置换都可以，无水印高清画面和封面图放在：${kitUrl('dresssort')} ，喜欢的话可以直接拿去配图或拍实录。`,
+    notes: '小红书色系收纳/穿搭治愈博主，图文与短视频转化率最高',
+  },
+  {
+    creator_name: '花艺手账日常（小红书）',
+    platform: 'xiaohongshu',
+    vertical: '治愈换装',
+    follower_tier: '5千-2万',
+    contact_handle: '待填真实小红书号',
+    target_game_key: 'huahua',
+    dm_template: `你好呀，看你的手账和鲜花配色超温柔。我们自研了一款鲜花合成开店小游戏《花花妙屋》，两朵小花一合就能装扮一整间玻璃花房，微信搜名字就能直接玩不占内存。我们给创作者准备了无水印实机图集、脚本参考和微信/抖音双端 CPS 分成渠道，资料全在：${kitUrl('huahua')} ，有兴趣可以一起合作一篇合集或单推。`,
+    notes: '手账/花店/治愈生活赛道，精准匹配《花花妙屋》受众',
+  },
+  {
+    creator_name: '打工人午休挖宝（小红书）',
+    platform: 'xiaohongshu',
+    vertical: '打工人摸鱼',
+    follower_tier: '1万-5万',
+    contact_handle: '待填真实小红书号',
+    target_game_key: 'biehuang',
+    dm_template: `哈喽，经常看你整理的“不占内存微信小游戏清单”。我们团队刚打磨完一款 Q 萌手办风的水浒割草塔防《宋江别慌张》，午休单手玩 3 分钟刚好解压，还能给你的粉丝开专属礼包口令（例如 XHS01）直接统计转化。高清无水印录屏和实拍钩子参考都放在这里：${kitUrl('biehuang')} ，看下期合集能不能带上我们。`,
+    notes: '小红书“不占内存微信小游戏清单”高赞博主，配合 XHS 口令码精准反染归因',
+  },
+  {
+    creator_name: '独立小游试毒官（小红书）',
+    platform: 'xiaohongshu',
+    vertical: '独立游戏测评',
+    follower_tier: '5千-3万',
+    contact_handle: '待填真实小红书号',
+    target_game_key: 'blackrosa',
+    dm_template: `你好，看你点评小众画风游戏特别毒辣。我们最近做了一款纯水墨汉字塔防《墨字防线》，不是换皮三国，而是用“火/冰/雷/盾”汉字组连招守城，美术全用宣纸飞白质感打磨的。不要求吹彩虹屁，欢迎真实测评试玩；无水印高清录屏和游戏卖点整理在：${kitUrl('blackrosa')} ，有兴趣随时聊合作方式。`,
+    notes: '真实测评向独立游戏 KOC，突出水墨差异化不硬吹',
+  },
+  {
+    creator_name: '萌宠解压收集控（小红书）',
+    platform: 'xiaohongshu',
+    vertical: '治愈换装',
+    follower_tier: '5千-2万',
+    contact_handle: '待填真实小红书号',
+    target_game_key: 'petTower',
+    dm_template: `哈喽，看你主页经常分享画风可爱的轻休闲游戏。我们有一款萌宠连消爬塔《灵宠消消塔》，微信和抖音免下载都能直接开玩，画风软萌但连消清屏特别爽。我们整理了高清无水印素材和双端 CPS 分佣方案在：${kitUrl('petTower')} ，如果你最近在攒可爱的摸鱼游戏推荐，欢迎随时联系。`,
+    notes: '萌宠/可爱画风博主，匹配《灵宠消消塔》微信+抖音双端变现',
+  },
+
+  // ── B 站 UP 主（4 位：独立游戏测评 / 国风整活 / 策划向）────────────────
+  {
+    creator_name: '小游戏考古实验室（B站）',
+    platform: 'bilibili',
+    vertical: '独立游戏测评',
+    follower_tier: '1万-10万',
+    contact_handle: '待填真实B站UID',
+    target_game_key: 'biehuang',
+    dm_template: `UP 主你好，看你做过好几期“微信小游戏里藏着的宝藏”很真实。我们是深圳独立小团队「幸运呱」，最近把 32 位水浒好汉做成 Q 萌潮玩手办塞进了肉鸽塔防《宋江别慌张》，没有强制弹窗。如果做下期试玩或整活视频，可以给 B 站观众配专属口令 BILI01，无水印 1080p 实机原片和开发故事放在：${kitUrl('biehuang')} ，欢迎随便挑着看。`,
+    notes: 'B 站游戏试玩/合集 UP，适合 DevLog + 专属 BILI01 口令反向染色',
+  },
+  {
+    creator_name: '国风设计拆解局（B站）',
+    platform: 'bilibili',
+    vertical: '水浒国风',
+    follower_tier: '1万-5万',
+    contact_handle: '待填真实B站UID',
+    target_game_key: 'blackrosa',
+    dm_template: `UP 主你好，很佩服你拆解国风 UI 和水墨特效的视角。我们自研了一款水墨汉字塔防《墨字防线》，把每个汉字笔划做成了可组合触发的战斗技能（火灼/冰冻/落雷），微信搜游戏名免下载即玩。高清无水印实机和特效素材包都在：${kitUrl('blackrosa')} ，如果你对国风小体量创意玩法感兴趣，欢迎合作评测或二创。`,
+    notes: '美术/国风玩法拆解 UP，天然契合《墨字防线》美术卖点',
+  },
+  {
+    creator_name: '下班肉鸽爽游单（B站）',
+    platform: 'bilibili',
+    vertical: '解压割草',
+    follower_tier: '5千-5万',
+    contact_handle: '待填真实B站UID',
+    target_game_key: 'songjiang',
+    dm_template: `UP 主你好，经常在你的下班解压游戏合集里找新游。我们做了款竖屏快节奏合成守城《营救宋江》，单手拖两个同名好汉秒升星、30 秒一波大招清屏，非常适合塞进“上班摸鱼/睡前 5 分钟爽游”盘点。无水印 30fps 实机素材已放好在：${kitUrl('songjiang')} ，走 CPS 或联合试玩都可以聊。`,
+    notes: '肉鸽/塔防垂直 UP，主打 30 秒高爽感清屏切片',
+  },
+  {
+    creator_name: '独立开发者观察员（B站）',
+    platform: 'bilibili',
+    vertical: '独立游戏测评',
+    follower_tier: '1万-8万',
+    contact_handle: '待填真实B站UID',
+    target_game_key: 'biehuang',
+    dm_template: `UP 主你好，一直追你更新的独立团队幕后故事。我们团队最近在用全手绘+实机调优死磕一款 Q 萌水浒塔防《宋江别慌张》，单手二合升星+满屏好汉大招，刚把第 1–5 关手感和清屏节奏改到很顺。如果你在做小游戏幕后/试玩选题，素材包和观众专属福利码 BILI01 都在：${kitUrl('biehuang')} ，随时欢迎来测。`,
+    notes: '独立游戏幕后/测评向 UP，注意避免“AI死磕”等低质话术，聚焦手感与玩法',
+  },
+
+  // ── 抖音创作者（4 位：抖音游戏发行人计划 + 微信/抖音双端高返）───────────
+  {
+    creator_name: '下班解压爽游社（抖音）',
+    platform: 'douyin',
+    vertical: '解压割草',
+    follower_tier: '1万-10万',
+    contact_handle: '待填真实抖音号',
+    target_game_key: 'huahua',
+    dm_template: `你好，刷到你发的几条合成经营小游戏视频播放跑得特别稳。我们自研的治愈鲜花合成《花花妙屋》已在抖音小游戏上线并开通商业化变现，画风温柔、单用户变现高，非常适合挂抖音游戏发行人计划做长尾 CPS。无水印实机原片和 3 套防查重爆款脚本都在：${kitUrl('huahua')} ，有兴趣的话直接看下！`,
+    notes: '《花花妙屋》已有抖音 AppID (ttdcecaa51428b884502) 且已跑通抖音流量主变现，优先冷启抖音发行人',
+  },
+  {
+    creator_name: '萌宠合成安利菌（抖音）',
+    platform: 'douyin',
+    vertical: '治愈换装',
+    follower_tier: '1万-5万',
+    contact_handle: '待填真实抖音号',
+    target_game_key: 'petTower',
+    dm_template: `你好，看你推荐的萌宠消除小游戏评论区转化很不错。我们的《灵宠消消塔》已经正式上线抖音小游戏，连消清屏+萌宠合击特效前 3 秒很抓眼，适合发抖音游戏发行人计划按活跃拿长期分成。高清无水印实机素材包放在：${kitUrl('petTower')} ，点开就能下，欢迎试跑一条。`,
+    notes: '《灵宠消消塔》已有抖音 AppID (tt64d6126bfab7cc5502) 且抖音流量主已配置',
+  },
+  {
+    creator_name: '办公室爆笑摸鱼局（抖音）',
+    platform: 'douyin',
+    vertical: '打工人摸鱼',
+    follower_tier: '1万-10万',
+    contact_handle: '待填真实抖音号',
+    target_game_key: 'biehuang',
+    dm_template: `你好，你拍的老板查岗反差段子特别上头！我们刚上线的 Q 萌水浒割草小游戏《宋江别慌张》很适合做“老板以为我在摸鱼，凑近一看也上头”的 3 秒实拍钩子，还配了抖音粉丝口令 DY01。高清无水印实机片段和分镜脚本都整理在：${kitUrl('biehuang')} ，有兴趣合作可以随时回我。`,
+    notes: '抖音实拍反差短剧号，结合我们验证通过的“老板查岗”爆款钩子母题',
+  },
+  {
+    creator_name: '魔性小游戏挑战王（抖音）',
+    platform: 'douyin',
+    vertical: '解压割草',
+    follower_tier: '5千-5万',
+    contact_handle: '待填真实抖音号',
+    target_game_key: 'jiancai',
+    dm_template: `你好，看你做“你能过第 3 关算我输”这类挑战型小游戏视频互动特别高。我们自研的《扫荡菜场》已上线抖音和微信双端，魔性扫荡连击一秒上手，特别适合做限时挑战和搞笑解说。无水印高清原片与脚本参考都在：${kitUrl('jiancai')} ，方便的话看看合不合你账号调性。`,
+    notes: '《扫荡菜场》已备抖音 AppID (tt6fa7191af1dbdcc202)，适合挑战钩子起量',
+  },
+];
+
+export async function ensureEcosystemTables(): Promise<void> {
+  assertMysql();
+  if (ecosystemTablesReady) return;
+  const pool = await getMysqlPool();
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS cps_creator_outreach (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      creator_name VARCHAR(128) NOT NULL,
+      platform VARCHAR(32) NOT NULL DEFAULT 'wx_channels',
+      vertical VARCHAR(64) NOT NULL DEFAULT '',
+      follower_tier VARCHAR(32) NOT NULL DEFAULT '',
+      contact_handle VARCHAR(128) NOT NULL DEFAULT '',
+      target_game_key VARCHAR(32) NOT NULL DEFAULT 'biehuang',
+      kit_url VARCHAR(512) NOT NULL DEFAULT '',
+      dm_template TEXT NOT NULL,
+      status VARCHAR(24) NOT NULL DEFAULT 'queued',
+      published_url VARCHAR(512) NOT NULL DEFAULT '',
+      notes VARCHAR(255) NOT NULL DEFAULT '',
+      last_contacted_at BIGINT NULL,
+      created_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL,
+      UNIQUE KEY uq_cco_name_platform (creator_name, platform),
+      KEY idx_cco_status (status, updated_at),
+      KEY idx_cco_game (target_game_key)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+
+  ecosystemTablesReady = true;
+}
+
+function mapOutreachRow(r: Record<string, unknown>): CreatorOutreachRecord {
+  const platRaw = String(r.platform || 'wx_channels') as PublisherPlatform;
+  const platform: PublisherPlatform = VALID_PLATFORMS.has(platRaw) ? platRaw : 'wx_channels';
+  const statusRaw = String(r.status || 'queued') as CreatorOutreachStatus;
+  const status: CreatorOutreachStatus = VALID_OUTREACH_STATUSES.has(statusRaw) ? statusRaw : 'queued';
+  const gameKey = resolveCanonicalGameKey(String(r.target_game_key || 'biehuang'));
+  return {
+    id: Number(r.id),
+    creator_name: String(r.creator_name || ''),
+    platform,
+    vertical: String(r.vertical || ''),
+    follower_tier: String(r.follower_tier || ''),
+    contact_handle: String(r.contact_handle || ''),
+    target_game_key: gameKey,
+    target_display_name: getGameDescriptor(gameKey)?.displayName || gameKey,
+    kit_url: String(r.kit_url || kitUrl(gameKey)),
+    dm_template: String(r.dm_template || ''),
+    status,
+    published_url: String(r.published_url || ''),
+    notes: String(r.notes || ''),
+    last_contacted_at: r.last_contacted_at != null ? Number(r.last_contacted_at) : null,
+    created_at: Number(r.created_at || 0),
+    updated_at: Number(r.updated_at || 0),
+  };
+}
+
+async function seedOutreachIfEmpty(pool: mysql.Pool): Promise<void> {
+  const [cntRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT COUNT(1) AS cnt FROM cps_creator_outreach`,
+  );
+  if (Number(cntRows[0]?.cnt || 0) > 0) return;
+
+  const now = Date.now();
+  for (const s of COLD_START_CREATOR_SEEDS) {
+    const gk = resolveCanonicalGameKey(s.target_game_key);
+    await pool.query(
+      `INSERT IGNORE INTO cps_creator_outreach
+        (creator_name, platform, vertical, follower_tier, contact_handle, target_game_key,
+         kit_url, dm_template, status, published_url, notes, last_contacted_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', '', ?, NULL, ?, ?)`,
+      [
+        s.creator_name,
+        s.platform,
+        s.vertical,
+        s.follower_tier,
+        s.contact_handle,
+        gk,
+        kitUrl(gk),
+        s.dm_template,
+        s.notes,
+        now,
+        now,
+      ],
+    );
+  }
+}
+
+export interface UpsertCreatorOutreachInput {
+  id?: number;
+  creator_name?: string;
+  platform?: PublisherPlatform;
+  vertical?: string;
+  follower_tier?: string;
+  contact_handle?: string;
+  target_game_key?: string;
+  kit_url?: string;
+  dm_template?: string;
+  status?: CreatorOutreachStatus;
+  published_url?: string;
+  notes?: string;
+}
+
+export async function upsertCreatorOutreach(
+  input: UpsertCreatorOutreachInput,
+): Promise<CreatorOutreachRecord> {
+  await ensureEcosystemTables();
+  const pool = await getMysqlPool();
+  const now = Date.now();
+
+  if (input.id && Number.isInteger(Number(input.id)) && Number(input.id) > 0) {
+    const id = Number(input.id);
+    const [existingRows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT * FROM cps_creator_outreach WHERE id = ? LIMIT 1`,
+      [id],
+    );
+    if (existingRows.length === 0) {
+      throw new Error('达人建联记录不存在');
+    }
+    const existing = mapOutreachRow(existingRows[0] as Record<string, unknown>);
+    const nextPlatform =
+      input.platform && VALID_PLATFORMS.has(input.platform) ? input.platform : existing.platform;
+    const nextStatus =
+      input.status && VALID_OUTREACH_STATUSES.has(input.status) ? input.status : existing.status;
+    const nextGameKey = input.target_game_key
+      ? resolveCanonicalGameKey(cleanStr(input.target_game_key, 32))
+      : existing.target_game_key;
+    const nextLastContacted =
+      nextStatus !== 'queued' && existing.last_contacted_at === null
+        ? now
+        : nextStatus !== existing.status && nextStatus !== 'queued'
+          ? now
+          : existing.last_contacted_at;
+
+    await pool.query(
+      `UPDATE cps_creator_outreach
+          SET creator_name = ?,
+              platform = ?,
+              vertical = ?,
+              follower_tier = ?,
+              contact_handle = ?,
+              target_game_key = ?,
+              kit_url = ?,
+              dm_template = ?,
+              status = ?,
+              published_url = ?,
+              notes = ?,
+              last_contacted_at = ?,
+              updated_at = ?
+        WHERE id = ?`,
+      [
+        input.creator_name !== undefined ? cleanStr(input.creator_name, 128) : existing.creator_name,
+        nextPlatform,
+        input.vertical !== undefined ? cleanStr(input.vertical, 64) : existing.vertical,
+        input.follower_tier !== undefined ? cleanStr(input.follower_tier, 32) : existing.follower_tier,
+        input.contact_handle !== undefined ? cleanStr(input.contact_handle, 128) : existing.contact_handle,
+        nextGameKey,
+        input.kit_url !== undefined ? cleanStr(input.kit_url, 512) : kitUrl(nextGameKey),
+        input.dm_template !== undefined ? String(input.dm_template).trim() : existing.dm_template,
+        nextStatus,
+        input.published_url !== undefined ? cleanStr(input.published_url, 512) : existing.published_url,
+        input.notes !== undefined ? cleanStr(input.notes, 255) : existing.notes,
+        nextLastContacted,
+        now,
+        id,
+      ],
+    );
+    const [updated] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT * FROM cps_creator_outreach WHERE id = ? LIMIT 1`,
+      [id],
+    );
+    return mapOutreachRow(updated[0] as Record<string, unknown>);
+  }
+
+  const creatorName = cleanStr(input.creator_name, 128);
+  if (!creatorName) throw new Error('达人昵称 creator_name 不能为空');
+  const platform: PublisherPlatform =
+    input.platform && VALID_PLATFORMS.has(input.platform) ? input.platform : 'wx_channels';
+  const status: CreatorOutreachStatus =
+    input.status && VALID_OUTREACH_STATUSES.has(input.status) ? input.status : 'queued';
+  const gameKey = resolveCanonicalGameKey(cleanStr(input.target_game_key || 'biehuang', 32));
+  const resolvedKitUrl = cleanStr(input.kit_url, 512) || kitUrl(gameKey);
+  const displayName = getGameDescriptor(gameKey)?.displayName || gameKey;
+  const dmTemplate =
+    String(input.dm_template || '').trim() ||
+    `你好，我们是小游戏团队「幸运呱」，自研游戏《${displayName}》已开官方纯 CPS 分成（零押金按活跃结算），高清无水印实机原片和脚本都整理在领料页：${resolvedKitUrl} ，方便的话看看合不合你账号风格。`;
+  const lastContactedAt = status === 'queued' ? null : now;
+
+  await pool.query(
+    `INSERT INTO cps_creator_outreach
+      (creator_name, platform, vertical, follower_tier, contact_handle, target_game_key,
+       kit_url, dm_template, status, published_url, notes, last_contacted_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE
+       vertical = VALUES(vertical),
+       follower_tier = VALUES(follower_tier),
+       contact_handle = VALUES(contact_handle),
+       target_game_key = VALUES(target_game_key),
+       kit_url = VALUES(kit_url),
+       dm_template = VALUES(dm_template),
+       status = VALUES(status),
+       published_url = VALUES(published_url),
+       notes = VALUES(notes),
+       last_contacted_at = COALESCE(VALUES(last_contacted_at), last_contacted_at),
+       updated_at = VALUES(updated_at)`,
+    [
+      creatorName,
+      platform,
+      cleanStr(input.vertical || '游戏推荐', 64),
+      cleanStr(input.follower_tier || '1万-5万', 32),
+      cleanStr(input.contact_handle || '', 128),
+      gameKey,
+      resolvedKitUrl,
+      dmTemplate,
+      status,
+      cleanStr(input.published_url || '', 512),
+      cleanStr(input.notes || '', 255),
+      lastContactedAt,
+      now,
+      now,
+    ],
+  );
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM cps_creator_outreach WHERE creator_name = ? AND platform = ? LIMIT 1`,
+    [creatorName, platform],
+  );
+  return mapOutreachRow(rows[0] as Record<string, unknown>);
+}
+
+export async function deleteCreatorOutreach(id: number): Promise<boolean> {
+  await ensureEcosystemTables();
+  const pool = await getMysqlPool();
+  const [res] = await pool.query<mysql.ResultSetHeader>(
+    `DELETE FROM cps_creator_outreach WHERE id = ?`,
+    [Number(id)],
+  );
+  return res.affectedRows > 0;
+}
+
+export async function getCreatorOutreachOverview(filters?: {
+  platform?: string;
+  status?: string;
+  gameKey?: string;
+}): Promise<CreatorOutreachOverviewResponse> {
+  await ensureEcosystemTables();
+  const pool = await getMysqlPool();
+  await seedOutreachIfEmpty(pool);
+
+  const [allRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM cps_creator_outreach ORDER BY FIELD(status, 'published', 'kit_sent', 'replied', 'contacted', 'queued', 'declined'), id ASC`,
+  );
+  const allCreators = allRows.map((r) => mapOutreachRow(r as Record<string, unknown>));
+
+  const summaryByStatus: Record<CreatorOutreachStatus, number> = {
+    queued: 0,
+    contacted: 0,
+    replied: 0,
+    kit_sent: 0,
+    published: 0,
+    declined: 0,
+  };
+  for (const c of allCreators) {
+    summaryByStatus[c.status] += 1;
+  }
+
+  let filtered = allCreators;
+  if (filters?.platform && filters.platform !== 'all') {
+    filtered = filtered.filter((c) => c.platform === filters.platform);
+  }
+  if (filters?.status && filters.status !== 'all') {
+    filtered = filtered.filter((c) => c.status === filters.status);
+  }
+  if (filters?.gameKey && filters.gameKey !== 'all') {
+    const gk = resolveCanonicalGameKey(filters.gameKey);
+    filtered = filtered.filter((c) => c.target_game_key === gk);
+  }
+
+  // 双平台（微信 + 抖音）CPS 联合概览
+  const today = toShanghaiDateKey(Date.now());
+  const d7Start = addDays(today, -6);
+  const d30Start = addDays(today, -29);
+
+  const wxScenesMap = await listWxCpsSceneConfigsMap().catch(() => new Map());
+  let wechatEnabledGames = 0;
+  for (const [, scenes] of wxScenesMap.entries()) {
+    if (scenes.fuwu.open || scenes.shortvideo.open || scenes.public_account.open) {
+      wechatEnabledGames += 1;
+    }
+  }
+
+  let wechatActiveGames = 0;
+  let wechatRev7d = 0;
+  try {
+    const [wxRows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT COUNT(DISTINCT CASE WHEN reg_new_users > 0 OR total_revenue_cny > 0 THEN game_key END) AS active_games,
+              ROUND(SUM(total_revenue_cny), 2) AS rev_7d
+         FROM wx_cps_daily_metrics
+        WHERE date_key BETWEEN ? AND ?
+          AND scene = 'all'`,
+      [d7Start, today],
+    );
+    wechatActiveGames = Number(wxRows[0]?.active_games || 0);
+    wechatRev7d = round2(Number(wxRows[0]?.rev_7d || 0));
+  } catch {
+    // ignore
+  }
+
+  // 抖音 CPS / 发行人计划就绪度（来自 ALL_GAMES.douyinAppId + DOUYIN_PUBLISHER_GAME_MAPPINGS + business_daily_inputs）
+  const douyinConfiguredSet = new Set(
+    getConfig().douyinPublisher.gameMappings.map((m) => resolveCanonicalGameKey(m.gameKey)),
+  );
+  const dyRevMap = new Map<string, { rev7d: number; rev30d: number }>();
+  try {
+    const [dyBizRows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT game_key,
+              ROUND(SUM(CASE WHEN date_key BETWEEN ? AND ? THEN IFNULL(douyin_ad_revenue_cny, 0) ELSE 0 END), 2) AS rev_7d,
+              ROUND(SUM(IFNULL(douyin_ad_revenue_cny, 0)), 2) AS rev_30d
+         FROM business_daily_inputs
+        WHERE date_key BETWEEN ? AND ?
+        GROUP BY game_key`,
+      [d7Start, today, d30Start, today],
+    );
+    for (const r of dyBizRows) {
+      const gk = resolveCanonicalGameKey(String(r.game_key || ''));
+      dyRevMap.set(gk, {
+        rev7d: round2(Number(r.rev_7d || 0)),
+        rev30d: round2(Number(r.rev_30d || 0)),
+      });
+    }
+  } catch {
+    // ignore
+  }
+
+  const dyActiveMap = new Map<string, number>();
+  try {
+    const [dyUserRows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT game_key, COUNT(DISTINCT user_key) AS active_7d
+         FROM analytics_user_daily
+        WHERE date_key BETWEEN ? AND ?
+          AND is_active = 1
+        GROUP BY game_key`,
+      [d7Start, today],
+    );
+    for (const r of dyUserRows) {
+      const gk = resolveCanonicalGameKey(String(r.game_key || ''));
+      dyActiveMap.set(gk, (dyActiveMap.get(gk) || 0) + Number(r.active_7d || 0));
+    }
+  } catch {
+    // ignore
+  }
+
+  const douyinGames: DouyinCpsReadinessRow[] = ALL_GAMES.filter((g) => Boolean(g.douyinAppId))
+    .map((g) => {
+      const configured = douyinConfiguredSet.has(g.gameKey);
+      const rev = dyRevMap.get(g.gameKey) || { rev7d: 0, rev30d: 0 };
+      const status: DouyinCpsReadinessRow['status'] =
+        rev.rev30d > 0 ? 'live_monetizing' : configured ? 'configured_ready' : 'pending_bind';
+      const nextAction =
+        status === 'live_monetizing'
+          ? '抖音变现已跑通，立即在抖音游戏发行人计划开 45%–55% 纯 CPS 任务并派发领料站'
+          : status === 'configured_ready'
+            ? '已接入抖音流量主拉数，确认游戏发行人计划任务开启后对接抖音达人'
+            : '已持有抖音 AppID，待补齐抖音流量主密钥与发行人计划纯 CPS 任务';
+      return {
+        game_key: g.gameKey,
+        display_name: g.displayName,
+        douyin_app_id: g.douyinAppId || '',
+        publisher_configured: configured,
+        rev_7d_cny: rev.rev7d,
+        rev_30d_cny: rev.rev30d,
+        active_users_7d: dyActiveMap.get(g.gameKey) || 0,
+        status,
+        next_action: nextAction,
+      };
+    })
+    .sort((a, b) => b.rev_30d_cny - a.rev_30d_cny || Number(b.publisher_configured) - Number(a.publisher_configured));
+
+  const douyinRev7d = round2(douyinGames.reduce((s, x) => s + x.rev_7d_cny, 0));
+  const douyinRev30d = round2(douyinGames.reduce((s, x) => s + x.rev_30d_cny, 0));
+
+  return {
+    ok: true,
+    total_creators: allCreators.length,
+    summary_by_status: summaryByStatus,
+    creators: filtered,
+    dual_platform_cps: {
+      wechat_enabled_games: wechatEnabledGames,
+      wechat_active_games: wechatActiveGames,
+      wechat_rev_7d_cny: wechatRev7d,
+      douyin_total_apps: douyinGames.length,
+      douyin_configured_games: douyinGames.filter((d) => d.publisher_configured).length,
+      douyin_rev_7d_cny: douyinRev7d,
+      douyin_rev_30d_cny: douyinRev30d,
+      douyin_games: douyinGames,
+    },
+  };
+}
+
+// ============================================================================
+// 2. M3.3 全工作室 15 游官方生态与 ASO 就绪度体检（0–100 确定性打分）
+// ============================================================================
+
+export function computeEcosystemReadinessScore(checks: EcosystemAuditDimension[]): {
+  score: number;
+  grade: 'S' | 'A' | 'B' | 'C';
+} {
+  const maxTotal = checks.reduce((s, c) => s + c.max_score, 0);
+  const rawScore = checks.reduce((s, c) => s + c.score, 0);
+  const score = maxTotal > 0 ? Math.max(0, Math.min(100, Math.round((rawScore / maxTotal) * 100))) : 0;
+  const grade: 'S' | 'A' | 'B' | 'C' = score >= 85 ? 'S' : score >= 70 ? 'A' : score >= 50 ? 'B' : 'C';
+  return { score, grade };
+}
+
+export async function getStudioEcosystemAudit(): Promise<StudioEcosystemAuditResponse> {
+  assertMysql();
+  const pool = await getMysqlPool();
+  const today = toShanghaiDateKey(Date.now());
+  const d7Start = addDays(today, -6);
+
+  async function safeQuery(sql: string, params: unknown[] = []): Promise<Array<Record<string, unknown>>> {
+    try {
+      const [rows] = await pool.query<mysql.RowDataPacket[]>(sql, params);
+      return rows as Array<Record<string, unknown>>;
+    } catch {
+      return [];
+    }
+  }
+
+  const [
+    wxScenesMap,
+    matrixRules,
+    userRows,
+    bizRows,
+    jobRows,
+    creativeRows,
+  ] = await Promise.all([
+    listWxCpsSceneConfigsMap().catch(() => new Map()),
+    listMatrixCrossPromoRules({ enabledOnly: true }).catch(() => []),
+    safeQuery(
+      `SELECT game_key,
+              COUNT(DISTINCT CASE WHEN is_active = 1 THEN user_key END) AS wau_7d,
+              COUNT(DISTINCT CASE WHEN first_seen_date BETWEEN ? AND ? THEN user_key END) AS new_7d,
+              SUM(CASE WHEN is_active = 1 THEN IFNULL(share_cnt, 0) ELSE 0 END) AS share_7d
+         FROM analytics_user_daily
+        WHERE date_key BETWEEN ? AND ?
+        GROUP BY game_key`,
+      [d7Start, today, d7Start, today],
+    ),
+    safeQuery(
+      `SELECT game_key,
+              ROUND(SUM(IFNULL(wechat_ad_revenue_cny, 0) + IFNULL(douyin_ad_revenue_cny, 0)), 2) AS real_rev_7d
+         FROM business_daily_inputs
+        WHERE date_key BETWEEN ? AND ?
+        GROUP BY game_key`,
+      [d7Start, today],
+    ),
+    safeQuery(
+      `SELECT game_key,
+              SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) AS published_cnt,
+              SUM(CASE WHEN status = 'pending_review' THEN 1 ELSE 0 END) AS pending_cnt
+         FROM wx_channels_publish_jobs
+        WHERE action = 'publish_video'
+        GROUP BY game_key`,
+    ),
+    safeQuery(
+      `SELECT game_key, COUNT(1) AS creative_cnt
+         FROM promo_creatives
+        GROUP BY game_key`,
+    ),
+  ]);
+
+  const kitMap = new Map(listPublicCreatorKitCatalog().map((k) => [k.game_key, k]));
+  const outboundSet = new Set(matrixRules.map((r) => r.source_game_key));
+  const inboundSet = new Set(matrixRules.map((r) => r.target_game_key));
+
+  const userMap = new Map<string, { wau: number; new7d: number; share7d: number }>();
+  for (const r of userRows) {
+    const gk = resolveCanonicalGameKey(String(r.game_key || ''));
+    const cur = userMap.get(gk) || { wau: 0, new7d: 0, share7d: 0 };
+    cur.wau += Number(r.wau_7d || 0);
+    cur.new7d += Number(r.new_7d || 0);
+    cur.share7d += Number(r.share_7d || 0);
+    userMap.set(gk, cur);
+  }
+
+  const revMap = new Map<string, number>();
+  for (const r of bizRows) {
+    const gk = resolveCanonicalGameKey(String(r.game_key || ''));
+    revMap.set(gk, round2((revMap.get(gk) || 0) + Number(r.real_rev_7d || 0)));
+  }
+
+  const jobMap = new Map<string, { published: number; pending: number }>();
+  for (const r of jobRows) {
+    const gk = resolveCanonicalGameKey(String(r.game_key || ''));
+    const cur = jobMap.get(gk) || { published: 0, pending: 0 };
+    cur.published += Number(r.published_cnt || 0);
+    cur.pending += Number(r.pending_cnt || 0);
+    jobMap.set(gk, cur);
+  }
+
+  const creativeMap = new Map<string, number>();
+  for (const r of creativeRows) {
+    const gk = resolveCanonicalGameKey(String(r.game_key || ''));
+    creativeMap.set(gk, (creativeMap.get(gk) || 0) + Number(r.creative_cnt || 0));
+  }
+
+  const galaxyLabelMap = new Map(STUDIO_GALAXIES.map((g) => [g.id, g.shortLabel]));
+
+  const games: EcosystemAuditGameRow[] = ALL_GAMES.map((g) => {
+    const galaxy = resolveGameGalaxy(g.gameKey);
+    const scenes = wxScenesMap.get(g.gameKey);
+    const fuwuOpen = Boolean(scenes?.fuwu?.open);
+    const svOpen = Boolean(scenes?.shortvideo?.open);
+    const oaOpen = Boolean(scenes?.public_account?.open);
+    const cpsScore = fuwuOpen && svOpen ? 20 : fuwuOpen || svOpen || oaOpen ? 10 : 0;
+
+    const hasOut = outboundSet.has(g.gameKey);
+    const hasIn = inboundSet.has(g.gameKey);
+    const matrixScore = hasOut && hasIn ? 15 : hasOut || hasIn ? 10 : 0;
+
+    const kit = kitMap.get(g.gameKey);
+    const kitScore = kit && kit.video_count > 0 ? 20 : kit ? 10 : 0;
+
+    const jobs = jobMap.get(g.gameKey) || { published: 0, pending: 0 };
+    const creativeCnt = creativeMap.get(g.gameKey) || 0;
+    const contentScore = jobs.published > 0 ? 15 : jobs.pending > 0 || creativeCnt > 0 ? 8 : 0;
+
+    const u = userMap.get(g.gameKey) || { wau: 0, new7d: 0, share7d: 0 };
+    const hasMultiPlatform = Boolean(g.douyinAppId || g.taptapAppId);
+    const communityScore =
+      u.share7d > 0 && hasMultiPlatform ? 15 : u.share7d > 0 || hasMultiPlatform ? 10 : g.wechatAppId ? 5 : 0;
+
+    const rev7d = revMap.get(g.gameKey) || 0;
+    const monScore = u.wau >= 30 && rev7d > 0 ? 15 : u.wau > 0 || rev7d > 0 ? 8 : 0;
+
+    const checks: EcosystemAuditDimension[] = [
+      {
+        key: 'cps_ready',
+        label: '微信 CPS 开通',
+        score: cpsScore,
+        max_score: 20,
+        status: cpsScore === 20 ? 'pass' : cpsScore > 0 ? 'partial' : 'missing',
+        detail:
+          cpsScore === 20
+            ? `服务商(${scenes.fuwu.reg_pct}%) + 短视频(${scenes.shortvideo.reg_pct}%) 双开`
+            : cpsScore > 0
+              ? `仅部分场景开启（服务商:${fuwuOpen ? '开' : '关'} / 短视频:${svOpen ? '开' : '关'}）`
+              : '尚未开通微信小游戏 CPS 任务分成',
+      },
+      {
+        key: 'matrix_ready',
+        label: '15游矩阵互推',
+        score: matrixScore,
+        max_score: 15,
+        status: matrixScore === 15 ? 'pass' : matrixScore > 0 ? 'partial' : 'missing',
+        detail:
+          hasOut && hasIn
+            ? '已双向接入（既外导又承接新客）'
+            : hasOut
+              ? '已接入外导源游，可补承接互推'
+              : hasIn
+                ? '正在承接矩阵导流，可补外导回环'
+                : '尚未启用任何矩阵互推连线',
+      },
+      {
+        key: 'creator_kit_ready',
+        label: '达人领料站',
+        score: kitScore,
+        max_score: 20,
+        status: kitScore === 20 ? 'pass' : kitScore > 0 ? 'partial' : 'missing',
+        detail:
+          kit && kit.video_count > 0
+            ? `已上线免登录领料站（${kit.video_count} 条实机素材 · ${kit.script_count} 套脚本）`
+            : kit
+              ? `已建领料站（${kit.script_count} 套脚本），缺无水印实机母带`
+              : '尚未入驻达人领料站，外部达人无素材可拿',
+      },
+      {
+        key: 'content_ready',
+        label: '四平台成片分发',
+        score: contentScore,
+        max_score: 15,
+        status: contentScore === 15 ? 'pass' : contentScore > 0 ? 'partial' : 'missing',
+        detail:
+          jobs.published > 0
+            ? `已实发 ${jobs.published} 条 · 待审 ${jobs.pending} 条 · 创意库 ${creativeCnt} 条`
+            : jobs.pending > 0 || creativeCnt > 0
+              ? `已有待审 ${jobs.pending} 条 / 创意 ${creativeCnt} 条，待一键批准发片`
+              : '四平台自动发片队列为空',
+      },
+      {
+        key: 'community_ready',
+        label: '社交裂变 & 多端生态',
+        score: communityScore,
+        max_score: 15,
+        status: communityScore === 15 ? 'pass' : communityScore >= 10 ? 'partial' : 'missing',
+        detail: `7日分享 ${u.share7d} 次 · ${g.douyinAppId ? '抖音已建' : '仅微信'}${g.taptapAppId ? ' · TapTap已挂' : ''}`,
+      },
+      {
+        key: 'monetization_180d',
+        label: '活跃与商业化/180天激励',
+        score: monScore,
+        max_score: 15,
+        status: monScore === 15 ? 'pass' : monScore > 0 ? 'partial' : 'missing',
+        detail: `7日 WAU ${u.wau} 人 · 实结流水 ¥${rev7d.toFixed(2)}`,
+      },
+    ];
+
+    const { score, grade } = computeEcosystemReadinessScore(checks);
+
+    // 找出失分最多的一项作为 1-click 修复入口
+    const worst = [...checks].sort((a, b) => (b.max_score - b.score) - (a.max_score - a.score))[0];
+    const gapToTab: Record<EcosystemAuditDimension['key'], { label: string; tab: string }> = {
+      cps_ready: { label: '去开通 CPS', tab: 'cps_hub' },
+      matrix_ready: { label: '去连矩阵互推', tab: 'matrix_evolution' },
+      creator_kit_ready: { label: '补实机领料包', tab: 'cps_hub' },
+      content_ready: { label: '去四平台发片', tab: 'official_studio' },
+      community_ready: { label: '查社交与流量', tab: 'traffic_ledger' },
+      monetization_180d: { label: '查营收与回本', tab: 'traffic_ledger' },
+    };
+    const actionMeta = worst && worst.score < worst.max_score
+      ? gapToTab[worst.key]
+      : { label: '全绿 · 扩量巡检', tab: 'cps_hub' };
+
+    return {
+      game_key: g.gameKey,
+      display_name: g.displayName,
+      galaxy,
+      galaxy_label: galaxyLabelMap.get(galaxy) || galaxy,
+      wechat_app_id: g.wechatAppId || '',
+      douyin_app_id: g.douyinAppId || '',
+      taptap_app_id: g.taptapAppId ?? null,
+      score,
+      grade,
+      wau_7d: u.wau,
+      new_users_7d: u.new7d,
+      real_rev_7d_cny: rev7d,
+      checks,
+      top_gap: worst && worst.score < worst.max_score ? `${worst.label}：${worst.detail}` : '核心生态 6 项全达标，可重点冲量',
+      action_label: actionMeta.label,
+      target_tab: actionMeta.tab,
+    };
+  }).sort((a, b) => b.score - a.score || b.wau_7d - a.wau_7d);
+
+  const gradeCounts: Record<'S' | 'A' | 'B' | 'C', number> = { S: 0, A: 0, B: 0, C: 0 };
+  for (const g of games) gradeCounts[g.grade] += 1;
+  const avgScore = games.length > 0 ? Math.round(games.reduce((s, g) => s + g.score, 0) / games.length) : 0;
+
+  return {
+    ok: true,
+    generated_at: Date.now(),
+    avg_score: avgScore,
+    grade_counts: gradeCounts,
+    ready_count: gradeCounts.S + gradeCounts.A,
+    total_games: games.length,
+    games,
+  };
+}

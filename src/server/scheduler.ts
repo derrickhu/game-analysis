@@ -30,6 +30,7 @@ import { runStudioDataQualityAudit } from './data-governance';
 import { runLoggedTask } from './process-lifecycle';
 import { ensureAllGameIcons } from './game-icons';
 import { syncTapTapFeedbackForStudio } from './taptap-feedback';
+import { runDailyStudioAutopilotBrief } from './publishing-autopilot';
 
 let started = false;
 
@@ -461,6 +462,26 @@ export function startScheduler(): void {
     runLoggedTask('scheduler/taptap-feedback-startup', () => runTapTapFeedbackSync('startup'));
   }, 40_000);
 
+  // 14) 每日 09:00（Asia/Shanghai）无人值守 AI 发行晨报 + 48h 创意基因进化 + oCPX Draft-Only 门禁巡检
+  const publishingAutopilotCron = process.env.PUBLISHING_AUTOPILOT_CRON || '0 9 * * *';
+  const runPublishingAutopilot = async (trigger: 'cron' | 'manual') => {
+    try {
+      const res = await runDailyStudioAutopilotBrief({ trigger, sendWebhook: trigger === 'cron' });
+      console.log(
+        `[scheduler] publishing_autopilot(${trigger}): date=${res.date_key}, ` +
+          `genes(eval=${res.gene_evolution.evaluated}, win=${res.gene_evolution.promoted_winning}, fat=${res.gene_evolution.flagged_fatiguing}), ` +
+          `ocpx_ready=${res.ocpx_drafts.filter((d) => d.verdict === 'ready_draft_only').length}/${res.ocpx_drafts.length}, ` +
+          `cann_red=${res.cannibalization_alerts.filter((a) => a.status === 'alert').length}, ` +
+          `webhook=${res.webhook_configured ? (res.webhook_sent ? 'sent' : `fail:${res.webhook_error}`) : 'off'}`,
+      );
+    } catch (error) {
+      console.error(`[scheduler] publishing_autopilot 运行失败 (${trigger}):`, error);
+    }
+  };
+  cron.schedule(publishingAutopilotCron, () => {
+    runLoggedTask('scheduler/publishing-autopilot', () => runPublishingAutopilot('cron'));
+  }, { timezone: 'Asia/Shanghai' });
+
   const enabledKeys = getEnabledAnalyticsGames().map((g) => g.gameKey);
   console.log(
     `[scheduler] started: snapshots(games=${GAME_CONFIGS.length}), ` +
@@ -470,6 +491,7 @@ export function startScheduler(): void {
       `ltv_recompute(cron=${ltvCron}), level_pass_rate(cron=${levelPassRateCron}), ` +
       `tencent_ads(cron=${tencentAdsCron}), tencent_ads_insights(cron=${tencentAdsInsightsCron}), ` +
       `wechat_publisher(cron=${wechatPublisherCron}, games=${getConfig().wechatPublisher.gameMappings.map((g) => g.gameKey).join(',') || '-'}), ` +
-      `douyin_publisher(cron=${douyinPublisherCron}, games=${getConfig().douyinPublisher.gameMappings.map((g) => g.gameKey).join(',') || '-'})`,
+      `douyin_publisher(cron=${douyinPublisherCron}, games=${getConfig().douyinPublisher.gameMappings.map((g) => g.gameKey).join(',') || '-'}), ` +
+      `publishing_autopilot(cron=${publishingAutopilotCron})`,
   );
 }

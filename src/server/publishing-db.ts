@@ -10,12 +10,14 @@ import {
   normalizeChannelGroup,
   resolveGameGalaxy,
   resolveWechatSceneSemantic,
+  type CannibalizationStatus,
   type ChannelCostRecord,
   type ChannelCostType,
   type ChannelGroup,
   type CreativeFormat,
   type CreativeStatus,
   type GiftCodeAttributionRecord,
+  type MatrixCannibalizationAlertRow,
   type MatrixCrossPromoRuleRecord,
   type MatrixFunnelRuleRow,
   type MatrixGamePoolRow,
@@ -1583,6 +1585,50 @@ export async function seedPilotMatrixRules(targetGameKey: string): Promise<{ see
   return { seeded: created.length, rules: created };
 }
 
+/**
+ * 评估跨游互推源游 D1 防自噬状态（确定性纯函数，供中控台与 09:00 晨报共用）：
+ * - 近 7 日 D1（不含今天，保证次日已成熟）与前 7 日基线 D1 对比；
+ * - 双方样本均 >= 10 且下滑 >= 2.0pp 触发红色 alert（建议立即降权或调高 min_cleared_stage）；
+ * - 下滑 1.0–2.0pp 触发 watch 观察态；任一方样本 < 10 返回 no_data（严禁低样本误报）。
+ */
+export function evaluateSourceD1Cannibalization(
+  recentD1: number | null,
+  baselineD1: number | null,
+  recentSample: number,
+  baselineSample: number,
+): { delta_pp: number | null; status: CannibalizationStatus; advice: string } {
+  const deltaPp =
+    recentD1 !== null && baselineD1 !== null ? round2((recentD1 - baselineD1) * 100) : null;
+  if (recentD1 === null || baselineD1 === null || recentSample < 10 || baselineSample < 10 || deltaPp === null) {
+    return {
+      delta_pp: deltaPp,
+      status: 'no_data',
+      advice: `样本积累中（近7日 ${recentSample} 人 / 基线 ${baselineSample} 人，双方均 ≥10 人后启用自动告警）`,
+    };
+  }
+  if (deltaPp <= -2.0) {
+    return {
+      delta_pp: deltaPp,
+      status: 'alert',
+      advice: `源游 D1 较前 7 日基线下降 ${Math.abs(deltaPp).toFixed(1)}pp（超 -2.0pp 红线），建议立即调高 min_cleared_stage 或暂时关闭该源游互推`,
+    };
+  }
+  if (deltaPp <= -1.0) {
+    return {
+      delta_pp: deltaPp,
+      status: 'watch',
+      advice: `源游 D1 轻微回落 ${Math.abs(deltaPp).toFixed(1)}pp（-1.0pp ~ -2.0pp 观察区），持续关注 48h`,
+    };
+  }
+  return {
+    delta_pp: deltaPp,
+    status: 'safe',
+    advice: deltaPp >= 0
+      ? `源游 D1 稳健（+${deltaPp.toFixed(1)}pp），跨游导流零自噬`
+      : `源游 D1 在正常波动范围内（${deltaPp.toFixed(1)}pp），未触发自噬红线`,
+  };
+}
+
 export async function getStudioMatrixOverview(params?: {
   days?: number;
   targetGameKey?: string;
@@ -1597,18 +1643,93 @@ export async function getStudioMatrixOverview(params?: {
   const fromTs = dateStartTs(fromDate);
   const toTs = dateEndTs(toDate);
 
-  // 1) 15 游近 N 天真实 WAU
-  const [wauRows] = await pool.query<mysql.RowDataPacket[]>(
-    `SELECT game_key, COUNT(DISTINCT user_id) AS wau
-       FROM attributed_user_daily
-      WHERE date_key >= ? AND date_key <= ?
-      GROUP BY game_key`,
-    [fromDate, toDate],
-  );
+  // 1) 15 游近 N 天真实 WAU（优先 analytics_user_daily 全量玩家口径，兼容未跑归因的新游）
   const wauMap = new Map<string, number>();
-  for (const r of wauRows) {
-    const gk = resolveCanonicalGameKey(String(r.game_key || ''));
-    wauMap.set(gk, (wauMap.get(gk) || 0) + Number(r.wau || 0));
+  try {
+    const [wauRows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT game_key, COUNT(DISTINCT user_key) AS wau
+         FROM analytics_user_daily
+        WHERE date_key >= ? AND date_key <= ?
+          AND is_active = 1
+        GROUP BY game_key`,
+      [fromDate, toDate],
+    );
+    for (const r of wauRows) {
+      const gk = resolveCanonicalGameKey(String(r.game_key || ''));
+      wauMap.set(gk, (wauMap.get(gk) || 0) + Number(r.wau || 0));
+    }
+  } catch {
+    const [wauRows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT game_key, COUNT(DISTINCT user_key) AS wau
+         FROM attributed_user_daily
+        WHERE date_key >= ? AND date_key <= ?
+        GROUP BY game_key`,
+      [fromDate, toDate],
+    );
+    for (const r of wauRows) {
+      const gk = resolveCanonicalGameKey(String(r.game_key || ''));
+      wauMap.set(gk, (wauMap.get(gk) || 0) + Number(r.wau || 0));
+    }
+  }
+
+  // 1b) 源游 D1 防自噬对比基线：近 7 日已成熟队列 [toDate-7..toDate-1] vs 前 7 日基线 [toDate-14..toDate-8]
+  const recentD1End = addDays(toDate, -1);
+  const recentD1Start = addDays(toDate, -7);
+  const baseD1End = addDays(toDate, -8);
+  const baseD1Start = addDays(toDate, -14);
+  const sourceD1Map = new Map<
+    string,
+    { recentCohort: number; recentRetained: number; baseCohort: number; baseRetained: number }
+  >();
+  try {
+    const [d1Rows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT game_key,
+              SUM(CASE WHEN first_seen_date BETWEEN ? AND ? THEN 1 ELSE 0 END) AS recent_cohort,
+              SUM(CASE WHEN first_seen_date BETWEEN ? AND ? AND d1_retained = 1 THEN 1 ELSE 0 END) AS recent_retained,
+              SUM(CASE WHEN first_seen_date BETWEEN ? AND ? THEN 1 ELSE 0 END) AS base_cohort,
+              SUM(CASE WHEN first_seen_date BETWEEN ? AND ? AND d1_retained = 1 THEN 1 ELSE 0 END) AS base_retained
+         FROM (
+           SELECT game_key,
+                  user_key,
+                  MIN(first_seen_date) AS first_seen_date,
+                  MAX(CASE WHEN DATEDIFF(date_key, first_seen_date) = 1 AND is_active = 1 THEN 1 ELSE 0 END) AS d1_retained
+             FROM analytics_user_daily
+            WHERE first_seen_date BETWEEN ? AND ?
+              AND date_key BETWEEN ? AND ?
+            GROUP BY game_key, user_key
+         ) t
+        GROUP BY game_key`,
+      [
+        recentD1Start,
+        recentD1End,
+        recentD1Start,
+        recentD1End,
+        baseD1Start,
+        baseD1End,
+        baseD1Start,
+        baseD1End,
+        baseD1Start,
+        recentD1End,
+        baseD1Start,
+        toDate,
+      ],
+    );
+    for (const r of d1Rows) {
+      const gk = resolveCanonicalGameKey(String(r.game_key || ''));
+      const cur = sourceD1Map.get(gk) || {
+        recentCohort: 0,
+        recentRetained: 0,
+        baseCohort: 0,
+        baseRetained: 0,
+      };
+      cur.recentCohort += Number(r.recent_cohort || 0);
+      cur.recentRetained += Number(r.recent_retained || 0);
+      cur.baseCohort += Number(r.base_cohort || 0);
+      cur.baseRetained += Number(r.base_retained || 0);
+      sourceD1Map.set(gk, cur);
+    }
+  } catch {
+    // 兼容无 analytics_user_daily 环境
   }
 
   // 2) 全部规则
@@ -1637,24 +1758,25 @@ export async function getStudioMatrixOverview(params?: {
     // 若历史环境无该事件则保持 0
   }
 
-  // 4) 目标游矩阵归因激活、D1 与估算 LTV
+  // 4) 目标游矩阵归因激活、D1 与估算 LTV（对齐 user_attribution.first_seen_ts + user_key）
   const installMap = new Map<string, { installs: number; d1: number; rev: number }>();
   try {
     const [instRows] = await pool.query<mysql.RowDataPacket[]>(
       `SELECT ua.game_key AS target_game,
               COALESCE(JSON_UNQUOTE(JSON_EXTRACT(ua.raw_json, '$.from_game')), ua.channel, '') AS src_hint,
-              COUNT(DISTINCT ua.user_id) AS installs,
+              COUNT(DISTINCT ua.user_key) AS installs,
               SUM(CASE WHEN EXISTS (
-                SELECT 1 FROM attributed_user_daily d2
+                SELECT 1 FROM analytics_user_daily d2
                  WHERE d2.game_key = ua.game_key
-                   AND d2.user_id = ua.user_id
-                   AND d2.date_key = DATE_FORMAT(DATE_ADD(STR_TO_DATE(ua.first_date, '%Y-%m-%d'), INTERVAL 1 DAY), '%Y-%m-%d')
+                   AND d2.user_key = ua.user_key
+                   AND d2.is_active = 1
+                   AND d2.date_key = DATE_FORMAT(DATE_ADD(DATE(FROM_UNIXTIME(ua.first_seen_ts / 1000)), INTERVAL 1 DAY), '%Y-%m-%d')
               ) THEN 1 ELSE 0 END) AS d1_users
          FROM user_attribution ua
         WHERE ua.channel_group = 'studio_matrix'
-          AND ua.first_date >= ? AND ua.first_date <= ?
+          AND ua.first_seen_ts >= ? AND ua.first_seen_ts <= ?
         GROUP BY ua.game_key, src_hint`,
-      [fromDate, toDate],
+      [fromTs, toTs],
     );
     for (const r of instRows) {
       const tgt = resolveCanonicalGameKey(String(r.target_game || ''));
@@ -1700,6 +1822,15 @@ export async function getStudioMatrixOverview(params?: {
     const pairKey = `${r.source_game_key}::${r.target_game_key}`;
     const clicks = clickMap.get(pairKey) || 0;
     const inst = installMap.get(pairKey) || { installs: 0, d1: 0, rev: 0 };
+    const srcD1 = sourceD1Map.get(r.source_game_key) || {
+      recentCohort: 0,
+      recentRetained: 0,
+      baseCohort: 0,
+      baseRetained: 0,
+    };
+    const recentRate = srcD1.recentCohort > 0 ? round4(srcD1.recentRetained / srcD1.recentCohort) : null;
+    const baseRate = srcD1.baseCohort > 0 ? round4(srcD1.baseRetained / srcD1.baseCohort) : null;
+    const cann = evaluateSourceD1Cannibalization(recentRate, baseRate, srcD1.recentCohort, srcD1.baseCohort);
     return {
       ...r,
       source_display_name: getGameDescriptor(r.source_game_key)?.displayName || r.source_game_key,
@@ -1712,8 +1843,45 @@ export async function getStudioMatrixOverview(params?: {
       click_to_install_rate: clicks > 0 ? round4(inst.installs / clicks) : null,
       d1_retention_rate: inst.installs > 0 ? round4(inst.d1 / inst.installs) : null,
       avg_ltv_estimated_cny: inst.installs > 0 && inst.rev > 0 ? round2(inst.rev / inst.installs) : null,
+      source_d1_recent: recentRate,
+      source_d1_baseline: baseRate,
+      source_d1_delta_pp: cann.delta_pp,
+      source_d1_recent_sample: srcD1.recentCohort,
+      source_d1_baseline_sample: srcD1.baseCohort,
+      cannibalization_status: cann.status,
     };
   });
+
+  // 汇总全部已开启外导源游的防自噬状态（红/黄告警靠前）
+  const activeSourceKeys = Array.from(outboundActiveCount.keys());
+  const cannibalizationAlerts: MatrixCannibalizationAlertRow[] = activeSourceKeys
+    .map((srcKey) => {
+      const srcD1 = sourceD1Map.get(srcKey) || {
+        recentCohort: 0,
+        recentRetained: 0,
+        baseCohort: 0,
+        baseRetained: 0,
+      };
+      const recentRate = srcD1.recentCohort > 0 ? round4(srcD1.recentRetained / srcD1.recentCohort) : null;
+      const baseRate = srcD1.baseCohort > 0 ? round4(srcD1.baseRetained / srcD1.baseCohort) : null;
+      const cann = evaluateSourceD1Cannibalization(recentRate, baseRate, srcD1.recentCohort, srcD1.baseCohort);
+      return {
+        source_game_key: srcKey,
+        source_display_name: getGameDescriptor(srcKey)?.displayName || srcKey,
+        recent_d1: recentRate,
+        baseline_d1: baseRate,
+        delta_pp: cann.delta_pp,
+        recent_sample: srcD1.recentCohort,
+        baseline_sample: srcD1.baseCohort,
+        status: cann.status,
+        enabled_rule_count: outboundActiveCount.get(srcKey) || 0,
+        advice: cann.advice,
+      };
+    })
+    .sort((a, b) => {
+      const order: Record<CannibalizationStatus, number> = { alert: 0, watch: 1, safe: 2, no_data: 3 };
+      return order[a.status] - order[b.status] || (a.delta_pp ?? 999) - (b.delta_pp ?? 999);
+    });
 
   const activeSourcesToTarget = new Set(
     allRules.filter((r) => r.enabled && (!targetKey || r.target_game_key === targetKey)).map((r) => r.source_game_key),
@@ -1735,6 +1903,7 @@ export async function getStudioMatrixOverview(params?: {
     galaxies,
     rules,
     opportunities,
+    cannibalization_alerts: cannibalizationAlerts,
   };
 }
 
