@@ -7,6 +7,7 @@ import {
   deleteGiftCodeMap,
   deleteMatrixCrossPromoRule,
   deletePromoCreative,
+  getActiveClientCrossPromo,
   getOcpxGateStatus,
   getPublishingDigest,
   getPublishingPortfolioOverview,
@@ -58,9 +59,15 @@ import {
 } from '../publishing-copywriter';
 import {
   getWxCpsOverview,
+  listWxCpsSceneConfigsMap,
   upsertWxCpsSyncBatch,
   type WxCpsSyncGamePayload,
 } from '../wx-cps-db';
+import {
+  buildPublicCreatorKitPayload,
+  listPublicCreatorKitCatalog,
+  renderPublicCreatorKitHtml,
+} from '../creator-kit';
 
 function pickGameKey(queryOrBody: { game_key?: string; game?: string } | undefined): string {
   const raw = queryOrBody?.game_key || queryOrBody?.game || '';
@@ -784,6 +791,95 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
       return { ok: true, ...res };
     } catch (error) {
       return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // ── 公开免登录：CPS 达人自助领料站（零内网 BI 数据，专供微信/抖音发行人计划）──
+  app.get('/api/public/creator-kit', async (_request, reply) => {
+    reply.header('Cache-Control', 'public, max-age=120');
+    reply.header('Access-Control-Allow-Origin', '*');
+    return {
+      ok: true,
+      studio: '幸运呱科技',
+      games: listPublicCreatorKitCatalog(),
+    };
+  });
+
+  app.get('/api/public/creator-kit/:gameKey', async (request, reply) => {
+    const { gameKey } = request.params as { gameKey: string };
+    const canonical = resolveCanonicalGameKey(gameKey || 'biehuang');
+    const scenesMap = await listWxCpsSceneConfigsMap();
+    const payload = buildPublicCreatorKitPayload(canonical, scenesMap.get(canonical) || null);
+    reply.header('Cache-Control', 'public, max-age=120');
+    reply.header('Access-Control-Allow-Origin', '*');
+    return { ok: true, kit: payload };
+  });
+
+  const handleCreatorKitPage = async (
+    request: { raw: { url?: string }; headers: Record<string, unknown>; params?: { gameKey?: string } },
+    reply: { header: (k: string, v: string) => unknown; type: (t: string) => { send: (body: string) => unknown } },
+  ) => {
+    const rawGameKey = request.params?.gameKey || 'biehuang';
+    const canonical = resolveCanonicalGameKey(rawGameKey);
+    const scenesMap = await listWxCpsSceneConfigsMap();
+    const payload = buildPublicCreatorKitPayload(canonical, scenesMap.get(canonical) || null);
+    const catalog = listPublicCreatorKitCatalog();
+    const rawUrl = String(request.raw?.url || '');
+    const host = String(request.headers?.host || '');
+    const basePrefix =
+      rawUrl.startsWith('/game-analysis/') || rawUrl === '/game-analysis' || host.includes('luckygua.cn')
+        ? '/game-analysis'
+        : '';
+    const html = renderPublicCreatorKitHtml(payload, catalog, basePrefix);
+    reply.header('Cache-Control', 'public, max-age=120');
+    return reply.type('text/html; charset=utf-8').send(html);
+  };
+
+  app.get('/creator-kit', async (request, reply) => {
+    return handleCreatorKitPage(request as never, reply as never);
+  });
+
+  app.get('/creator-kit/:gameKey', async (request, reply) => {
+    return handleCreatorKitPage(request as never, reply as never);
+  });
+
+  // ── 免鉴权客户端接口：15 游统一远端互推规则拉取（供 Unity/PixiJS 零云函数直连）──
+  app.options('/api/client/matrix-rules', async (_request, reply) => {
+    reply
+      .header('Access-Control-Allow-Origin', '*')
+      .header('Access-Control-Allow-Methods', 'GET, OPTIONS')
+      .header('Access-Control-Allow-Headers', 'Content-Type');
+    return reply.code(204).send();
+  });
+
+  app.get('/api/client/matrix-rules', async (request, reply) => {
+    const q = (request.query || {}) as { source_game?: string; game?: string; slot?: string };
+    const rawSource = String(q.source_game || q.game || '').trim();
+    reply
+      .header('Access-Control-Allow-Origin', '*')
+      .header('Cache-Control', 'public, max-age=60');
+    if (!rawSource) {
+      return reply.code(400).send({ ok: false, error: '缺少 source_game 参数' });
+    }
+    const sourceGameKey = resolveCanonicalGameKey(rawSource);
+    try {
+      let items = await getActiveClientCrossPromo(sourceGameKey);
+      const slotFilter = String(q.slot || '').trim();
+      if (slotFilter) {
+        items = items.filter((item) => item.slot === slotFilter);
+      }
+      return {
+        ok: true,
+        source_game: sourceGameKey,
+        count: items.length,
+        rules: items,
+        ts: Date.now(),
+      };
+    } catch (error) {
+      return reply.code(500).send({
         ok: false,
         error: error instanceof Error ? error.message : String(error),
       });

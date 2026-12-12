@@ -702,3 +702,27 @@ export async function getWxCpsOverview(opts: {
     insights: buildInsights(currentGame, studioGames, studioTotals),
   };
 }
+
+/**
+ * 仅读取全司各游戏公开的 CPS 场景开关与分佣比例（不含任何流水、曝光、新增或合作方信息），
+ * 专供公开免登录的「达人自助领料站」展示当前实时分佣政策。
+ */
+export async function listWxCpsSceneConfigsMap(): Promise<Map<string, WxCpsGameScenesStatus>> {
+  const result = new Map<string, WxCpsGameScenesStatus>();
+  if (!isMysqlMode()) return result;
+  try {
+    await ensureWxCpsTables();
+    const pool = await getMysqlPool();
+    const [rows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT game_key, scenes_json FROM wx_cps_game_configs`,
+    );
+    for (const row of rows) {
+      const gk = resolveCanonicalGameKey(String(row.game_key || ''));
+      if (!gk) continue;
+      result.set(gk, parseScenesJson(row.scenes_json));
+    }
+  } catch {
+    // 非阻塞降级：数据库不可达时由领料站展示默认推荐分佣政策
+  }
+  return result;
+}

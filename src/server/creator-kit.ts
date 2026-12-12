@@ -1,0 +1,1079 @@
+/**
+ * 幸运呱科技 · 官方小游戏达人自助领料站（公开免登录，零内网 BI 数据泄露）
+ *
+ * 设计铁律：
+ * 1. 本模块所有公开输出严格只包含「对外可公开的达人合作信息」：
+ *    游戏卖点、微信搜一搜名、AppID、对外分佣政策、无水印 30fps 实机素材下载链、防查重脚本、玩家福利口令、挂载合规说明；
+ * 2. 严禁出现任何内网经营数据（营收、DAU、新增数、eCPM、ROAS、买量成本、服务商流水等）；
+ * 3. 页面零外部 JS/CDN 依赖，确保微信/抖音手机内置浏览器秒开（<150ms）且一键复制可用。
+ */
+
+import { getGameDescriptor, resolveCanonicalGameKey } from '../shared/games';
+import type { WxCpsGameScenesStatus } from '../shared/publishing';
+
+export interface CreatorKitVideoAsset {
+  id: string;
+  label: string;
+  badge: string;
+  resolution: string;
+  duration_hint: string;
+  watermark_free: boolean;
+  usage_tip: string;
+  url: string;
+}
+
+export interface CreatorKitImageAsset {
+  id: string;
+  label: string;
+  aspect: string;
+  url: string;
+}
+
+export interface CreatorKitScriptItem {
+  id: string;
+  persona_key: string;
+  persona_label: string;
+  title: string;
+  hook_0_3s: string;
+  body_4_12s: string;
+  cta_13_18s: string;
+  recommended_code: string;
+  tags: string[];
+}
+
+export interface CreatorKitGiftCode {
+  code: string;
+  channel_hint: string;
+  reward_desc: string;
+  redeem_path: string;
+}
+
+export interface CreatorKitCommissionPolicy {
+  settlement_mode: string;
+  recommended_shortvideo_pct: string;
+  recommended_fuwu_pct: string;
+  live_fuwu_open: boolean | null;
+  live_fuwu_reg_pct: number | null;
+  live_shortvideo_open: boolean | null;
+  live_shortvideo_reg_pct: number | null;
+  live_public_account_open: boolean | null;
+  live_public_account_reg_pct: number | null;
+  incentive_note: string;
+}
+
+export interface PublicCreatorKitPayload {
+  game_key: string;
+  display_name: string;
+  wechat_app_id: string;
+  wechat_search_name: string;
+  tier_badge: string;
+  genre_tag: string;
+  one_liner: string;
+  selling_points: string[];
+  target_audience: string;
+  commission: CreatorKitCommissionPolicy;
+  videos: CreatorKitVideoAsset[];
+  images: CreatorKitImageAsset[];
+  gift_codes: CreatorKitGiftCode[];
+  scripts: CreatorKitScriptItem[];
+  compliance_rules: string[];
+  mp_task_template: {
+    task_title: string;
+    recommended_commission: string;
+    creator_brief: string;
+  };
+  icon_path: string;
+}
+
+export interface PublicCreatorKitIndexItem {
+  game_key: string;
+  display_name: string;
+  genre_tag: string;
+  tier_badge: string;
+  recommended_shortvideo_pct: string;
+  video_count: number;
+  script_count: number;
+  icon_path: string;
+}
+
+interface CreatorKitSeedEntry {
+  game_key: string;
+  tier_badge: string;
+  genre_tag: string;
+  one_liner: string;
+  selling_points: string[];
+  target_audience: string;
+  recommended_shortvideo_pct: string;
+  recommended_fuwu_pct: string;
+  incentive_note: string;
+  videos: CreatorKitVideoAsset[];
+  images: CreatorKitImageAsset[];
+  gift_codes: CreatorKitGiftCode[];
+  scripts: CreatorKitScriptItem[];
+  mp_task_title: string;
+}
+
+const CDN_BASE = 'https://726f-rosa-env-d7grf78r5dbd37323-1414200063.tcb.qcloud.la';
+
+const DEFAULT_COMPLIANCE_RULES = [
+  '视频时长建议 ≥ 10 秒，发布时挂载官方微信/抖音小游戏组件（纯 CPS 按真实活跃后付，0 押金 0 风险）。',
+  '严禁直接搬运他人成片或重复上传同一画面；请使用下方无水印纯实机母带自行配音/加字幕/拼实拍开场，轻松通过原创校验。',
+  '严禁出现“领现金红包”“提现到微信”“刷视频赚钱”等虚假诱导或夸大承诺，文案须与游戏真实画面一致。',
+  '评论区可置顶一条自然互动首评（附上游戏名与下方专属口令），可显著提升观众搜索点击转化率。',
+];
+
+const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
+  {
+    game_key: 'biehuang',
+    tier_badge: 'S 级首推 · 新游冲榜高分佣',
+    genre_tag: '国风 Q 萌水浒 · 肉鸽割草塔防',
+    one_liner: '免下载点开即玩！把 32 位水浒好汉做成 Q 萌手办，单手一拖二合升星、3 秒满屏清场超级解压。',
+    selling_points: [
+      '前 3 秒视觉冲击极强：密密麻麻官军压境 → 满星武松/花荣/扈三娘大招 3 秒清屏',
+      '操作零门槛：单手大拇指拖同名好汉即可二合升星，地铁/午休 2 分钟打完一局',
+      '全手绘 Q 萌水浒手办画风，区别于换皮页游风，评论区天然爱讨论“想看哪位好汉”',
+      '新游冲榜期给足达人让利空间，视频号/抖音/小红书/B 站多垂类均易起量',
+    ],
+    target_audience: '20–45 岁通勤摸鱼打工人、休闲割草塔防爱好者、国风水浒/轻喜剧受众',
+    recommended_shortvideo_pct: '50%–60%（新游冷启高返阶梯）',
+    recommended_fuwu_pct: '30%–40%',
+    incentive_note: '微信官方纯 CPS 结算，无前置门槛；出片破 10 万播放的优质合作达人可申请定向保底加码。',
+    videos: [
+      {
+        id: 'bh_pure_raw',
+        label: '【首选二创母带】纯实机高清 30fps 无水印无字幕原片',
+        badge: '无水印纯实机',
+        resolution: '720×1280 · 30fps',
+        duration_hint: '16s · 6.7 MB',
+        watermark_free: true,
+        usage_tip: '无字幕无遮挡，达人可直接配自己口播、表情包开场或实拍镜头，防查重率最高！',
+        url: `${CDN_BASE}/publishing/review/biehuang/storefront/store_pure_gameplay_720x1280.mp4`,
+      },
+      {
+        id: 'bh_ref_h2',
+        label: '【参考样片】极度解压流 · 满屏暴击 3 秒清空官军',
+        badge: '强迫症解压',
+        resolution: '1080×1920 · 30fps',
+        duration_hint: '19s · 14.5 MB',
+        watermark_free: false,
+        usage_tip: '可参考节奏卡点与清屏剪辑顺序，切勿直接原片搬运。',
+        url: `${CDN_BASE}/publishing/review/biehuang/v4/biehuang_cinema_h2_wxc02_v3.mp4`,
+      },
+      {
+        id: 'bh_ref_h1',
+        label: '【参考样片】残血反转流 · 高俅堵门满星武松反杀',
+        badge: '剧情反转',
+        resolution: '1080×1920 · 30fps',
+        duration_hint: '19s · 14.9 MB',
+        watermark_free: false,
+        usage_tip: '适合搞笑配音/历史整活达人参考“危急开场 → 极限反转”结构。',
+        url: `${CDN_BASE}/publishing/review/biehuang/v4/biehuang_cinema_h1_wxc01_v3.mp4`,
+      },
+      {
+        id: 'bh_ref_h3',
+        label: '【参考样片】职场微短剧 · 高俅查 KPI 武松掀桌',
+        badge: '职场整活',
+        resolution: '1080×1920 · 30fps',
+        duration_hint: '18s · 14.3 MB',
+        watermark_free: false,
+        usage_tip: '泛娱乐破圈结构，前 3 秒用打工人痛点抓停滑，第 4 秒切游戏解压清屏。',
+        url: `${CDN_BASE}/publishing/review/biehuang/v4/biehuang_cinema_h3_workplace_v3.mp4`,
+      },
+      {
+        id: 'bh_ref_h4',
+        label: '【参考样片】Q 萌手办种草 · 32 位水浒好汉实机展示',
+        badge: '高评论种草',
+        resolution: '1080×1920 · 30fps',
+        duration_hint: '21s · 15.3 MB',
+        watermark_free: false,
+        usage_tip: '小红书/B 站评论率最高题材，适合游戏安利、手办控与测评类账号。',
+        url: `${CDN_BASE}/publishing/review/biehuang/v4/biehuang_cinema_h4_devlog_v3.mp4`,
+      },
+    ],
+    images: [
+      {
+        id: 'bh_img_v01',
+        label: '竖版高清封面 · 满屏暴击割草',
+        aspect: '720×1280',
+        url: `${CDN_BASE}/publishing/review/biehuang/storefront/v01_mowing_720x1280.jpg`,
+      },
+      {
+        id: 'bh_img_v02',
+        label: '竖版高清实机 · 单手二合升星',
+        aspect: '720×1280',
+        url: `${CDN_BASE}/publishing/review/biehuang/storefront/v02_merge_720x1280.jpg`,
+      },
+      {
+        id: 'bh_img_v03',
+        label: '竖版高清阵容 · Q 萌水浒群像',
+        aspect: '720×1280',
+        url: `${CDN_BASE}/publishing/review/biehuang/storefront/v03_heroes_720x1280.jpg`,
+      },
+      {
+        id: 'bh_img_cover',
+        label: '横版主视觉封面',
+        aspect: '650×250',
+        url: `${CDN_BASE}/publishing/review/biehuang/storefront/cover_650x250.jpg`,
+      },
+    ],
+    gift_codes: [
+      {
+        code: 'WXC05',
+        channel_hint: '微信视频号达人专属',
+        reward_desc: '2 招募令 + 150 元宝 + 2000 铜钱',
+        redeem_path: '进游戏 → 左上角头像 → 口令兑换',
+      },
+      {
+        code: 'SONGJIANG666',
+        channel_hint: '全平台通用欢迎码',
+        reward_desc: '开荒招募令 + 元宝大礼包',
+        redeem_path: '进游戏 → 左上角头像 → 口令兑换',
+      },
+      {
+        code: 'XHS05',
+        channel_hint: '小红书种草专属',
+        reward_desc: '2 招募令 + 150 元宝 + 2000 铜钱',
+        redeem_path: '进游戏 → 左上角头像 → 口令兑换',
+      },
+      {
+        code: 'BILI05',
+        channel_hint: 'B 站 UP 主专属',
+        reward_desc: '2 招募令 + 150 元宝 + 2000 铜钱',
+        redeem_path: '进游戏 → 左上角头像 → 口令兑换',
+      },
+    ],
+    scripts: [
+      {
+        id: 'KOL01',
+        persona_key: 'workplace',
+        persona_label: '打工人摸鱼 / 职场解压',
+        title: '老板画大饼，我在工位单手清屏 58K',
+        hook_0_3s: '手机斜拍键盘/电脑 PPT，叹气口播：「老板刚说下周 KPI 翻倍，血压直接飙到 180…」',
+        body_4_12s: '切纯实机夜战满屏暴击 + 同名好汉二合升星：「好在我挖到这个免下载摸鱼塔防，把同名水浒好汉拖一块就觉醒大招，三秒清空满屏官军太解气了！」',
+        cta_13_18s: '指左下角小游戏组件 + 评论区置顶口令 WXC05（开局白领 2 招募令 + 150 元宝）。',
+        recommended_code: 'WXC05',
+        tags: ['打工人摸鱼', '解压小游戏', '宋江别慌张'],
+      },
+      {
+        id: 'KOL02',
+        persona_key: 'workplace',
+        persona_label: '打工人摸鱼 / 职场解压',
+        title: '坐三站地铁刚好打完一局，不占 1M 手机内存',
+        hook_0_3s: '展示手机存储空间爆满提示：「256G 手机又红了，但通勤路上实在无聊怎么办？」',
+        body_4_12s: '单手大拇指拖屏二合升星 + 2 倍速自动清场：「微信里免下载秒开的 Q 萌水浒塔防，单手就能玩，随时切微信回消息也不丢进度。」',
+        cta_13_18s: '左下角即点即玩 + 置顶口令 WXC05（小红书可用 XHS05）。',
+        recommended_code: 'WXC05',
+        tags: ['通勤必备', '免下载小游戏', '单手游戏'],
+      },
+      {
+        id: 'KOL03',
+        persona_key: 'comedy',
+        persona_label: '水浒整活 / 搞笑配音',
+        title: '如果梁山 108 将进了现代大厂开周会',
+        hook_0_3s: '搞笑配音/表情包定格：「高俅当总监查考勤，宋江连夜改 PPT，武松忍了 3 秒直接把会议桌掀了！」',
+        body_4_12s: '切入实机武松/花荣/卢俊义大招齐射清场：「还好在这游戏里高俅敢堵门，拖出满星武松一拳教他做人！」',
+        cta_13_18s: '左下角进梁山 + 评论互动「你最想让哪位好汉当同事？」+ 口令 WXC05。',
+        recommended_code: 'WXC05',
+        tags: ['水浒整活', '搞笑配音', '反转剧情'],
+      },
+      {
+        id: 'KOL04',
+        persona_key: 'comedy',
+        persona_label: '水浒整活 / 搞笑配音',
+        title: '全网最惨宋江：开局被十万官军堵门口',
+        hook_0_3s: '定格城墙残血危急瞬间：「我就问这局宋江还有救吗？90% 的人第一波就顶不住了！」',
+        body_4_12s: '极限二合出高星花荣穿云箭 + 轰天雷反杀 + 金鼓抽出一丈青扈三娘：「关键时刻合出满星好汉，局势瞬间两极反转！」',
+        cta_13_18s: '挑战语气「不服点左下角试试你能撑到第几关」+ 口令 WXC05。',
+        recommended_code: 'WXC05',
+        tags: ['残血翻盘', '塔防挑战', '宋江别慌张'],
+      },
+      {
+        id: 'KOL05',
+        persona_key: 'satisfy',
+        persona_label: '强迫症解压 / ASMR 割草',
+        title: '治好强迫症的 15 秒：看满屏官军 3 秒归零',
+        hook_0_3s: '0.0 秒直接上密密麻麻敌军 + 满屏金色暴击炸裂，放大清脆打击音效。',
+        body_4_12s: '每 2 秒快切一个英雄必杀特效（箭雨 → 火焰拳 → 轰天雷 → 金鼓出金），全程无尿点。',
+        cta_13_18s: '极简口播「下班脑子不想转就刷这个，左下角免下载开刷」+ 口令 WXC05。',
+        recommended_code: 'WXC05',
+        tags: ['强迫症福音', '极致解压', '割草塔防'],
+      },
+      {
+        id: 'KOL06',
+        persona_key: 'satisfy',
+        persona_label: '强迫症解压 / ASMR 割草',
+        title: '一发入魂！擂鼓抽出一丈青扈三娘是什么体验',
+        hook_0_3s: '从金光法阵擂鼓抽卡瞬间切入，制造“要出金了！”的屏息期待感。',
+        body_4_12s: '展示扈三娘降世特效 + 拉进战场满屏控场割草，输出数字满屏跳动。',
+        cta_13_18s: '「进游戏输口令 WXC05 开局白领两张招募令，测测你今天欧不欧！」',
+        recommended_code: 'WXC05',
+        tags: ['欧气爆棚', '抽卡爽感', '国风塔防'],
+      },
+      {
+        id: 'KOL07',
+        persona_key: 'review',
+        persona_label: '游戏测评 / 避坑安利',
+        title: '实测 5 款微信水浒小游戏，只有这款画风像手办！',
+        hook_0_3s: '「最近刷到一堆换皮页游风塔防，我连测 5 款居然挖到一款全手绘宋风 Q 萌好汉！」',
+        body_4_12s: '逐一展示 Q 萌好汉立绘、清爽无强制弹窗体验、单手二合策略深度。',
+        cta_13_18s: '「喜欢塔防肉鸽的朋友直接点左下角试玩，开局福利口令 WXC05（小红书 XHS05）。」',
+        recommended_code: 'XHS05',
+        tags: ['宝藏小游戏', '游戏测评', '国风手办'],
+      },
+      {
+        id: 'KOL08',
+        persona_key: 'review',
+        persona_label: '游戏测评 / 避坑安利',
+        title: '把 32 位水浒好汉做成 Q 萌盲盒手办，这手感真上头',
+        hook_0_3s: '特写 Q 萌水浒好汉队列：「谁能拒绝把武松、鲁智深、扈三娘摆在桌上打怪？」',
+        body_4_12s: '展示拖拽二合升星、神兵词条构筑和满屏大招清屏手感。',
+        cta_13_18s: '「评论区说说你最想要哪位梁山好汉，左下角免下载直接开局，口令 BILI05 / WXC05。」',
+        recommended_code: 'BILI05',
+        tags: ['盲盒手办', '肉鸽塔防', '微信小游戏'],
+      },
+      {
+        id: 'KOL09',
+        persona_key: 'social',
+        persona_label: '情侣日常 / 硬核攻略',
+        title: '千万别让对象玩这个，抢我手机打了一晚上',
+        hook_0_3s: '日常对话口吻：「本来想安利给对象打发时间，结果她合出满星武松后手机根本要不回来了…」',
+        body_4_12s: '演示超简单的拖拽二合（「两只一样的拖一块就变大招，确实谁上手都停不下来」）。',
+        cta_13_18s: '「左下角直接玩，顺手领个口令 WXC05 开局轻松推前十关。」',
+        recommended_code: 'WXC05',
+        tags: ['情侣日常', '上头小游戏', '摸鱼神器'],
+      },
+      {
+        id: 'KOL10',
+        persona_key: 'social',
+        persona_label: '情侣日常 / 硬核攻略',
+        title: '萌新少走弯路！前期最稳“箭雷清屏流”阵容教学',
+        hook_0_3s: '「刚进《宋江别慌张》别乱合！照这套前期阵容摆，一路平推到第 20 关不卡关！」',
+        body_4_12s: '指着战场讲解「前排武松抗线 + 后排花荣远程穿云箭 + 优先二合主 C 升星」。',
+        cta_13_18s: '「先点收藏防走丢，左下角进游戏领口令 WXC05 直接按这套开荒！」',
+        recommended_code: 'WXC05',
+        tags: ['新手攻略', '阵容推荐', '塔防教学'],
+      },
+    ],
+    mp_task_title: '【50%-60%高分佣新游】国风Q萌水浒割草塔防《宋江别慌张》3秒清屏高转化，送无水印30fps实机母带+10套爆款脚本！',
+  },
+  {
+    game_key: 'songjiang',
+    tier_badge: 'T1 王牌印钞 · 高留存高变现',
+    genre_tag: '水墨汉字合成 · 水浒策略塔防',
+    one_liner: '汉字也能合好汉！“木+人=休”“水+浒=梁山”，水墨国风 + 烧脑又解压的汉字合成塔防。',
+    selling_points: [
+      '题材极度差异化：把汉字偏旁拼合与水浒 108 将结合，路人刷到前 2 秒就会停下来猜字',
+      '变现与留存全工作室第一梯队，CPS 达人带进来的玩家单人产值极高',
+      '天然高评论率：评论区观众疯狂讨论“这两个字拼出来是谁”',
+    ],
+    target_audience: '22–50 岁策略益智玩家、国风文化爱好者、汉字解谜/塔防泛用户',
+    recommended_shortvideo_pct: '45%–55%',
+    recommended_fuwu_pct: '30%–40%',
+    incentive_note: '已验证高留存与高单人产值，服务商渠道已持续出量，短视频达人蓝海红利期。',
+    videos: [],
+    images: [],
+    gift_codes: [],
+    scripts: [
+      {
+        id: 'SJ01',
+        persona_key: 'comedy',
+        persona_label: '汉字脑洞 / 高评论互动',
+        title: '这游戏把水浒好汉全变成了汉字偏旁，你能猜出几个？',
+        hook_0_3s: '特写两个偏旁拖到一起瞬间爆出一位水墨水浒大将：「这俩字合一起居然是武松？！」',
+        body_4_12s: '连续展示 3 组汉字合成好汉 + 水墨技能扫清官兵，制造“原来还能这么拼”的惊喜感。',
+        cta_13_18s: '「考考你评论区：哪两个字能拼出林冲？左下角微信免下载直接玩！」',
+        recommended_code: '',
+        tags: ['汉字游戏', '水浒传', '营救宋江'],
+      },
+      {
+        id: 'SJ02',
+        persona_key: 'satisfy',
+        persona_label: '水墨国风 / 烧脑策略',
+        title: '别再玩换皮塔防了，试试这款水墨汉字拼好汉！',
+        hook_0_3s: '开场展示官兵压境 + 水墨笔触炸裂清屏：「国风审美直接拉满！」',
+        body_4_12s: '演示汉字排兵布阵、偏旁合体觉醒大招，一局 3 分钟爽感十足。',
+        cta_13_18s: '「免下载占内存为 0，左下角直接开一局！」',
+        recommended_code: '',
+        tags: ['水墨国风', '益智塔防', '微信小游戏'],
+      },
+    ],
+    mp_task_title: '【45%-55%高变现王牌】水墨汉字拼好汉《营救宋江》题材稀缺评论率爆表，0前置纯CPS分成！',
+  },
+  {
+    game_key: 'blackrosa',
+    tier_badge: 'T1 CPS 冠军 · 已验证高 eCPM',
+    genre_tag: '汉字防御 · 暗黑水墨策略割草',
+    one_liner: '汉字化作刀剑守城！高燃暗黑水墨汉字塔防，已验证全工作室最高 CPS 跑量与高单人产值。',
+    selling_points: [
+      '全工作室已实证的 CPS 吸金冠军，单用户广告价值与承接力极强',
+      '黑底金墨高对比画风，在短视频信息流里极度吸睛、辨识度拉满',
+      '快节奏汉字组词释放雷电/剑阵大招，爽感直击策略与肉鸽受众',
+    ],
+    target_audience: '18–45 岁男性为主策略/肉鸽/汉字脑洞玩家',
+    recommended_shortvideo_pct: '45%–55%',
+    recommended_fuwu_pct: '30%–40%',
+    incentive_note: '全工作室 CPS 实证单人变现最强产品之一，达人挂链出单效率最高。',
+    videos: [
+      {
+        id: 'br_loading_hd',
+        label: '【高清无水印切片】暗黑水墨汉字开场与战斗高光',
+        badge: '无水印实机',
+        resolution: '高清竖屏',
+        duration_hint: '1.1 MB',
+        watermark_free: true,
+        usage_tip: '适合做前 3 秒吸睛视觉切片或二创剪辑素材。',
+        url: `${CDN_BASE}/black-rosa/loading/loading3.mp4`,
+      },
+    ],
+    images: [],
+    gift_codes: [],
+    scripts: [
+      {
+        id: 'BR01',
+        persona_key: 'satisfy',
+        persona_label: '暗黑高燃 / 割草爽感',
+        title: '用汉字当炮台守城？满屏水墨剑阵清场太帅了！',
+        hook_0_3s: '黑金水墨大字轰然砸下清空整排敌军：「把汉字做成塔防炮台，设计师脑洞太大了！」',
+        body_4_12s: '展示汉字进化升级、雷电剑雨连击，节奏紧凑全程高燃。',
+        cta_13_18s: '「不用下载，点左下角直接守住你的第一波！」',
+        recommended_code: '',
+        tags: ['汉字塔防', '墨字防线', '肉鸽割草'],
+      },
+      {
+        id: 'BR02',
+        persona_key: 'review',
+        persona_label: '硬核策略 / 挑战流',
+        title: '号称 90% 的人过不了第 3 波？我来试试这款汉字塔防',
+        hook_0_3s: '定格防线告急画面：「别被它极简画风骗了，后面几波压力拉满！」',
+        body_4_12s: '讲解核心汉字组合搭配，一波反杀清屏。',
+        cta_13_18s: '「不服点左下角挑战，评论区晒晒你撑到第几关！」',
+        recommended_code: '',
+        tags: ['策略塔防', '硬核小游戏', '墨字防线'],
+      },
+    ],
+    mp_task_title: '【45%-55%已验爆单】暗黑水墨汉字塔防《墨字防线》高单产高转化，0前置纯CPS长线稳赚！',
+  },
+  {
+    game_key: 'dresssort',
+    tier_badge: 'T1 女性向主力 · 高转化治愈消除',
+    genre_tag: '治愈换装整理 · 轻度解压消除',
+    one_liner: '把乱糟糟的衣帽间一条条整理成高定礼服！治愈强迫症的换装收纳消除小游戏。',
+    selling_points: [
+      '精准切中女性/强迫症收纳解压大盘，小红书/视频号/抖音泛流极易爆',
+      '每一关都是“从杂乱到整齐”的视觉治愈，完播率天然高',
+      '已验证高单产变现模型，挂链转化顺滑',
+    ],
+    target_audience: '18–45 岁女性休闲用户、收纳整理/换装/强迫症解压受众',
+    recommended_shortvideo_pct: '45%–55%',
+    recommended_fuwu_pct: '30%–40%',
+    incentive_note: '女性向治愈消除赛道常青树，小红书图文 + 视频号双端吃香。',
+    videos: [],
+    images: [],
+    gift_codes: [],
+    scripts: [
+      {
+        id: 'DS01',
+        persona_key: 'satisfy',
+        persona_label: '收纳强迫症 / 睡前治愈',
+        title: '睡前看 15 秒整理衣帽间，强迫症直接原地被治愈',
+        hook_0_3s: '满屏五颜六色打乱的礼服裙子 → 手指一滑整齐归位消除，配清脆音效。',
+        body_4_12s: '连续完成整柜收纳解锁华丽新裙子：「不用下载，躺被窝单手就能整理一整个高定衣帽间。」',
+        cta_13_18s: '「左下角免下载直接玩，试试你能通关到第几套礼服！」',
+        recommended_code: '',
+        tags: ['收纳解压', '换装小游戏', '一裙又一裙'],
+      },
+    ],
+    mp_task_title: '【45%-55%女性向爆款】治愈衣帽间整理消除《一裙又一裙》强迫症必停滑，纯CPS零风险！',
+  },
+  {
+    game_key: 'huahua',
+    tier_badge: 'T1 高单产治愈 · 花店模拟合成',
+    genre_tag: '治愈花艺合成 · 轻度模拟经营',
+    one_liner: '在微信里开一家属于自己的治愈花店，合成百种鲜花装扮梦幻妙屋。',
+    selling_points: [
+      '全工作室每百新创收前二梯队，单用户价值非常扎实',
+      '清新鲜花美术视觉，极适合小红书、女性向视频号治愈类达人',
+    ],
+    target_audience: '20–45 岁女性休闲/治愈模拟经营玩家',
+    recommended_shortvideo_pct: '45%–55%',
+    recommended_fuwu_pct: '30%–40%',
+    incentive_note: '高单产长线治愈赛道，用户留存稳健。',
+    videos: [],
+    images: [],
+    gift_codes: [],
+    scripts: [
+      {
+        id: 'HH01',
+        persona_key: 'satisfy',
+        persona_label: '治愈日常 / 摸鱼养花',
+        title: '打工累了？来微信里开一间零成本的治愈花店',
+        hook_0_3s: '两朵小花一合绽放出满屋鲜花特效：「这画风也太温柔了吧！」',
+        body_4_12s: '展示合成稀有花束、装扮温馨花屋，节奏舒缓解压。',
+        cta_13_18s: '「点左下角秒开你的专属花屋，完全不占手机内存。」',
+        recommended_code: '',
+        tags: ['治愈小游戏', '模拟经营', '花花妙屋'],
+      },
+    ],
+    mp_task_title: '【45%-55%高单产治愈】鲜花合成模拟经营《花花妙屋》画风温柔高留存，纯CPS长期分佣！',
+  },
+  {
+    game_key: 'jiancai',
+    tier_badge: 'T1 高留存泛流 · 全民解压清场',
+    genre_tag: '魔性菜场扫荡 · 轻度消除解压',
+    one_liner: '魔性上头的菜场大扫荡！全年龄通吃的高留存轻度解压小游戏。',
+    selling_points: [
+      '全工作室留存前二（次留超 10%），全年龄段上手即懂零门槛',
+      '生活化菜市场题材极接地气，搞笑/生活类账号极易切入',
+    ],
+    target_audience: '25–55 岁全年龄段休闲消除与生活解压用户',
+    recommended_shortvideo_pct: '40%–50%',
+    recommended_fuwu_pct: '30%–40%',
+    incentive_note: '高次留泛流量池，适合生活/搞笑/摸鱼类达人批量起量。',
+    videos: [],
+    images: [],
+    gift_codes: [],
+    scripts: [
+      {
+        id: 'JC01',
+        persona_key: 'workplace',
+        persona_label: '生活搞笑 / 极度上头',
+        title: '谁发明的菜市场扫荡游戏，我妈玩了一晚上不肯睡',
+        hook_0_3s: '展示满满一摊菜品连续狂扫清空：「这爽感比逛早市抢特价菜还上头！」',
+        body_4_12s: '演示单手爽快扫荡连击，关卡节奏明快一秒上手。',
+        cta_13_18s: '「左下角免下载直接开扫，看看你第几关会卡住！」',
+        recommended_code: '',
+        tags: ['魔性小游戏', '解压消除', '扫荡菜场'],
+      },
+    ],
+    mp_task_title: '【40%-50%高留存泛流】全年龄魔性解压《扫荡菜场》上手零门槛留存超高，纯CPS分成！',
+  },
+  {
+    game_key: 'petTower',
+    tier_badge: 'T1 萌宠高单产 · 爬塔消除',
+    genre_tag: 'Q 萌灵宠 · 策略消除爬塔',
+    one_liner: '收集超萌灵宠一路消除爬塔！既有萌宠收集乐趣，又有连消清屏快感。',
+    selling_points: [
+      '单用户变现表现优秀，萌宠画风男女老少通吃',
+      '连消触发灵宠合击特效，画面丰富色彩明快',
+    ],
+    target_audience: '18–40 岁萌宠/轻度消除与收集养成玩家',
+    recommended_shortvideo_pct: '45%–55%',
+    recommended_fuwu_pct: '30%–40%',
+    incentive_note: '萌宠赛道高转化，适合宠物/轻休闲类创作者。',
+    videos: [],
+    images: [],
+    gift_codes: [],
+    scripts: [
+      {
+        id: 'PT01',
+        persona_key: 'satisfy',
+        persona_label: '萌宠解压 / 连消爬塔',
+        title: '这群小灵宠一边卖萌一边帮你连消爬塔，太解压了',
+        hook_0_3s: '满屏萌宠连消触发彩虹技能清屏：「又萌又爽的小游戏终于被我找到了！」',
+        body_4_12s: '展示解锁新灵宠与层层闯关快感。',
+        cta_13_18s: '「点左下角微信免下载，领你的第一只小灵宠！」',
+        recommended_code: '',
+        tags: ['萌宠游戏', '消除爬塔', '灵宠消消塔'],
+      },
+    ],
+    mp_task_title: '【45%-55%高单产萌宠】灵宠连消爬塔《灵宠消消塔》画风可爱高转化，纯CPS零风险！',
+  },
+];
+
+const SEED_MAP = new Map<string, CreatorKitSeedEntry>(
+  CREATOR_KIT_SEEDS.map((entry) => [entry.game_key, entry]),
+);
+
+function escapeHtml(input: string): string {
+  return String(input || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function listPublicCreatorKitCatalog(): PublicCreatorKitIndexItem[] {
+  return CREATOR_KIT_SEEDS.map((seed) => {
+    const desc = getGameDescriptor(seed.game_key);
+    return {
+      game_key: seed.game_key,
+      display_name: desc?.displayName || seed.game_key,
+      genre_tag: seed.genre_tag,
+      tier_badge: seed.tier_badge,
+      recommended_shortvideo_pct: seed.recommended_shortvideo_pct,
+      video_count: seed.videos.length,
+      script_count: seed.scripts.length,
+      icon_path: `/game-icons/${seed.game_key}.png`,
+    };
+  });
+}
+
+export function buildPublicCreatorKitPayload(
+  rawGameKey: string,
+  liveScenes?: Partial<WxCpsGameScenesStatus> | null,
+): PublicCreatorKitPayload {
+  const canonical = resolveCanonicalGameKey(rawGameKey || 'biehuang');
+  const seed = SEED_MAP.get(canonical) || SEED_MAP.get('biehuang')!;
+  const desc = getGameDescriptor(seed.game_key);
+  const displayName = desc?.displayName || seed.game_key;
+  const appId = desc?.wechatAppId || '';
+
+  const fuwu = liveScenes?.fuwu;
+  const sv = liveScenes?.shortvideo;
+  const pa = liveScenes?.public_account;
+
+  const publicUrl = `https://www.luckygua.cn/game-analysis/creator-kit/${seed.game_key}`;
+
+  return {
+    game_key: seed.game_key,
+    display_name: displayName,
+    wechat_app_id: appId,
+    wechat_search_name: displayName,
+    tier_badge: seed.tier_badge,
+    genre_tag: seed.genre_tag,
+    one_liner: seed.one_liner,
+    selling_points: [...seed.selling_points],
+    target_audience: seed.target_audience,
+    commission: {
+      settlement_mode: '官方纯 CPS 收益分成（0 押金 / 0 前置门槛，按有效新增后付）',
+      recommended_shortvideo_pct: seed.recommended_shortvideo_pct,
+      recommended_fuwu_pct: seed.recommended_fuwu_pct,
+      live_fuwu_open: fuwu ? Boolean(fuwu.open) : null,
+      live_fuwu_reg_pct: fuwu ? Number(fuwu.reg_pct || 0) : null,
+      live_shortvideo_open: sv ? Boolean(sv.open) : null,
+      live_shortvideo_reg_pct: sv ? Number(sv.reg_pct || 0) : null,
+      live_public_account_open: pa ? Boolean(pa.open) : null,
+      live_public_account_reg_pct: pa ? Number(pa.reg_pct || 0) : null,
+      incentive_note: seed.incentive_note,
+    },
+    videos: seed.videos.map((v) => ({ ...v })),
+    images: seed.images.map((img) => ({ ...img })),
+    gift_codes: seed.gift_codes.map((gc) => ({ ...gc })),
+    scripts: seed.scripts.map((s) => ({ ...s, tags: [...s.tags] })),
+    compliance_rules: [...DEFAULT_COMPLIANCE_RULES],
+    mp_task_template: {
+      task_title: seed.mp_task_title,
+      recommended_commission: seed.recommended_shortvideo_pct,
+      creator_brief: [
+        `【游戏名称】${displayName}（微信搜一搜直达，AppID：${appId || '待补充'}）`,
+        `【核心卖点】${seed.one_liner}`,
+        `【官方达人自助领料站（无水印实机素材 + 防查重爆款脚本 + 专属福利口令）】${publicUrl}`,
+        '【合作底线】请使用无水印纯实机素材二创配音/剪辑（视频 ≥ 10 秒并挂载官方小游戏组件），严禁搬运原片及虚假红包诱导。',
+      ].join('\n'),
+    },
+    icon_path: `/game-icons/${seed.game_key}.png`,
+  };
+}
+
+export function renderPublicCreatorKitHtml(
+  payload: PublicCreatorKitPayload,
+  catalog: PublicCreatorKitIndexItem[],
+  basePrefix = '/game-analysis',
+): string {
+  const prefix = basePrefix.endsWith('/') ? basePrefix.slice(0, -1) : basePrefix;
+  const personas = Array.from(
+    new Map(payload.scripts.map((s) => [s.persona_key, s.persona_label])).entries(),
+  );
+
+  const switcherHtml = catalog
+    .map((item) => {
+      const active = item.game_key === payload.game_key;
+      return `<a class="game-pill${active ? ' active' : ''}" href="${escapeHtml(prefix)}/creator-kit/${escapeHtml(item.game_key)}">
+        <img src="${escapeHtml(prefix + item.icon_path)}" alt="" onerror="this.style.display='none'" />
+        <span>${escapeHtml(item.display_name)}</span>
+      </a>`;
+    })
+    .join('');
+
+  const sellingPointsHtml = payload.selling_points
+    .map((pt) => `<li><span class="dot">✦</span><span>${escapeHtml(pt)}</span></li>`)
+    .join('');
+
+  const videosHtml = payload.videos.length
+    ? payload.videos
+        .map(
+          (v) => `
+      <div class="media-card">
+        <div class="media-head">
+          <span class="badge ${v.watermark_free ? 'badge-emerald' : 'badge-indigo'}">${escapeHtml(v.badge)}</span>
+          <span class="meta">${escapeHtml(v.resolution)} · ${escapeHtml(v.duration_hint)}</span>
+        </div>
+        <h4>${escapeHtml(v.label)}</h4>
+        <p class="tip">${escapeHtml(v.usage_tip)}</p>
+        <div class="video-wrap">
+          <video controls playsinline preload="metadata" src="${escapeHtml(v.url)}"></video>
+        </div>
+        <div class="btn-row">
+          <a class="btn btn-primary" href="${escapeHtml(v.url)}" download target="_blank" rel="noopener">⬇ 下载高清原片</a>
+          <button class="btn btn-ghost" type="button" data-copy="${escapeHtml(v.url)}">🔗 复制下载直链</button>
+        </div>
+      </div>`,
+        )
+        .join('')
+    : `<div class="empty-box">
+        <p>🎬 <strong>《${escapeHtml(payload.display_name)}》无水印 30fps 实机母带</strong> 正在由 AI 剪辑工坊批量压制上传中。</p>
+        <p class="tip">达人目前可直接微信搜「<strong>${escapeHtml(payload.wechat_search_name)}</strong>」手机录屏 15 秒实机画面，配合下方防查重脚本即可立刻发片拿高分佣！</p>
+      </div>`;
+
+  const imagesHtml = payload.images.length
+    ? `<div class="section">
+        <div class="section-head">
+          <h2>🖼️ 高清封面与实机视觉图</h2>
+          <span class="muted">适合小红书图文封面、视频封面与置顶展示</span>
+        </div>
+        <div class="img-grid">
+          ${payload.images
+            .map(
+              (img) => `
+            <div class="img-card">
+              <img src="${escapeHtml(img.url)}" alt="${escapeHtml(img.label)}" loading="lazy" />
+              <div class="img-foot">
+                <div>
+                  <div class="img-title">${escapeHtml(img.label)}</div>
+                  <div class="meta">${escapeHtml(img.aspect)}</div>
+                </div>
+                <a class="btn btn-mini" href="${escapeHtml(img.url)}" download target="_blank" rel="noopener">下载</a>
+              </div>
+            </div>`,
+            )
+            .join('')}
+        </div>
+      </div>`
+    : '';
+
+  const giftCodesHtml = payload.gift_codes.length
+    ? `<div class="section">
+        <div class="section-head">
+          <h2>🎁 玩家专属福利口令（显著拉高评论与搜一搜转化）</h2>
+          <span class="muted">口令已在线上版本生效，达人可放视频结尾或置顶首评</span>
+        </div>
+        <div class="code-grid">
+          ${payload.gift_codes
+            .map(
+              (gc) => `
+            <div class="code-card">
+              <div class="code-top">
+                <span class="code-val">${escapeHtml(gc.code)}</span>
+                <button class="btn btn-mini" type="button" data-copy="${escapeHtml(gc.code)}">复制口令</button>
+              </div>
+              <div class="code-channel">${escapeHtml(gc.channel_hint)}</div>
+              <div class="code-reward">礼包：${escapeHtml(gc.reward_desc)}</div>
+              <div class="meta">兑换：${escapeHtml(gc.redeem_path)}</div>
+            </div>`,
+            )
+            .join('')}
+        </div>
+      </div>`
+    : '';
+
+  const personaTabsHtml =
+    personas.length > 1
+      ? `<div class="filter-bar">
+          <button class="filter-btn active" type="button" data-persona="all">全部脚本 (${payload.scripts.length})</button>
+          ${personas
+            .map(
+              ([k, label]) =>
+                `<button class="filter-btn" type="button" data-persona="${escapeHtml(k)}">${escapeHtml(label)}</button>`,
+            )
+            .join('')}
+        </div>`
+      : '';
+
+  const scriptsHtml = payload.scripts
+    .map((s) => {
+      const fullCopy = [
+        `【标题参考】${s.title}`,
+        `【0–3 秒开场钩子】${s.hook_0_3s}`,
+        `【4–12 秒实机核心】${s.body_4_12s}`,
+        `【13–18 秒转化落版】${s.cta_13_18s}`,
+        s.recommended_code ? `【推荐置顶口令】${s.recommended_code}` : '',
+        `【推荐话题】${s.tags.map((t) => `#${t}`).join(' ')}`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      return `
+      <article class="script-card" data-persona="${escapeHtml(s.persona_key)}">
+        <div class="script-top">
+          <div class="script-badges">
+            <span class="badge badge-amber">${escapeHtml(s.id)}</span>
+            <span class="badge badge-slate">${escapeHtml(s.persona_label)}</span>
+            ${s.recommended_code ? `<span class="badge badge-emerald">口令 ${escapeHtml(s.recommended_code)}</span>` : ''}
+          </div>
+          <button class="btn btn-mini btn-primary" type="button" data-copy="${escapeHtml(fullCopy)}">📋 一键复制脚本</button>
+        </div>
+        <h3>${escapeHtml(s.title)}</h3>
+        <div class="beat"><strong>0–3s 黄金钩子：</strong>${escapeHtml(s.hook_0_3s)}</div>
+        <div class="beat"><strong>4–12s 实机核心：</strong>${escapeHtml(s.body_4_12s)}</div>
+        <div class="beat"><strong>13–18s 转化落版：</strong>${escapeHtml(s.cta_13_18s)}</div>
+        <div class="tags">${s.tags.map((t) => `<span>#${escapeHtml(t)}</span>`).join('')}</div>
+      </article>`;
+    })
+    .join('');
+
+  const liveSvLabel =
+    payload.commission.live_shortvideo_open && (payload.commission.live_shortvideo_reg_pct || 0) > 0
+      ? `线上短视频 CPS：${payload.commission.live_shortvideo_reg_pct}%`
+      : `推荐阶梯政策：${payload.commission.recommended_shortvideo_pct}`;
+
+  const complianceHtml = payload.compliance_rules.map((r) => `<li>${escapeHtml(r)}</li>`).join('');
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escapeHtml(payload.display_name)} · 官方达人自助领料站 | 幸运呱科技</title>
+  <link rel="icon" href="${escapeHtml(prefix)}/brand/favicon.svg" type="image/svg+xml" />
+  <style>
+    :root {
+      --bg: #081210;
+      --card: #10201c;
+      --card-2: #152924;
+      --border: rgba(46, 204, 122, 0.22);
+      --text: #ecfdf5;
+      --muted: #94b8ac;
+      --emerald: #2ecc7a;
+      --amber: #f59e0b;
+      --indigo: #818cf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", Arial, sans-serif;
+      background: radial-gradient(circle at top right, rgba(46, 204, 122, 0.14), transparent 42%), var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    a { color: inherit; text-decoration: none; }
+    .container { max-width: 1080px; margin: 0 auto; padding: 20px 16px 64px; }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 12px 16px; border-radius: 14px; background: rgba(16, 32, 28, 0.88);
+      border: 1px solid var(--border); margin-bottom: 16px; flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+    .brand img { width: 28px; height: 28px; border-radius: 7px; }
+    .brand small { color: var(--emerald); font-weight: 500; font-size: 12px; display: block; }
+    .game-switcher { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 18px; }
+    .game-pill {
+      display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border-radius: 999px;
+      background: var(--card); border: 1px solid rgba(255,255,255,0.08); font-size: 13px; white-space: nowrap;
+      transition: all .15s ease;
+    }
+    .game-pill img { width: 20px; height: 20px; border-radius: 5px; object-fit: cover; }
+    .game-pill.active { background: rgba(46, 204, 122, 0.18); border-color: var(--emerald); color: #fff; font-weight: 600; }
+    .hero {
+      background: linear-gradient(135deg, rgba(16, 39, 33, 0.96), rgba(14, 24, 34, 0.94));
+      border: 1px solid var(--border); border-radius: 18px; padding: 22px; margin-bottom: 22px;
+    }
+    .hero-top { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+    .hero-icon { width: 72px; height: 72px; border-radius: 16px; object-fit: cover; border: 2px solid rgba(46,204,122,0.45); flex-shrink: 0; }
+    .hero-main { flex: 1; min-width: 240px; }
+    .hero h1 { margin: 4px 0 6px; font-size: 24px; line-height: 1.25; }
+    .hero-sub { color: var(--muted); font-size: 14px; margin: 0 0 12px; }
+    .badges { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+    .badge { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+    .badge-emerald { background: rgba(46, 204, 122, 0.18); color: #6ee7b7; border: 1px solid rgba(46, 204, 122, 0.35); }
+    .badge-amber { background: rgba(245, 158, 11, 0.18); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.35); }
+    .badge-indigo { background: rgba(129, 140, 248, 0.18); color: #c7d2fe; border: 1px solid rgba(129, 140, 248, 0.35); }
+    .badge-slate { background: rgba(148, 184, 172, 0.14); color: #cbd5e1; border: 1px solid rgba(148, 184, 172, 0.22); }
+    .points { list-style: none; padding: 0; margin: 14px 0 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 8px; }
+    .points li { display: flex; gap: 8px; font-size: 13px; color: #d1fae5; background: rgba(255,255,255,0.03); padding: 9px 11px; border-radius: 10px; }
+    .points .dot { color: var(--emerald); flex-shrink: 0; }
+    .policy-bar {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px;
+      margin-top: 16px; padding-top: 16px; border-top: 1px solid rgba(255,255,255,0.08);
+    }
+    .policy-item { background: rgba(0,0,0,0.22); border-radius: 10px; padding: 10px 12px; }
+    .policy-item .k { font-size: 11px; color: var(--muted); }
+    .policy-item .v { font-size: 14px; font-weight: 700; color: #fff; margin-top: 2px; }
+    .section { margin-top: 24px; }
+    .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+    .section-head h2 { margin: 0; font-size: 18px; }
+    .muted, .meta { color: var(--muted); font-size: 12px; }
+    .media-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+    .media-card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+    .media-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .media-card h4 { margin: 0; font-size: 15px; }
+    .tip { margin: 0; font-size: 12px; color: var(--muted); }
+    .video-wrap { background: #000; border-radius: 10px; overflow: hidden; display: flex; justify-content: center; }
+    .video-wrap video { width: 100%; max-height: 360px; display: block; }
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: auto; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 8px 13px; border-radius: 9px; font-size: 13px; font-weight: 600; cursor: pointer;
+      border: 1px solid transparent; transition: opacity .15s;
+    }
+    .btn:hover { opacity: 0.9; }
+    .btn-primary { background: var(--emerald); color: #052014; }
+    .btn-ghost { background: rgba(255,255,255,0.06); color: var(--text); border-color: rgba(255,255,255,0.14); }
+    .btn-mini { padding: 5px 10px; font-size: 12px; background: rgba(46,204,122,0.16); color: #a7f3d0; border: 1px solid rgba(46,204,122,0.3); }
+    .btn-mini.btn-primary { background: var(--emerald); color: #052014; border-color: transparent; }
+    .img-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+    .img-card { background: var(--card); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; overflow: hidden; }
+    .img-card img { width: 100%; height: 220px; object-fit: cover; display: block; background: #040908; }
+    .img-foot { padding: 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .img-title { font-size: 13px; font-weight: 600; }
+    .code-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    .code-card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
+    .code-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .code-val { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 18px; font-weight: 800; color: var(--emerald); letter-spacing: 0.5px; }
+    .code-channel { font-size: 12px; color: #fcd34d; margin-top: 4px; }
+    .code-reward { font-size: 13px; margin-top: 4px; }
+    .filter-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+    .filter-btn {
+      padding: 6px 12px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.12);
+      background: var(--card); color: var(--muted); font-size: 12px; cursor: pointer;
+    }
+    .filter-btn.active { background: rgba(46,204,122,0.18); border-color: var(--emerald); color: #fff; font-weight: 600; }
+    .script-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 12px; }
+    .script-card { background: var(--card); border: 1px solid rgba(255,255,255,0.09); border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+    .script-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .script-badges { display: flex; gap: 6px; flex-wrap: wrap; }
+    .script-card h3 { margin: 2px 0; font-size: 15px; line-height: 1.4; }
+    .beat { font-size: 13px; color: #d1fae5; background: rgba(0,0,0,0.2); padding: 8px 10px; border-radius: 8px; }
+    .beat strong { color: #6ee7b7; }
+    .tags { display: flex; gap: 6px; flex-wrap: wrap; font-size: 12px; color: #93c5fd; }
+    .empty-box { background: var(--card); border: 1px dashed var(--border); border-radius: 14px; padding: 18px; }
+    .rules-box { background: var(--card-2); border: 1px solid rgba(245,158,11,0.3); border-radius: 14px; padding: 16px 18px; }
+    .rules-box ol { margin: 8px 0 0; padding-left: 18px; font-size: 13px; color: #e2e8f0; }
+    .rules-box li { margin-bottom: 6px; }
+    .toast {
+      position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
+      background: #059669; color: #fff; padding: 10px 18px; border-radius: 999px;
+      font-size: 13px; font-weight: 600; box-shadow: 0 10px 30px rgba(0,0,0,0.45);
+      opacity: 0; pointer-events: none; transition: opacity .2s ease; z-index: 99;
+    }
+    .toast.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div class="brand">
+        <img src="${escapeHtml(prefix)}/brand/favicon.svg" alt="" onerror="this.style.display='none'" />
+        <div>
+          幸运呱科技 · 官方小游戏达人自助领料站
+          <small>0 押金纯 CPS 高分成 · 无水印 30fps 实机母带 + 防查重爆款脚本</small>
+        </div>
+      </div>
+      <span class="badge badge-emerald">微信游戏发行人计划 / 抖音发行人 通用</span>
+    </header>
+
+    <nav class="game-switcher" aria-label="选择推广游戏">${switcherHtml}</nav>
+
+    <section class="hero">
+      <div class="hero-top">
+        <img class="hero-icon" src="${escapeHtml(prefix + payload.icon_path)}" alt="${escapeHtml(payload.display_name)}" onerror="this.style.display='none'" />
+        <div class="hero-main">
+          <div class="badges">
+            <span class="badge badge-amber">${escapeHtml(payload.tier_badge)}</span>
+            <span class="badge badge-indigo">${escapeHtml(payload.genre_tag)}</span>
+            <span class="badge badge-emerald">${escapeHtml(liveSvLabel)}</span>
+          </div>
+          <h1>《${escapeHtml(payload.display_name)}》达人爆款合作包</h1>
+          <p class="hero-sub">${escapeHtml(payload.one_liner)}</p>
+          <div class="btn-row">
+            <button class="btn btn-primary" type="button" data-copy="${escapeHtml(payload.wechat_search_name)}">📋 复制小游戏名称</button>
+            ${payload.wechat_app_id ? `<button class="btn btn-ghost" type="button" data-copy="${escapeHtml(payload.wechat_app_id)}">复制 AppID：${escapeHtml(payload.wechat_app_id)}</button>` : ''}
+          </div>
+        </div>
+      </div>
+
+      <ul class="points">${sellingPointsHtml}</ul>
+
+      <div class="policy-bar">
+        <div class="policy-item">
+          <div class="k">结算模式</div>
+          <div class="v">0 押金纯 CPS 分成</div>
+        </div>
+        <div class="policy-item">
+          <div class="k">短视频达人目标分佣</div>
+          <div class="v">${escapeHtml(payload.commission.recommended_shortvideo_pct)}</div>
+        </div>
+        <div class="policy-item">
+          <div class="k">目标受众画像</div>
+          <div class="v" style="font-size:13px;font-weight:500;">${escapeHtml(payload.target_audience)}</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>🎬 无水印高清实机素材 & 参考样片</h2>
+        <span class="muted">直接下载无水印纯实机母带配音二创，5 分钟出一条 100% 原创高转化视频</span>
+      </div>
+      <div class="media-grid">${videosHtml}</div>
+    </section>
+
+    ${imagesHtml}
+    ${giftCodesHtml}
+
+    <section class="section">
+      <div class="section-head">
+        <h2>📝 防查重多垂类达人脚本库（${payload.scripts.length} 套 · 一键复制）</h2>
+        <span class="muted">不同开场钩子、人设与情绪反转，天然规避平台查重</span>
+      </div>
+      ${personaTabsHtml}
+      <div class="script-grid" id="scriptGrid">${scriptsHtml}</div>
+    </section>
+
+    <section class="section">
+      <div class="rules-box">
+        <h2 style="margin:0;font-size:16px;">🛡️ 平台挂载与防限流底线</h2>
+        <ol>${complianceHtml}</ol>
+      </div>
+    </section>
+  </div>
+
+  <div class="toast" id="toast">已复制到剪贴板</div>
+
+  <script>
+    (function () {
+      var toast = document.getElementById('toast');
+      var timer = null;
+      function showToast(msg) {
+        toast.textContent = msg || '已复制到剪贴板';
+        toast.classList.add('show');
+        clearTimeout(timer);
+        timer = setTimeout(function () { toast.classList.remove('show'); }, 1800);
+      }
+      function copyText(text) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(function () { showToast('✅ 已复制，可直接粘贴使用'); }).catch(function () { fallbackCopy(text); });
+        } else {
+          fallbackCopy(text);
+        }
+      }
+      function fallbackCopy(text) {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); showToast('✅ 已复制，可直接粘贴使用'); } catch (e) { showToast('请长按手动复制'); }
+        document.body.removeChild(ta);
+      }
+      document.addEventListener('click', function (e) {
+        var btn = e.target.closest('[data-copy]');
+        if (btn) {
+          copyText(btn.getAttribute('data-copy') || '');
+          return;
+        }
+        var fbtn = e.target.closest('[data-persona]');
+        if (fbtn && fbtn.classList.contains('filter-btn')) {
+          var key = fbtn.getAttribute('data-persona');
+          document.querySelectorAll('.filter-btn').forEach(function (b) { b.classList.toggle('active', b === fbtn); });
+          document.querySelectorAll('#scriptGrid .script-card').forEach(function (card) {
+            card.style.display = (key === 'all' || card.getAttribute('data-persona') === key) ? '' : 'none';
+          });
+        }
+      });
+    })();
+  </script>
+</body>
+</html>`;
+}

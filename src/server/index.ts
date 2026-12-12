@@ -83,11 +83,18 @@ app.addHook('onRequest', async (request, reply) => {
   const password = process.env.GA_BASIC_AUTH_PASSWORD || process.env.GA_ACCESS_PASSWORD;
   if (!password) return;
   const urlPath = (request.url || '').split('?')[0];
+  const isReadMethod = request.method === 'GET' || request.method === 'HEAD';
+  const isPublicCreatorKit =
+    (isReadMethod && (urlPath === '/creator-kit' || urlPath.startsWith('/creator-kit/'))) ||
+    ((isReadMethod || request.method === 'OPTIONS') &&
+      (urlPath === '/api/public/creator-kit' || urlPath.startsWith('/api/public/creator-kit/'))) ||
+    (isReadMethod && (urlPath.startsWith('/game-icons/') || urlPath.startsWith('/brand/')));
   if (
     urlPath === '/api/health' ||
     urlPath.startsWith('/api/client/') ||
     urlPath.startsWith('/api/wechat/open/') ||
-    urlPath.startsWith('/api/douyin/open/')
+    urlPath.startsWith('/api/douyin/open/') ||
+    isPublicCreatorKit
   ) {
     return;
   }

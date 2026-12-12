@@ -2,9 +2,11 @@ import { useMemo, useState } from 'react';
 import {
   Alert,
   Badge,
+  Button,
   Card,
   Col,
   Empty,
+  message,
   Row,
   Segmented,
   Space,
@@ -18,10 +20,13 @@ import {
   BulbOutlined,
   CheckCircleFilled,
   ClockCircleOutlined,
+  CopyOutlined,
   FireOutlined,
   InfoCircleOutlined,
+  LinkOutlined,
   PlayCircleOutlined,
   QuestionCircleOutlined,
+  RocketOutlined,
   TeamOutlined,
   TrophyOutlined,
 } from '@ant-design/icons';
@@ -34,6 +39,7 @@ import type {
   WxCpsSceneConfig,
   WxCpsSceneType,
 } from '../../shared/publishing';
+import { publicPath } from '../publicBase';
 import { AnalyticsChart } from './AnalyticsChart';
 import { GameIcon } from './GameIcon';
 
@@ -470,8 +476,154 @@ export function PublishingCpsPanel({ cps, loading, selectedGameKey, onSelectGame
     ? new Date(cps.last_synced_at).toLocaleString('zh-CN', { hour12: false })
     : '尚未同步';
 
+  // 全司 15 游 CPS 分佣缺口体检雷达（M1.1 操盘动作卡）
+  const T1_CORE_KEYS = useMemo(
+    () => new Set(['biehuang', 'songjiang', 'blackrosa', 'dresssort', 'huahua', 'jiancai', 'petTower']),
+    [],
+  );
+
+  const cpsGaps = useMemo(() => {
+    const svDisabledT1 = studioGames.filter(
+      (g) => T1_CORE_KEYS.has(g.game_key) && (!g.scenes?.shortvideo?.open || (g.scenes?.shortvideo?.reg_pct || 0) <= 0),
+    );
+    const svFloorT1 = studioGames.filter(
+      (g) =>
+        T1_CORE_KEYS.has(g.game_key) &&
+        g.scenes?.shortvideo?.open &&
+        (g.scenes?.shortvideo?.reg_pct || 0) > 0 &&
+        (g.scenes?.shortvideo?.reg_pct || 0) <= 30,
+    );
+    const closedGames = studioGames.filter(
+      (g) => !g.scenes?.fuwu?.open && !g.scenes?.shortvideo?.open && !g.scenes?.public_account?.open,
+    );
+    return { svDisabledT1, svFloorT1, closedGames };
+  }, [studioGames, T1_CORE_KEYS]);
+
+  const activeKitGameKey = T1_CORE_KEYS.has(selectedGameKey) ? selectedGameKey : 'biehuang';
+  const activeKitDisplayName =
+    studioGames.find((g) => g.game_key === activeKitGameKey)?.display_name || current?.display_name || activeKitGameKey;
+  const publicKitPath = publicPath(`/creator-kit/${activeKitGameKey}`);
+  const publicKitFullUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}${publicKitPath}`
+      : `https://www.luckygua.cn/game-analysis/creator-kit/${activeKitGameKey}`;
+
+  const copyTextWithToast = async (text: string, okMsg: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      message.success(okMsg);
+    } catch {
+      message.warning('浏览器限制剪贴板写入，请手动复制');
+    }
+  };
+
+  const handleCopyMpTaskSheet = () => {
+    const targetPct = activeKitGameKey === 'biehuang' ? '50%–60%（新游冷启高返阶梯）' : '45%–55%（T1高变现激励）';
+    const sheet = [
+      `【微信/抖音游戏发行人计划 · 0 前置纯 CPS 上架配置单】`,
+      `• 目标游戏：《${activeKitDisplayName}》（${activeKitGameKey}）`,
+      `• 结算模式：纯 CPS 分成（0 押金 / 0 坑位费，按有效新增后付）`,
+      `• 建议短视频达人分佣：${targetPct}`,
+      `• 达人自助领料站（直接贴进任务说明，含无水印30fps实机+防查重脚本+口令）：${publicKitFullUrl}`,
+      `• 审核底线：视频 ≥10 秒挂载官方小游戏组件；开启防搬运查重；严禁虚假红包诱导。`,
+    ].join('\n');
+    void copyTextWithToast(sheet, `已复制《${activeKitDisplayName}》发行人计划上架配置单`);
+  };
+
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      {/* M1.1 CPS 放量操盘台：公开达人领料站直链 + 全司分佣缺口红灯雷达 */}
+      <Card
+        size="small"
+        style={{
+          borderColor: 'rgba(16, 185, 129, 0.35)',
+          background: 'linear-gradient(135deg, rgba(16, 185, 129, 0.09), rgba(59, 130, 246, 0.06))',
+        }}
+        title={
+          <Space wrap>
+            <RocketOutlined style={{ color: '#10b981' }} />
+            <span>CPS 放量操盘台 · 公开达人自助领料站 & 分佣缺口体检</span>
+            <Tag color="green">免登录公开可转发</Tag>
+          </Space>
+        }
+        extra={
+          <Space wrap size={8}>
+            <Button
+              size="small"
+              type="primary"
+              icon={<LinkOutlined />}
+              href={publicKitPath}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              打开《{activeKitDisplayName}》达人领料站
+            </Button>
+            <Button
+              size="small"
+              icon={<CopyOutlined />}
+              onClick={() => void copyTextWithToast(publicKitFullUrl, '已复制公开达人领料站直链，可直接贴进微信/抖音 CPS 任务说明')}
+            >
+              复制领料站直链
+            </Button>
+            <Button size="small" icon={<CopyOutlined />} onClick={handleCopyMpTaskSheet}>
+              复制 MP 上架配置单
+            </Button>
+          </Space>
+        }
+      >
+        <Space direction="vertical" size={8} style={{ width: '100%' }}>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            将公开领料站直链（<code>{publicKitFullUrl}</code>）直接贴进微信 MP「游戏发行人计划」任务说明，野生达人免登录即可下载无水印 30fps 实机母带并一键复制防查重脚本（零内网经营数据泄露）。
+          </Text>
+          <Space wrap size={6}>
+            {cpsGaps.svDisabledT1.length > 0 && (
+              <>
+                <Tag color="error">🔴 短视频 CPS 未开 (0%)：</Tag>
+                {cpsGaps.svDisabledT1.map((g) => (
+                  <Tag
+                    key={g.game_key}
+                    color="red"
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => onSelectGame(g.game_key)}
+                  >
+                    {g.display_name}（急需开 50–60%）
+                  </Tag>
+                ))}
+              </>
+            )}
+            {cpsGaps.svFloorT1.length > 0 && (
+              <>
+                <Tag color="warning">🟡 T1 主力停在 30% 保底：</Tag>
+                {cpsGaps.svFloorT1.slice(0, 5).map((g) => (
+                  <Tag
+                    key={g.game_key}
+                    color="gold"
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => onSelectGame(g.game_key)}
+                  >
+                    {g.display_name} ({g.scenes.shortvideo.reg_pct}%→建议45–55%)
+                  </Tag>
+                ))}
+              </>
+            )}
+            {cpsGaps.closedGames.length > 0 && (
+              <>
+                <Tag color="default">⚪ 未开 CPS ({cpsGaps.closedGames.length}款)：</Tag>
+                {cpsGaps.closedGames.map((g) => (
+                  <Tag
+                    key={g.game_key}
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => onSelectGame(g.game_key)}
+                  >
+                    {g.display_name}
+                  </Tag>
+                ))}
+              </>
+            )}
+          </Space>
+        </Space>
+      </Card>
+
       {/* 顶部全盘 16 游 CPS 汇总卡 */}
       <Row gutter={[12, 12]}>
         <Col xs={12} md={6} lg={4}>
