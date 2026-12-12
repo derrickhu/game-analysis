@@ -235,7 +235,7 @@ async function buildTier0PlatformDraft(
     account_key: PUBLISHER_PLATFORM_META[platform].defaultAccountKey,
     creative_id: piece.creative_id,
     action: 'publish_video' as const,
-    publish_mode: 'draft' as const,
+    publish_mode: 'publish_now' as const,
     video_url: piece.video_url,
     image_urls: piece.image_urls,
     cover_url: piece.cover_url,
@@ -261,7 +261,6 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
   const [loading, setLoading] = useState(false);
 
   const [pieceFilter, setPieceFilter] = useState<'all' | 'pending' | 'missing' | 'published'>('all');
-  const [batchMode, setBatchMode] = useState<'draft' | 'publish_now'>('draft');
   const [batchSubmitting, setBatchSubmitting] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
@@ -315,7 +314,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
               description: j.description,
               tagsText: (j.tags || []).join(' '),
               pinned_comment: j.pinned_comment || '',
-              publish_mode: j.publish_mode || 'draft',
+              publish_mode: j.publish_mode === 'schedule' ? 'schedule' : 'publish_now',
               scheduled_at: j.scheduled_at || dayjs().add(2, 'hour').startOf('hour').format('YYYY-MM-DD HH:mm'),
               mount_minigame_name: j.mount_minigame_name || currentGame?.displayName || '',
               require_minigame_mount: Boolean(j.require_minigame_mount),
@@ -665,7 +664,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
         description: gen.description,
         tagsText: (gen.tags || []).join(' '),
         pinned_comment: gen.pinned_comment || '',
-        publish_mode: editsById[job.id]?.publish_mode || job.publish_mode || 'draft',
+        publish_mode: editsById[job.id]?.publish_mode === 'schedule' ? 'schedule' : 'publish_now',
         scheduled_at:
           editsById[job.id]?.scheduled_at ||
           job.scheduled_at ||
@@ -787,7 +786,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
             ...prev,
             [job.id]: {
               ...(prev[job.id] || {
-                publish_mode: job.publish_mode || 'draft',
+                publish_mode: job.publish_mode === 'schedule' ? 'schedule' : 'publish_now',
                 scheduled_at: job.scheduled_at || '',
                 mount_minigame_name: job.mount_minigame_name || '',
                 require_minigame_mount: Boolean(job.require_minigame_mount),
@@ -826,13 +825,13 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             job_ids: jobIds,
-            publish_mode: batchMode,
+            publish_mode: 'publish_now',
           }),
         },
       );
       if (!res.ok) throw new Error(res.error || '批量批准失败');
       message.success(
-        `${label}已批准 ${res.approved ?? jobIds.length} 个平台任务！AI 执行器正在后台自动上传并${batchMode === 'draft' ? '存入草稿箱' : '发布'}`,
+        `${label}已批准 ${res.approved ?? jobIds.length} 个平台任务！AI 执行器正在后台全自动上传并立即发布`,
       );
       if (res.jobs?.[0]) setActiveModalJobId(res.jobs[0].id);
       await loadOverview();
@@ -864,7 +863,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             decision,
-            publish_mode: edit?.publish_mode || job.publish_mode,
+            publish_mode: (edit?.publish_mode || job.publish_mode) === 'schedule' ? 'schedule' : 'publish_now',
             scheduled_at: edit?.scheduled_at || job.scheduled_at,
             short_title: edit?.short_title ?? job.short_title,
             description: edit?.description ?? job.description,
@@ -927,7 +926,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
           pinned_comment: vals.pinned_comment || '',
           mount_minigame_name: plat === 'wx_channels' ? (vals.mount_minigame_name || gameDisplayName) : '',
           mount_minigame_appid: plat === 'wx_channels' ? (currentGame?.wechatAppId || '') : '',
-          publish_mode: vals.publish_mode || 'draft',
+          publish_mode: vals.publish_mode === 'schedule' ? 'schedule' : 'publish_now',
         }),
       });
       if (!res.ok) throw new Error(res.error || '入队失败');
@@ -1185,15 +1184,6 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
         }
         extra={
           <Space wrap size={8}>
-            <Segmented
-              size="small"
-              value={batchMode}
-              onChange={(v) => setBatchMode(v as 'draft' | 'publish_now')}
-              options={[
-                { label: '📝 先存草稿', value: 'draft' },
-                { label: '🚀 直接发表', value: 'publish_now' },
-              ]}
-            />
             <Tooltip title="按「去AI味 / 去硬广 / 平台原生异构 / 口令进首评」顶级发行标准一键重写全部待审文案">
               <Button
                 size="small"
@@ -1213,7 +1203,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
               disabled={!overview?.runner_online || matrixStats.allPendingJobIds.length === 0}
               onClick={() => void handleBatchApprove(matrixStats.allPendingJobIds, '全部待审')}
             >
-              一键批准全部待审 ({matrixStats.allPendingJobIds.length})
+              🚀 一键立即发表全部待审 ({matrixStats.allPendingJobIds.length})
             </Button>
           </Space>
         }
@@ -1943,19 +1933,52 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
                 />
               </div>
 
-              {isEditable && (
+              {isEditable && (() => {
+                const effectiveMode: WxChannelsPublishMode =
+                  (edit?.publish_mode ?? drawerJob.publish_mode) === 'schedule' ? 'schedule' : 'publish_now';
+                return (
                 <Space direction="vertical" size={10} style={{ width: '100%' }}>
+                  <Space style={{ width: '100%' }} wrap>
+                    <Button
+                      type="primary"
+                      size="large"
+                      icon={<RocketOutlined />}
+                      loading={busy}
+                      disabled={!overview?.runner_online}
+                      onClick={() =>
+                        void handleReviewJob(drawerJob, drawerJob.status === 'failed' ? 'retry' : 'approve')
+                      }
+                    >
+                      {drawerJob.status === 'failed'
+                        ? `🔁 重试 · 立即发${PUBLISHER_PLATFORM_META[plat].shortLabel}`
+                        : effectiveMode === 'schedule'
+                          ? '🕒 确认定时自动发表'
+                          : `🚀 立即自动发表到${PUBLISHER_PLATFORM_META[plat].shortLabel}`}
+                    </Button>
+                    <Button
+                      icon={<SaveOutlined />}
+                      loading={savingDraftJobId === drawerJob.id}
+                      onClick={() => void handleSaveDraft(drawerJob)}
+                    >
+                      仅保存修改
+                    </Button>
+                    {drawerJob.status === 'pending_review' && (
+                      <Button danger icon={<RollbackOutlined />} onClick={() => void handleReviewJob(drawerJob, 'reject')}>
+                        退回重做
+                      </Button>
+                    )}
+                  </Space>
                   <Segmented
                     block
-                    value={edit?.publish_mode ?? drawerJob.publish_mode}
+                    size="small"
+                    value={effectiveMode}
                     onChange={(v) => updateEdit(drawerJob.id, { publish_mode: v as WxChannelsPublishMode })}
                     options={[
-                      { label: '📝 仅传草稿箱', value: 'draft' },
-                      { label: '🚀 立即自动发表', value: 'publish_now' },
+                      { label: '🚀 立即自动发表（默认）', value: 'publish_now' },
                       { label: '🕒 定时发表', value: 'schedule' },
                     ]}
                   />
-                  {(edit?.publish_mode ?? drawerJob.publish_mode) === 'schedule' && (
+                  {effectiveMode === 'schedule' && (
                     <DatePicker
                       showTime={{ format: 'HH:mm' }}
                       format="YYYY-MM-DD HH:mm"
@@ -1970,37 +1993,9 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
                       }
                     />
                   )}
-                  <Space style={{ width: '100%' }} wrap>
-                    <Button
-                      icon={<SaveOutlined />}
-                      loading={savingDraftJobId === drawerJob.id}
-                      onClick={() => void handleSaveDraft(drawerJob)}
-                    >
-                      仅保存修改
-                    </Button>
-                    <Button
-                      type="primary"
-                      icon={<CheckCircleOutlined />}
-                      loading={busy}
-                      disabled={!overview?.runner_online}
-                      onClick={() =>
-                        void handleReviewJob(drawerJob, drawerJob.status === 'failed' ? 'retry' : 'approve')
-                      }
-                    >
-                      {drawerJob.status === 'failed'
-                        ? `🔁 重试自动发${PUBLISHER_PLATFORM_META[plat].shortLabel}`
-                        : (edit?.publish_mode ?? drawerJob.publish_mode) === 'draft'
-                          ? '✅ 批准 · 自动传草稿箱'
-                          : '✅ 批准 · 立即自动发表'}
-                    </Button>
-                    {drawerJob.status === 'pending_review' && (
-                      <Button danger icon={<RollbackOutlined />} onClick={() => void handleReviewJob(drawerJob, 'reject')}>
-                        退回重做
-                      </Button>
-                    )}
-                  </Space>
                 </Space>
-              )}
+                );
+              })()}
 
               {drawerJob.status === 'succeeded' && (
                 <Space>

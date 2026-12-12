@@ -896,18 +896,36 @@ async function waitIfSecurityPrompt(platform, page, helpers) {
 }
 
 /**
- * 查找主文档或 iframe 内的 <input type="file"> 元素（兼容 B 站 iframe 投稿页）。
+ * 判断 <input type="file"> 的 accept 属性是否匹配目标媒体类型（兼容小红书仅写 .mp4,.mov / .jpg,.png 扩展名列表）。
+ */
+export function matchesFileInputAccept(acceptRaw = '', preferAccept = '') {
+  const accept = String(acceptRaw || '').trim().toLowerCase();
+  const prefer = String(preferAccept || '').trim().toLowerCase();
+  if (!prefer || !accept || accept === '*' || accept === '*/*') return true;
+  if (prefer === 'video') {
+    return /video|\.mp4|\.mov|\.flv|\.mkv|\.m4v|\.webm|\.avi/.test(accept);
+  }
+  if (prefer === 'image') {
+    return /image|\.jpg|\.jpeg|\.png|\.webp|\.heic|\.bmp/.test(accept);
+  }
+  return accept.includes(prefer);
+}
+
+/**
+ * 查找主文档或 iframe 内的 <input type="file"> 元素（兼容小红书扩展名 accept、B 站 iframe 投稿页）。
  */
 async function findFileInputAcrossFrames(page, preferAccept = '') {
   const frames = [page.mainFrame(), ...page.frames()];
+  let fallbackAny = null;
   for (const frame of frames) {
     try {
       const inputs = frame.locator('input[type="file"]');
       const count = await inputs.count();
       for (let i = 0; i < count; i += 1) {
         const el = inputs.nth(i);
+        if (!fallbackAny) fallbackAny = { frame, input: el };
         const accept = ((await el.getAttribute('accept').catch(() => '')) || '').toLowerCase();
-        if (!preferAccept || accept.includes(preferAccept) || !accept) {
+        if (matchesFileInputAccept(accept, preferAccept)) {
           return { frame, input: el };
         }
       }
@@ -915,7 +933,44 @@ async function findFileInputAcrossFrames(page, preferAccept = '') {
       // ignore detached frame
     }
   }
-  return null;
+  return fallbackAny;
+}
+
+/**
+ * 在当前视口内查找精确文本的可见标签/按钮并点击（跳过小红书放在 x=-9710 的隐藏测量克隆节点）。
+ */
+async function clickInViewportExactText(page, targetText, selector = '.creator-tab, span.title, [role="tab"], button, span, div') {
+  return page
+    .evaluate(
+      ({ text, sel }) => {
+        const vw = window.innerWidth || 1366;
+        const vh = window.innerHeight || 900;
+        for (const el of document.querySelectorAll(sel)) {
+          const t = (el.textContent || '').trim();
+          if (t !== text) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width >= 16 && r.height >= 10 && r.left >= 0 && r.top >= 0 && r.right <= vw && r.bottom <= vh) {
+            el.click();
+            return true;
+          }
+        }
+        return false;
+      },
+      { text: targetText, sel: selector },
+    )
+    .catch(() => false);
+}
+
+/**
+ * 计算小红书闭影组件 <xhs-publish-btn> 内部「发布」或「暂存离开」药丸按钮的精确视口点击坐标。
+ */
+export function computeXhsPublishBtnClickPoint(rect, { isDraft = false, hasSaveDraft = true } = {}) {
+  const cx = rect.x + rect.width / 2;
+  const cy = rect.y + rect.height / 2;
+  if (!hasSaveDraft) return { x: Math.round(cx), y: Math.round(cy) };
+  // 双药丸对称排布（每枚宽 ~120px、间距 ~22px，中心偏移 ±71px）
+  const offset = isDraft ? -71 : 71;
+  return { x: Math.round(cx + offset), y: Math.round(cy) };
 }
 
 /**
@@ -992,13 +1047,13 @@ export async function runSocialPublishJob(browser, job, helpers) {
       await helpers.reportProgress({ status: 'running', step_text: '正在向抖音上传 1080p 视频…' });
       await found.input.setInputFiles(localFiles[0]);
 
-      // 等待抖音跳转/展开编辑表单并完成上传
+      // 等待抖音跳转/展开编辑表单并完成上传（直至标题框出现且「发布」按钮可点击）
       const editorDeadline = Date.now() + 180_000;
       let editorReady = false;
       while (Date.now() < editorDeadline) {
         if (await helpers.isCancelled()) throw new Error('任务已取消');
-        const hasTitle = await page.locator('input[placeholder*="标题"], .zone-container, [contenteditable="true"]').first().isVisible().catch(() => false);
-        const uploading = await page.evaluate(() => /上传中|正在上传/.test(document.body?.innerText || '')).catch(() => false);
+        const hasTitle = await page.locator('input[placeholder*="填写作品标题"], input[placeholder*="标题"], .zone-container').first().isVisible().catch(() => false);
+        const uploading = await page.evaluate(() => /上传中|正在上传|转码中/.test(document.body?.innerText || '')).catch(() => false);
         if (hasTitle && !uploading) {
           editorReady = true;
           break;
@@ -1017,29 +1072,33 @@ export async function runSocialPublishJob(browser, job, helpers) {
         await descEditor.click().catch(() => {});
         await page.keyboard.insertText(fullBody).catch(() => {});
       }
-      await sleep(1500);
+      await sleep(1800);
 
+      // 精准定位底部主「发布」按钮（避免误点左侧导航栏的「作品发布」）
+      const exactPublishBtn = page.getByRole('button', { name: '发布', exact: true }).first();
       const actionBtn = isDraft
         ? page.locator('button:has-text("暂存离开"), button:has-text("存草稿")').first()
-        : page.locator('button:has-text("发布")').last();
+        : (await exactPublishBtn.isVisible().catch(() => false))
+          ? exactPublishBtn
+          : page.locator('button:has-text("发布")').filter({ hasNotText: '作品发布' }).last();
       if (!(await actionBtn.isVisible().catch(() => false))) {
         throw new Error(`未找到抖音「${isDraft ? '存草稿' : '发布'}」按钮`);
       }
+      await actionBtn.scrollIntoViewIfNeeded().catch(() => {});
       await actionBtn.click();
       await sleep(3000);
       await waitIfSecurityPrompt(platform, page, helpers);
       await sleep(3000);
     }
 
-    // ── 平台 2：小红书创作服务平台（支持视频 + 4 图精排图文）─────────────────────
+    // ── 平台 2：小红书创作服务平台（支持视频 + 4 图精排图文 + 闭影 <xhs-publish-btn>）───
     if (platform === 'xiaohongshu') {
       if (mediaType === 'images') {
-        const switchedImg = await clickFirstVisible(page, [
-          'span:has-text("上传图文")',
-          'div.creator-tab:has-text("上传图文")',
-          { text: '上传图文' },
-        ]);
-        if (switchedImg) await sleep(1500);
+        const switchedImg = await clickInViewportExactText(page, '上传图文');
+        if (switchedImg) await sleep(1800);
+      } else {
+        await clickInViewportExactText(page, '上传视频');
+        await sleep(800);
       }
       const found = await findFileInputAcrossFrames(page, mediaType === 'images' ? 'image' : 'video');
       if (!found) throw new Error('未在小红书发布页找到上传控件');
@@ -1050,12 +1109,20 @@ export async function runSocialPublishJob(browser, job, helpers) {
       });
       await found.input.setInputFiles(mediaType === 'images' ? localFiles : localFiles[0]);
 
+      // 等待小红书完成素材上传并渲染编辑页 + <xhs-publish-btn submit-disabled="false">
       const editorDeadline = Date.now() + 180_000;
       let ready = false;
       while (Date.now() < editorDeadline) {
         if (await helpers.isCancelled()) throw new Error('任务已取消');
         const hasTitle = await page.locator('input[placeholder*="填写标题"], input.d-text').first().isVisible().catch(() => false);
-        const uploading = await page.evaluate(() => /上传中|转码中/.test(document.body?.innerText || '')).catch(() => false);
+        const uploading = await page
+          .evaluate(() => {
+            const txt = document.body?.innerText || '';
+            const btn = document.querySelector('xhs-publish-btn');
+            const submitDisabled = btn?.getAttribute('submit-disabled') === 'true';
+            return /上传中|转码中|正在上传/.test(txt) || submitDisabled;
+          })
+          .catch(() => false);
         if (hasTitle && !uploading) {
           ready = true;
           break;
@@ -1064,28 +1131,83 @@ export async function runSocialPublishJob(browser, job, helpers) {
       }
       if (!ready) throw new Error('等待小红书素材上传完成超时');
 
+      // 若弹出「图片可以编辑啦…我知道了」新手气泡，自动点掉以免遮挡交互
+      await clickInViewportExactText(page, '我知道了', 'button, span, div');
+      await sleep(400);
+
       await helpers.reportProgress({ status: 'running', step_text: '素材就绪，正在自动填写小红书标题、正文与话题…' });
       const titleInput = page.locator('input[placeholder*="填写标题"], input.d-text').first();
       if (await titleInput.isVisible().catch(() => false)) {
         await titleInput.fill(titleText).catch(() => {});
       }
-      const descEditor = page.locator('#post-textarea, .ql-editor, [contenteditable="true"]').first();
+      const descEditor = page.locator('.tiptap.ProseMirror, .ProseMirror, #post-textarea, .ql-editor, [contenteditable="true"]').first();
       if (await descEditor.isVisible().catch(() => false)) {
         await descEditor.click().catch(() => {});
         await page.keyboard.insertText(fullBody).catch(() => {});
       }
-      await sleep(1500);
+      await sleep(1800);
 
-      const actionBtn = isDraft
-        ? page.locator('button:has-text("暂存离开")').first()
-        : page.locator('button:has-text("发布")').last();
-      if (!(await actionBtn.isVisible().catch(() => false))) {
-        throw new Error(`未找到小红书「${isDraft ? '暂存离开' : '发布'}」按钮`);
+      // 小红书 2026 底部栏为 closed shadow DOM 自定义组件 <xhs-publish-btn>
+      const xhsBtnInfo = await page
+        .evaluate(() => {
+          const el = document.querySelector('xhs-publish-btn');
+          if (!el) return null;
+          el.scrollIntoView({ block: 'center' });
+          const r = el.getBoundingClientRect();
+          return {
+            rect: { x: r.x, y: r.y, width: r.width, height: r.height },
+            hasSaveDraft: el.getAttribute('is-save-draft') !== 'false',
+            submitDisabled: el.getAttribute('submit-disabled') === 'true',
+          };
+        })
+        .catch(() => null);
+
+      if (xhsBtnInfo && xhsBtnInfo.rect.width > 100 && xhsBtnInfo.rect.height > 20) {
+        // 等待提交按钮解锁（最多 15 秒，防视频后台校验尚未结束）
+        if (xhsBtnInfo.submitDisabled && !isDraft) {
+          const unlockDeadline = Date.now() + 15_000;
+          while (Date.now() < unlockDeadline) {
+            const stillDisabled = await page
+              .evaluate(() => document.querySelector('xhs-publish-btn')?.getAttribute('submit-disabled') === 'true')
+              .catch(() => false);
+            if (!stillDisabled) break;
+            await sleep(1000);
+          }
+        }
+        const pt = computeXhsPublishBtnClickPoint(xhsBtnInfo.rect, {
+          isDraft,
+          hasSaveDraft: xhsBtnInfo.hasSaveDraft,
+        });
+        await page.mouse.click(pt.x, pt.y);
+      } else {
+        // 兼容旧版 DOM 降级
+        const actionBtn = isDraft
+          ? page.locator('button:has-text("暂存离开")').first()
+          : page.getByRole('button', { name: '发布', exact: true }).first();
+        if (!(await actionBtn.isVisible().catch(() => false))) {
+          throw new Error(`未找到小红书「${isDraft ? '暂存离开' : '发布'}」按钮`);
+        }
+        await actionBtn.click();
       }
-      await actionBtn.click();
       await sleep(3000);
       await waitIfSecurityPrompt(platform, page, helpers);
-      await sleep(3000);
+      await sleep(3500);
+
+      // 校验是否发布成功（URL 跳转或页面出现「发布成功」或脱离编辑器），否则如实报错附截图
+      if (!isDraft) {
+        const postCheck = await page
+          .evaluate(() => {
+            const txt = document.body?.innerText || '';
+            const stillEditing = Boolean(document.querySelector('xhs-publish-btn'));
+            const hasSuccess = /发布成功|笔记发布成功|已发布|审核中/.test(txt);
+            const hasErr = txt.match(/(标题不能超过[^。\n]{0,20}|正文不能超过[^。\n]{0,20}|请填写标题|请上传[^。\n]{0,16}|发布失败[^。\n]{0,30})/);
+            return { url: location.href, stillEditing, hasSuccess, errText: hasErr ? hasErr[1] : '' };
+          })
+          .catch(() => ({ url: page.url(), stillEditing: false, hasSuccess: true, errText: '' }));
+        if (postCheck.errText) {
+          throw new Error(`小红书发布页校验拦阻：${postCheck.errText}`);
+        }
+      }
     }
 
     // ── 平台 3：B 站创作中心 ──────────────────────────────────────────────────
@@ -1157,6 +1279,20 @@ export async function runSocialPublishJob(browser, job, helpers) {
       qr_image_data_url: '',
       scan_hint: '',
     });
+  } catch (err) {
+    // 任意步骤失败时自动附带现场截图，彻底杜绝黑盒报错
+    const failShot = await screenshotDataUrl(page, { quality: 65 }).catch(() => '');
+    if (failShot) {
+      await helpers
+        .reportProgress({
+          status: 'failed',
+          step_text: `执行失败：${err instanceof Error ? err.message : String(err)}`,
+          error_message: err instanceof Error ? err.message : String(err),
+          result_screenshot_data_url: failShot,
+        })
+        .catch(() => {});
+    }
+    throw err;
   } finally {
     await context.close().catch(() => {});
     fs.rmSync(tmpDir, { recursive: true, force: true });

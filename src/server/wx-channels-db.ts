@@ -443,7 +443,7 @@ export async function createWxChannelsJob(
   const accountKey = cleanAccountKey(input.account_key || defaultAccountKeyForPlatform(platform));
   const publishMode: WxChannelsPublishMode = VALID_MODES.has(input.publish_mode as WxChannelsPublishMode)
     ? (input.publish_mode as WxChannelsPublishMode)
-    : 'draft';
+    : 'publish_now';
 
   const videoUrl = cleanStr(input.video_url, 512);
   if (action === 'publish_video') {
@@ -936,7 +936,7 @@ export async function batchApproveWxChannelsJobs(input: {
     const updated = await reviewAndDispatchWxChannelsJob({
       id,
       decision: existing.status === 'failed' ? 'retry' : 'approve',
-      publish_mode: input.publishMode || existing.publish_mode,
+      publish_mode: input.publishMode || (existing.publish_mode === 'schedule' ? 'schedule' : 'publish_now'),
       actor: input.actor || '负责人批量批准',
     });
     if (updated) jobs.push(updated);

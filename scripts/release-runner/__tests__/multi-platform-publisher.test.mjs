@@ -8,7 +8,9 @@ import {
   SOCIAL_PLATFORMS,
   cleanSocialAccountKey,
   clickFirstVisible,
+  computeXhsPublishBtnClickPoint,
   formatPlatformCaption,
+  matchesFileInputAccept,
   normalizePublisherPlatform,
   sanitizePlatformTitle,
   summarizeSocialCookieTtl,
@@ -108,4 +110,22 @@ test('clickFirstVisible safely skips throwing or hidden locators and clicks firs
   assert.equal(clicked, 'good');
   assert.equal(await clickFirstVisible(fakeRoot, ['hidden', { text: '扫码登录' }]), true);
   assert.equal(clicked, 'text:扫码登录');
+});
+
+test('matchesFileInputAccept recognizes Xiaohongshu extension-only video/image accept lists', () => {
+  const xhsVideoAccept = '.mp4,.mov,.flv,.f4v,.mkv,.rm,.rmvb,.m4v,.mpg,.mpeg,.ts';
+  const xhsImageAccept = '.jpg,.jpeg,.png,.webp';
+  assert.equal(matchesFileInputAccept(xhsVideoAccept, 'video'), true);
+  assert.equal(matchesFileInputAccept(xhsVideoAccept, 'image'), false);
+  assert.equal(matchesFileInputAccept(xhsImageAccept, 'image'), true);
+  assert.equal(matchesFileInputAccept(xhsImageAccept, 'video'), false);
+  assert.equal(matchesFileInputAccept('video/*', 'video'), true);
+  assert.equal(matchesFileInputAccept('', 'video'), true);
+});
+
+test('computeXhsPublishBtnClickPoint targets red Publish pill and white Draft pill inside closed shadow bar', () => {
+  const rect = { x: 331, y: 810, width: 680, height: 90 };
+  assert.deepEqual(computeXhsPublishBtnClickPoint(rect, { isDraft: false, hasSaveDraft: true }), { x: 742, y: 855 });
+  assert.deepEqual(computeXhsPublishBtnClickPoint(rect, { isDraft: true, hasSaveDraft: true }), { x: 600, y: 855 });
+  assert.deepEqual(computeXhsPublishBtnClickPoint(rect, { isDraft: false, hasSaveDraft: false }), { x: 671, y: 855 });
 });
