@@ -2292,7 +2292,8 @@ async function processWxChannelsJob(job) {
     pushAccountSync: pushWxChannelsAccountSync,
   };
   try {
-    const browser = await ensureWxInteractiveBrowser();
+    // 全程使用无头浏览器在后台运行（零桌面弹窗干扰、不会误关窗口中断，扫码二维码直接推到 GameOS Web 弹窗）
+    const browser = await ensureHeadlessBrowser();
     if (job.action === 'bind_login' || job.action === 'sync_account') {
       await runWxChannelsAccountJob(browser, job, helpers);
     } else {

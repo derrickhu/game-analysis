@@ -297,11 +297,79 @@ export async function fetchChannelsRecentPostsInPage(page) {
 }
 
 /**
- * 截取微信视频号官方登录二维码（穿透 iframe 与 Open Shadow DOM）。
+ * 确保 open.weixin.qq.com/connect/qrconnect 登录 iframe 处于「二维码扫码」模式
+ * （若本机已开桌面微信，官方 iframe 默认会切到「微信快捷登录」并隐藏二维码，需点一次官方按钮「使用其他头像、昵称或账号」切回扫码模式）。
+ */
+async function ensureQrConnectShowsQr(page) {
+  const qrFrame = page
+    .frames()
+    .find((f) => !f.isDetached() && f.url().includes('open.weixin.qq.com/connect/qrconnect'));
+  if (!qrFrame) return { qrFrame: null, switched: false, scanned: false };
+
+  const state = await qrFrame
+    .evaluate(() => {
+      const text = (document.body?.innerText || '').replace(/\s+/g, ' ');
+      const scanned =
+        text.includes('扫描成功') ||
+        text.includes('请在微信中点击确认') ||
+        text.includes('请在手机上确认');
+      const expired = text.includes('二维码已失效') || text.includes('已过期');
+      const visibleQr = [...document.querySelectorAll('img.js_qrcode_img, img[src*="/connect/qrcode/"]')].find(
+        (img) => {
+          const r = img.getBoundingClientRect();
+          return r.width >= 100 && r.height >= 100 && img.complete && img.naturalWidth > 0;
+        },
+      );
+      if (visibleQr) {
+        return { hasVisibleQr: true, switched: false, scanned, expired };
+      }
+      const switchBtn = [...document.querySelectorAll('button, a')].find((el) => {
+        const txt = (el.innerText || el.textContent || '').trim();
+        const cls = String(el.className || '');
+        const r = el.getBoundingClientRect();
+        return (
+          r.width > 10 &&
+          r.height > 10 &&
+          (cls.includes('js_switchToNormal') || txt.includes('使用其他') || txt.includes('扫码登录'))
+        );
+      });
+      if (switchBtn) {
+        switchBtn.click();
+        return { hasVisibleQr: false, switched: true, scanned, expired };
+      }
+      return { hasVisibleQr: false, switched: false, scanned, expired };
+    })
+    .catch(() => ({ hasVisibleQr: false, switched: false, scanned: false, expired: false }));
+
+  if (state.switched) {
+    await page.waitForTimeout(1200);
+  }
+  return { qrFrame, ...state };
+}
+
+/**
+ * 截取微信视频号官方登录二维码（精准锁定 open.weixin.qq.com/connect/qrconnect 内可见的 img.js_qrcode_img，
+ * 绝不误截背后隐藏的「加载失败，点击重试」占位层）。
  */
 export async function captureChannelsQr(page) {
-  const scopes = [page, ...page.frames().filter((f) => f !== page.mainFrame())];
-  // 1. 优先尝试从 img[src^="data:image"] 或二维码 img/canvas 抓取高清图
+  // 1. 优先从微信官方 qrconnect iframe 截取真实可见二维码图片（零遮挡、100% 清晰）
+  const { qrFrame } = await ensureQrConnectShowsQr(page);
+  if (qrFrame) {
+    for (const img of await qrFrame.locator('img.js_qrcode_img, img[src*="/connect/qrcode/"]').all()) {
+      try {
+        const box = await img.boundingBox();
+        if (box && box.width >= 100 && box.height >= 100) {
+          const buf = await img.screenshot({ type: 'png' });
+          if (buf && buf.length > 500) {
+            return `data:image/png;base64,${buf.toString('base64')}`;
+          }
+        }
+      } catch {}
+    }
+  }
+
+  // 2. 兜底扫描其他安全确认弹窗里的真实 data:image / canvas 二维码（如发表二次确认码）
+  const scopes = [page, ...page.frames().filter((f) => f !== page.mainFrame() && !f.isDetached())];
   for (const scope of scopes) {
     try {
       const dataUrl = await scope.evaluate(() => {
@@ -323,10 +391,7 @@ export async function captureChannelsQr(page) {
           if (ratio < 0.78 || ratio > 1.28) continue;
           if (el.tagName === 'IMG') {
             const src = el.getAttribute('src') || '';
-            const cls = (el.className || '').toString().toLowerCase();
-            if (src.startsWith('data:image/') || cls.includes('qrcode') || src.includes('qrcode')) {
-              if (src.startsWith('data:image/')) return src;
-            }
+            if (src.startsWith('data:image/') && el.complete && el.naturalWidth > 0) return src;
           } else if (el.tagName === 'CANVAS') {
             try {
               const d = el.toDataURL('image/png');
@@ -340,38 +405,7 @@ export async function captureChannelsQr(page) {
     } catch {}
   }
 
-  // 2. 尝试对二维码容器截 PNG
-  for (const scope of scopes) {
-    const sels = [
-      'img.qrcode',
-      'img[class*="qrcode"]',
-      '[class*="qrcode"] img',
-      '[class*="qrcode"] canvas',
-      '.qrcode-area',
-      '[class*="login-qrcode"]',
-      'iframe[src*="login"]',
-    ];
-    for (const sel of sels) {
-      try {
-        const loc = scope.locator(sel).first();
-        if (await loc.isVisible({ timeout: 350 }).catch(() => false)) {
-          const box = await loc.boundingBox();
-          if (box && box.width >= 100 && box.height >= 100) {
-            const buf = await loc.screenshot({ type: 'png' });
-            return `data:image/png;base64,${buf.toString('base64')}`;
-          }
-        }
-      } catch {}
-    }
-  }
-
-  // 3. 兜底截整页（保证老板一定能扫到官方二维码）
-  try {
-    const buf = await page.screenshot({ type: 'jpeg', quality: 82 });
-    return `data:image/jpeg;base64,${buf.toString('base64')}`;
-  } catch {
-    return '';
-  }
+  return '';
 }
 
 async function screenshotJpegDataUrl(page, fullPage = false) {
@@ -473,14 +507,17 @@ async function ensureChannelsLoggedIn(page, ctx, job, helpers) {
     return { auth, posts };
   }
 
-  // 未登录 -> 进入官方登录页并推送二维码
+  // 未登录 -> 进入官方登录页并等待 qrconnect iframe 加载
   if (!page.url().includes('/login')) {
     await page.goto(WX_CHANNELS_LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: 45_000 });
-    await page.waitForTimeout(2000);
   }
+  await page.waitForTimeout(3500);
 
   const deadline = Date.now() + 4 * 60_000;
   let lastQrPush = 0;
+  let lastQrImage = '';
+  let scannedNotified = false;
+  let emptyQrStreak = 0;
 
   while (Date.now() < deadline) {
     if (await isCancelled()) {
@@ -512,30 +549,43 @@ async function ensureChannelsLoggedIn(page, ctx, job, helpers) {
       return { auth, posts };
     }
 
-    // 若二维码过期，点击刷新二维码
-    const refreshBtn = await locateFirstMatching(
-      page,
-      ['text="刷新"', 'text="重新获取"', '[class*="refresh"]'],
-      { visibleOnly: true, timeout: 300 },
-    );
-    if (refreshBtn) {
-      await refreshBtn.loc.click().catch(() => {});
-      await page.waitForTimeout(1200);
-      lastQrPush = 0;
-    }
-
-    if (Date.now() - lastQrPush > 10_000) {
-      const qr = await captureChannelsQr(page);
+    const qrState = await ensureQrConnectShowsQr(page);
+    if (qrState.scanned && !scannedNotified) {
+      scannedNotified = true;
       await reportProgress({
         status: 'awaiting_scan',
-        step_text: '请使用微信视频号绑定的微信扫码登录（扫码后自动保存长效会话并继续）',
-        scan_hint: '打开微信扫一扫下方官方二维码，并在手机点击「确认登录微信视频号助手」',
-        qr_image_data_url: qr,
+        step_text: '📱 手机已扫码！请在微信上点击「确认登录微信视频号助手」…',
+        scan_hint: '扫码成功！请在手机微信点一下「确认登录」，页面将自动进入后台并保存会话',
+        qr_image_data_url: lastQrImage || undefined,
       });
-      lastQrPush = Date.now();
+    } else if (qrState.expired) {
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
+      await page.waitForTimeout(3500);
+      lastQrPush = 0;
+      scannedNotified = false;
+    } else if (!scannedNotified && (Date.now() - lastQrPush > 15_000 || !lastQrImage)) {
+      const qr = await captureChannelsQr(page);
+      if (qr) {
+        emptyQrStreak = 0;
+        lastQrImage = qr;
+        lastQrPush = Date.now();
+        await reportProgress({
+          status: 'awaiting_scan',
+          step_text: '请使用微信视频号绑定的微信扫一扫下方官方二维码（扫码后自动保存长效会话）',
+          scan_hint: '打开手机微信扫一扫 → 点击「确认登录微信视频号助手」（本页面会自动完成绑定）',
+          qr_image_data_url: qr,
+        });
+      } else {
+        emptyQrStreak += 1;
+        if (emptyQrStreak >= 5) {
+          emptyQrStreak = 0;
+          await page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
+          await page.waitForTimeout(3500);
+        }
+      }
     }
 
-    await page.waitForTimeout(2200);
+    await page.waitForTimeout(2000);
   }
 
   throw new Error('等待微信视频号扫码登录超时（4 分钟），请点击「扫码绑定」重试');
@@ -552,10 +602,8 @@ export async function runWxChannelsAccountJob(browser, job, helpers) {
     viewport: { width: 1360, height: 900 },
     locale: 'zh-CN',
   };
+  // bind_login 走全新干净上下文以便切换/绑定任意视频号；sync_account 复用已存会话
   if (saved?.storageState?.cookies?.length && job.action !== 'bind_login') {
-    ctxOpts.storageState = saved.storageState;
-  } else if (saved?.storageState?.cookies?.length && job.action === 'bind_login') {
-    // bind_login 也先带已有会话检查是否仍有效，失效再自然弹二维码
     ctxOpts.storageState = saved.storageState;
   }
 
