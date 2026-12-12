@@ -27,7 +27,6 @@ import { registerGameReleaseRoutes } from './routes/game-release';
 import { registerAiSemanticRoutes } from './routes/ai-semantic';
 import { registerPublishingRoutes } from './routes/publishing';
 import { registerPlayerFeedbackRoutes } from './routes/player-feedback';
-import { registerCompanyRoutes } from './routes/company';
 import { ensureAnalyticsSchema } from './analytics-db';
 import { ensureLtvTables } from './ltv-db';
 import { ensureGameManageTables } from './game-manage';
@@ -38,7 +37,6 @@ import { ensurePublishingTables } from './publishing-db';
 import { ensureWxChannelsTables } from './wx-channels-db';
 import { ensureWxCpsTables } from './wx-cps-db';
 import { ensurePlayerFeedbackTables } from './player-feedback';
-import { ensureCompanyTables } from './company-db';
 import { findAnalyticsGame } from './config/analytics-games';
 import { initSnapshotStorage } from './snapshot-db';
 import { ensureAllGameIcons, resolveServedGameIconFile } from './game-icons';
@@ -190,7 +188,6 @@ async function start(): Promise<void> {
   await registerAiSemanticRoutes(app);
   await registerPublishingRoutes(app);
   await registerPlayerFeedbackRoutes(app);
-  await registerCompanyRoutes(app);
 
   const distDir = path.join(config.rootDir, 'dist');
   if (fs.existsSync(path.join(distDir, 'index.html'))) {
@@ -221,7 +218,6 @@ async function start(): Promise<void> {
     await ensureWxChannelsTables();
     await ensureWxCpsTables();
     await ensurePlayerFeedbackTables();
-    await ensureCompanyTables();
   } catch (error) {
     app.log.error(error, '存储初始化失败');
     process.exit(1);

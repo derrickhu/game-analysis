@@ -6,7 +6,6 @@ const NAV_ITEMS = [
   { key: 'business', label: '业务分析', path: '/business/dashboard' },
   { key: 'feedback', label: '玩家舆情', path: '/feedback' },
   { key: 'manage', label: '游戏管理', path: '/manage' },
-  { key: 'company', label: '公司管理', path: '/company' },
   { key: 'ops', label: '系统运维', path: '/ops' },
 ] as const;
 
@@ -18,10 +17,8 @@ export function TopLevelTabs() {
   const location = useLocation();
   const activeKey = location.pathname.startsWith('/ops')
     ? 'ops'
-    : location.pathname.startsWith('/company')
-      ? 'company'
-      : location.pathname.startsWith('/manage')
-        ? 'manage'
+    : location.pathname.startsWith('/manage')
+      ? 'manage'
       : location.pathname.startsWith('/feedback')
         ? 'feedback'
         : location.pathname.startsWith('/publishing')

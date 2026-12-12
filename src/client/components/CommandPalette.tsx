@@ -46,7 +46,6 @@ export function CommandPalette() {
       { id: 'nav-biz', group: '核心模块', title: '业务分析 · 核心大盘', subtitle: '发行与运营核心指标（规模·留存·变现·回本）', keywords: '业务 大盘 business dashboard kpi roas ltv', run: () => { navigate('/business/dashboard'); close(); } },
       { id: 'nav-fb', group: '核心模块', title: '玩家舆情 · 版本规划', subtitle: '微信游戏圈帖子/评论、用户异常反馈与 AI 版本规划', keywords: '玩家 反馈 舆情 游戏圈 评论 吐槽 规划 feedback community circle', run: () => { navigate('/feedback'); close(); } },
       { id: 'nav-mgr', group: '核心模块', title: '游戏管理', subtitle: '版本流水线、GM 与 15 游体验成员', keywords: '管理 版本 gm tester manage', run: () => { navigate('/manage'); close(); } },
-      { id: 'nav-company', group: '核心模块', title: '公司管理 · 企业主体与资质', subtitle: '营业执照、对公账户、开票信息、私密证件库与认证软著台账', keywords: '公司 主体 营业执照 对公 开票 资质 认证 软著 company entity license', run: () => { navigate('/company'); close(); } },
       { id: 'nav-ops', group: '核心模块', title: '系统运维', subtitle: '数据质量雷达与采集调度', keywords: '运维 ops health', run: () => { navigate('/ops'); close(); } },
     ];
 
