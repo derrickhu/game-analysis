@@ -1,0 +1,86 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+  COPY_ANGLE_OPTIONS,
+  lintPublishingCopy,
+  PLATFORM_COPY_LIMITS,
+  type CopyAngle,
+} from '../../shared/publishing-copy-lint';
+import type { PublisherPlatform } from '../../shared/publishing';
+import { generateTier0PlatformCopy } from '../publishing-copywriter';
+
+const ALL_PLATFORMS: PublisherPlatform[] = ['wx_channels', 'douyin', 'xiaohongshu', 'bilibili'];
+const CURATED_CREATIVES = [
+  'biehuang_cinema_h1_wxc01_v3',
+  'biehuang_cinema_h2_wxc02_v3',
+  'biehuang_cinema_h3_workplace_v3',
+  'biehuang_cinema_h4_devlog_v3',
+  'bh_h3_desk_01',
+  'bh_h4_devlog_01',
+];
+
+test('反AI味/反硬广/反串台体检：精准拦截旧版低质文案', () => {
+  // 老板截图的真实旧版翻车文案（抖音里写着 AI 死磕 + 给 B 站水友 + 领 200 元宝）
+  const bad = lintPublishingCopy('douyin', {
+    short_title: '听劝连夜改完第5关！把32位水浒好汉做成Q萌盲盒手办塔防',
+    description:
+      '独立小团队+AI 死磕出来的国风 Q 萌水浒肉鸽塔防《宋江别慌张》，免下载微信直接搜就能玩！昨天收到水友反馈第 5 关略卡手，连夜把二合手感和满屏大招调顺了～给 B 站水友准备了答谢口令【SONGJIANG666】（左上角头像 → 口令兑换，领 200 元宝 + 2 招募令 + 150 精铁）',
+    tags: ['独立游戏', 'AI做游戏', '宋江别慌张'],
+    pinned_comment: '左下角直接玩，白嫖传说好汉！',
+  });
+
+  assert.equal(bad.grade, 'C');
+  assert.ok(bad.score <= 20, `expected low score, got ${bad.score}`);
+  const cats = new Set(bad.issues.map((i) => i.category));
+  assert.ok(cats.has('ai_slop'), 'must flag AI slop');
+  assert.ok(cats.has('hard_ad'), 'must flag hard-ad keyword stuffing');
+  assert.ok(cats.has('cross_platform'), 'must flag cross-platform leak (B站水友 & 左下角 on Douyin)');
+  assert.ok(cats.has('compliance'), 'must flag 白嫖 compliance violation');
+});
+
+test('《宋江别慌张》全 6 支母片 × 4 平台（24 套）均达到 S 级 100 分且无任何串台/违禁词', async () => {
+  for (const creative_id of CURATED_CREATIVES) {
+    for (const platform of ALL_PLATFORMS) {
+      const res = await generateTier0PlatformCopy({
+        game_key: 'biehuang',
+        platform,
+        creative_id,
+        prefer_fast: true,
+      });
+
+      assert.equal(res.ok, true);
+      assert.equal(res.lint.grade, 'S', `${creative_id}/${platform} lint: ${JSON.stringify(res.lint)}`);
+      assert.equal(res.lint.score, 100, `${creative_id}/${platform} issues: ${JSON.stringify(res.lint.issues)}`);
+      assert.ok(
+        res.short_title.length <= PLATFORM_COPY_LIMITS[platform].titleMax,
+        `${creative_id}/${platform} title too long: ${res.short_title}`,
+      );
+      assert.ok(res.pinned_comment.includes(res.gift_code), `${creative_id}/${platform} pinned comment must include gift_code`);
+      assert.ok(!res.description.includes('AI'), `${creative_id}/${platform} must not mention AI`);
+      if (platform !== 'wx_channels') {
+        assert.ok(!res.pinned_comment.includes('左下角'), `${creative_id}/${platform} must not mention 左下角`);
+      }
+      if (platform !== 'bilibili') {
+        assert.ok(!res.description.includes('B站'), `${creative_id}/${platform} must not mention B站`);
+      }
+    }
+  }
+});
+
+test('5 大爆款钩子角度 × 4 平台（20 套）通用引擎均达 S 级零红线', async () => {
+  const angles = COPY_ANGLE_OPTIONS.map((o) => o.value).filter((v): v is Exclude<CopyAngle, 'auto'> => v !== 'auto');
+  for (const angle of angles) {
+    for (const platform of ALL_PLATFORMS) {
+      const res = await generateTier0PlatformCopy({
+        game_key: 'biehuang',
+        platform,
+        creative_id: `custom_clip_${angle}`,
+        angle,
+        prefer_fast: true,
+      });
+      assert.equal(res.lint.grade, 'S', `${angle}/${platform}: ${JSON.stringify(res.lint)}`);
+      assert.equal(res.lint.issues.filter((i) => i.severity === 'error').length, 0);
+    }
+  }
+});

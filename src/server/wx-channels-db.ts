@@ -582,6 +582,99 @@ export interface ReviewWxChannelsJobInput {
   note?: string;
 }
 
+export interface UpdateWxChannelsJobDraftInput {
+  id: number;
+  publish_mode?: WxChannelsPublishMode;
+  scheduled_at?: string;
+  short_title?: string;
+  description?: string;
+  tags?: string[];
+  gift_code?: string;
+  pinned_comment?: string;
+  mount_minigame_name?: string;
+  mount_minigame_appid?: string;
+  require_minigame_mount?: boolean;
+  declare_original?: boolean;
+}
+
+/** 仅保存草稿文案/标题/标签/口令/首评修改，不改变任务审批状态（不触发自动派发） */
+export async function updateWxChannelsJobDraft(
+  input: UpdateWxChannelsJobDraftInput,
+): Promise<WxChannelsPublishJobRecord | null> {
+  await ensureWxChannelsTables();
+  const existing = await getWxChannelsJob(input.id);
+  if (!existing) return null;
+  if (!['pending_review', 'failed', 'rejected', 'cancelled'].includes(existing.status)) {
+    throw new Error(`当前状态为 ${existing.status}，不可修改草稿文案`);
+  }
+
+  const pool = await getMysqlPool();
+  const now = Date.now();
+  const publishMode: WxChannelsPublishMode = VALID_MODES.has(input.publish_mode as WxChannelsPublishMode)
+    ? (input.publish_mode as WxChannelsPublishMode)
+    : existing.publish_mode;
+  const scheduledAt =
+    input.scheduled_at !== undefined ? cleanStr(input.scheduled_at, 32) : existing.scheduled_at;
+  const shortTitle =
+    input.short_title !== undefined ? cleanStr(input.short_title, 64) : existing.short_title;
+  const description =
+    input.description !== undefined ? String(input.description).trim() : existing.description;
+  const tags = Array.isArray(input.tags)
+    ? input.tags.map((t) => String(t).replace(/^#+/, '').trim()).filter(Boolean).slice(0, 12)
+    : existing.tags;
+  const giftCode =
+    input.gift_code !== undefined ? cleanStr(input.gift_code, 32) : existing.gift_code;
+  const pinnedComment =
+    input.pinned_comment !== undefined ? String(input.pinned_comment).trim() : existing.pinned_comment;
+  const mountName =
+    input.mount_minigame_name !== undefined
+      ? cleanStr(input.mount_minigame_name, 128)
+      : existing.mount_minigame_name;
+  const mountAppId =
+    input.mount_minigame_appid !== undefined
+      ? cleanStr(input.mount_minigame_appid, 64)
+      : existing.mount_minigame_appid;
+  const reqMount =
+    input.require_minigame_mount !== undefined
+      ? input.require_minigame_mount
+      : existing.require_minigame_mount;
+  const declOrig =
+    input.declare_original !== undefined ? input.declare_original : existing.declare_original;
+
+  await pool.query(
+    `UPDATE wx_channels_publish_jobs
+        SET publish_mode = ?,
+            scheduled_at = ?,
+            short_title = ?,
+            description = ?,
+            tags_json = ?,
+            gift_code = ?,
+            pinned_comment = ?,
+            mount_minigame_name = ?,
+            mount_minigame_appid = ?,
+            require_minigame_mount = ?,
+            declare_original = ?,
+            updated_at = ?
+      WHERE id = ?`,
+    [
+      publishMode,
+      scheduledAt,
+      shortTitle,
+      description,
+      JSON.stringify(tags),
+      giftCode,
+      pinnedComment,
+      mountName,
+      mountAppId,
+      reqMount ? 1 : 0,
+      declOrig ? 1 : 0,
+      now,
+      input.id,
+    ],
+  );
+  return getWxChannelsJob(input.id);
+}
+
 export async function reviewAndDispatchWxChannelsJob(
   input: ReviewWxChannelsJobInput,
 ): Promise<WxChannelsPublishJobRecord | null> {

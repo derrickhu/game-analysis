@@ -38,13 +38,19 @@ import {
   getWxChannelsJob,
   getWxChannelsOverview,
   reviewAndDispatchWxChannelsJob,
+  updateWxChannelsJobDraft,
   updateWxChannelsJobProgress,
   upsertWxChannelsAccountSync,
   type CreateWxChannelsJobInput,
   type ReviewWxChannelsJobInput,
+  type UpdateWxChannelsJobDraftInput,
   type UpdateWxChannelsJobProgressInput,
   type UpsertWxChannelsAccountInput,
 } from '../wx-channels-db';
+import {
+  generateTier0PlatformCopy,
+  type GenerateCopyInput,
+} from '../publishing-copywriter';
 import {
   getWxCpsOverview,
   upsertWxCpsSyncBatch,
@@ -516,6 +522,53 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
         actor: body.actor,
       });
       return { ok: true, ...res };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.patch('/api/publishing/channels/jobs/:id', async (request, reply) => {
+    const id = Number((request.params as { id: string }).id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的任务 ID' });
+    }
+    try {
+      const body = (request.body || {}) as Omit<UpdateWxChannelsJobDraftInput, 'id'>;
+      const job = await updateWxChannelsJobDraft({ ...body, id });
+      if (!job) return reply.code(404).send({ ok: false, error: '发布任务不存在' });
+      return { ok: true, job };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/channels/copy/generate', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as Partial<GenerateCopyInput>;
+      const validPlatforms = new Set(['wx_channels', 'douyin', 'xiaohongshu', 'bilibili']);
+      const platform = validPlatforms.has(String(body.platform || ''))
+        ? (body.platform as GenerateCopyInput['platform'])
+        : 'wx_channels';
+      const result = await generateTier0PlatformCopy({
+        game_key: pickGameKey(body),
+        platform,
+        creative_id: body.creative_id,
+        media_type: body.media_type,
+        piece_title: body.piece_title,
+        piece_summary: body.piece_summary,
+        current_title: body.current_title,
+        current_description: body.current_description,
+        gift_code: body.gift_code,
+        angle: body.angle,
+        prefer_fast: Boolean(body.prefer_fast),
+      });
+      return result;
     } catch (error) {
       return reply.code(400).send({
         ok: false,

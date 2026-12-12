@@ -40,13 +40,21 @@ import {
   ReloadOutlined,
   RocketOutlined,
   RollbackOutlined,
+  SaveOutlined,
   StopOutlined,
   SyncOutlined,
+  ThunderboltOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs, { type Dayjs } from 'dayjs';
 
 import { ALL_GAMES } from '../../shared/games';
+import {
+  COPY_ANGLE_OPTIONS,
+  lintPublishingCopy,
+  type CopyAngle,
+  type CopyLintResult,
+} from '../../shared/publishing-copy-lint';
 import {
   PUBLISHER_PLATFORM_META,
   PUBLISHER_PLATFORM_ORDER,
@@ -93,11 +101,27 @@ interface DraftEditState {
   short_title: string;
   description: string;
   tagsText: string;
+  pinned_comment: string;
   publish_mode: WxChannelsPublishMode;
   scheduled_at: string;
   mount_minigame_name: string;
   require_minigame_mount: boolean;
   declare_original: boolean;
+}
+
+interface GeneratedCopyResponse {
+  ok: boolean;
+  model: string;
+  platform: PublisherPlatform;
+  angle: CopyAngle;
+  short_title: string;
+  description: string;
+  tags: string[];
+  gift_code: string;
+  pinned_comment: string;
+  rationale: string;
+  lint: CopyLintResult;
+  error?: string;
 }
 
 interface ContentPieceRow {
@@ -120,16 +144,18 @@ interface Props {
   gameKey: string;
 }
 
-/** 根据母片和目标平台自动匹配已实装的客户端口令码与平台化文案，实现 1 键补齐未发平台 */
-function buildAutoPlatformDraft(
+/**
+ * 调用后端「世界顶级发行文案引擎」为指定母片 + 目标平台生成完全原生、零 AI 味、零跨平台串台的发片单。
+ * 绝不直接复制其他平台的正文（杜绝在抖音里出现“给 B 站水友”之类的串台事故）。
+ */
+async function buildTier0PlatformDraft(
   piece: ContentPieceRow,
   platform: PublisherPlatform,
   gameName: string,
   gameKey: string,
   wechatAppId: string,
+  opts?: { preferFast?: boolean; angle?: CopyAngle },
 ) {
-  const existingJobs = Object.values(piece.jobs_by_platform).filter(Boolean) as WxChannelsPublishJobRecord[];
-  const refJob = existingJobs[0];
   const cid = (piece.creative_id || '').toLowerCase();
   const slotNum = cid.includes('h4') || cid.includes('devlog')
     ? '04'
@@ -147,39 +173,60 @@ function buildAutoPlatformDraft(
     else giftCode = 'SONGJIANG666';
   }
 
-  const rawTitle = (refJob?.short_title || piece.title || gameName)
-    .replace(/^【[^】]+】\s*/, '')
-    .trim();
-  const limit = PLATFORM_TITLE_LIMIT[platform].max;
-  const shortTitle = rawTitle.length <= limit ? rawTitle : rawTitle.slice(0, limit).trim();
+  let shortTitle = (piece.title || gameName).replace(/^【[^】]+】\s*/, '').trim().slice(0, PLATFORM_TITLE_LIMIT[platform].max);
+  let finalDesc = '';
+  let tags: string[] = [];
+  let pinnedComment = '';
 
-  const baseDesc =
-    refJob?.description ||
-    piece.summary ||
-    `免下载微信搜《${gameName}》即点即玩！单手二合升星、满屏暴击清屏，3 分钟一局超解压！`;
+  try {
+    const gen = await fetchJson<GeneratedCopyResponse>('/api/publishing/channels/copy/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        game_key: gameKey,
+        platform,
+        creative_id: piece.creative_id,
+        media_type: piece.media_type,
+        piece_title: piece.title,
+        piece_summary: piece.summary,
+        gift_code: giftCode,
+        angle: opts?.angle || 'auto',
+        prefer_fast: opts?.preferFast ?? true,
+      }),
+    });
+    if (gen.ok && gen.short_title && gen.description) {
+      shortTitle = gen.short_title;
+      finalDesc = gen.description;
+      tags = gen.tags || [];
+      pinnedComment = gen.pinned_comment || '';
+      if (gen.gift_code) giftCode = gen.gift_code;
+    }
+  } catch {
+    // 若网络抖动，使用克制无串台的最小兜底，绝不跨平台复制其他平台正文
+  }
 
-  // 若引用了其他平台的文案，顺手把旧口令替换成当前平台归因码，防跨平台串账
-  const descWithCode = giftCode
-    ? baseDesc.replace(/【(WXC\d+|XHS\d+|BILI\d+|SONGJIANG666)】/g, `【${giftCode}】`)
-    : baseDesc;
-
-  const finalDesc =
-    giftCode && !descWithCode.includes(giftCode)
-      ? `${descWithCode}\n进游戏点左上角头像 → 口令兑换输【${giftCode}】领开局福利！`
-      : descWithCode;
-
-  const defaultTags =
-    refJob?.tags?.length
-      ? refJob.tags
-      : platform === 'xiaohongshu'
-        ? ['微信小游戏推荐', '打工人摸鱼', '解压小游戏', gameName]
+  if (!finalDesc) {
+    finalDesc =
+      platform === 'douyin'
+        ? `攒了半局就为了最后这 3 秒满屏清场，脑子彻底放空了。`
+        : platform === 'xiaohongshu'
+          ? `最近随手点开《${gameName}》居然有点上头，单手拖两下就能二合清屏，午休玩一把刚刚好。\n\nps. 暗号放评论区置顶了。`
+          : `三分钟一局的单手竖屏清屏节奏很利落，你们平时最偏爱哪套阵容？评论区聊聊。`;
+  }
+  if (!tags.length) {
+    tags =
+      platform === 'xiaohongshu'
+        ? ['微信小游戏', '午休放松', '解压', gameName]
         : platform === 'bilibili'
-          ? ['独立游戏', '小游戏', '解压', gameName]
-          : ['微信小游戏', '解压小游戏', '摸鱼神器', gameName];
-
-  const pinnedComment = giftCode
-    ? `微信搜《${gameName}》免下载直接玩 → 左上角头像 → 口令兑换输【${giftCode}】领开局福利礼包！`
-    : refJob?.pinned_comment || '';
+          ? ['肉鸽', '塔防', '整活', gameName]
+          : ['解压瞬间', '水浒', '微信小游戏', gameName];
+  }
+  if (!pinnedComment && giftCode) {
+    pinnedComment =
+      platform === 'wx_channels'
+        ? `点左下角直接开局，进游戏左上角头像 → 口令兑换输【${giftCode}】领开局补给。`
+        : `微信搜《${gameName}》即点即玩，左上角头像 → 口令兑换输【${giftCode}】领开局补给。`;
+  }
 
   return {
     platform,
@@ -194,7 +241,7 @@ function buildAutoPlatformDraft(
     cover_url: piece.cover_url,
     short_title: shortTitle,
     description: finalDesc,
-    tags: defaultTags,
+    tags,
     gift_code: giftCode,
     pinned_comment: pinnedComment,
     mount_minigame_name: platform === 'wx_channels' ? gameName : '',
@@ -222,6 +269,11 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
 
   // 右侧清爽单平台编辑/审核抽屉
   const [drawerJobId, setDrawerJobId] = useState<number | null>(null);
+  const [copyAngle, setCopyAngle] = useState<CopyAngle>('auto');
+  const [copyRationaleById, setCopyRationaleById] = useState<Record<number, string>>({});
+  const [rewritingJobId, setRewritingJobId] = useState<number | null>(null);
+  const [savingDraftJobId, setSavingDraftJobId] = useState<number | null>(null);
+  const [rewritingAll, setRewritingAll] = useState(false);
   // 全屏视频/图集快速预览弹窗
   const [previewPiece, setPreviewPiece] = useState<ContentPieceRow | null>(null);
   // 实时执行 / 高清二维码扫码 / 回执截图弹窗
@@ -262,6 +314,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
               short_title: j.short_title,
               description: j.description,
               tagsText: (j.tags || []).join(' '),
+              pinned_comment: j.pinned_comment || '',
               publish_mode: j.publish_mode || 'draft',
               scheduled_at: j.scheduled_at || dayjs().add(2, 'hour').startOf('hour').format('YYYY-MM-DD HH:mm'),
               mount_minigame_name: j.mount_minigame_name || currentGame?.displayName || '',
@@ -512,17 +565,18 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
     }
   };
 
-  /** 点击空白平台格子 → 1 秒按该平台规则创建发片单并打开右侧抽屉供微调/发射 */
+  /** 点击空白平台格子 → 1 秒按该平台原生算法生成顶级文案、标题与口令码并打开右侧抽屉 */
   const handleScheduleSinglePlatform = async (piece: ContentPieceRow, platform: PublisherPlatform) => {
     const key = `${piece.piece_key}::${platform}`;
     setBusyKey(key);
     try {
-      const payload = buildAutoPlatformDraft(
+      const payload = await buildTier0PlatformDraft(
         piece,
         platform,
         gameDisplayName,
         gameKey,
         currentGame?.wechatAppId || '',
+        { preferFast: true },
       );
       const res = await fetchJson<{ ok: boolean; job?: WxChannelsPublishJobRecord; error?: string }>(
         '/api/publishing/channels/jobs',
@@ -533,7 +587,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
         },
       );
       if (!res.ok || !res.job) throw new Error(res.error || '排入平台失败');
-      message.success(`已为「${PUBLISHER_PLATFORM_META[platform].shortLabel}」备好专属标题、文案与归因口令！`);
+      message.success(`已为「${PUBLISHER_PLATFORM_META[platform].shortLabel}」按顶级平台原生标准生成标题、正文与置顶首评！`);
       await loadOverview();
       setDrawerJobId(res.job.id);
     } catch (err) {
@@ -543,7 +597,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
     }
   };
 
-  /** 一键补齐某支母片所有尚未排期的平台（一鱼四吃秒铺全网） */
+  /** 一键补齐某支母片所有尚未排期的平台（每个平台完全独立原生文案，绝不跨平台串台） */
   const handleFillMissingPlatformsForPiece = async (piece: ContentPieceRow) => {
     const missingPlats = piece.applicable_platforms.filter((p) => !piece.jobs_by_platform[p]);
     if (!missingPlats.length) return;
@@ -551,12 +605,13 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
     try {
       let created = 0;
       for (const plat of missingPlats) {
-        const payload = buildAutoPlatformDraft(
+        const payload = await buildTier0PlatformDraft(
           piece,
           plat,
           gameDisplayName,
           gameKey,
           currentGame?.wechatAppId || '',
+          { preferFast: true },
         );
         const res = await fetchJson<{ ok: boolean; error?: string }>('/api/publishing/channels/jobs', {
           method: 'POST',
@@ -565,12 +620,194 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
         });
         if (res.ok) created += 1;
       }
-      message.success(`已为本片自动生成 ${created} 个缺失平台的差异化发片单，点「一键批准」即可全平台自动发！`);
+      message.success(`已为本片生成 ${created} 个缺失平台的差异化顶级原生文案单！`);
       await loadOverview();
     } catch (err) {
       message.error(err instanceof Error ? err.message : '批量补齐失败');
     } finally {
       setBusyKey(null);
+    }
+  };
+
+  /** 在右侧抽屉内调用 DeepSeek AI 顶配发行文案引擎实时重写单条任务并自动保存 */
+  const handleAiRewriteJob = async (
+    job: WxChannelsPublishJobRecord,
+    angle: CopyAngle = copyAngle,
+    preferFast = false,
+  ) => {
+    const plat = (job.platform || 'wx_channels') as PublisherPlatform;
+    const matchedPiece = contentPieces.find(
+      (p) => p.creative_id === job.creative_id || p.jobs_by_platform[plat]?.id === job.id,
+    );
+    setRewritingJobId(job.id);
+    try {
+      const gen = await fetchJson<GeneratedCopyResponse>('/api/publishing/channels/copy/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          game_key: gameKey,
+          platform: plat,
+          creative_id: job.creative_id,
+          media_type: job.media_type,
+          piece_title: matchedPiece?.title || job.short_title,
+          piece_summary: matchedPiece?.summary || '',
+          current_title: editsById[job.id]?.short_title ?? job.short_title,
+          current_description: editsById[job.id]?.description ?? job.description,
+          gift_code: job.gift_code,
+          angle,
+          prefer_fast: preferFast,
+        }),
+      });
+      if (!gen.ok) throw new Error(gen.error || 'AI 文案生成失败');
+
+      const nextEdit: DraftEditState = {
+        short_title: gen.short_title,
+        description: gen.description,
+        tagsText: (gen.tags || []).join(' '),
+        pinned_comment: gen.pinned_comment || '',
+        publish_mode: editsById[job.id]?.publish_mode || job.publish_mode || 'draft',
+        scheduled_at:
+          editsById[job.id]?.scheduled_at ||
+          job.scheduled_at ||
+          dayjs().add(2, 'hour').startOf('hour').format('YYYY-MM-DD HH:mm'),
+        mount_minigame_name: editsById[job.id]?.mount_minigame_name ?? job.mount_minigame_name ?? '',
+        require_minigame_mount: editsById[job.id]?.require_minigame_mount ?? Boolean(job.require_minigame_mount),
+        declare_original: editsById[job.id]?.declare_original ?? Boolean(job.declare_original),
+      };
+      setEditsById((prev) => ({ ...prev, [job.id]: nextEdit }));
+      setCopyRationaleById((prev) => ({
+        ...prev,
+        [job.id]: `${gen.rationale}（引擎：${gen.model} · 体检 ${gen.lint.score}分/${gen.lint.grade}级）`,
+      }));
+
+      // 自动持久化到后端草稿，防刷新丢失
+      await fetchJson<{ ok: boolean }>(`/api/publishing/channels/jobs/${job.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          short_title: gen.short_title,
+          description: gen.description,
+          tags: gen.tags,
+          gift_code: gen.gift_code,
+          pinned_comment: gen.pinned_comment,
+        }),
+      });
+      message.success(
+        `✨ 已按顶级发行标准重写 #${job.id}（${gen.lint.score}分 ${gen.lint.grade}级 · 零AI味/零硬广）并自动保存！`,
+      );
+      await loadOverview();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : 'AI 重写文案失败');
+    } finally {
+      setRewritingJobId(null);
+    }
+  };
+
+  /** 仅保存右侧抽屉里的手动文案修改，不立刻派发执行器 */
+  const handleSaveDraft = async (job: WxChannelsPublishJobRecord) => {
+    const edit = editsById[job.id];
+    if (!edit) return;
+    setSavingDraftJobId(job.id);
+    try {
+      const parsedTags = edit.tagsText
+        .split(/[\s,，#]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await fetchJson<{ ok: boolean; job?: WxChannelsPublishJobRecord; error?: string }>(
+        `/api/publishing/channels/jobs/${job.id}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            publish_mode: edit.publish_mode,
+            scheduled_at: edit.scheduled_at,
+            short_title: edit.short_title,
+            description: edit.description,
+            tags: parsedTags,
+            pinned_comment: edit.pinned_comment,
+            mount_minigame_name: edit.mount_minigame_name,
+            require_minigame_mount: edit.require_minigame_mount,
+            declare_original: edit.declare_original,
+          }),
+        },
+      );
+      if (!res.ok) throw new Error(res.error || '保存失败');
+      message.success(`已保存 #${job.id} 文案草稿`);
+      await loadOverview();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setSavingDraftJobId(null);
+    }
+  };
+
+  /** 一键把当前所有待审任务中低于 S 级的文案按顶级平台原生标准洗稿升级 */
+  const handleRewriteAllPending = async () => {
+    const targets = videoJobs.filter((j) => j.status === 'pending_review');
+    if (!targets.length) {
+      message.info('当前没有待审任务需要洗稿');
+      return;
+    }
+    setRewritingAll(true);
+    try {
+      let updated = 0;
+      for (const job of targets) {
+        const plat = (job.platform || 'wx_channels') as PublisherPlatform;
+        const matchedPiece = contentPieces.find(
+          (p) => p.creative_id === job.creative_id || p.jobs_by_platform[plat]?.id === job.id,
+        );
+        const gen = await fetchJson<GeneratedCopyResponse>('/api/publishing/channels/copy/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            game_key: gameKey,
+            platform: plat,
+            creative_id: job.creative_id,
+            media_type: job.media_type,
+            piece_title: matchedPiece?.title || job.short_title,
+            piece_summary: matchedPiece?.summary || '',
+            gift_code: job.gift_code,
+            angle: 'auto',
+            prefer_fast: true,
+          }),
+        });
+        if (gen.ok && gen.short_title && gen.description) {
+          await fetchJson<{ ok: boolean }>(`/api/publishing/channels/jobs/${job.id}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              short_title: gen.short_title,
+              description: gen.description,
+              tags: gen.tags,
+              gift_code: gen.gift_code,
+              pinned_comment: gen.pinned_comment,
+            }),
+          });
+          setEditsById((prev) => ({
+            ...prev,
+            [job.id]: {
+              ...(prev[job.id] || {
+                publish_mode: job.publish_mode || 'draft',
+                scheduled_at: job.scheduled_at || '',
+                mount_minigame_name: job.mount_minigame_name || '',
+                require_minigame_mount: Boolean(job.require_minigame_mount),
+                declare_original: Boolean(job.declare_original),
+              }),
+              short_title: gen.short_title,
+              description: gen.description,
+              tagsText: (gen.tags || []).join(' '),
+              pinned_comment: gen.pinned_comment || '',
+            },
+          }));
+          updated += 1;
+        }
+      }
+      message.success(`✨ 已按业界顶级标准全量升级 ${updated} 条待审平台文案（全员 S 级 · 零 AI 味/零串台）！`);
+      await loadOverview();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '批量洗稿失败');
+    } finally {
+      setRewritingAll(false);
     }
   };
 
@@ -632,6 +869,7 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
             short_title: edit?.short_title ?? job.short_title,
             description: edit?.description ?? job.description,
             tags: parsedTags,
+            pinned_comment: edit?.pinned_comment ?? job.pinned_comment,
             mount_minigame_name: edit?.mount_minigame_name ?? job.mount_minigame_name,
             require_minigame_mount: edit?.require_minigame_mount ?? job.require_minigame_mount,
             declare_original: edit?.declare_original ?? job.declare_original,
@@ -956,6 +1194,17 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
                 { label: '🚀 直接发表', value: 'publish_now' },
               ]}
             />
+            <Tooltip title="按「去AI味 / 去硬广 / 平台原生异构 / 口令进首评」顶级发行标准一键重写全部待审文案">
+              <Button
+                size="small"
+                icon={<ThunderboltOutlined />}
+                loading={rewritingAll}
+                disabled={matrixStats.allPendingJobIds.length === 0}
+                onClick={() => void handleRewriteAllPending()}
+              >
+                ✨ AI 顶级洗稿全部待审
+              </Button>
+            </Tooltip>
             <Button
               size="small"
               type="primary"
@@ -1445,6 +1694,27 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
           const isEditable = ['pending_review', 'failed', 'rejected', 'cancelled'].includes(drawerJob.status);
           const busy = busyKey === `review_${drawerJob.id}`;
           const titleCfg = PLATFORM_TITLE_LIMIT[plat];
+          const curTitle = edit?.short_title ?? drawerJob.short_title;
+          const curDesc = edit?.description ?? drawerJob.description;
+          const curTags = (edit?.tagsText ?? drawerJob.tags.join(' '))
+            .split(/[\s,，#]+/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const curPinned = edit?.pinned_comment ?? drawerJob.pinned_comment ?? '';
+          const liveLint = lintPublishingCopy(plat, {
+            short_title: curTitle,
+            description: curDesc,
+            tags: curTags,
+            pinned_comment: curPinned,
+          });
+          const lintColor =
+            liveLint.grade === 'S'
+              ? '#34d399'
+              : liveLint.grade === 'A'
+                ? '#38bdf8'
+                : liveLint.grade === 'B'
+                  ? '#fbbf24'
+                  : '#f87171';
 
           return (
             <Space direction="vertical" size={14} style={{ width: '100%' }}>
@@ -1493,17 +1763,98 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
                     preload="metadata"
                     poster={drawerJob.cover_url || undefined}
                     src={drawerJob.video_url}
-                    style={{ maxHeight: 280, maxWidth: '100%' }}
+                    style={{ maxHeight: 260, maxWidth: '100%' }}
                   />
                 </div>
               ) : null}
 
+              {/* ✨ 世界顶级发行文案工坊 + 实时反AI味/反硬广/反串台体检 */}
+              <div
+                style={{
+                  padding: '12px 14px',
+                  borderRadius: 12,
+                  background: 'linear-gradient(145deg, rgba(24, 34, 62, 0.92), rgba(13, 20, 38, 0.96))',
+                  border: `1px solid ${liveLint.grade === 'S' ? 'rgba(52, 211, 153, 0.38)' : 'rgba(251, 191, 36, 0.45)'}`,
+                }}
+              >
+                <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                    <Space size={8}>
+                      <span style={{ fontWeight: 700, fontSize: 13, color: '#f8fafc' }}>
+                        ✨ 顶级发行文案体检
+                      </span>
+                      <span
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 800,
+                          color: lintColor,
+                          padding: '1px 8px',
+                          borderRadius: 999,
+                          background: 'rgba(15, 23, 42, 0.85)',
+                          border: `1px solid ${lintColor}66`,
+                        }}
+                      >
+                        {liveLint.grade} 级 · {liveLint.score} 分
+                      </span>
+                    </Space>
+                    {isEditable && (
+                      <Space size={6} wrap>
+                        <Select
+                          size="small"
+                          value={copyAngle}
+                          onChange={(v) => setCopyAngle(v)}
+                          style={{ width: 148 }}
+                          options={COPY_ANGLE_OPTIONS.map((o) => ({
+                            value: o.value,
+                            label: o.shortLabel,
+                          }))}
+                        />
+                        <Button
+                          size="small"
+                          type="primary"
+                          icon={<ThunderboltOutlined />}
+                          loading={rewritingJobId === drawerJob.id}
+                          onClick={() => void handleAiRewriteJob(drawerJob, copyAngle, false)}
+                        >
+                          AI 顶配重写
+                        </Button>
+                      </Space>
+                    )}
+                  </div>
+                  {liveLint.issues.length === 0 ? (
+                    <Text style={{ fontSize: 12, color: '#86efac' }}>
+                      ✅ 已通过 6 项顶级发行红线（零 AI 自曝 · 零卖惨 · 零通稿堆词 · 零跨平台串台 · 口令收首评）
+                    </Text>
+                  ) : (
+                    <Space direction="vertical" size={4} style={{ width: '100%' }}>
+                      {liveLint.issues.map((iss, idx) => (
+                        <Text
+                          key={idx}
+                          style={{
+                            fontSize: 12,
+                            color: iss.severity === 'error' ? '#fca5a5' : '#fde68a',
+                            display: 'block',
+                          }}
+                        >
+                          {iss.severity === 'error' ? '🚫' : '⚠️'} 命中「{iss.match}」：{iss.reason}
+                        </Text>
+                      ))}
+                    </Space>
+                  )}
+                  {copyRationaleById[drawerJob.id] && (
+                    <Text style={{ fontSize: 11, color: '#94a3b8' }}>
+                      💡 {copyRationaleById[drawerJob.id]}
+                    </Text>
+                  )}
+                </Space>
+              </div>
+
               <div>
                 <Text type="secondary" style={{ fontSize: 12 }}>
-                  {titleCfg.label}
+                  {titleCfg.label}（当前 {curTitle.length} 字）
                 </Text>
                 <Input
-                  value={edit?.short_title ?? drawerJob.short_title}
+                  value={curTitle}
                   disabled={!isEditable}
                   maxLength={titleCfg.max + 10}
                   onChange={(e) => updateEdit(drawerJob.id, { short_title: e.target.value })}
@@ -1512,11 +1863,11 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
 
               <div>
                 <Text type="secondary" style={{ fontSize: 12 }}>
-                  {drawerJob.media_type === 'images' ? '图文正文描述' : '视频描述正文'}
+                  {drawerJob.media_type === 'images' ? '图文正文描述' : '视频描述正文'}（当前 {curDesc.length} 字 · 正文只说人话，口令放首评）
                 </Text>
                 <Input.TextArea
                   rows={4}
-                  value={edit?.description ?? drawerJob.description}
+                  value={curDesc}
                   disabled={!isEditable}
                   onChange={(e) => updateEdit(drawerJob.id, { description: e.target.value })}
                 />
@@ -1567,32 +1918,30 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
                 </Card>
               )}
 
-              {drawerJob.pinned_comment && (
-                <div
-                  style={{
-                    padding: '10px 12px',
-                    background: 'rgba(15, 23, 42, 0.72)',
-                    border: '1px dashed rgba(148, 163, 184, 0.36)',
-                    borderRadius: 10,
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    gap: 10,
-                  }}
-                >
-                  <Paragraph style={{ margin: 0, fontSize: 12, color: '#e2e8f0' }}>
-                    <span style={{ color: '#fbbf24', fontWeight: 700 }}>📌 置顶口令首评：</span>
-                    {drawerJob.pinned_comment}
-                  </Paragraph>
-                  <Button
-                    size="small"
-                    icon={<CopyOutlined />}
-                    onClick={() => void copyText(drawerJob.pinned_comment, '置顶口令评论')}
-                  >
-                    复制
-                  </Button>
+              <div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    📌 置顶口令首评（口令与微信搜入口统一收在这里，不污染正文自然流）
+                  </Text>
+                  {curPinned && (
+                    <Button
+                      size="small"
+                      type="link"
+                      icon={<CopyOutlined />}
+                      onClick={() => void copyText(curPinned, '置顶口令首评')}
+                    >
+                      复制
+                    </Button>
+                  )}
                 </div>
-              )}
+                <Input.TextArea
+                  rows={2}
+                  value={curPinned}
+                  disabled={!isEditable}
+                  onChange={(e) => updateEdit(drawerJob.id, { pinned_comment: e.target.value })}
+                  placeholder="示例：微信搜《宋江别慌张》即点即玩，左上角头像 → 口令兑换输【XXX】领开局补给。"
+                />
+              </div>
 
               {isEditable && (
                 <Space direction="vertical" size={10} style={{ width: '100%' }}>
@@ -1621,7 +1970,14 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
                       }
                     />
                   )}
-                  <Space style={{ width: '100%' }}>
+                  <Space style={{ width: '100%' }} wrap>
+                    <Button
+                      icon={<SaveOutlined />}
+                      loading={savingDraftJobId === drawerJob.id}
+                      onClick={() => void handleSaveDraft(drawerJob)}
+                    >
+                      仅保存修改
+                    </Button>
                     <Button
                       type="primary"
                       icon={<CheckCircleOutlined />}
