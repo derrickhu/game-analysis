@@ -2017,21 +2017,27 @@ export async function getPublishingPortfolioOverview(options?: {
         GROUP BY game_key, date_key, channel_group`,
       [fromDate, toDate],
     ),
-    // 7) 全公司新客流量来源归因聚合（低基数分组，极快）
+    // 7) 全公司新客流量来源归因聚合（严格与窗口新增口径对齐，确保右图渠道合计 === 全公司总新增）
     safeQuery(
-      `SELECT game_key,
-              channel_group,
-              provider,
-              channel,
-              launch_scene,
-              attribution_type,
-              CASE WHEN click_id IS NOT NULL AND click_id <> '' THEN 1 ELSE 0 END AS has_click,
-              CASE WHEN gdt_vid IS NOT NULL AND gdt_vid <> '' THEN 1 ELSE 0 END AS has_gdt,
-              COUNT(DISTINCT user_key) AS users
-         FROM user_attribution
-        WHERE first_seen_ts BETWEEN ? AND ?
-        GROUP BY game_key, channel_group, provider, channel, launch_scene, attribution_type, has_click, has_gdt`,
-      [cohortStartTs, cohortEndTs],
+      `SELECT ua.game_key,
+              ua.channel_group,
+              ua.provider,
+              ua.channel,
+              ua.launch_scene,
+              ua.attribution_type,
+              CASE WHEN ua.click_id IS NOT NULL AND ua.click_id <> '' THEN 1 ELSE 0 END AS has_click,
+              CASE WHEN ua.gdt_vid IS NOT NULL AND ua.gdt_vid <> '' THEN 1 ELSE 0 END AS has_gdt,
+              COUNT(DISTINCT ua.user_key) AS users
+         FROM user_attribution ua
+        INNER JOIN (
+          SELECT DISTINCT game_key, user_key
+            FROM analytics_user_daily
+           WHERE first_seen_date BETWEEN ? AND ?
+             AND date_key BETWEEN ? AND ?
+        ) nu
+           ON nu.game_key = ua.game_key AND nu.user_key = ua.user_key
+        GROUP BY ua.game_key, ua.channel_group, ua.provider, ua.channel, ua.launch_scene, ua.attribution_type, has_click, has_gdt`,
+      [fromDate, toDate, fromDate, toDate],
     ),
     // 8) 全游微信 CPS 开通配置
     safeQuery(`SELECT game_key, scenes_json FROM wx_cps_game_configs`),
@@ -2324,8 +2330,7 @@ export async function getPublishingPortfolioOverview(options?: {
 
     // 老板一眼看懂的 4 档发行动作建议
     const effRevPer100 = revPer100New ?? cohortEstPer100New;
-    const realRevScaleThreshold = Math.max(12, windowDays * 0.6);
-    const realRevWeakThreshold = Math.max(3, windowDays * 0.15);
+    const realRevScaleThreshold = Math.max(15, windowDays * 0.6);
     const d1PctLabel = d1Rate !== null ? `${(d1Rate * 100).toFixed(1)}%` : '样本积攒中';
 
     let verdict: PortfolioExposureVerdict = 'watch';
@@ -2333,22 +2338,23 @@ export async function getPublishingPortfolioOverview(options?: {
     let verdictReason = `近 ${windowDays} 天暂无新增与收入，暂不分配发行精力。`;
 
     if (
-      ((u.newUsers >= 20 || u.activeUsers >= 60) &&
+      ((u.newUsers >= 50 || u.activeUsers >= 120) &&
         effRevPer100 !== null &&
         effRevPer100 >= 5 &&
-        (d1Rate === null || d1.cohort < 15 || d1Rate >= 0.14)) ||
-      (realRev >= realRevScaleThreshold && (effRevPer100 === null || effRevPer100 >= 4))
+        realRev >= realRevScaleThreshold) ||
+      (realRev >= realRevScaleThreshold * 2 && (effRevPer100 === null || effRevPer100 >= 4))
     ) {
       verdict = 'scale_now';
       verdictLabel = '🔥 主力放大';
       verdictReason = `每100名新客约赚 ¥${(effRevPer100 ?? 0).toFixed(1)}，次留 ${d1PctLabel}，实结收入 ¥${realRev.toFixed(2)}；变现效率已跑通，优先把短视频/矩阵/达人曝光集中给它！`;
     } else if (
-      (u.newUsers >= 30 || u.activeUsers >= 100) &&
-      ((effRevPer100 !== null && effRevPer100 < 5) || realRev < realRevWeakThreshold)
+      (u.newUsers >= 30 || u.activeUsers >= 80) &&
+      effRevPer100 !== null &&
+      effRevPer100 < 5
     ) {
       verdict = 'fix_monetization';
       verdictLabel = '🧪 先调变现';
-      verdictReason = `近 ${windowDays} 天有 ${u.activeUsers} 活跃 / ${u.newUsers} 新增，但每100名新客仅赚 ${effRevPer100 !== null ? `¥${effRevPer100.toFixed(1)}` : '不足 ¥1'}（广告触发偏弱）；建议先调激励广告位，同时把老客矩阵导给主力游戏。`;
+      verdictReason = `近 ${windowDays} 天有 ${u.activeUsers} 活跃 / ${u.newUsers} 新增，但每100名新客仅赚 ¥${effRevPer100.toFixed(1)}（广告触发偏弱）；建议先调激励广告位，同时把老客矩阵导给主力游戏。`;
     } else if (
       u.newUsers > 0 ||
       u.activeUsers > 0 ||
@@ -2357,7 +2363,10 @@ export async function getPublishingPortfolioOverview(options?: {
     ) {
       verdict = 'cold_start';
       verdictLabel = '🌱 冷启待点火';
-      verdictReason = `近 ${windowDays} 天新增 ${u.newUsers} 人（日均 ${avgDailyNew} 人），尚未起量；先通过 1 批短视频或矩阵互推测试 100 名种子玩家再看赚钱效率。`;
+      verdictReason =
+        effRevPer100 !== null && effRevPer100 >= 5
+          ? `近 ${windowDays} 天仅 ${u.newUsers} 新增（日均 ${avgDailyNew} 人），但每100新客约赚 ¥${effRevPer100.toFixed(1)} 效率不差；适合用短视频/矩阵先测试 100 名种子玩家验证放量潜力。`
+          : `近 ${windowDays} 天新增 ${u.newUsers} 人（日均 ${avgDailyNew} 人），尚未起量；先通过 1 批短视频或矩阵互推测试 100 名种子玩家再看赚钱效率。`;
     }
 
     return {
@@ -2440,11 +2449,12 @@ export async function getPublishingPortfolioOverview(options?: {
   const fixMonGames = games.filter((g) => g.exposure_verdict === 'fix_monetization');
   const coldStartGames = games.filter((g) => g.exposure_verdict === 'cold_start');
 
-  // 如果归因表无记录，用全公司总新增兜底到 organic_other 防止渠道图空白
+  // 若归因覆盖人数小于窗口总新增，把未落入 user_attribution 的自然新增补齐到 organic_other，确保渠道图总数 === 全公司总新增
   let studioAttrTotal = 0;
   for (const cnt of studioChannelUsers.values()) studioAttrTotal += cnt;
-  if (studioAttrTotal === 0 && totalNewUsers > 0) {
-    studioChannelUsers.set('organic_other', totalNewUsers);
+  if (totalNewUsers > studioAttrTotal) {
+    const gap = totalNewUsers - studioAttrTotal;
+    studioChannelUsers.set('organic_other', (studioChannelUsers.get('organic_other') || 0) + gap);
     studioAttrTotal = totalNewUsers;
   }
 

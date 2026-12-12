@@ -70,6 +70,13 @@ function fmtDelta(v: number | null | undefined) {
       </Text>
     );
   }
+  if (v > 5) {
+    return (
+      <Text style={{ fontSize: 11, color: '#16a34a', fontWeight: 600 }}>
+        <ArrowUpOutlined /> 新游放量
+      </Text>
+    );
+  }
   const pct = (Math.abs(v) * 100).toFixed(0);
   if (v > 0.01) {
     return (
