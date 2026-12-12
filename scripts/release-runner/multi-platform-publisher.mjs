@@ -185,7 +185,16 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function createSocialContext(browser, session) {
+export const SOCIAL_PROFILE_DIR = path.join(
+  os.homedir(),
+  '.config',
+  'luckygua-release-runner',
+  'social-profiles',
+);
+
+const MAC_CHROME_PATH = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+
+async function createSocialContext(browser, session, { platform = '', accountKey = '', persistent = false, resetCookies = false } = {}) {
   const ua = normalizeChromeUserAgent(session?.userAgent || DEFAULT_MAC_CHROME_UA);
   const opts = {
     viewport: { width: 1366, height: 900 },
@@ -193,6 +202,33 @@ async function createSocialContext(browser, session) {
     timezoneId: 'Asia/Shanghai',
     userAgent: ua,
   };
+
+  // 抖音创作者后台强依赖浏览器持久化设备指纹/IndexedDB/s_v_web_id；使用独立持久化 Profile 目录大幅降低反复短信/扫码风控
+  if (persistent && platform === 'douyin' && accountKey && typeof browser?.browserType === 'function') {
+    try {
+      const profileDir = path.join(SOCIAL_PROFILE_DIR, `${platform}__${cleanSocialAccountKey(platform, accountKey)}`);
+      fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+      const launchOpts = {
+        ...opts,
+        headless: true,
+        args: ['--disable-blink-features=AutomationControlled', '--no-first-run', '--no-default-browser-check'],
+      };
+      if (fs.existsSync(MAC_CHROME_PATH)) launchOpts.executablePath = MAC_CHROME_PATH;
+      const context = await browser.browserType().launchPersistentContext(profileDir, launchOpts);
+      await context.addInitScript(() => {
+        Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+      });
+      if (resetCookies) {
+        await context.clearCookies().catch(() => {});
+      } else if (Array.isArray(session?.storageState?.cookies) && session.storageState.cookies.length > 0) {
+        await context.addCookies(session.storageState.cookies).catch(() => {});
+      }
+      return context;
+    } catch {
+      // 若持久化 Profile 暂不可用，无缝降级为 storageState 上下文
+    }
+  }
+
   if (session?.storageState) opts.storageState = session.storageState;
   const context = await browser.newContext(opts);
   await context.addInitScript(() => {
@@ -627,8 +663,13 @@ export async function runSocialAccountJob(browser, job, helpers) {
 
   const accountKey = cleanSocialAccountKey(platform, job.account_key);
   const saved = loadSocialSession(platform, accountKey);
-  const context = await createSocialContext(browser, job.action === 'sync_account' ? saved : null);
-  const page = await context.newPage();
+  const context = await createSocialContext(browser, job.action === 'sync_account' ? saved : null, {
+    platform,
+    accountKey,
+    persistent: platform === 'douyin',
+    resetCookies: job.action === 'bind_login',
+  });
+  const page = context.pages()[0] || (await context.newPage());
 
   try {
     if (job.action === 'sync_account') {
@@ -862,37 +903,245 @@ export async function runSocialAccountJob(browser, job, helpers) {
 
 /**
  * 检测页面是否弹出短信/扫码安全验证（绝不绕过：切入 awaiting_scan 等待老板确认）。
+ *
+ * 抖音关键优化（实机验证）：
+ *   1. 抖音发布风控默认弹出「接收短信验证码」，左下角自带官方「使用原设备扫码」切换按钮；
+ *      自动点击切换成官方扫码二维码并直取高清原生 QR 推给 GameOS，让老板 1 秒扫码确认；
+ *   2. 严禁超时后静默 return 放行给后续「发布成功」假阳性：超时仍停留在验证弹窗时必须 Fail-Closed 抛出明确错误！
  */
+const SECURITY_PROMPT_REGEX =
+  /接收短信验证码|使用原设备扫码|安全验证|扫码验证|手机验证|短信验证|身份验证|请完成验证|请使用抖音.*扫/;
+
 async function waitIfSecurityPrompt(platform, page, helpers) {
   const meta = SOCIAL_PLATFORMS[platform];
-  const securityDetected = await page
-    .evaluate(() => {
-      const txt = document.body?.innerText || '';
-      return /安全验证|扫码验证|手机验证|短信验证|身份验证|请完成验证/.test(txt);
-    })
-    .catch(() => false);
-  if (!securityDetected) return;
+  const detectSecurity = async () =>
+    page
+      .evaluate((reSrc) => {
+        const txt = document.body?.innerText || '';
+        const matched = new RegExp(reSrc).test(txt);
+        const hasSmsToggle = /使用原设备扫码/.test(txt);
+        const hasSmsModal = /接收短信验证码|获取验证码/.test(txt);
+        return { matched, hasSmsToggle, hasSmsModal };
+      }, SECURITY_PROMPT_REGEX.source)
+      .catch(() => ({ matched: false, hasSmsToggle: false, hasSmsModal: false }));
 
-  const deadline = Date.now() + 120_000;
+  let state = await detectSecurity();
+  if (!state.matched) return false;
+
+  // 抖音若默认落在「接收短信验证码」弹窗且提供「使用原设备扫码」，先切到官方扫码二维码，方便远程 1 秒扫码放行
+  let switchedToQr = false;
+  const trySwitchToQr = async () => {
+    if (platform !== 'douyin' || switchedToQr) return false;
+    const clicked = await clickFirstVisible(page, [
+      { text: '使用原设备扫码', exact: true },
+      'span:has-text("使用原设备扫码")',
+      'a:has-text("使用原设备扫码")',
+      'div:has-text("使用原设备扫码")',
+      'button:has-text("使用原设备扫码")',
+    ]);
+    if (clicked) {
+      switchedToQr = true;
+      await sleep(1800);
+      return true;
+    }
+    return false;
+  };
+  if (state.hasSmsToggle) {
+    await trySwitchToQr();
+  }
+
+  const deadline = Date.now() + 180_000;
   let lastShot = 0;
   while (Date.now() < deadline) {
     if (await helpers.isCancelled()) throw new Error('任务已取消');
-    const stillThere = await page
-      .evaluate(() => /安全验证|扫码验证|手机验证|短信验证|身份验证|请完成验证/.test(document.body?.innerText || ''))
-      .catch(() => false);
-    if (!stillThere) return;
-    if (Date.now() - lastShot >= 7000) {
+    state = await detectSecurity();
+    if (!state.matched) {
+      await helpers
+        .reportProgress({
+          status: 'running',
+          step_text: `${meta.label}安全验证已通过，正在核验最终发布结果…`,
+          scan_hint: '',
+          qr_image_data_url: '',
+        })
+        .catch(() => {});
+      await sleep(1200);
+      return true;
+    }
+
+    if (state.hasSmsToggle && !switchedToQr) {
+      await trySwitchToQr();
+    }
+
+    // 二维码过期时自动点刷新
+    const refreshed = await clickFirstVisible(page, [
+      { text: '刷新二维码' },
+      { text: '点击刷新' },
+      { text: '二维码已失效' },
+      { text: '二维码已过期' },
+    ]);
+    if (refreshed) {
+      await sleep(1500);
+      lastShot = 0;
+    }
+
+    if (Date.now() - lastShot >= 6500) {
       lastShot = Date.now();
-      const shot = await screenshotDataUrl(page, { quality: 75 });
+      const qrDetail = await capturePlatformQrDetail(platform, page);
+      const imgData = qrDetail.isRealQr ? qrDetail.dataUrl : await screenshotDataUrl(page, { quality: 78 });
+      const isQrMode = qrDetail.isRealQr || !state.hasSmsModal;
       await helpers.reportProgress({
         status: 'awaiting_scan',
-        step_text: `${meta.label}触发发布安全确认，请用手机【${meta.scanAppName}】确认`,
-        scan_hint: `${meta.label}要求二次安全确认，请按下方截图提示完成扫码/确认`,
-        qr_image_data_url: shot,
+        step_text: isQrMode
+          ? `${meta.label}触发发布安全确认，请用手机【${meta.scanAppName}】扫码确认`
+          : `${meta.label}触发短信安全验证，请确认是否可切换扫码或在创作者后台完成验证`,
+        scan_hint: isQrMode
+          ? `请打开原设备【${meta.scanAppName}】扫一扫下方官方确认二维码（确认后将自动完成发布并记住设备信任态）`
+          : `抖音当前展示短信验证码弹窗（未提供扫码入口），请在原设备或抖音创作者后台完成一次验证`,
+        qr_image_data_url: imgData,
       });
     }
-    await sleep(2500);
+    await sleep(2200);
   }
+
+  throw new Error(`等待${meta.label}发布安全验证超时（3 分钟），作品尚未发布，请重试并用【${meta.scanAppName}】确认`);
+}
+
+/**
+ * 将抖音文案拆分为「正文主体 + 原生 #话题列表」（自动剥离末尾纯话题行并去重，最多 5 个），
+ * 以便逐个输入 `#话题 + Space`，触发抖音编辑器生成原生 `<div data-mention="#">` 话题标签而非死文本。
+ */
+export function splitDouyinCaptionAndTags(description, tags = [], maxTags = 5) {
+  const raw = String(description || '').trim();
+  const seen = new Set();
+  const nativeTags = [];
+  const pushTag = (t) => {
+    const clean = String(t || '').replace(/^#+/, '').replace(/\s+/g, '').trim();
+    if (!clean || seen.has(clean) || nativeTags.length >= maxTags) return;
+    seen.add(clean);
+    nativeTags.push(clean);
+  };
+
+  const lines = raw ? raw.split('\n') : [];
+  while (lines.length > 0) {
+    const last = lines[lines.length - 1].trim();
+    if (!last) {
+      lines.pop();
+      continue;
+    }
+    if (/^(?:#[^\s#]+\s*)+$/.test(last)) {
+      for (const m of last.matchAll(/#([^\s#]+)/g)) pushTag(m[1]);
+      lines.pop();
+    } else {
+      break;
+    }
+  }
+  const body = lines.join('\n').trim();
+  for (const m of body.matchAll(/#([^\s#]+)/g)) seen.add(m[1].trim());
+  for (const t of Array.isArray(tags) ? tags : []) pushTag(t);
+  return { body, nativeTags };
+}
+
+/**
+ * 纯函数判定抖音创作者发布页（/creator-micro/content/post/video）是否已完成视频上传转码并进入可填写状态。
+ * 根因防御（Job #16）：剥离底部常驻静态提示语「点击发布后，如作品还在上传中，请勿关闭页面，等待上传发布完成。」
+ */
+export function evaluateDouyinEditorReadiness(state) {
+  const rawText = String(state?.bodyText || '');
+  const sanitized = rawText
+    .replace(/点击发布后[，,]?\s*如作品还在上传中[，,]?\s*请勿关闭页面[，,]?\s*等待上传发布完成[。.]?/g, '')
+    .replace(/如作品还在上传中[，,]?\s*请勿关闭页面/g, '');
+
+  const failMatch = sanitized.match(
+    /(视频上传失败|上传失败[^。\n]{0,24}|视频格式不支持|文件过大[^。\n]{0,20}|视频损坏|不支持该视频格式|时长超过[^。\n]{0,20})/,
+  );
+  if (failMatch) {
+    return { ready: false, failed: true, reason: failMatch[1].trim() };
+  }
+
+  const hasActiveUpload = /正在上传|上传进度|取消上传|视频上传中|转码中|视频解析中|已上传\s*\d{1,2}%|上传\s*\d{1,2}%/.test(
+    sanitized,
+  );
+  if (hasActiveUpload) {
+    return { ready: false, failed: false, reason: '视频上传或转码进行中' };
+  }
+
+  const hasTitle = Boolean(state?.hasTitle);
+  const hasDesc = Boolean(state?.hasDesc);
+  const hasReupload = Boolean(state?.hasReupload) || /重新上传|更换视频/.test(sanitized);
+  const videoLoaded = Boolean(state?.videoLoaded);
+  const pubEnabled = Boolean(state?.pubEnabled);
+
+  if (hasTitle && hasDesc && (hasReupload || videoLoaded) && pubEnabled) {
+    return { ready: true, failed: false, reason: '' };
+  }
+  return {
+    ready: false,
+    failed: false,
+    reason: !hasTitle || !hasDesc
+      ? '等待抖音编辑表单渲染'
+      : !(hasReupload || videoLoaded)
+        ? '等待视频预览就绪'
+        : '等待发布按钮解锁',
+  };
+}
+
+/**
+ * 纯函数判定抖音点击「发布」或「暂存离开」后的真实平台回执（Fail-Closed，严禁把左侧导航栏常驻的「内容管理」误判为发布成功！）。
+ */
+export function evaluateDouyinPostSubmit(state, { isDraft = false } = {}) {
+  const url = String(state?.url || '');
+  const txt = String(state?.bodyText || '');
+
+  if (state?.apiError) {
+    return { done: false, failed: true, error: String(state.apiError).slice(0, 120) };
+  }
+  if (SECURITY_PROMPT_REGEX.test(txt)) {
+    return { done: false, failed: false, needsSecurity: true, error: '' };
+  }
+
+  const errMatch = txt.match(
+    /(发布失败[^。\n]{0,30}|请填写作品标题|请填写标题|标题不能超过[^。\n]{0,16}|简介不能超过[^。\n]{0,16}|字数超出限制|请先设置封面|请上传封面|包含敏感词[^。\n]{0,20}|涉嫌违规[^。\n]{0,20}|操作过于频繁[^。\n]{0,20}|视频还在上传[^。\n]{0,20})/,
+  );
+  if (errMatch) {
+    return { done: false, failed: true, error: errMatch[1].trim() };
+  }
+
+  const leftEditor = isDraft
+    ? url.includes('/content/draft') ||
+      url.includes('/content/manage') ||
+      url.includes('/creator-micro/home') ||
+      (url.includes('/content/upload') && /你还有上次未发布的视频|点击上传|拖拽/.test(txt)) ||
+      (url.includes('creator.douyin.com') && !url.includes('/content/post/') && !url.includes('/content/upload'))
+    : url.includes('/content/manage') ||
+      url.includes('/content/draft') ||
+      url.includes('/creator-micro/home') ||
+      (url.includes('creator.douyin.com') && !url.includes('/content/post/') && !url.includes('/content/upload'));
+  const successToast = isDraft
+    ? /已保存草稿|草稿保存成功|暂存成功|已存入草稿箱|保存成功|你还有上次未发布的视频/.test(txt)
+    : /发布成功|作品发布成功|作品已提交/.test(txt);
+
+  if (state?.apiOk === true || leftEditor || successToast) {
+    return { done: true, failed: false, error: '' };
+  }
+  return { done: false, failed: false, error: '' };
+}
+
+/**
+ * 在主文档和 iframe 中等待 `<input type="file">` 挂载完成（彻底消除 SPA 首屏异步渲染慢导致的偶发找不到控件报错）。
+ */
+async function waitForFileInputAcrossFrames(page, preferAccept = '', { timeoutMs = 20_000, onRetry } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let attempt = 0;
+  while (Date.now() < deadline) {
+    const found = await findFileInputAcrossFrames(page, preferAccept);
+    if (found) return found;
+    attempt += 1;
+    if (onRetry && attempt % 3 === 0) {
+      await onRetry().catch(() => {});
+    }
+    await sleep(800);
+  }
+  return findFileInputAcrossFrames(page, preferAccept);
 }
 
 /**
@@ -988,8 +1237,12 @@ export async function runSocialPublishJob(browser, job, helpers) {
   }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `luckygua_${platform}_${job.id}_`));
-  const context = await createSocialContext(browser, saved);
-  const page = await context.newPage();
+  const context = await createSocialContext(browser, saved, {
+    platform,
+    accountKey,
+    persistent: platform === 'douyin',
+  });
+  const page = context.pages()[0] || (await context.newPage());
 
   try {
     const mediaType = job.media_type === 'images' ? 'images' : 'video';
@@ -1039,112 +1292,255 @@ export async function runSocialPublishJob(browser, job, helpers) {
     const { body: fullBody, tags: cleanTags } = formatPlatformCaption(platform, job.description, job.tags);
     const isDraft = job.publish_mode === 'draft';
 
-    // ── 平台 1：抖音创作者平台 ────────────────────────────────────────────────
+    // ── 平台 1：抖音创作者平台（多信号上传门禁 + 原生 #话题 + 自动切原设备扫码 + API/URL 双重验真）───
     if (platform === 'douyin') {
-      const found = await findFileInputAcrossFrames(page, 'video');
+      const found = await waitForFileInputAcrossFrames(page, 'video', { timeoutMs: 20_000 });
       if (!found) throw new Error('未在抖音发布页找到视频上传控件（页面可能改版或需重新登录）');
 
       await helpers.reportProgress({ status: 'running', step_text: '正在向抖音上传 1080p 视频…' });
       await found.input.setInputFiles(localFiles[0]);
 
-      // 等待抖音跳转至编辑页并完成上传：
-      // 注意！抖音页底常驻静态提示「点击发布后，如作品还在上传中，请勿关闭页面」，严禁用全局 /上传中/ 误判！
+      // 1) 多信号等待抖音跳转编辑页并完成上传（剥离页底常驻静态提示语，杜绝 3 分钟假超时）
       const editorDeadline = Date.now() + 180_000;
       let editorReady = false;
+      let lastWaitReason = '等待抖音视频上传转码';
       while (Date.now() < editorDeadline) {
         if (await helpers.isCancelled()) throw new Error('任务已取消');
-        const state = await page
+        const domState = await page
           .evaluate(() => {
+            const bodyText = document.body?.innerText || '';
             const titleEl = document.querySelector('input[placeholder*="填写作品标题"], input[placeholder*="标题"]');
-            const hasTitle = Boolean(titleEl && titleEl.getBoundingClientRect().width > 40);
-            const rawTxt = document.body?.innerText || '';
-            const txtWithoutHint = rawTxt.replace(/点击发布后[，,]如作品还在上传中[^。\n]*/g, '');
-            const hasReupload = /重新上传|更换视频/.test(txtWithoutHint);
-            const pubBtn = [...document.querySelectorAll('button')].find((b) => (b.textContent || '').trim() === '发布');
-            const pubEnabled = Boolean(pubBtn && !pubBtn.disabled);
-            const stillUploading = /取消上传|正在上传视频|视频上传中/.test(txtWithoutHint);
-            return { hasTitle, hasReupload, pubEnabled, stillUploading };
+            const descEl = document.querySelector('.zone-container, [contenteditable="true"]');
+            const vis = (el) => {
+              if (!el) return false;
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            };
+            const videoEl = document.querySelector('video');
+            const videoLoaded = Boolean(
+              videoEl &&
+                ((videoEl.readyState || 0) >= 1 ||
+                  Number(videoEl.duration || 0) > 0 ||
+                  /^(https?:|blob:)/i.test(videoEl.currentSrc || videoEl.src || '')),
+            );
+            const pubBtn = [...document.querySelectorAll('button')].find(
+              (b) => (b.textContent || '').trim() === '发布' && vis(b),
+            );
+            const pubEnabled = Boolean(
+              pubBtn &&
+                !pubBtn.disabled &&
+                pubBtn.getAttribute('aria-disabled') !== 'true' &&
+                !/disabled/i.test(String(pubBtn.className || '')),
+            );
+            return {
+              bodyText,
+              hasTitle: vis(titleEl),
+              hasDesc: vis(descEl),
+              hasReupload: /重新上传|更换视频/.test(bodyText),
+              videoLoaded,
+              pubEnabled,
+            };
           })
-          .catch(() => ({ hasTitle: false, hasReupload: false, pubEnabled: false, stillUploading: true }));
-        if (state.hasTitle && (state.hasReupload || state.pubEnabled) && !state.stillUploading) {
+          .catch(() => ({ bodyText: '', hasTitle: false, hasDesc: false, hasReupload: false, videoLoaded: false, pubEnabled: false }));
+
+        const evalRes = evaluateDouyinEditorReadiness(domState);
+        if (evalRes.failed) {
+          throw new Error(`抖音视频上传校验未通过：${evalRes.reason}`);
+        }
+        if (evalRes.ready) {
           editorReady = true;
           break;
         }
-        await sleep(2000);
+        if (evalRes.reason) lastWaitReason = evalRes.reason;
+        await sleep(1800);
       }
-      if (!editorReady) throw new Error('等待抖音视频上传转码超时（3 分钟）');
+      if (!editorReady) throw new Error(`等待抖音视频上传转码超时（3 分钟 · 最后状态：${lastWaitReason}）`);
 
-      // 关掉「视频预览功能 — 我知道了」新手引导气泡
-      await clickInViewportExactText(page, '我知道了', 'button, span, div');
-      await sleep(400);
+      // 2) 自动关闭抖音「视频预览功能 — 我知道了」等新手引导气泡，避免遮挡交互
+      for (let i = 0; i < 3; i += 1) {
+        const dismissed = await clickFirstVisible(page, [
+          'button:has-text("我知道了")',
+          { text: '我知道了', exact: true },
+          'button:has-text("跳过")',
+        ]);
+        if (!dismissed) break;
+        await sleep(350);
+      }
 
-      await helpers.reportProgress({ status: 'running', step_text: '视频上传完成，正在自动填写抖音标题与话题文案…' });
+      // 3) 填写标题 + 简介 + 原生 #话题 标签，并回读验真（绝不静默发空文案）
+      await helpers.reportProgress({ status: 'running', step_text: '视频上传完成，正在自动填写抖音标题与原生话题标签…' });
       const titleInput = page.locator('input[placeholder*="填写作品标题"], input[placeholder*="标题"]').first();
-      if (await titleInput.isVisible().catch(() => false)) {
-        await titleInput.fill(titleText).catch(() => {});
+      if (!(await titleInput.isVisible().catch(() => false))) {
+        throw new Error('抖音发布页未找到标题输入框');
       }
+      await titleInput.click();
+      await titleInput.fill(titleText);
+      let actualTitle = await titleInput.inputValue().catch(() => '');
+      if (!actualTitle.trim()) {
+        await titleInput.click();
+        await page.keyboard.press('Meta+A').catch(() => {});
+        await page.keyboard.insertText(titleText);
+        actualTitle = await titleInput.inputValue().catch(() => '');
+      }
+      if (!actualTitle.trim()) {
+        throw new Error('抖音作品标题写入失败（回读为空）');
+      }
+
+      const { body: dyBody, nativeTags: dyTags } = splitDouyinCaptionAndTags(job.description, cleanTags, 5);
       const descEditor = page.locator('.zone-container, [contenteditable="true"]').first();
       if (await descEditor.isVisible().catch(() => false)) {
-        await descEditor.click().catch(() => {});
-        await page.keyboard.insertText(fullBody).catch(() => {});
+        await descEditor.click();
+        await sleep(200);
+        if (dyBody) {
+          await page.keyboard.insertText(dyBody);
+        }
+        if (dyTags.length > 0) {
+          if (dyBody) await page.keyboard.press('Enter');
+          for (const tag of dyTags) {
+            await page.keyboard.insertText(`#${tag}`);
+            await sleep(400);
+            await page.keyboard.press('Space');
+            await sleep(220);
+          }
+        }
+        // 关闭可能展开的话题联想浮层，避免挡住底部主按钮
+        await page.keyboard.press('Escape').catch(() => {});
+        await page.getByText('基础信息', { exact: true }).first().click().catch(() => {});
+        await sleep(400);
+        const actualDesc = await descEditor.evaluate((el) => (el.innerText || '').trim()).catch(() => '');
+        if ((dyBody || dyTags.length > 0) && !actualDesc) {
+          throw new Error('抖音作品简介/话题写入失败（回读为空）');
+        }
       }
-      await sleep(1800);
 
-      // 精准定位底部主「发布」按钮（绝不误点左侧导航栏「作品发布」）
-      const exactPublishBtn = page.getByRole('button', { name: '发布', exact: true }).first();
-      const actionBtn = isDraft
-        ? page.locator('button:has-text("暂存离开"), button:has-text("存草稿")').first()
-        : (await exactPublishBtn.isVisible().catch(() => false))
-          ? exactPublishBtn
-          : page.locator('button:has-text("发布")').filter({ hasNotText: '作品发布' }).last();
-      if (!(await actionBtn.isVisible().catch(() => false))) {
-        throw new Error(`未找到抖音「${isDraft ? '存草稿' : '发布'}」按钮`);
+      // 4) 轻等视频首帧解码（最多 5 秒，确保默认封面帧就绪）
+      const previewDeadline = Date.now() + 5000;
+      while (Date.now() < previewDeadline) {
+        const readyState = await page.evaluate(() => document.querySelector('video')?.readyState || 0).catch(() => 0);
+        if (readyState >= 2) break;
+        await sleep(500);
       }
-      await actionBtn.scrollIntoViewIfNeeded().catch(() => {});
-      await sleep(400);
-      await actionBtn.click();
-      await sleep(3000);
-      await waitIfSecurityPrompt(platform, page, helpers);
 
-      // 严格校验抖音提交结果（最长等 15 秒离开 /post/video 或出现发布成功提示）
-      if (!isDraft) {
-        const submitDeadline = Date.now() + 15_000;
+      // 5) 监听抖音真实发布/存草稿接口回执，做到 100% 闭环验真（杜绝把左侧栏「内容管理」误判为成功）
+      let dyApiOk = false;
+      let dyApiError = '';
+      const onDyResp = async (res) => {
+        if (res.request().method() !== 'POST') return;
+        const u = res.url();
+        if (!/\/(?:web\/api\/media\/aweme\/create|aweme\/v1\/web\/create|creator.*\/(?:item\/create|publish|draft\/save))/i.test(u)) {
+          return;
+        }
+        try {
+          const j = await res.json();
+          const code = j?.status_code ?? j?.code;
+          if (code === 0 || j?.success === true) {
+            dyApiOk = true;
+          } else if (j?.status_msg || j?.message || j?.msg) {
+            const msg = String(j.status_msg || j.message || j.msg);
+            // 若接口返回需安全验证（弹窗已接管），交由 waitIfSecurityPrompt 处理，不提前报错
+            if (!/验证|风控|verify|captcha/i.test(msg)) {
+              dyApiError = msg;
+            }
+          }
+        } catch {
+          // ignore non-json response
+        }
+      };
+      page.on('response', onDyResp);
+
+      try {
+        // 精准定位底部主「发布」或「暂存离开」按钮（绝不误点左侧导航栏「作品发布」）
+        const exactPublishBtn = page.getByRole('button', { name: '发布', exact: true }).first();
+        const actionBtn = isDraft
+          ? page.locator('button:has-text("暂存离开"), button:has-text("存草稿")').first()
+          : (await exactPublishBtn.isVisible().catch(() => false))
+            ? exactPublishBtn
+            : page.locator('button:has-text("发布")').filter({ hasNotText: '作品发布' }).last();
+        if (!(await actionBtn.isVisible().catch(() => false))) {
+          throw new Error(`未找到抖音「${isDraft ? '暂存离开/存草稿' : '发布'}」按钮`);
+        }
+        await actionBtn.scrollIntoViewIfNeeded().catch(() => {});
+        await sleep(300);
+        await helpers.reportProgress({
+          status: 'running',
+          step_text: isDraft ? '正在保存抖音草稿并核验回执…' : '正在提交抖音作品发布并核验结果…',
+        });
+        await actionBtn.click();
+        await sleep(1800);
+
+        // 若弹出二次确认弹窗，安全确认
+        if (isDraft) {
+          await clickFirstVisible(page, [
+            '.semi-modal button:has-text("确定")',
+            '.semi-modal button:has-text("保存")',
+            'button:has-text("确认离开")',
+            'button:has-text("保存草稿")',
+          ]);
+        } else {
+          await clickFirstVisible(page, [
+            '.semi-modal button:has-text("继续发布")',
+            '.semi-modal button:has-text("确认发布")',
+            'button:has-text("仍要发布")',
+          ]);
+        }
+
+        // 若触发抖音安全验证（含短信验证弹窗），自动切「使用原设备扫码」推送高清二维码，超时必 Fail-Closed
+        await waitIfSecurityPrompt(platform, page, helpers);
+
+        // 6) 严格发布/存草稿后验真（最多 25 秒）：只认 API 成功回执、真实离开 /content/post/ 或显式成功 Toast
+        const submitDeadline = Date.now() + 25_000;
         let confirmed = false;
         while (Date.now() < submitDeadline) {
-          const curUrl = page.url();
-          const hasSuccess = await page
-            .evaluate(() => /发布成功|作品管理|内容管理/.test(document.body?.innerText || ''))
-            .catch(() => false);
-          if (!curUrl.includes('/content/post/') || hasSuccess) {
+          const postState = await page
+            .evaluate(() => ({
+              url: location.href,
+              bodyText: document.body?.innerText || '',
+            }))
+            .catch(() => ({ url: page.url(), bodyText: '' }));
+          const check = evaluateDouyinPostSubmit(
+            { ...postState, apiOk: dyApiOk, apiError: dyApiError },
+            { isDraft },
+          );
+          if (check.needsSecurity) {
+            await waitIfSecurityPrompt(platform, page, helpers);
+            continue;
+          }
+          if (check.failed) {
+            throw new Error(`抖音发布页校验拦阻：${check.error}`);
+          }
+          if (check.done) {
             confirmed = true;
             break;
           }
-          await waitIfSecurityPrompt(platform, page, helpers);
           await sleep(1500);
         }
         if (!confirmed) {
-          const errHint = await page
-            .evaluate(() => {
-              const m = (document.body?.innerText || '').match(/(标题[^。\n]{0,20}超过|请填写[^。\n]{0,16}|封面[^。\n]{0,16}|发布失败[^。\n]{0,30})/);
-              return m ? m[1] : '';
-            })
-            .catch(() => '');
-          throw new Error(`抖音点击发布后未确认跳转成功${errHint ? `（${errHint}）` : '，请查看现场截图核实'}`);
+          throw new Error(
+            `已点击抖音「${isDraft ? '暂存离开' : '发布'}」，但 25 秒内未检测到页面跳转或成功回执（可能触发风控、弹窗拦截或必填项校验），请查看现场截图`,
+          );
         }
+      } finally {
+        page.off('response', onDyResp);
       }
     }
 
     // ── 平台 2：小红书创作服务平台（支持视频 + 4 图精排图文 + 闭影 <xhs-publish-btn>）───
     if (platform === 'xiaohongshu') {
-      if (mediaType === 'images') {
-        const switchedImg = await clickInViewportExactText(page, '上传图文');
-        if (switchedImg) await sleep(1800);
-      } else {
-        await clickInViewportExactText(page, '上传视频');
-        await sleep(800);
-      }
-      const found = await findFileInputAcrossFrames(page, mediaType === 'images' ? 'image' : 'video');
-      if (!found) throw new Error('未在小红书发布页找到上传控件');
+      const switchXhsTab = async () => {
+        if (mediaType === 'images') {
+          const switchedImg = await clickInViewportExactText(page, '上传图文');
+          if (switchedImg) await sleep(1200);
+        } else {
+          await clickInViewportExactText(page, '上传视频');
+          await sleep(800);
+        }
+      };
+      await switchXhsTab();
+      const found = await waitForFileInputAcrossFrames(page, mediaType === 'images' ? 'image' : 'video', {
+        timeoutMs: 20_000,
+        onRetry: switchXhsTab,
+      });
+      if (!found) throw new Error('未在小红书发布页找到上传控件（等待 20 秒未挂载，请检查登录态或页面改版）');
 
       await helpers.reportProgress({
         status: 'running',
@@ -1319,8 +1715,8 @@ export async function runSocialPublishJob(browser, job, helpers) {
 
     // ── 平台 3：B 站创作中心 ──────────────────────────────────────────────────
     if (platform === 'bilibili') {
-      const found = await findFileInputAcrossFrames(page, 'video');
-      if (!found) throw new Error('未在 B 站投稿页找到视频上传控件');
+      const found = await waitForFileInputAcrossFrames(page, 'video', { timeoutMs: 20_000 });
+      if (!found) throw new Error('未在 B 站投稿页找到视频上传控件（等待 20 秒未挂载）');
       const targetFrame = found.frame;
 
       await helpers.reportProgress({ status: 'running', step_text: '正在向 B 站创作中心上传 1080p 视频…' });
@@ -1369,9 +1765,30 @@ export async function runSocialPublishJob(browser, job, helpers) {
         throw new Error(`未找到 B 站「${isDraft ? '存草稿' : '立即投稿'}」按钮`);
       }
       await actionBtn.click();
-      await sleep(3000);
+      await sleep(2500);
       await waitIfSecurityPrompt(platform, page, helpers);
-      await sleep(3000);
+
+      // B 站投稿后回执验真（防缺分区/缺标签/标题超限被静默忽略）
+      const biliDeadline = Date.now() + 20_000;
+      let biliDone = false;
+      while (Date.now() < biliDeadline) {
+        const st = await targetFrame
+          .evaluate(() => ({ url: location.href, txt: document.body?.innerText || '' }))
+          .catch(() => ({ url: page.url(), txt: '' }));
+        const errM = st.txt.match(/(请选择[^。\n]{0,16}|请填写标题|请添加标签|投稿失败[^。\n]{0,24}|标题不能超过[^。\n]{0,16})/);
+        if (errM) throw new Error(`B 站投稿页校验拦阻：${errM[1]}`);
+        if (
+          /稿件投递成功|投稿成功|草稿已保存|保存草稿成功/.test(st.txt) ||
+          (st.url.includes('member.bilibili.com') && !st.url.includes('/upload/video'))
+        ) {
+          biliDone = true;
+          break;
+        }
+        await sleep(1500);
+      }
+      if (!biliDone) {
+        throw new Error(`已点击 B 站「${isDraft ? '存草稿' : '立即投稿'}」，但未检测到投稿成功回执，请查看现场截图`);
+      }
     }
 
     // 保存最新 Cookie + 截全屏回执图

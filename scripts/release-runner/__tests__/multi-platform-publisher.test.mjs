@@ -9,10 +9,13 @@ import {
   cleanSocialAccountKey,
   clickFirstVisible,
   computeXhsPublishBtnClickPoint,
+  evaluateDouyinEditorReadiness,
+  evaluateDouyinPostSubmit,
   formatPlatformCaption,
   matchesFileInputAccept,
   normalizePublisherPlatform,
   sanitizePlatformTitle,
+  splitDouyinCaptionAndTags,
   summarizeSocialCookieTtl,
 } from '../multi-platform-publisher.mjs';
 
@@ -128,4 +131,108 @@ test('computeXhsPublishBtnClickPoint targets red Publish pill and white Draft pi
   assert.deepEqual(computeXhsPublishBtnClickPoint(rect, { isDraft: false, hasSaveDraft: true }), { x: 742, y: 855 });
   assert.deepEqual(computeXhsPublishBtnClickPoint(rect, { isDraft: true, hasSaveDraft: true }), { x: 600, y: 855 });
   assert.deepEqual(computeXhsPublishBtnClickPoint(rect, { isDraft: false, hasSaveDraft: false }), { x: 671, y: 855 });
+});
+
+test('evaluateDouyinEditorReadiness ignores static footer disclaimer "如作品还在上传中" while blocking active upload & errors', () => {
+  const realPageTextWithStaticDisclaimer =
+    '基础信息 填写作品标题 暂存离开 发布 点击发布后，如作品还在上传中，请勿关闭页面，等待上传发布完成。 添加音乐 重新上传 快速检测 检测中5%';
+  const ready = evaluateDouyinEditorReadiness({
+    bodyText: realPageTextWithStaticDisclaimer,
+    hasTitle: true,
+    hasDesc: true,
+    hasReupload: true,
+    videoLoaded: true,
+    pubEnabled: true,
+  });
+  assert.equal(ready.ready, true);
+  assert.equal(ready.failed, false);
+
+  const stillUploading = evaluateDouyinEditorReadiness({
+    bodyText: '正在上传 45% 取消上传 点击发布后，如作品还在上传中，请勿关闭页面，等待上传发布完成。',
+    hasTitle: true,
+    hasDesc: true,
+    hasReupload: false,
+    videoLoaded: false,
+    pubEnabled: false,
+  });
+  assert.equal(stillUploading.ready, false);
+  assert.equal(stillUploading.failed, false);
+
+  const uploadFailed = evaluateDouyinEditorReadiness({
+    bodyText: '视频上传失败，请检查网络后重试',
+    hasTitle: false,
+    hasDesc: false,
+    hasReupload: false,
+    videoLoaded: false,
+    pubEnabled: false,
+  });
+  assert.equal(uploadFailed.ready, false);
+  assert.equal(uploadFailed.failed, true);
+});
+
+test('evaluateDouyinPostSubmit never mistakes left-sidebar "内容管理" for success and flags security modal / validation errors', () => {
+  // 左侧导航栏常驻「内容管理」绝不能误判为发布成功！
+  const sidebarTrap = evaluateDouyinPostSubmit(
+    {
+      url: 'https://creator.douyin.com/creator-micro/content/post/video?enter_from=publish_page',
+      bodyText: '作品发布 首页 内容管理 数据中心 基础信息 填写作品标题 发布 暂存离开',
+    },
+    { isDraft: false },
+  );
+  assert.equal(sidebarTrap.done, false);
+  assert.equal(sidebarTrap.failed, false);
+
+  // 弹出短信/扫码验证弹窗必须触发 needsSecurity
+  const smsModal = evaluateDouyinPostSubmit(
+    {
+      url: 'https://creator.douyin.com/creator-micro/content/post/video',
+      bodyText: '内容管理 接收短信验证码 获取验证码 使用原设备扫码',
+    },
+    { isDraft: false },
+  );
+  assert.equal(smsModal.done, false);
+  assert.equal(smsModal.needsSecurity, true);
+
+  // 真正离开编辑页到作品管理页才算发布成功
+  assert.equal(
+    evaluateDouyinPostSubmit({ url: 'https://creator.douyin.com/creator-micro/content/manage', bodyText: '内容管理' }, { isDraft: false }).done,
+    true,
+  );
+  // 草稿暂存离开后会跳回 /content/upload 并提示「你还有上次未发布的视频」（但非草稿发布绝不认 /content/upload）
+  assert.equal(
+    evaluateDouyinPostSubmit(
+      { url: 'https://creator.douyin.com/creator-micro/content/upload', bodyText: '你还有上次未发布的视频，是否继续编辑？ 点击上传' },
+      { isDraft: true },
+    ).done,
+    true,
+  );
+  assert.equal(
+    evaluateDouyinPostSubmit(
+      { url: 'https://creator.douyin.com/creator-micro/content/upload', bodyText: '你还有上次未发布的视频，是否继续编辑？ 点击上传' },
+      { isDraft: false },
+    ).done,
+    false,
+  );
+  // API 返回成功回执也算确认
+  assert.equal(
+    evaluateDouyinPostSubmit({ url: 'https://creator.douyin.com/creator-micro/content/post/video', bodyText: '', apiOk: true }, { isDraft: false }).done,
+    true,
+  );
+  // 校验拦阻报错
+  const blocked = evaluateDouyinPostSubmit(
+    { url: 'https://creator.douyin.com/creator-micro/content/post/video', bodyText: '内容管理 请先设置封面后再发布' },
+    { isDraft: false },
+  );
+  assert.equal(blocked.failed, true);
+  assert.match(blocked.error, /请先设置封面/);
+});
+
+test('splitDouyinCaptionAndTags extracts trailing hashtag lines and deduplicates up to 5 native tags', () => {
+  const res = splitDouyinCaptionAndTags(
+    '高俅堵门？满星武松一拳清屏！\n\n#宋江别慌张 #肉鸽塔防',
+    ['#宋江别慌张', '小游戏推荐', '摸鱼神器', '解压游戏', '额外第6个'],
+    5,
+  );
+  assert.equal(res.body, '高俅堵门？满星武松一拳清屏！');
+  assert.deepEqual(res.nativeTags, ['宋江别慌张', '肉鸽塔防', '小游戏推荐', '摸鱼神器', '解压游戏']);
 });
