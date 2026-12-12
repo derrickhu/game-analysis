@@ -2257,6 +2257,15 @@ async function isWxChannelsJobCancelled(jobId) {
   }
 }
 
+async function consumeWxChannelsVerifyCommand(jobId) {
+  try {
+    const res = await apiReq('POST', `/api/publishing/channels/runner/jobs/${jobId}/consume-verify`, {});
+    return res?.command || null;
+  } catch {
+    return null;
+  }
+}
+
 async function pollWxChannelsBackground({ verbose = false } = {}) {
   if (wxChannelsPolling) return [];
   wxChannelsPolling = true;
@@ -2311,6 +2320,7 @@ async function processWxChannelsJob(job) {
   const helpers = {
     reportProgress: (patch) => reportWxChannelsProgress(job.id, patch),
     isCancelled: () => isWxChannelsJobCancelled(job.id),
+    consumeVerifyCommand: () => consumeWxChannelsVerifyCommand(job.id),
     pushAccountSync: pushWxChannelsAccountSync,
   };
   try {

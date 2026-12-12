@@ -910,29 +910,136 @@ export async function runSocialAccountJob(browser, job, helpers) {
  *   2. 严禁超时后静默 return 放行给后续「发布成功」假阳性：超时仍停留在验证弹窗时必须 Fail-Closed 抛出明确错误！
  */
 const SECURITY_PROMPT_REGEX =
-  /接收短信验证码|使用原设备扫码|安全验证|扫码验证|手机验证|短信验证|身份验证|请完成验证|请使用抖音.*扫/;
+  /请完成短信验证|接收短信验证码|使用原设备扫码|安全验证|扫码验证|手机验证|短信验证|身份验证|请完成验证|请使用抖音.*扫/;
 
-async function waitIfSecurityPrompt(platform, page, helpers) {
-  const meta = SOCIAL_PLATFORMS[platform];
-  const detectSecurity = async () =>
-    page
+async function detectSecurityAcrossFrames(page) {
+  const frames = [page.mainFrame(), ...page.frames()];
+  const seen = new Set();
+  for (const frame of frames) {
+    if (seen.has(frame)) continue;
+    seen.add(frame);
+    const st = await frame
       .evaluate((reSrc) => {
         const txt = document.body?.innerText || '';
-        const matched = new RegExp(reSrc).test(txt);
+        const hasVerifyDom = Boolean(
+          document.querySelector('.base-verify.sms-verify, .base-verify.risk-captcha, .sms-verify, [class*="sms-verify"]'),
+        );
+        const matched = hasVerifyDom || new RegExp(reSrc).test(txt);
         const hasSmsToggle = /使用原设备扫码/.test(txt);
-        const hasSmsModal = /接收短信验证码|获取验证码/.test(txt);
+        const hasSmsModal =
+          hasVerifyDom || /请完成短信验证|接收短信验证码|获取验证码|请输入验证码/.test(txt);
         return { matched, hasSmsToggle, hasSmsModal };
       }, SECURITY_PROMPT_REGEX.source)
       .catch(() => ({ matched: false, hasSmsToggle: false, hasSmsModal: false }));
+    if (st.matched) {
+      return { ...st, frame };
+    }
+  }
+  return { matched: false, hasSmsToggle: false, hasSmsModal: false, frame: page.mainFrame() };
+}
 
-  let state = await detectSecurity();
+/**
+ * 将老板通过 GameOS 弹窗提交的短信指令（「发送验证码」或「填入 6 位验证码并确定」）执行到官方验证弹窗中。
+ */
+async function executeSmsVerifyCommand(frame, page, cmd) {
+  if (!cmd) return { acted: false, message: '' };
+  if (cmd.action === 'send_sms') {
+    const clicked = await clickFirstVisible(frame, [
+      '.sms-verify button:has-text("获取验证码")',
+      '.sms-verify div:has-text("获取验证码")',
+      '.sms-verify span:has-text("获取验证码")',
+      '.base-verify button:has-text("获取验证码")',
+      'button:has-text("获取验证码")',
+      'span:has-text("获取验证码")',
+      'div:has-text("获取验证码")',
+      { text: '获取验证码', exact: true },
+    ]);
+    await sleep(1200);
+    return {
+      acted: true,
+      message: clicked
+        ? '📩 已点击官方「获取验证码」，请查收手机短信并在下方输入 6 位验证码'
+        : '⚠️ 未找到可点击的「获取验证码」按钮（可能正在 60 秒倒计时中），请直接输入收到的验证码',
+    };
+  }
+
+  if (cmd.action === 'submit_code' && cmd.code) {
+    const code = String(cmd.code).trim();
+    // 兼容 B 站 6 格拆分输入框 & 抖音单框输入框
+    const filled = await frame
+      .evaluate((digits) => {
+        const root =
+          document.querySelector('.base-verify.sms-verify, .base-verify.risk-captcha, .sms-verify') ||
+          document.body;
+        const visInputs = [...root.querySelectorAll('input')].filter((el) => {
+          if (el.type === 'hidden' || el.type === 'checkbox' || el.type === 'radio') return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 8 && r.height > 10;
+        });
+        if (!visInputs.length) return { mode: 'none', count: 0 };
+        if (visInputs.length >= digits.length && visInputs.length <= 8) {
+          return { mode: 'multi', count: visInputs.length };
+        }
+        const target =
+          visInputs.find((i) => /验证码/.test(i.getAttribute('placeholder') || '')) || visInputs[0];
+        target.focus();
+        return { mode: 'single', count: visInputs.length };
+      }, code)
+      .catch(() => ({ mode: 'none', count: 0 }));
+
+    const rootLoc = frame.locator('.base-verify.sms-verify, .base-verify.risk-captcha, .sms-verify').first();
+    const hasRoot = await rootLoc.isVisible().catch(() => false);
+    const scope = hasRoot ? rootLoc : frame;
+
+    if (filled.mode === 'multi') {
+      const inputs = scope.locator('input:not([type="hidden"])');
+      for (let i = 0; i < code.length; i += 1) {
+        const box = inputs.nth(i);
+        await box.click({ force: true }).catch(() => {});
+        await box.fill(code[i]).catch(async () => {
+          await page.keyboard.type(code[i], { delay: 40 }).catch(() => {});
+        });
+      }
+    } else {
+      const single = scope.locator('input[placeholder*="验证码"], input[type="tel"], input[type="text"], input:not([type="hidden"])').first();
+      if (await single.isVisible().catch(() => false)) {
+        await single.click({ force: true }).catch(() => {});
+        await page.keyboard.press('Meta+A').catch(() => {});
+        await page.keyboard.press('Backspace').catch(() => {});
+        await page.keyboard.type(code, { delay: 55 }).catch(() => {});
+      } else {
+        // 某些 6 格组件用隐藏 input + div 格监听键盘事件，点击弹窗中央后直接键入
+        if (hasRoot) await rootLoc.click().catch(() => {});
+        await page.keyboard.type(code, { delay: 65 }).catch(() => {});
+      }
+    }
+
+    await sleep(600);
+    await clickFirstVisible(scope, [
+      'button:has-text("确定")',
+      'button:has-text("验证")',
+      'button:has-text("确认")',
+      'div:has-text("确定")',
+      'span:has-text("确定")',
+      { text: '确定', exact: true },
+      { text: '验证', exact: true },
+    ]);
+    await sleep(2200);
+    return { acted: true, message: '⏳ 已提交手机短信验证码，正在等待官方校验放行…' };
+  }
+  return { acted: false, message: '' };
+}
+
+async function waitIfSecurityPrompt(platform, page, helpers) {
+  const meta = SOCIAL_PLATFORMS[platform];
+  let state = await detectSecurityAcrossFrames(page);
   if (!state.matched) return false;
 
   // 抖音若默认落在「接收短信验证码」弹窗且提供「使用原设备扫码」，先切到官方扫码二维码，方便远程 1 秒扫码放行
   let switchedToQr = false;
   const trySwitchToQr = async () => {
     if (platform !== 'douyin' || switchedToQr) return false;
-    const clicked = await clickFirstVisible(page, [
+    const clicked = await clickFirstVisible(state.frame || page, [
       { text: '使用原设备扫码', exact: true },
       'span:has-text("使用原设备扫码")',
       'a:has-text("使用原设备扫码")',
@@ -950,11 +1057,12 @@ async function waitIfSecurityPrompt(platform, page, helpers) {
     await trySwitchToQr();
   }
 
-  const deadline = Date.now() + 180_000;
+  const deadline = Date.now() + 240_000;
   let lastShot = 0;
+  let customNotice = '';
   while (Date.now() < deadline) {
     if (await helpers.isCancelled()) throw new Error('任务已取消');
-    state = await detectSecurity();
+    state = await detectSecurityAcrossFrames(page);
     if (!state.matched) {
       await helpers
         .reportProgress({
@@ -972,8 +1080,21 @@ async function waitIfSecurityPrompt(platform, page, helpers) {
       await trySwitchToQr();
     }
 
+    // 接收并执行老板在 GameOS 弹窗点「发送短信验证码」或输入 6 位验证码的指令
+    if (typeof helpers.consumeVerifyCommand === 'function') {
+      const cmd = await helpers.consumeVerifyCommand().catch(() => null);
+      if (cmd) {
+        const res = await executeSmsVerifyCommand(state.frame || page, page, cmd);
+        if (res.acted) {
+          customNotice = res.message;
+          lastShot = 0; // 立即刷新最新现场截图给老板看结果
+          continue;
+        }
+      }
+    }
+
     // 二维码过期时自动点刷新
-    const refreshed = await clickFirstVisible(page, [
+    const refreshed = await clickFirstVisible(state.frame || page, [
       { text: '刷新二维码' },
       { text: '点击刷新' },
       { text: '二维码已失效' },
@@ -984,26 +1105,29 @@ async function waitIfSecurityPrompt(platform, page, helpers) {
       lastShot = 0;
     }
 
-    if (Date.now() - lastShot >= 6500) {
+    if (Date.now() - lastShot >= 6000) {
       lastShot = Date.now();
       const qrDetail = await capturePlatformQrDetail(platform, page);
       const imgData = qrDetail.isRealQr ? qrDetail.dataUrl : await screenshotDataUrl(page, { quality: 78 });
-      const isQrMode = qrDetail.isRealQr || !state.hasSmsModal;
+      const isQrMode = qrDetail.isRealQr && !state.hasSmsModal;
       await helpers.reportProgress({
         status: 'awaiting_scan',
-        step_text: isQrMode
-          ? `${meta.label}触发发布安全确认，请用手机【${meta.scanAppName}】扫码确认`
-          : `${meta.label}触发短信安全验证，请确认是否可切换扫码或在创作者后台完成验证`,
+        step_text:
+          customNotice ||
+          (isQrMode
+            ? `${meta.label}触发发布安全确认，请用手机【${meta.scanAppName}】扫码确认`
+            : `${meta.label}触发手机短信验证，请在下方点击「获取验证码」并输入 6 位验证码放行`),
         scan_hint: isQrMode
           ? `请打开原设备【${meta.scanAppName}】扫一扫下方官方确认二维码（确认后将自动完成发布并记住设备信任态）`
-          : `抖音当前展示短信验证码弹窗（未提供扫码入口），请在原设备或抖音创作者后台完成一次验证`,
+          : `[SMS] ${meta.label}官方弹出短信验证，请点下方「📩 获取短信验证码」，收到手机短信后输入 6 位验证码提交即可继续自动发布`,
         qr_image_data_url: imgData,
       });
+      customNotice = '';
     }
-    await sleep(2200);
+    await sleep(1500);
   }
 
-  throw new Error(`等待${meta.label}发布安全验证超时（3 分钟），作品尚未发布，请重试并用【${meta.scanAppName}】确认`);
+  throw new Error(`等待${meta.label}发布安全验证超时（4 分钟），作品尚未发布，请重试并完成验证`);
 }
 
 /**
@@ -1750,23 +1874,58 @@ export async function runSocialPublishJob(browser, job, helpers) {
           await targetFrame.page().keyboard.press('Enter').catch(() => {});
           await sleep(250);
         }
+        // 明确失焦并关闭标签联想层，绝不让后续简介文本误填进标签栏
+        await tagInput.blur().catch(() => {});
+        await targetFrame.page().keyboard.press('Escape').catch(() => {});
+        await sleep(300);
       }
-      const descBox = targetFrame.locator('.ql-editor, [contenteditable="true"], textarea[placeholder*="简介"]').first();
-      if (await descBox.isVisible().catch(() => false)) {
-        await descBox.click().catch(() => {});
+
+      // 精准定位 B 站「简介」Quill 编辑器（先滚动进视口再点击聚焦，彻底修复此前简介写进标签栏的 Bug）
+      const descBox = targetFrame
+        .locator('.ql-editor[data-placeholder*="填写更全面"], .ql-container .ql-editor, .ql-editor')
+        .first();
+      if ((await descBox.count().catch(() => 0)) > 0) {
+        await descBox.scrollIntoViewIfNeeded().catch(() => {});
+        await sleep(300);
+        await descBox.click({ timeout: 5000 }).catch(async () => {
+          await descBox.evaluate((el) => el.focus()).catch(() => {});
+        });
+        await sleep(200);
         await targetFrame.page().keyboard.insertText(fullBody).catch(() => {});
       }
-      await sleep(1500);
+      await sleep(1200);
+
+      // 若此时已经弹出 B 站短信安全验证（.base-verify.sms-verify），先移交老板完成短信验证放行
+      await waitIfSecurityPrompt(platform, page, helpers);
 
       const actionBtn = isDraft
         ? targetFrame.locator('span:has-text("存草稿"), button:has-text("存草稿")').first()
-        : targetFrame.locator('span:has-text("立即投稿"), button:has-text("立即投稿")').first();
+        : targetFrame.locator('span.submit-add, span:has-text("立即投稿"), button:has-text("立即投稿")').first();
       if (!(await actionBtn.isVisible().catch(() => false))) {
         throw new Error(`未找到 B 站「${isDraft ? '存草稿' : '立即投稿'}」按钮`);
       }
-      await actionBtn.click();
-      await sleep(2500);
-      await waitIfSecurityPrompt(platform, page, helpers);
+      await actionBtn.scrollIntoViewIfNeeded().catch(() => {});
+      await sleep(300);
+      try {
+        await actionBtn.click({ timeout: 10_000 });
+      } catch (clickErr) {
+        // 若点击瞬间被 B 站官方「请完成短信验证」遮罩拦住，立即切入人机短信验证放行（绝不 30s 死等报错）
+        const sec = await detectSecurityAcrossFrames(page);
+        if (!sec.matched) throw clickErr;
+      }
+      await sleep(2200);
+      const passedSecurity = await waitIfSecurityPrompt(platform, page, helpers);
+      if (passedSecurity) {
+        await sleep(2000);
+        // 短信验证通过后，若 B 站未自动完成投稿且仍停在投稿页，补点一次「立即投稿」
+        const stillOnForm = await targetFrame
+          .evaluate(() => /立即投稿/.test(document.body?.innerText || '') && !/稿件投递成功|投稿成功/.test(document.body?.innerText || ''))
+          .catch(() => false);
+        if (stillOnForm && (await actionBtn.isVisible().catch(() => false))) {
+          await actionBtn.click({ timeout: 8000 }).catch(() => {});
+          await sleep(2000);
+        }
+      }
 
       // B 站投稿后回执验真（防缺分区/缺标签/标题超限被静默忽略）
       const biliDeadline = Date.now() + 20_000;

@@ -188,6 +188,12 @@ export async function ensureWxChannelsTables(): Promise<void> {
     await addColumnIfMissing(
       pool,
       'wx_channels_publish_jobs',
+      'verify_command',
+      "VARCHAR(128) NOT NULL DEFAULT '' AFTER scan_hint",
+    );
+    await addColumnIfMissing(
+      pool,
+      'wx_channels_publish_jobs',
       'image_urls_json',
       'TEXT NULL AFTER video_url',
     );
@@ -851,6 +857,63 @@ export interface UpdateWxChannelsJobProgressInput {
   published_feed_id?: string;
   mount_status?: string;
   error_message?: string;
+}
+
+export async function submitWxChannelsVerifyCommand(input: {
+  id: number;
+  action: 'send_sms' | 'submit_code';
+  code?: string;
+}): Promise<{ ok: true; command: string }> {
+  await ensureWxChannelsTables();
+  const existing = await getWxChannelsJob(input.id);
+  if (!existing) throw new Error('发布任务不存在');
+  if (!['awaiting_scan', 'running'].includes(existing.status)) {
+    throw new Error(`当前任务状态为 ${existing.status}，无需提交验证码`);
+  }
+  const pool = await getMysqlPool();
+  const now = Date.now();
+  let cmd = '';
+  if (input.action === 'send_sms') {
+    cmd = `send_sms:${now}`;
+  } else {
+    const cleanCode = String(input.code || '').replace(/\s+/g, '').trim();
+    if (!/^[0-9A-Za-z]{4,8}$/.test(cleanCode)) {
+      throw new Error('请输入 4–8 位有效短信验证码');
+    }
+    cmd = `code:${cleanCode}:${now}`;
+  }
+  await pool.query(
+    `UPDATE wx_channels_publish_jobs SET verify_command = ?, updated_at = ? WHERE id = ?`,
+    [cmd, now, input.id],
+  );
+  return { ok: true, command: input.action };
+}
+
+export async function consumeWxChannelsVerifyCommand(
+  id: number,
+): Promise<{ action: 'send_sms' } | { action: 'submit_code'; code: string } | null> {
+  await ensureWxChannelsTables();
+  const pool = await getMysqlPool();
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT verify_command FROM wx_channels_publish_jobs WHERE id = ? LIMIT 1`,
+    [id],
+  );
+  const raw = String(rows[0]?.verify_command || '').trim();
+  if (!raw) return null;
+  // 立即擦除，绝不在数据库中长期滞留一次性短信验证码
+  await pool.query(
+    `UPDATE wx_channels_publish_jobs SET verify_command = '' WHERE id = ? AND verify_command = ?`,
+    [id, raw],
+  );
+  if (raw.startsWith('send_sms:')) {
+    return { action: 'send_sms' };
+  }
+  if (raw.startsWith('code:')) {
+    const parts = raw.split(':');
+    const code = (parts[1] || '').trim();
+    if (code) return { action: 'submit_code', code };
+  }
+  return null;
 }
 
 export async function updateWxChannelsJobProgress(

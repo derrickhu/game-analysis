@@ -34,10 +34,12 @@ import { recomputeAttribution } from '../metrics/attribution';
 import {
   batchApproveWxChannelsJobs,
   claimNextWxChannelsJob,
+  consumeWxChannelsVerifyCommand,
   createWxChannelsJob,
   getWxChannelsJob,
   getWxChannelsOverview,
   reviewAndDispatchWxChannelsJob,
+  submitWxChannelsVerifyCommand,
   updateWxChannelsJobDraft,
   updateWxChannelsJobProgress,
   upsertWxChannelsAccountSync,
@@ -600,6 +602,39 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
       const body = (request.body || {}) as { runner_id?: string };
       const job = await claimNextWxChannelsJob(String(body.runner_id || ''));
       return { ok: true, job };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/channels/jobs/:id/verify-input', async (request, reply) => {
+    const id = Number((request.params as { id: string }).id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的任务 ID' });
+    }
+    try {
+      const body = (request.body || {}) as { action?: string; code?: string };
+      const action = body.action === 'send_sms' ? 'send_sms' : 'submit_code';
+      return await submitWxChannelsVerifyCommand({ id, action, code: body.code });
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/channels/runner/jobs/:id/consume-verify', async (request, reply) => {
+    const id = Number((request.params as { id: string }).id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的任务 ID' });
+    }
+    try {
+      const command = await consumeWxChannelsVerifyCommand(id);
+      return { ok: true, command };
     } catch (error) {
       return reply.code(400).send({
         ok: false,

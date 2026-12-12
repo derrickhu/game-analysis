@@ -279,6 +279,9 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
   const [activeModalJobId, setActiveModalJobId] = useState<number | null>(null);
   const [activeModalJob, setActiveModalJob] = useState<WxChannelsPublishJobRecord | null>(null);
   const [modalLoading, setModalLoading] = useState(false);
+  const [smsCodeInput, setSmsCodeInput] = useState('');
+  const [smsSending, setSmsSending] = useState(false);
+  const [smsSubmitting, setSmsSubmitting] = useState(false);
 
   // 手动新建发布单弹窗
   const [createOpen, setCreateOpen] = useState(false);
@@ -895,6 +898,41 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
       message.error(err instanceof Error ? err.message : '操作失败');
     } finally {
       setBusyKey(null);
+    }
+  };
+
+  const handleSubmitSmsVerify = async (action: 'send_sms' | 'submit_code') => {
+    if (!activeModalJob) return;
+    if (action === 'submit_code' && !/^[0-9A-Za-z]{4,8}$/.test(smsCodeInput.trim())) {
+      message.warning('请输入手机收到的 6 位短信验证码');
+      return;
+    }
+    if (action === 'send_sms') setSmsSending(true);
+    else setSmsSubmitting(true);
+    try {
+      const res = await fetchJson<{ ok: boolean; error?: string }>(
+        `/api/publishing/channels/jobs/${activeModalJob.id}/verify-input`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action,
+            code: action === 'submit_code' ? smsCodeInput.trim() : undefined,
+          }),
+        },
+      );
+      if (!res.ok) throw new Error(res.error || '指令发送失败');
+      if (action === 'send_sms') {
+        message.success('已通知本机执行器点击「获取验证码」，请查收手机短信！');
+      } else {
+        message.success('验证码已提交给本机执行器，正在自动校验并完成发布…');
+        setSmsCodeInput('');
+      }
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '操作失败');
+    } finally {
+      setSmsSending(false);
+      setSmsSubmitting(false);
     }
   };
 
@@ -2107,37 +2145,95 @@ export function PublishingChannelsAutoPanel({ gameKey }: Props) {
               description={activeModalJob.error_message || activeModalJob.scan_hint || undefined}
             />
 
-            {activeModalJob.status === 'awaiting_scan' && activeModalJob.qr_image_data_url && (
-              <div
-                style={{
-                  textAlign: 'center',
-                  padding: 24,
-                  background: 'rgba(15, 23, 42, 0.88)',
-                  borderRadius: 14,
-                  border: '1px solid rgba(148, 163, 184, 0.35)',
-                }}
-              >
-                <div style={{ marginBottom: 14, fontWeight: 700, fontSize: 16, color: '#f8fafc' }}>
-                  📱 请用【{activeModalPlatformMeta.scanAppName}】扫一扫下方高清官方二维码
-                </div>
-                <img
-                  src={activeModalJob.qr_image_data_url}
-                  alt={`${activeModalPlatformMeta.label}官方二维码`}
+            {activeModalJob.status === 'awaiting_scan' && (() => {
+              const isSmsMode =
+                Boolean(activeModalJob.scan_hint?.includes('[SMS]')) ||
+                /短信验证|获取验证码/.test(`${activeModalJob.step_text || ''} ${activeModalJob.scan_hint || ''}`);
+              if (isSmsMode) {
+                return (
+                  <div
+                    style={{
+                      padding: 18,
+                      background: 'rgba(15, 23, 42, 0.9)',
+                      borderRadius: 14,
+                      border: '1px solid rgba(56, 189, 248, 0.4)',
+                    }}
+                  >
+                    <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                      <div style={{ fontWeight: 700, fontSize: 15, color: '#f8fafc' }}>
+                        📱 {activeModalPlatformMeta.label}手机短信验证放行（只需首次验证一次）
+                      </div>
+                      <Space wrap style={{ width: '100%' }}>
+                        <Button
+                          loading={smsSending}
+                          onClick={() => void handleSubmitSmsVerify('send_sms')}
+                        >
+                          📩 1. 点击发送短信验证码
+                        </Button>
+                        <Input
+                          value={smsCodeInput}
+                          onChange={(e) => setSmsCodeInput(e.target.value)}
+                          onPressEnter={() => void handleSubmitSmsVerify('submit_code')}
+                          maxLength={8}
+                          placeholder="2. 输入手机收到的 6 位验证码"
+                          style={{ width: 220 }}
+                        />
+                        <Button
+                          type="primary"
+                          loading={smsSubmitting}
+                          disabled={!smsCodeInput.trim()}
+                          onClick={() => void handleSubmitSmsVerify('submit_code')}
+                        >
+                          ✅ 3. 提交并继续自动发布
+                        </Button>
+                      </Space>
+                      {activeModalJob.qr_image_data_url && (
+                        <img
+                          src={activeModalJob.qr_image_data_url}
+                          alt={`${activeModalPlatformMeta.label}官方验证弹窗现场`}
+                          style={{
+                            width: '100%',
+                            borderRadius: 10,
+                            border: '1px solid rgba(148, 163, 184, 0.3)',
+                          }}
+                        />
+                      )}
+                    </Space>
+                  </div>
+                );
+              }
+              return activeModalJob.qr_image_data_url ? (
+                <div
                   style={{
-                    width: 260,
-                    height: 260,
-                    objectFit: 'contain',
-                    borderRadius: 12,
-                    padding: 12,
-                    background: '#fff',
-                    boxShadow: '0 8px 24px rgba(0, 0, 0, 0.35)',
+                    textAlign: 'center',
+                    padding: 24,
+                    background: 'rgba(15, 23, 42, 0.88)',
+                    borderRadius: 14,
+                    border: '1px solid rgba(148, 163, 184, 0.35)',
                   }}
-                />
-                <div style={{ marginTop: 14, color: '#cbd5e1', fontSize: 12 }}>
-                  手机扫码并在 App 内点「确认登录」后，本页自动保存登录态并每 10 分钟保活（无需手动刷新）
+                >
+                  <div style={{ marginBottom: 14, fontWeight: 700, fontSize: 16, color: '#f8fafc' }}>
+                    📱 请用【{activeModalPlatformMeta.scanAppName}】扫一扫下方高清官方二维码
+                  </div>
+                  <img
+                    src={activeModalJob.qr_image_data_url}
+                    alt={`${activeModalPlatformMeta.label}官方二维码`}
+                    style={{
+                      width: 260,
+                      height: 260,
+                      objectFit: 'contain',
+                      borderRadius: 12,
+                      padding: 12,
+                      background: '#fff',
+                      boxShadow: '0 8px 24px rgba(0, 0, 0, 0.35)',
+                    }}
+                  />
+                  <div style={{ marginTop: 14, color: '#cbd5e1', fontSize: 12 }}>
+                    手机扫码并在 App 内点「确认登录」后，本页自动保存登录态并每 10 分钟保活（无需手动刷新）
+                  </div>
                 </div>
-              </div>
-            )}
+              ) : null;
+            })()}
 
             {activeModalJob.result_screenshot_data_url && (
               <div>
