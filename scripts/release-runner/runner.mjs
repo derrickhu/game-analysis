@@ -26,6 +26,7 @@ import {
 import {
   DEFAULT_MAC_CHROME_UA,
   WX_MP_SESSION_DIR,
+  buildWechatCodeDataApiUrl,
   buildWechatVersionPageUrl,
   detectLoggedInWxGame,
   extractMpToken,
@@ -34,6 +35,7 @@ import {
   loadMpSession,
   markMpSessionExpired,
   normalizeChromeUserAgent,
+  parseWechatMpCodeDataJson,
   pickWechatDevSubmitCard,
   probeWechatMpFilingHeadless,
   probeWechatMpSessionHeadless,
@@ -2191,27 +2193,58 @@ async function pollAllGamesViaWxHelper({ targetGameKey = '', verbose = false } =
  * 电脑端交互式批量扫码登录微信 MP 会话（每款游戏独立隔离保存 Cookie + 立即推回云端三态）。
  * 用法：
  *   npm run runner:wx-login                         # 扫一次自动识别你选的是哪款工作室小游戏！
+ *   npm run runner:wx-login-missing                 # 极速连扫模式：自动循环弹码直到剩余未接入游戏全部扫齐（每款仅 ~1.5s 自动切下个码）
  *   npm run runner:wx-login -- petTower biehuang    # 依次为指定多款游戏保存独立 MP 会话
  */
 async function runInteractiveWechatMpLogin(targetArgs = []) {
-  const targets = targetArgs
+  const missingMode = targetArgs.includes('--missing') || targetArgs.includes('--all-missing');
+  const explicitTargets = targetArgs
     .filter((a) => !a.startsWith('--'))
     .map((a) => findStudioWxGame(a) || { gameKey: a, displayName: a, appId: '' });
 
-  const rounds = targets.length > 0 ? targets : [null];
-  console.log('══════════════════════════════════════════════════════════════');
-  console.log('🔐 LuckyGua 微信公众平台（MP）独立 Cookie 会话初始化模式');
-  console.log(`   会话目录: ${WX_MP_SESSION_DIR}`);
-  console.log(
-    targets.length > 0
-      ? `   待登录游戏 (${targets.length}款): ${targets.map((t) => `${t.displayName}(${t.gameKey})`).join('、')}`
-      : '   自动识别模式：扫码时选择任意一款工作室小游戏，脚本会自动识别并落盘独立 Cookie！',
+  const activeStudioGames = STUDIO_WX_GAMES.filter((g) => g.gameKey !== 'train' && Boolean(g.appId));
+  const savedAliveSet = new Set(
+    listSavedMpSessions()
+      .filter((s) => s.alive !== false && s.token && s.storageState?.cookies?.length)
+      .map((s) => s.gameKey),
   );
+
+  let remainingQueue = [];
+  if (missingMode) {
+    remainingQueue = activeStudioGames.filter((g) => !savedAliveSet.has(g.gameKey));
+    if (remainingQueue.length === 0) {
+      console.log(`🎉 全部 ${activeStudioGames.length} 款工作室微信小游戏均已保活在线，无需重扫！`);
+      return;
+    }
+  } else if (explicitTargets.length > 0) {
+    remainingQueue = [...explicitTargets];
+  } else {
+    remainingQueue = [null];
+  }
+
+  console.log('══════════════════════════════════════════════════════════════');
+  console.log('🔐 LuckyGua 微信公众平台（MP）极速连续扫码初始化模式');
+  console.log(`   会话目录: ${WX_MP_SESSION_DIR}`);
+  if (missingMode) {
+    console.log(
+      `   已保活 ${savedAliveSet.size}/${activeStudioGames.length} 款 · 本次待连扫剩余 ${remainingQueue.length} 款（手机扫码时任选以下任意一款，不限顺序，扫完 ~1.5 秒自动换下个码）：`,
+    );
+    console.log(`   👉 ${remainingQueue.map((g) => g.displayName).join('、')}`);
+  } else if (explicitTargets.length > 0) {
+    console.log(
+      `   待登录游戏 (${remainingQueue.length}款): ${remainingQueue.map((t) => `${t.displayName}(${t.gameKey})`).join('、')}`,
+    );
+  } else {
+    console.log('   自动识别模式：扫码时选择任意一款工作室小游戏，脚本会自动识别并落盘独立 Cookie！');
+  }
   console.log('══════════════════════════════════════════════════════════════');
 
   const browser = await ensureWxInteractiveBrowser();
-  for (let i = 0; i < rounds.length; i++) {
-    const target = rounds[i];
+  let lastSavedHint = '';
+  let scannedCount = 0;
+
+  while (remainingQueue.length > 0) {
+    const target = missingMode ? null : remainingQueue[0];
     const ctx = await browser.newContext({
       userAgent: DEFAULT_MAC_CHROME_UA,
       viewport: { width: 1360, height: 900 },
@@ -2221,67 +2254,168 @@ async function runInteractiveWechatMpLogin(targetArgs = []) {
       const page = await ctx.newPage();
       await page.goto('https://mp.weixin.qq.com/', { waitUntil: 'domcontentloaded', timeout: 30_000 });
       await page.bringToFront().catch(() => {});
+
+      // 若页面默认落在账号密码框，自动切到「扫码登录」让二维码第一时间居中展示
+      const hasQr = await page
+        .locator('img[src*="scanloginqrcode"], .login__type__container__scan__qrcode')
+        .first()
+        .isVisible({ timeout: 1200 })
+        .catch(() => false);
+      if (!hasQr) {
+        await clickFirstVisible(page, ['text=扫码登录', 'text=使用微信扫码登录', '.login__type__container__scan'], 1200);
+      }
+
+      const remainingNames = missingMode
+        ? remainingQueue.map((g) => g.displayName)
+        : target
+          ? [target.displayName]
+          : ['任意工作室小游戏'];
+
+      // 在登录页顶部注入醒目进度条，方便边拿手机边看还剩哪几款
+      await page
+        .evaluate(
+          ({ doneTotal, allTotal, remNames, lastHint, isMissing }) => {
+            const id = 'luckygua-wx-batch-hud';
+            document.getElementById(id)?.remove();
+            const bar = document.createElement('div');
+            bar.id = id;
+            bar.style.cssText =
+              'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:linear-gradient(90deg,#065f46,#0f766e);color:#fff;padding:12px 20px;font-family:-apple-system,BlinkMacSystemFont,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,0.25);line-height:1.5;';
+            const line1 = document.createElement('div');
+            line1.style.cssText = 'font-size:15px;font-weight:700;';
+            line1.textContent = isMissing
+              ? `🎯 微信 MP 极速连扫模式：已接入 ${doneTotal}/${allTotal} 款（还剩 ${remNames.length} 款）${lastHint ? ` · ${lastHint}` : ''}`
+              : `🎯 微信 MP 扫码接入：请用管理员微信扫码登录「${remNames[0]}」${lastHint ? ` · ${lastHint}` : ''}`;
+            const line2 = document.createElement('div');
+            line2.style.cssText = 'font-size:13px;opacity:0.95;margin-top:4px;';
+            line2.textContent = isMissing
+              ? `📱 手机扫码后任选以下未绑定游戏（不限顺序，扫完自动秒切下个码）：${remNames.join('、')}`
+              : '📱 手机扫码确认后会自动保存独立 Cookie 并推送三态到经分后台';
+            bar.appendChild(line1);
+            bar.appendChild(line2);
+            document.body?.appendChild(bar);
+          },
+          {
+            doneTotal: savedAliveSet.size,
+            allTotal: activeStudioGames.length,
+            remNames: remainingNames,
+            lastHint: lastSavedHint,
+            isMissing: missingMode,
+          },
+        )
+        .catch(() => {});
+
       console.log(
-        `\n[${i + 1}/${rounds.length}] 请在弹出的 Chrome 中用管理员微信扫码登录${target ? `「${target.displayName}」` : '目标小游戏'}…`,
+        `\n[已连扫 ${scannedCount} · 剩余 ${remainingQueue.length} 款] 请用管理员微信扫码${missingMode ? `（任选：${remainingNames.join('、')}）` : target ? `「${target.displayName}」` : '目标小游戏'}…`,
       );
 
       const deadline = Date.now() + 5 * 60_000;
       let loggedToken = '';
       while (Date.now() < deadline) {
-        await page.waitForTimeout(1500);
-        const auth = await isMpSessionLoggedIn(page);
-        if (auth.ok && auth.token) {
-          loggedToken = auth.token;
+        if (page.isClosed()) {
+          console.log('\n⏹ 检测到浏览器窗口已关闭，结束本次批量扫码。');
+          return;
+        }
+        const curTok = extractMpToken(page.url());
+        if (curTok) {
+          loggedToken = curTok;
           break;
         }
+        await page.waitForTimeout(400);
       }
       if (!loggedToken) {
         throw new Error('等待微信扫码登录超时（5 分钟）');
       }
 
-      // 立即跳转版本管理页抓取完整三态并识别账号
-      await page.goto(buildWechatVersionPageUrl(loggedToken), { waitUntil: 'domcontentloaded', timeout: 30_000 });
-      await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => {});
-      await waitForWechatVersionPageReady(page, 12_000);
+      // 极速快路径：直接凭刚拿到的 Cookie + token 调纯 HTTP getcodepage JSON（~300ms 完成识别+三态提取，免等 12s Vue 页面！）
+      await page.waitForTimeout(500);
+      const freshState = await ctx.storageState();
+      const ua = normalizeChromeUserAgent(await page.evaluate(() => navigator.userAgent).catch(() => DEFAULT_MAC_CHROME_UA));
+      const cookieHeader = freshState.cookies
+        .filter((c) => c && /weixin\.qq\.com$/i.test(String(c.domain || '')))
+        .map((c) => `${c.name}=${c.value}`)
+        .join('; ');
 
-      const detected = await detectLoggedInWxGame(page);
-      const resolved = target && findStudioWxGame(target.gameKey)
-        ? findStudioWxGame(target.gameKey)
-        : detected.matched || target;
+      let snapshot = null;
+      let detectedName = '';
+      try {
+        const apiResp = await fetch(buildWechatCodeDataApiUrl(loggedToken), {
+          headers: {
+            Cookie: cookieHeader,
+            'User-Agent': ua,
+            Referer: buildWechatVersionPageUrl(loggedToken),
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+        });
+        const apiJson = await apiResp.json().catch(() => null);
+        detectedName = String(apiJson?.user_nick_name || apiJson?.name_content || '').trim();
+        const parsed = parseWechatMpCodeDataJson(apiJson);
+        if (parsed.ok && parsed.snapshot) {
+          snapshot = parsed.snapshot;
+        }
+      } catch {}
+
+      // 若快路径遇到审核中/未知态或未拿到账号名，则平滑回退到版本管理页完整渲染提取
+      let detectedMatched = detectedName ? STUDIO_WX_GAMES.find((g) => g.displayName === detectedName) || null : null;
+      if (!snapshot || !detectedMatched) {
+        await page.goto(buildWechatVersionPageUrl(loggedToken), { waitUntil: 'domcontentloaded', timeout: 30_000 });
+        await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => {});
+        await waitForWechatVersionPageReady(page, 12_000);
+        const det = await detectLoggedInWxGame(page);
+        if (det.matched) detectedMatched = det.matched;
+        if (!detectedName && det.accountName) detectedName = det.accountName;
+        snapshot = await scrapeWechatMpVersionPage(page);
+      }
+
+      const resolved =
+        detectedMatched ||
+        (target && findStudioWxGame(target.gameKey) ? findStudioWxGame(target.gameKey) : target);
 
       if (!resolved || !resolved.gameKey) {
-        console.warn(`⚠️ 未能自动匹配工作室游戏列表（检测到账号名：${detected.accountName || '未知'}），请传参指定 gameKey 重试`);
+        console.warn(`⚠️ 未能自动匹配工作室游戏列表（检测到账号名：${detectedName || '未知'}），请重扫工作室小游戏`);
+        lastSavedHint = `⚠️ 刚刚扫到「${detectedName || '未知账号'}」不在工作室名单，请重扫`;
+        if (!missingMode) remainingQueue.shift();
         continue;
       }
 
-      if (target && detected.matched && detected.matched.gameKey !== resolved.gameKey) {
+      if (target && detectedMatched && detectedMatched.gameKey !== target.gameKey) {
         console.warn(
-          `⚠️ 扫码选中的是「${detected.matched.displayName}」而非「${resolved.displayName}」，已自动归档到「${detected.matched.displayName}」！`,
+          `⚠️ 扫码选中的是「${detectedMatched.displayName}」而非「${target.displayName}」，已自动归档到「${detectedMatched.displayName}」！`,
         );
       }
-      const saveTarget = detected.matched || resolved;
-      const snapshot = await scrapeWechatMpVersionPage(page);
+      const saveTarget = detectedMatched || resolved;
       await persistWxContextSession(ctx, saveTarget.gameKey, {
         displayName: saveTarget.displayName,
         token: loggedToken,
+        userAgent: ua,
         snapshot,
       });
 
       const syncRes = await pushWechatMpSyncToServer(saveTarget.gameKey, {
+        sync_source: 'mp_session',
         session_alive: true,
-        account_name: snapshot?.account_name || saveTarget.displayName,
+        account_name: snapshot?.account_name || detectedName || saveTarget.displayName,
         online_version: snapshot?.online_version || '',
         audit_version: snapshot?.audit_version || '',
         audit_status_label: snapshot?.audit_status_label || '',
         audit_reject_reason: snapshot?.audit_reject_reason || '',
         exp_version: snapshot?.exp_version || '',
         draft_versions: snapshot?.draft_versions || [],
-        actor: '电脑扫码登录',
+        actor: '电脑极速连扫登录',
       });
+
+      savedAliveSet.add(saveTarget.gameKey);
+      scannedCount += 1;
+      if (missingMode) {
+        remainingQueue = remainingQueue.filter((g) => g.gameKey !== saveTarget.gameKey);
+      } else {
+        remainingQueue.shift();
+      }
+      lastSavedHint = `✅ 刚保存「${saveTarget.displayName}」(线上=${snapshot?.online_version || '未上线'}${snapshot?.audit_status_label ? ` · ${snapshot.audit_status_label}` : ''})`;
 
       console.log(`✅ 已保存「${saveTarget.displayName}」(${saveTarget.gameKey}) 独立 MP Cookie 会话！`);
       console.log(
-        `   实时三态: 线上=${snapshot?.online_version || '-'} | 审核=${snapshot?.audit_status_label || '无'}${snapshot?.audit_version ? ` v${snapshot.audit_version}` : ''} | 草稿=${snapshot?.exp_version || '-'} (${(snapshot?.draft_versions || []).length}个)`,
+        `   实时三态: 线上=${snapshot?.online_version || '未上线'} | 审核=${snapshot?.audit_status_label || '无'}${snapshot?.audit_version ? ` v${snapshot.audit_version}` : ''} | 草稿=${snapshot?.exp_version || '-'} (${(snapshot?.draft_versions || []).length}个)`,
       );
       if (syncRes?.transitions?.length) {
         console.log(`   🚀 已自动推进台账状态: ${syncRes.transitions.join(', ')}`);
@@ -2291,7 +2425,9 @@ async function runInteractiveWechatMpLogin(targetArgs = []) {
     }
   }
   await browser.close().catch(() => {});
-  console.log('\n🎉 全部保存完成！常驻后台 Runner 将每 4 分钟自动无头保活并监控审核通过状态。\n');
+  console.log(
+    `\n🎉 全部保存完成（当前 ${savedAliveSet.size}/${activeStudioGames.length} 款在线）！常驻后台 Runner 将自动以纯后台 HTTP 模式保活并盯审。\n`,
+  );
 }
 
 async function syncFeedbackForSavedWechatGames({ targetGameKey = '', verbose = false } = {}) {

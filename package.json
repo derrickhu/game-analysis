@@ -27,6 +27,7 @@
     "runner:start": "node scripts/release-runner/runner.mjs",
     "runner:login": "node scripts/release-runner/runner.mjs --login --reset-douyin",
     "runner:wx-login": "node scripts/release-runner/runner.mjs --wx-login",
+    "runner:wx-login-missing": "node scripts/release-runner/runner.mjs --wx-login --missing",
     "runner:wx-status": "node scripts/release-runner/runner.mjs --wx-status",
     "runner:wx-helper-sync": "node scripts/release-runner/runner.mjs --wx-helper-sync",
     "runner:wx-feedback": "node scripts/release-runner/runner.mjs --wx-feedback"
