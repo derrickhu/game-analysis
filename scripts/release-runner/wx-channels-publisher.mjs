@@ -684,6 +684,7 @@ async function tryMountMiniGameLink(page, job, reportProgress) {
     const searchInput = await locateFirstMatching(
       page,
       [
+        'input[placeholder*="请输入小游戏名称"]',
         'input[placeholder*="搜索小游戏"]',
         'input[placeholder*="搜索游戏"]',
         'input[placeholder*="小游戏名称"]',
