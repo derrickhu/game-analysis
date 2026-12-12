@@ -1259,6 +1259,67 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
     }
   };
 
+  /** 平台作品库未查到该作品（疑似假阳性或被平台吞稿）时，一键克隆原文案新建正式发布单并立即入队重发 */
+  const handleRepublishMissingJob = async (sourceJob: WxChannelsPublishJobRecord) => {
+    const plat = (sourceJob.platform || 'wx_channels') as PublisherPlatform;
+    const meta = PUBLISHER_PLATFORM_META[plat] || PUBLISHER_PLATFORM_META.wx_channels;
+    setBusyKey(`republish_${sourceJob.id}`);
+    try {
+      const createRes = await fetchJson<{ ok: boolean; job?: WxChannelsPublishJobRecord; error?: string }>(
+        '/api/publishing/channels/jobs',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            platform: plat,
+            media_type: sourceJob.media_type || 'video',
+            game_key: sourceJob.game_key || gameKey,
+            account_key: sourceJob.account_key || meta.defaultAccountKey,
+            creative_id: sourceJob.creative_id,
+            action: 'publish_video',
+            publish_mode: 'publish_now',
+            video_url: sourceJob.video_url,
+            cover_url: sourceJob.cover_url,
+            image_urls: sourceJob.image_urls || [],
+            short_title: sourceJob.short_title,
+            description: sourceJob.description,
+            tags: sourceJob.tags || [],
+            gift_code: sourceJob.gift_code || '',
+            pinned_comment: sourceJob.pinned_comment || '',
+            mount_minigame_name: sourceJob.mount_minigame_name || '',
+            mount_minigame_appid: sourceJob.mount_minigame_appid || '',
+            require_minigame_mount: Boolean(sourceJob.require_minigame_mount),
+            declare_original: Boolean(sourceJob.declare_original),
+          }),
+        },
+      );
+      if (!createRes.ok || !createRes.job) throw new Error(createRes.error || '新建重发任务失败');
+      const newJob = createRes.job;
+      const approveRes = await fetchJson<{ ok: boolean; error?: string }>(
+        `/api/publishing/channels/jobs/${newJob.id}/review`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            decision: 'approve',
+            publish_mode: 'publish_now',
+          }),
+        },
+      );
+      if (!approveRes.ok) throw new Error(approveRes.error || '入队重发失败');
+      message.success(`已为「${meta.shortLabel}」创建重发任务 #${newJob.id} 并加入自动发布队列！`);
+      setDrawerJobId(null);
+      recentDispatchUntilRef.current = Date.now() + 90_000;
+      setPollingKick((k) => k + 1);
+      await loadOverview();
+      setActiveModalJobId(newJob.id);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '重新发布失败');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const handleSubmitSmsVerify = async (action: 'send_sms' | 'submit_code') => {
     if (!activeModalJob) return;
     if (action === 'submit_code' && !/^[0-9A-Za-z]{4,8}$/.test(smsCodeInput.trim())) {
@@ -1954,7 +2015,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                                   title={perf.platform_play_shares
                                     .map(
                                       (s) =>
-                                        `${PUBLISHER_PLATFORM_META[s.platform].shortLabel} ${fmtMetricCount(s.plays)} (${Math.round(s.pct * 100)}%)`,
+                                        `${PUBLISHER_PLATFORM_META[s.platform].shortLabel} ${fmtMetricCount(s.plays)} (${Math.round(s.pct)}%)`,
                                     )
                                     .join(' · ')}
                                 >
@@ -1973,7 +2034,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                                       <div
                                         key={s.platform}
                                         style={{
-                                          width: `${Math.max(4, Math.round(s.pct * 100))}%`,
+                                          width: `${Math.max(4, Math.min(100, Math.round(s.pct)))}%`,
                                           background: PLATFORM_ACCENT[s.platform],
                                           height: '100%',
                                         }}
@@ -2268,45 +2329,54 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                               );
                             }
 
-                            // Case B: 其他状态（待批准 / 上传中 / 失败 / 已发待回流）-> 等高清晰交互格
-                            const tileBg = isDone
-                              ? 'rgba(16, 185, 129, 0.14)'
-                              : isRunning
-                                ? 'rgba(56, 189, 248, 0.16)'
-                                : isFailed
-                                  ? 'rgba(239, 68, 68, 0.16)'
-                                  : isPending
-                                    ? 'rgba(245, 158, 11, 0.15)'
-                                    : 'rgba(100, 116, 139, 0.14)';
-                            const tileBorder = isDone
-                              ? 'rgba(52, 211, 153, 0.48)'
-                              : isRunning
-                                ? 'rgba(56, 189, 248, 0.5)'
-                                : isFailed
-                                  ? 'rgba(248, 113, 113, 0.55)'
-                                  : isPending
-                                    ? 'rgba(251, 191, 36, 0.48)'
-                                    : 'rgba(148, 163, 184, 0.3)';
-                            const statusText = isDone
-                              ? job.publish_mode === 'draft'
-                                ? '🟢 已存草稿'
-                                : '🟢 已发表'
-                              : job.status === 'awaiting_scan'
-                                ? '📱 待扫码'
+                            // Case B: 其他状态（待批准 / 上传中 / 失败 / 已发但平台未查到 / 已发待回流）-> 等高清晰交互格
+                            const isMissingOnPlatform = Boolean(isDone && platPerf?.missing_on_platform);
+                            const tileBg = isMissingOnPlatform
+                              ? 'rgba(245, 158, 11, 0.18)'
+                              : isDone
+                                ? 'rgba(16, 185, 129, 0.14)'
                                 : isRunning
-                                  ? '🔵 上传中…'
+                                  ? 'rgba(56, 189, 248, 0.16)'
                                   : isFailed
-                                    ? '🔴 失败·重试'
+                                    ? 'rgba(239, 68, 68, 0.16)'
                                     : isPending
-                                      ? '🟡 待批准'
-                                      : JOB_STATUS_META[job.status]?.label || job.status;
-                            const statusColor = isDone
-                              ? '#34d399'
-                              : isRunning
-                                ? '#38bdf8'
-                                : isFailed
-                                  ? '#f87171'
-                                  : '#fbbf24';
+                                      ? 'rgba(245, 158, 11, 0.15)'
+                                      : 'rgba(100, 116, 139, 0.14)';
+                            const tileBorder = isMissingOnPlatform
+                              ? 'rgba(251, 191, 36, 0.68)'
+                              : isDone
+                                ? 'rgba(52, 211, 153, 0.48)'
+                                : isRunning
+                                  ? 'rgba(56, 189, 248, 0.5)'
+                                  : isFailed
+                                    ? 'rgba(248, 113, 113, 0.55)'
+                                    : isPending
+                                      ? 'rgba(251, 191, 36, 0.48)'
+                                      : 'rgba(148, 163, 184, 0.3)';
+                            const statusText = isMissingOnPlatform
+                              ? '⚠️ 平台未查到'
+                              : isDone
+                                ? job.publish_mode === 'draft'
+                                  ? '🟢 已存草稿'
+                                  : '🟢 已发表'
+                                : job.status === 'awaiting_scan'
+                                  ? '📱 待扫码'
+                                  : isRunning
+                                    ? '🔵 上传中…'
+                                    : isFailed
+                                      ? '🔴 失败·重试'
+                                      : isPending
+                                        ? '🟡 待批准'
+                                        : JOB_STATUS_META[job.status]?.label || job.status;
+                            const statusColor = isMissingOnPlatform
+                              ? '#fcd34d'
+                              : isDone
+                                ? '#34d399'
+                                : isRunning
+                                  ? '#38bdf8'
+                                  : isFailed
+                                    ? '#f87171'
+                                    : '#fbbf24';
 
                             return (
                               <Col xs={12} sm={6} key={plat}>
@@ -2314,9 +2384,11 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                                   title={
                                     isFailed
                                       ? `失败原因：${job.error_message || job.step_text}`
-                                      : isDone
-                                        ? `单号 #${job.id} · 已发布，等待下一轮 10 分钟数据回流（可点击同步账号立刻拉取）`
-                                        : `单号 #${job.id} · 点击查看/编辑文案或查看回执`
+                                      : isMissingOnPlatform
+                                        ? `单号 #${job.id} · 已在${meta.shortLabel}后台完成多轮同步，但作品管理库未查到此视频（疑似未发布成功或被吞稿），点击打开抽屉核查并一键重发`
+                                        : isDone
+                                          ? `单号 #${job.id} · 已发布，等待下一轮 10 分钟数据回流（可点击同步账号立刻拉取）`
+                                          : `单号 #${job.id} · 点击查看/编辑文案或查看回执`
                                   }
                                 >
                                   <button
@@ -2331,7 +2403,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                                       padding: '9px 8px',
                                       borderRadius: 10,
                                       background: tileBg,
-                                      borderTop: `2.5px solid ${accent}`,
+                                      borderTop: `2.5px solid ${isMissingOnPlatform ? '#f59e0b' : accent}`,
                                       borderRight: `1px solid ${tileBorder}`,
                                       borderBottom: `1px solid ${tileBorder}`,
                                       borderLeft: `1px solid ${tileBorder}`,
@@ -2350,12 +2422,14 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                                     <span style={{ fontSize: 12, fontWeight: 700, color: statusColor }}>
                                       {statusText}
                                     </span>
-                                    <span style={{ fontSize: 11, color: '#94a3b8' }}>
-                                      {isDone
-                                        ? '⏳ 数据待回流'
-                                        : job.gift_code
-                                          ? `码 ${job.gift_code}`
-                                          : `#${job.id}`}
+                                    <span style={{ fontSize: 11, color: isMissingOnPlatform ? '#fde68a' : '#94a3b8' }}>
+                                      {isMissingOnPlatform
+                                        ? '未入库 · 点此重发'
+                                        : isDone
+                                          ? '⏳ 数据待回流'
+                                          : job.gift_code
+                                            ? `码 ${job.gift_code}`
+                                            : `#${job.id}`}
                                     </span>
                                   </button>
                                 </Tooltip>
@@ -2657,7 +2731,28 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                     </Space>
                   </div>
 
-                  {drawerJobPerf?.visibility_warning && (
+                  {drawerJobPerf?.missing_on_platform ? (
+                    <Alert
+                      type="error"
+                      showIcon
+                      style={{ marginBottom: 10 }}
+                      message={`⚠️ ${PUBLISHER_PLATFORM_META[plat].shortLabel}后台作品库未查到此视频`}
+                      description={`任务 #${drawerJob.id} 虽曾记录为完成，但随后多次同步${PUBLISHER_PLATFORM_META[plat].label}官方作品列表均未发现该视频（疑似提交时登录失效/被风控拦截或已被删除）。可直接点击右侧按钮一键重发。`}
+                      action={
+                        <Button
+                          size="small"
+                          type="primary"
+                          danger
+                          icon={<RocketOutlined />}
+                          loading={busyKey === `republish_${drawerJob.id}`}
+                          disabled={!overview?.runner_online}
+                          onClick={() => void handleRepublishMissingJob(drawerJob)}
+                        >
+                          一键重发
+                        </Button>
+                      }
+                    />
+                  ) : drawerJobPerf?.visibility_warning ? (
                     <Alert
                       type="warning"
                       showIcon
@@ -2665,7 +2760,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onContentChanged }: Props
                       message={`可见性受限：${drawerJobPerf.visibility_warning}`}
                       description={`该作品在${PUBLISHER_PLATFORM_META[plat].shortLabel}侧处于受限/私密状态，不会进入公域推荐流，请前往官方创作者后台检查权限或修改重发。`}
                     />
-                  )}
+                  ) : null}
 
                   {drawerJobPerf?.has_metrics ? (
                     <>

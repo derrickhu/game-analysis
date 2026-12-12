@@ -267,3 +267,76 @@ test('computeContentPipelineAnalytics performs 1-to-1 post matching, detects pri
   assert.equal(analytics.directives.some((d) => d.kind === 'alert' && d.priority === 'P0'), true);
   assert.equal(analytics.directives.some((d) => d.kind === 'scale'), true);
 });
+
+test('computeContentPipelineAnalytics flags missing_on_platform when synced platform work list lacks a supposedly published video', () => {
+  const finishedAt = 1_797_075_000_000;
+  const pieceMissing: ContentPieceLike = {
+    piece_key: 'bh_kpi_short',
+    creative_id: 'bh_kpi_short',
+    title: '高俅空降梁山查 KPI，宋江改 PPT 崩溃',
+    summary: '职场微短剧',
+    hook_type: 'H3_DESK',
+    media_type: 'video',
+    creative_status: 'winning',
+    applicable_platforms: ['douyin'],
+    jobs_by_platform: {
+      douyin: makeJob({
+        id: 9,
+        platform: 'douyin',
+        creative_id: 'bh_kpi_short',
+        short_title: '高俅空降梁山查KPI，宋江改PPT崩溃',
+        status: 'succeeded',
+        publish_mode: 'publish_now',
+        finished_at: finishedAt,
+        updated_at: finishedAt,
+      }),
+    },
+  };
+
+  // Account synced cleanly 10 minutes AFTER job finished, and only has 2 unrelated works
+  const accounts: WxChannelsAccountRecord[] = [
+    {
+      platform: 'douyin',
+      account_key: 'luckygua_douyin',
+      nickname: '游戏人生',
+      finder_username: '',
+      avatar_url: '',
+      fans_count: 3,
+      feeds_count: 2,
+      session_alive: true,
+      runner_id: 'mac',
+      cookie_ttl_summary: 'ok',
+      last_synced_at: finishedAt + 10 * 60_000,
+      last_alive_at: finishedAt + 10 * 60_000,
+      last_error: '',
+      updated_at: finishedAt + 10 * 60_000,
+      recent_posts: [
+        {
+          feed_id: '7718363954875026728',
+          title: '把32位梁山好汉做成盲盒手办会怎样？',
+          description: '',
+          create_time: finishedAt - 30 * 60_000,
+          status_label: '已发布',
+          play_count: 9,
+          like_count: 0,
+          comment_count: 0,
+          forward_count: 0,
+          fav_count: 0,
+        },
+      ],
+    },
+  ];
+
+  const analytics = computeContentPipelineAnalytics({ pieces: [pieceMissing], accounts });
+  const dy = analytics.piecePerfByKey['bh_kpi_short']?.platforms.douyin;
+  assert.equal(dy?.missing_on_platform, true);
+  assert.match(dy?.visibility_warning || '', /平台作品库未查到此片/);
+  assert.equal(analytics.totals.warning_slots, 1);
+
+  // If the account has NOT synced yet (only 1 minute after publish), must NOT falsely flag missing_on_platform
+  const freshSyncAccounts: WxChannelsAccountRecord[] = [
+    { ...accounts[0], last_synced_at: finishedAt + 60_000 },
+  ];
+  const freshAnalytics = computeContentPipelineAnalytics({ pieces: [pieceMissing], accounts: freshSyncAccounts });
+  assert.equal(freshAnalytics.piecePerfByKey['bh_kpi_short']?.platforms.douyin?.missing_on_platform, false);
+});

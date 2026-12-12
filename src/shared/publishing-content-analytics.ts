@@ -55,6 +55,7 @@ export interface PiecePlatformPerf {
   avg_ltv_estimated_cny: number | null;
   composite_score: number;
   has_metrics: boolean;
+  missing_on_platform: boolean;
   visibility_warning: string;
 }
 
@@ -320,15 +321,18 @@ export function scoreJobPostMatch(
     }
   }
 
-  // 5) Publish timestamp proximity bonus (only reinforces plausible candidates, or matches a succeeded job within 45 min)
+  // 5) Publish timestamp proximity bonus:
+  //    - 仅当标题/文案已有真实相似度（score >= 60）时才用时间窗做加权；
+  //    - 文本 0 重合时绝不凭 30 分钟宽窗口强行误挂无关作品（仅允许 ±3 分钟同秒发布兜底）。
   const jobTs = job.finished_at || job.updated_at || job.created_at || 0;
   const postTs = post.create_time || 0;
   if (jobTs > 0 && postTs > 0) {
     const diffMs = Math.abs(postTs - jobTs);
-    if (diffMs <= 30 * 60 * 1000 && job.status === 'succeeded') {
-      // Very tight publish window: add strong tie-breaker if text aligns or mild fallback if same platform
-      score += score >= 60 ? 80 : 75;
+    if (diffMs <= 3 * 60 * 1000 && job.status === 'succeeded') {
+      score += score >= 60 ? 90 : 75;
       if (confidence === 'none') confidence = 'fuzzy';
+    } else if (diffMs <= 30 * 60 * 1000 && score >= 60 && job.status === 'succeeded') {
+      score += 70;
     } else if (diffMs <= 3 * 3600 * 1000 && score >= 60) {
       score += 40;
     } else if (diffMs > 14 * 86400 * 1000 && score < 240) {
@@ -442,6 +446,12 @@ export function computeContentPipelineAnalytics(params: {
   const unmatchedPostsCount = Math.max(0, totalAccountPosts - usedPostKeys.size);
 
   // Build per-piece performance summaries
+  const accountByPlatform = new Map<PublisherPlatform, WxChannelsAccountRecord>();
+  for (const acc of accounts || []) {
+    const plat = (acc.platform || 'wx_channels') as PublisherPlatform;
+    if (!accountByPlatform.has(plat)) accountByPlatform.set(plat, acc);
+  }
+
   const piecePerfByKey: Record<string, PiecePerfSummary> = {};
   const activeScores: number[] = [];
 
@@ -492,7 +502,30 @@ export function computeContentPipelineAnalytics(params: {
       const favs = Number(post?.fav_count || 0);
       const engagements = likes + comments + shares + favs;
       const hasMetrics = Boolean(post) || attrUsers > 0;
-      const warning = detectVisibilityWarning(post);
+      const platAccount = accountByPlatform.get(plat);
+      const platPosts = postsByPlatform.get(plat) || [];
+      const jobFinishedAt = Number(job?.finished_at || job?.updated_at || 0);
+      const oldestSyncedPostTime = platPosts.reduce((minTs, p) => {
+        const ct = Number(p.create_time || 0);
+        if (ct <= 0) return minTs;
+        return minTs === 0 ? ct : Math.min(minTs, ct);
+      }, 0);
+      const syncCoversJob =
+        Boolean(platAccount?.session_alive) &&
+        Number(platAccount?.last_synced_at || 0) > jobFinishedAt + 3 * 60_000 &&
+        (platPosts.length < 20 || (oldestSyncedPostTime > 0 && oldestSyncedPostTime <= jobFinishedAt));
+
+      const missingOnPlatform = Boolean(
+        job?.status === 'succeeded' &&
+          job.publish_mode !== 'draft' &&
+          !post &&
+          jobFinishedAt > 0 &&
+          syncCoversJob,
+      );
+
+      const warning =
+        detectVisibilityWarning(post) ||
+        (missingOnPlatform ? '平台作品库未查到此片（疑似未发布成功或已被删除，建议重发）' : '');
 
       if (hasMetrics) {
         trackedCount += 1;
@@ -531,6 +564,7 @@ export function computeContentPipelineAnalytics(params: {
         avg_ltv_estimated_cny: backfill?.avg_ltv_estimated_cny ?? null,
         composite_score: comp,
         has_metrics: hasMetrics,
+        missing_on_platform: missingOnPlatform,
         visibility_warning: warning,
       };
       platforms[plat] = slotPerf;

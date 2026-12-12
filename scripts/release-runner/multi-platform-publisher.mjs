@@ -872,13 +872,14 @@ async function scrapePlatformAccountStats(platform, page) {
         const desc = String(it.desc || '').trim();
         const title = String(it.item_title || '').trim() || desc.split(/\r?\n/)[0].slice(0, 48);
         const statusObj = it.status || {};
-        const statusLabel = statusObj.in_reviewing
-          ? '审核中'
-          : statusObj.is_prohibited
-            ? '未通过'
-            : statusObj.is_private
-              ? '仅自己可见'
-              : '已发布';
+        const statusLabel =
+          statusObj.in_reviewing || (statusObj.reviewed === false && statusObj.self_see === true)
+            ? '审核中'
+            : statusObj.is_prohibited
+              ? '未通过'
+              : statusObj.is_private
+                ? '仅自己可见'
+                : '已发布';
         const ct = Number(it.create_time || 0);
         posts.push({
           feed_id: String(it.aweme_id || it.item_id || ''),
@@ -1981,7 +1982,7 @@ export function evaluateDouyinEditorReadiness(state) {
 }
 
 /**
- * 纯函数判定抖音点击「发布」或「暂存离开」后的真实平台回执（Fail-Closed，严禁把左侧导航栏常驻的「内容管理」误判为发布成功！）。
+ * 纯函数判定抖音点击「发布」或「暂存离开」后的真实平台回执（Fail-Closed，严禁把登录跳转、首页或左侧栏「内容管理」误判为发布成功！）。
  */
 export function evaluateDouyinPostSubmit(state, { isDraft = false } = {}) {
   const url = String(state?.url || '');
@@ -1992,6 +1993,20 @@ export function evaluateDouyinPostSubmit(state, { isDraft = false } = {}) {
   }
   if (SECURITY_PROMPT_REGEX.test(txt)) {
     return { done: false, failed: false, needsSecurity: true, error: '' };
+  }
+
+  // 根因修复（Job #9 假阳性）：若提交瞬间被抖音退回登录页/首页未登录态，绝不能误判为「已离开编辑页=发布成功」！
+  const normalizedUrl = url.replace(/[?#].*$/, '').replace(/\/+$/, '');
+  const isLoginBounce =
+    normalizedUrl === 'https://creator.douyin.com' ||
+    /\/login\b|sso\.douyin\.com|passport\./i.test(url) ||
+    /我是创作者|扫码登录|手机号登录|验证码登录|立即登录/.test(txt);
+  if (isLoginBounce) {
+    return {
+      done: false,
+      failed: true,
+      error: '提交发布时抖音登录态失效并退回登录页，作品未发布，请重新登录后重发',
+    };
   }
 
   const errMatch = txt.match(
@@ -2005,12 +2020,8 @@ export function evaluateDouyinPostSubmit(state, { isDraft = false } = {}) {
     ? url.includes('/content/draft') ||
       url.includes('/content/manage') ||
       url.includes('/creator-micro/home') ||
-      (url.includes('/content/upload') && /你还有上次未发布的视频|点击上传|拖拽/.test(txt)) ||
-      (url.includes('creator.douyin.com') && !url.includes('/content/post/') && !url.includes('/content/upload'))
-    : url.includes('/content/manage') ||
-      url.includes('/content/draft') ||
-      url.includes('/creator-micro/home') ||
-      (url.includes('creator.douyin.com') && !url.includes('/content/post/') && !url.includes('/content/upload'));
+      (url.includes('/content/upload') && /你还有上次未发布的视频|点击上传|拖拽/.test(txt))
+    : url.includes('/content/manage');
   const successToast = isDraft
     ? /已保存草稿|草稿保存成功|暂存成功|已存入草稿箱|保存成功|你还有上次未发布的视频/.test(txt)
     : /发布成功|作品发布成功|作品已提交/.test(txt);
@@ -2019,6 +2030,78 @@ export function evaluateDouyinPostSubmit(state, { isDraft = false } = {}) {
     return { done: true, failed: false, error: '' };
   }
   return { done: false, failed: false, error: '' };
+}
+
+/**
+ * 纯函数：从抖音官方 `/janus/douyin/creator/pc/work_list` 返回列表中，实证核验刚刚发布的视频是否真实入库。
+ * 杜绝「点完发布按钮但实际未上抖音作品管理页」的假阳性！
+ */
+export function findMatchingDouyinWork(rawItems = [], { titleText = '', bodyText = '', startedAtMs = 0 } = {}) {
+  const norm = (s) =>
+    String(s || '')
+      .toLowerCase()
+      .replace(/#[^\s#]+/g, ' ')
+      .replace(/[^\p{L}\p{N}]+/gu, '')
+      .trim();
+
+  const targetTitle = norm(titleText);
+  const targetBody = norm(bodyText);
+  const bigrams = (str) => {
+    const out = new Set();
+    for (let i = 0; i < str.length - 1; i += 1) out.add(str.slice(i, i + 2));
+    return out;
+  };
+  const dice = (a, b) => {
+    if (!a || !b) return 0;
+    if (a === b) return 1;
+    const sa = bigrams(a);
+    const sb = bigrams(b);
+    if (!sa.size || !sb.size) return 0;
+    let inter = 0;
+    for (const g of sa) if (sb.has(g)) inter += 1;
+    return (2 * inter) / (sa.size + sb.size);
+  };
+
+  let best = null;
+  for (const it of rawItems || []) {
+    const feedId = String(it?.aweme_id || it?.item_id || '').trim();
+    if (!feedId) continue;
+    const ctRaw = Number(it?.create_time || 0);
+    const createdMs = ctRaw > 1e12 ? ctRaw : ctRaw * 1000;
+    // 若给出了提交开始时间，严格过滤提交前超过 10 分钟的历史老作品
+    if (startedAtMs > 0 && createdMs > 0 && createdMs < startedAtMs - 10 * 60_000) {
+      continue;
+    }
+    const itemTitle = norm(it?.item_title || it?.title || '');
+    const itemDesc = norm(it?.desc || '');
+    const combined = `${itemTitle}${itemDesc}`;
+
+    let score = 0;
+    if (targetTitle && itemTitle && (itemTitle.includes(targetTitle) || targetTitle.includes(itemTitle))) {
+      score = Math.max(score, 100);
+    }
+    if (targetTitle && combined) {
+      const sim = Math.max(dice(targetTitle, itemTitle), dice(targetTitle, combined));
+      if (sim >= 0.45) score = Math.max(score, Math.round(sim * 95));
+    }
+    if (targetBody && combined) {
+      const sim = dice(targetBody.slice(0, 60), combined.slice(0, 120));
+      if (sim >= 0.45) score = Math.max(score, Math.round(sim * 85));
+    }
+    // 若就是刚刚 90 秒内新产生的作品（即便抖音改写或截断标题），也允许作为强时间证据入库
+    if (startedAtMs > 0 && createdMs >= startedAtMs - 90_000 && createdMs <= Date.now() + 120_000) {
+      score = Math.max(score, 75);
+    }
+    if (score >= 60 && (!best || score > best.score || createdMs > best.createdMs)) {
+      best = {
+        feed_id: feedId,
+        title: String(it?.item_title || it?.title || it?.desc || '').trim().slice(0, 60),
+        createdMs,
+        score,
+      };
+    }
+  }
+  return best;
 }
 
 /**
@@ -2244,6 +2327,7 @@ export async function runSocialPublishJob(browser, job, helpers) {
     const titleText = sanitizePlatformTitle(platform, job.short_title || job.description);
     const { body: fullBody, tags: cleanTags } = formatPlatformCaption(platform, job.description, job.tags);
     const isDraft = job.publish_mode === 'draft';
+    let verifiedFeedId = '';
 
     // ── 平台 1：抖音创作者平台（多信号上传门禁 + 原生 #话题 + 自动切原设备扫码 + API/URL 双重验真）───
     if (platform === 'douyin') {
@@ -2373,12 +2457,25 @@ export async function runSocialPublishJob(browser, job, helpers) {
         await sleep(500);
       }
 
-      // 5) 监听抖音真实发布/存草稿接口回执，做到 100% 闭环验真（杜绝把左侧栏「内容管理」误判为成功）
+      // 5) 监听抖音真实发布/存草稿接口回执 + 作品管理列表实证核验（彻底杜绝假阳性「已发表」）
       let dyApiOk = false;
       let dyApiError = '';
+      let dyApiFeedId = '';
+      let capturedWorkListItems = [];
+      const dyPublishStartedAt = Date.now();
       const onDyResp = async (res) => {
-        if (res.request().method() !== 'POST') return;
         const u = res.url();
+        if (u.includes('/janus/douyin/creator/pc/work_list') && res.status() === 200) {
+          try {
+            const j = await res.json();
+            const arr = j?.aweme_list || j?.items || [];
+            if (arr.length >= capturedWorkListItems.length) {
+              capturedWorkListItems = arr;
+            }
+          } catch {}
+          return;
+        }
+        if (res.request().method() !== 'POST') return;
         if (!/\/(?:web\/api\/media\/aweme\/create|aweme\/v1\/web\/create|creator.*\/(?:item\/create|publish|draft\/save))/i.test(u)) {
           return;
         }
@@ -2387,6 +2484,8 @@ export async function runSocialPublishJob(browser, job, helpers) {
           const code = j?.status_code ?? j?.code;
           if (code === 0 || j?.success === true) {
             dyApiOk = true;
+            const fid = String(j?.aweme?.aweme_id || j?.aweme_id || j?.item_id || j?.data?.item_id || '').trim();
+            if (fid) dyApiFeedId = fid;
           } else if (j?.status_msg || j?.message || j?.msg) {
             const msg = String(j.status_msg || j.message || j.msg);
             // 若接口返回需安全验证（弹窗已接管），交由 waitIfSecurityPrompt 处理，不提前报错
@@ -2439,7 +2538,7 @@ export async function runSocialPublishJob(browser, job, helpers) {
         // 若触发抖音安全验证（含短信验证弹窗），自动切「使用原设备扫码」推送高清二维码，超时必 Fail-Closed
         await waitIfSecurityPrompt(platform, page, helpers);
 
-        // 6) 严格发布/存草稿后验真（最多 25 秒）：只认 API 成功回执、真实离开 /content/post/ 或显式成功 Toast
+        // 6) 严格发布/存草稿后验真（最多 25 秒）：只认 API 成功回执、真实进入 /content/manage 或显式成功 Toast
         const submitDeadline = Date.now() + 25_000;
         let confirmed = false;
         while (Date.now() < submitDeadline) {
@@ -2470,6 +2569,83 @@ export async function runSocialPublishJob(browser, job, helpers) {
           throw new Error(
             `已点击抖音「${isDraft ? '暂存离开' : '发布'}」，但 25 秒内未检测到页面跳转或成功回执（可能触发风控、弹窗拦截或必填项校验），请查看现场截图`,
           );
+        }
+
+        // 7) 终极实证门禁（正式发布必查作品库）：在 /content/manage 真实拉取 work_list 确认刚发视频已入库，并立刻同步回大盘！
+        if (!isDraft) {
+          stage = 'verify_douyin_work_list';
+          await helpers.reportProgress({
+            status: 'running',
+            step_text: '正在抖音「作品管理」列表实证核验该视频已成功入库…',
+          });
+          let matchedWork = findMatchingDouyinWork(capturedWorkListItems, {
+            titleText,
+            bodyText: dyBody,
+            startedAtMs: dyPublishStartedAt,
+          });
+          for (let attempt = 0; attempt < 2 && !matchedWork; attempt += 1) {
+            capturedWorkListItems = [];
+            await page
+              .goto(SOCIAL_PLATFORMS.douyin.manageUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 })
+              .catch(() => {});
+            await sleep(attempt === 0 ? 4000 : 4500);
+            matchedWork = findMatchingDouyinWork(capturedWorkListItems, {
+              titleText,
+              bodyText: dyBody,
+              startedAtMs: dyPublishStartedAt,
+            });
+          }
+          if (matchedWork?.feed_id) {
+            verifiedFeedId = matchedWork.feed_id;
+          } else if (dyApiFeedId) {
+            verifiedFeedId = dyApiFeedId;
+          } else {
+            throw new Error(
+              '抖音「作品管理」列表中未查到刚刚提交的视频（疑似发布被风控静默拦截或登录态失效），已拒绝误标为「已发表」，请重试',
+            );
+          }
+
+          // 立即同步最新抖音作品列表到经分，消除「数据待回流」等待期
+          if (capturedWorkListItems.length > 0 && typeof helpers.pushAccountSync === 'function') {
+            const freshPosts = capturedWorkListItems.slice(0, 20).map((it) => {
+              const st = it.statistics || {};
+              const desc = String(it.desc || '').trim();
+              const t = String(it.item_title || '').trim() || desc.split(/\r?\n/)[0].slice(0, 48);
+              const statusObj = it.status || {};
+              const statusLabel =
+                statusObj.in_reviewing || (statusObj.reviewed === false && statusObj.self_see === true)
+                  ? '审核中'
+                  : statusObj.is_prohibited
+                    ? '未通过'
+                    : statusObj.is_private
+                      ? '仅自己可见'
+                      : '已发布';
+              const ct = Number(it.create_time || 0);
+              return {
+                feed_id: String(it.aweme_id || it.item_id || ''),
+                title: t,
+                description: desc,
+                create_time: ct > 1e12 ? ct : ct * 1000,
+                status_label: statusLabel,
+                play_count: Number(st.play_count || 0),
+                like_count: Number(st.digg_count || 0),
+                comment_count: Number(st.comment_count || 0),
+                forward_count: Number(st.share_count || st.forward_count || 0),
+                fav_count: Number(st.collect_count || 0),
+                cover_url: String(it.video?.cover?.url_list?.[0] || ''),
+              };
+            });
+            await helpers
+              .pushAccountSync({
+                platform: 'douyin',
+                account_key: accountKey,
+                nickname: saved.nickname || '抖音创作者',
+                feeds_count: freshPosts.length,
+                session_alive: true,
+                recent_posts: freshPosts,
+              })
+              .catch(() => {});
+          }
         }
       } finally {
         page.off('response', onDyResp);
@@ -2783,7 +2959,8 @@ export async function runSocialPublishJob(browser, job, helpers) {
     const modeLabel = isDraft ? '已自动存入草稿箱' : '已自动提交发布';
     await helpers.reportProgress({
       status: 'succeeded',
-      step_text: `✅ ${meta.label}${modeLabel}（${titleText}）`,
+      step_text: `✅ ${meta.label}${modeLabel}（${titleText}${verifiedFeedId ? ` · id=${verifiedFeedId}` : ''}）`,
+      published_feed_id: verifiedFeedId || undefined,
       result_screenshot_data_url: proofShot,
       qr_image_data_url: '',
       scan_hint: '',

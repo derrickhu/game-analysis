@@ -15,6 +15,7 @@ import {
   evaluateDouyinEditorReadiness,
   evaluateDouyinPostSubmit,
   evaluatePlatformAuthTruth,
+  findMatchingDouyinWork,
   formatPlatformCaption,
   inspectVerifyModalText,
   matchesFileInputAccept,
@@ -393,4 +394,69 @@ test('classifySocialPublishError separates auto-retryable transient faults from 
   assert.equal(classifySocialPublishError(new Error('任务已取消')).retryable, false);
   assert.equal(classifySocialPublishError(new Error('等待B 站 UP 主发布安全验证超时（10 分钟）')).retryable, false);
   assert.equal(classifySocialPublishError(new Error('抖音发布页校验拦阻：请先设置封面')).retryable, false);
+});
+
+test('evaluateDouyinPostSubmit rejects login bounce, root URL, and draft redirect on publish_now (prevents Job #9 false positive)', () => {
+  const loginBounce = evaluateDouyinPostSubmit(
+    {
+      url: 'https://creator.douyin.com/',
+      bodyText: '抖音创作者服务平台 我是创作者 扫码登录',
+    },
+    { isDraft: false },
+  );
+  assert.equal(loginBounce.done, false);
+  assert.equal(loginBounce.failed, true);
+
+  const homeRedirect = evaluateDouyinPostSubmit(
+    {
+      url: 'https://creator.douyin.com/creator-micro/home',
+      bodyText: '首页 粉丝 作品',
+    },
+    { isDraft: false },
+  );
+  assert.equal(homeRedirect.done, false);
+
+  const draftRedirect = evaluateDouyinPostSubmit(
+    {
+      url: 'https://creator.douyin.com/creator-micro/content/draft',
+      bodyText: '草稿箱',
+    },
+    { isDraft: false },
+  );
+  assert.equal(draftRedirect.done, false);
+});
+
+test('findMatchingDouyinWork confirms real newly published aweme_id and ignores old unrelated works', () => {
+  const startedAt = 1_797_077_520_000;
+  const works = [
+    {
+      aweme_id: '7629179942639349672',
+      item_title: '#经典游戏 以前爱玩智龙迷城',
+      desc: '宠物搭配',
+      create_time: 1_776_306_877,
+    },
+    {
+      aweme_id: '7718389208972365110',
+      item_title: '高俅都堵门了，满星武松一拳直接逆转',
+      desc: '眼看城墙只剩一丝血，最后 1 秒拖出满星武松清屏',
+      create_time: 1_797_077_539,
+    },
+  ];
+
+  const found = findMatchingDouyinWork(works, {
+    titleText: '高俅都堵门了，满星武松一拳直接逆转',
+    bodyText: '眼看城墙只剩一丝血',
+    startedAtMs: startedAt,
+  });
+  assert.equal(found?.feed_id, '7718389208972365110');
+
+  const missing = findMatchingDouyinWork(
+    [works[0]],
+    {
+      titleText: '高俅空降梁山查KPI，宋江改PPT崩溃',
+      bodyText: '古装职场微短剧',
+      startedAtMs: startedAt,
+    },
+  );
+  assert.equal(missing, null);
 });
