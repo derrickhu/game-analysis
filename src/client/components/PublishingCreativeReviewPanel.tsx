@@ -276,10 +276,11 @@ export function PublishingCreativeReviewPanel({ gameKey, creatives, onUpdated }:
                       <div
                         style={{
                           padding: '28px 16px',
-                          background: '#f8fafc',
+                          background: 'rgba(15, 23, 42, 0.72)',
+                          border: '1px dashed rgba(148, 163, 184, 0.3)',
                           borderRadius: 10,
                           textAlign: 'center',
-                          color: '#64748b',
+                          color: '#94a3b8',
                           fontSize: 12,
                         }}
                       >

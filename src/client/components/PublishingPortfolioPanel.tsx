@@ -51,10 +51,10 @@ const VERDICT_STYLE: Record<
   PortfolioExposureVerdict,
   { color: string; bg: string; border: string }
 > = {
-  scale_now: { color: 'success', bg: '#f0fdf4', border: '#86efac' },
-  fix_monetization: { color: 'warning', bg: '#fffbeb', border: '#fcd34d' },
-  cold_start: { color: 'processing', bg: '#eff6ff', border: '#93c5fd' },
-  watch: { color: 'default', bg: '#f8fafc', border: '#e2e8f0' },
+  scale_now: { color: 'success', bg: 'rgba(16, 185, 129, 0.14)', border: 'rgba(52, 211, 153, 0.45)' },
+  fix_monetization: { color: 'warning', bg: 'rgba(245, 158, 11, 0.14)', border: 'rgba(251, 191, 36, 0.45)' },
+  cold_start: { color: 'processing', bg: 'rgba(56, 189, 248, 0.14)', border: 'rgba(56, 189, 248, 0.45)' },
+  watch: { color: 'default', bg: 'rgba(148, 163, 184, 0.10)', border: 'rgba(148, 163, 184, 0.25)' },
 };
 
 function fmtPct(v: number | null | undefined): string {
@@ -495,7 +495,8 @@ export function PublishingPortfolioPanel({ portfolio, loading, onDrillGame }: Pr
                   style={{
                     height: '100%',
                     borderLeft: `4px solid ${accent}`,
-                    background: '#ffffff',
+                    background: 'rgba(17, 25, 45, 0.85)',
+                    borderColor: 'rgba(148, 163, 184, 0.22)',
                   }}
                 >
                   <Space direction="vertical" size={6} style={{ width: '100%' }}>
@@ -760,7 +761,7 @@ export function PublishingPortfolioPanel({ portfolio, loading, onDrillGame }: Pr
       >
         <Row gutter={[12, 12]}>
           <Col xs={24} sm={12} lg={6}>
-            <Card size="small" style={{ height: '100%', background: '#f8fafc' }}>
+            <Card size="small" style={{ height: '100%', background: 'rgba(17, 25, 45, 0.82)', borderColor: 'rgba(56, 189, 248, 0.25)' }}>
               <Space direction="vertical" size={6} style={{ width: '100%' }}>
                 <Tag color="cyan" style={{ width: 'fit-content' }}>王牌 1 · 老客内循环</Tag>
                 <Text strong>15 游矩阵互推 + 局内分享</Text>
@@ -780,7 +781,7 @@ export function PublishingPortfolioPanel({ portfolio, loading, onDrillGame }: Pr
             </Card>
           </Col>
           <Col xs={24} sm={12} lg={6}>
-            <Card size="small" style={{ height: '100%', background: '#f8fafc' }}>
+            <Card size="small" style={{ height: '100%', background: 'rgba(17, 25, 45, 0.82)', borderColor: 'rgba(168, 85, 247, 0.28)' }}>
               <Space direction="vertical" size={6} style={{ width: '100%' }}>
                 <Tag color="purple" style={{ width: 'fit-content' }}>王牌 2 · 短视频赛马</Tag>
                 <Text strong>一鱼四吃（视频号/抖音/小红书/B站）</Text>
@@ -794,13 +795,13 @@ export function PublishingPortfolioPanel({ portfolio, loading, onDrillGame }: Pr
                   style={{ padding: 0 }}
                   onClick={() => onDrillGame(topScaleGame?.game_key || 'biehuang', 'official_studio')}
                 >
-                  去官号发片与审片 →
+                  去四平台自动发片 →
                 </Button>
               </Space>
             </Card>
           </Col>
           <Col xs={24} sm={12} lg={6}>
-            <Card size="small" style={{ height: '100%', background: '#f8fafc' }}>
+            <Card size="small" style={{ height: '100%', background: 'rgba(17, 25, 45, 0.82)', borderColor: 'rgba(251, 191, 36, 0.28)' }}>
               <Space direction="vertical" size={6} style={{ width: '100%' }}>
                 <Tag color="gold" style={{ width: 'fit-content' }}>王牌 3 · 达人点火</Tag>
                 <Text strong>主动招募腰尾部达人 + CPS 分佣</Text>
@@ -820,7 +821,7 @@ export function PublishingPortfolioPanel({ portfolio, loading, onDrillGame }: Pr
             </Card>
           </Col>
           <Col xs={24} sm={12} lg={6}>
-            <Card size="small" style={{ height: '100%', background: '#f8fafc' }}>
+            <Card size="small" style={{ height: '100%', background: 'rgba(17, 25, 45, 0.82)', borderColor: 'rgba(52, 211, 153, 0.28)' }}>
               <Space direction="vertical" size={6} style={{ width: '100%' }}>
                 <Tag color="green" style={{ width: 'fit-content' }}>王牌 4 · 聚焦主力</Tag>
                 <Text strong>80% 精力只打高赚钱 Top 3</Text>

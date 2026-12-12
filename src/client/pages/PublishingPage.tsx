@@ -761,28 +761,32 @@ export function PublishingPage() {
                   />
                 </>
               )}
-              <Segmented
-                value={customRange ? 'custom' : daysPreset}
-                onChange={(val) => {
-                  if (typeof val === 'number') {
-                    setCustomRange(null);
-                    setDaysPreset(val);
-                  }
-                }}
-                options={[
-                  { label: '近 7 天', value: 7 },
-                  { label: '近 14 天', value: 14 },
-                  { label: '近 30 天', value: 30 },
-                ]}
-              />
-              <RangePicker
-                value={customRange}
-                onChange={(vals) => {
-                  if (vals && vals[0] && vals[1]) setCustomRange([vals[0], vals[1]]);
-                  else setCustomRange(null);
-                }}
-                allowClear
-              />
+              {viewMode !== 'auto_publish' && (
+                <>
+                  <Segmented
+                    value={customRange ? 'custom' : daysPreset}
+                    onChange={(val) => {
+                      if (typeof val === 'number') {
+                        setCustomRange(null);
+                        setDaysPreset(val);
+                      }
+                    }}
+                    options={[
+                      { label: '近 7 天', value: 7 },
+                      { label: '近 14 天', value: 14 },
+                      { label: '近 30 天', value: 30 },
+                    ]}
+                  />
+                  <RangePicker
+                    value={customRange}
+                    onChange={(vals) => {
+                      if (vals && vals[0] && vals[1]) setCustomRange([vals[0], vals[1]]);
+                      else setCustomRange(null);
+                    }}
+                    allowClear
+                  />
+                </>
+              )}
             </Space>
           </Col>
           <Col>
@@ -809,13 +813,15 @@ export function PublishingPage() {
                   </Tooltip>
                 </>
               )}
-              <Button
-                icon={<ReloadOutlined />}
-                loading={viewMode === 'portfolio' ? portfolioLoading : loading}
-                onClick={() => void (viewMode === 'portfolio' ? loadPortfolio() : loadAll())}
-              >
-                刷新
-              </Button>
+              {viewMode !== 'auto_publish' && (
+                <Button
+                  icon={<ReloadOutlined />}
+                  loading={viewMode === 'portfolio' ? portfolioLoading : loading}
+                  onClick={() => void (viewMode === 'portfolio' ? loadPortfolio() : loadAll())}
+                >
+                  刷新
+                </Button>
+              )}
             </Space>
           </Col>
         </Row>
@@ -1000,8 +1006,8 @@ export function PublishingPage() {
                               <Card
                                 size="small"
                                 style={{
-                                  borderColor: ck.passed ? '#bbf7d0' : '#fecaca',
-                                  background: ck.passed ? '#f0fdf4' : '#fef2f2',
+                                  borderColor: ck.passed ? 'rgba(52, 211, 153, 0.45)' : 'rgba(248, 113, 113, 0.45)',
+                                  background: ck.passed ? 'rgba(16, 185, 129, 0.12)' : 'rgba(239, 68, 68, 0.12)',
                                 }}
                               >
                                 <Space direction="vertical" size={4} style={{ width: '100%' }}>
