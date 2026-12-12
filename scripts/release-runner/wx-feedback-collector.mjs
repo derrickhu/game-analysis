@@ -520,6 +520,95 @@ export async function collectMpUserFeedbackForSession(saved, opts = {}) {
 }
 
 /**
+ * 从 Mac 本机拉取 TapTap 公网玩家评价（绕开云服务器机房 IP 被 TapTap CDN 拦截的问题，零登录）。
+ */
+export async function collectTapTapReviewsForApp(appId, maxItems = 30) {
+  const xua =
+    'V%3D1%26PN%3DTapTap%26VN_CODE%3D20801%26LOC%3DCN%26LANG%3Dzh_CN%26CH%3Ddefault%26UID%3D0';
+  const pageLimit = 10;
+  const maxPages = Math.max(1, Math.min(5, Math.ceil(maxItems / pageLimit)));
+  const items = [];
+  let total = 0;
+
+  for (let page = 0; page < maxPages; page++) {
+    const from = page * pageLimit;
+    const url = `https://www.taptap.cn/webapiv2/review/v2/list-by-app?app_id=${appId}&from=${from}&limit=${pageLimit}&sort=new&X-UA=${xua}`;
+    const res = await fetchJsonSafe(url, {
+      headers: {
+        'User-Agent': DEFAULT_MAC_CHROME_UA,
+        Referer: `https://www.taptap.cn/app/${appId}/review`,
+      },
+      timeoutMs: 12_000,
+    });
+    if (!res.ok || !res.json || res.json.success === false) {
+      if (page === 0) {
+        return {
+          items: [],
+          channel: {
+            source: 'taptap_review',
+            status: 'error',
+            fetched_count: 0,
+            total_remote: 0,
+            message: `TapTap(#${appId}) 拉取失败 (status=${res.status})`,
+          },
+        };
+      }
+      break;
+    }
+    const list = Array.isArray(res.json?.data?.list) ? res.json.data.list : [];
+    total = Number(res.json?.data?.total ?? total ?? list.length);
+    for (const row of list) {
+      const m = row?.moment;
+      if (!m) continue;
+      const rev = m.review;
+      const revId = String(rev?.id || m.id_str || '').trim();
+      if (!revId) continue;
+      const rawText = stripHtmlToText(rev?.contents?.raw_text || rev?.contents?.text || '');
+      const score = Number(rev?.score || 0);
+      if (!rawText && !score) continue;
+      const tags = [];
+      if (score > 0) tags.push(`TapTap ${score}★`);
+      if (rev?.stage_label) tags.push(String(rev.stage_label));
+      const playMins = Number(m.stat?.mentioned_app_play_time || 0);
+      if (playMins >= 60) tags.push(`已玩${(playMins / 60).toFixed(1)}小时`);
+      else if (playMins > 0) tags.push(`已玩${playMins}分钟`);
+      const dev = String(m.device || '').trim();
+      items.push({
+        source: 'taptap_review',
+        item_type: 'review',
+        external_id: `taptap_rev_${appId}_${revId}`,
+        parent_external_id: '',
+        title: score > 0 ? `TapTap ${score}星评价` : 'TapTap 玩家评价',
+        content: rawText || `给出 ${score} 星评价`,
+        author_name: String(m.author?.user?.name || 'TapTap 玩家').trim(),
+        author_openid: m.author?.user?.id ? `taptap_${m.author.user.id}` : '',
+        author_avatar: String(m.author?.user?.medium_avatar || m.author?.user?.avatar || ''),
+        author_tags: tags,
+        is_official: false,
+        media_urls: [],
+        device_info: dev ? { model: dev, platform: 'TapTap' } : null,
+        view_count: Number(m.stat?.pv_total || 0),
+        like_count: Number(m.stat?.supports || 0),
+        reply_count: 0,
+        published_at: Number(m.publish_time || m.created_time || 0) * 1000,
+      });
+    }
+    if (list.length < pageLimit || items.length >= total) break;
+  }
+
+  return {
+    items,
+    channel: {
+      source: 'taptap_review',
+      status: 'ok',
+      fetched_count: items.length,
+      total_remote: total,
+      message: items.length > 0 ? `TapTap(#${appId}) 已同步 ${items.length} 条玩家评价` : `TapTap(#${appId}) 暂无玩家评价`,
+    },
+  };
+}
+
+/**
  * 向下兼容的单游采集入口（单游游戏圈 + 官方用户反馈）
  */
 export async function collectWechatFeedbackForSession(saved, opts = {}) {

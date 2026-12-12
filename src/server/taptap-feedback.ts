@@ -136,70 +136,77 @@ export async function fetchTapTapReviewsForApp(
   appId: number,
   maxItems = 30,
 ): Promise<{ ok: boolean; items: IngestFeedbackItemInput[]; total: number; error?: string }> {
-  const url = `https://www.taptap.cn/webapiv2/review/v2/list-by-app?app_id=${appId}&from=0&limit=${Math.min(50, Math.max(5, maxItems))}&sort=new&X-UA=${TAPTAP_XUA}`;
-  const data = await fetchJsonTimeout<{
-    success?: boolean;
-    data?: { list?: TapTapReviewMoment[]; total?: number };
-  }>(url, `https://www.taptap.cn/app/${appId}/review`);
-
-  if (!data || data.success === false) {
-    return { ok: false, items: [], total: 0, error: 'TapTap 接口暂不可达' };
-  }
-
-  const list = Array.isArray(data.data?.list) ? data.data!.list! : [];
+  const pageLimit = 10;
+  const maxPages = Math.max(1, Math.min(5, Math.ceil(maxItems / pageLimit)));
   const items: IngestFeedbackItemInput[] = [];
+  let total = 0;
 
-  for (const row of list) {
-    const m = row?.moment;
-    if (!m) continue;
-    const rev = m.review;
-    const revId = String(rev?.id || m.id_str || '').trim();
-    if (!revId) continue;
+  for (let page = 0; page < maxPages; page++) {
+    const from = page * pageLimit;
+    const url = `https://www.taptap.cn/webapiv2/review/v2/list-by-app?app_id=${appId}&from=${from}&limit=${pageLimit}&sort=new&X-UA=${TAPTAP_XUA}`;
+    const data = await fetchJsonTimeout<{
+      success?: boolean;
+      data?: { list?: TapTapReviewMoment[]; total?: number };
+    }>(url, `https://www.taptap.cn/app/${appId}/review`);
 
-    const rawText = String(rev?.contents?.raw_text || rev?.contents?.text || '')
-      .replace(/<br\s*\/?>/gi, '\n')
-      .replace(/<[^>]+>/g, '')
-      .trim();
-    const score = Number(rev?.score || 0);
-    if (!rawText && !score) continue;
-
-    const tags: string[] = [];
-    if (score > 0) tags.push(`TapTap ${score}★`);
-    if (rev?.stage_label) tags.push(String(rev.stage_label));
-    const playMins = Number(m.stat?.mentioned_app_play_time || 0);
-    if (playMins >= 60) {
-      tags.push(`已玩${(playMins / 60).toFixed(1)}小时`);
-    } else if (playMins > 0) {
-      tags.push(`已玩${playMins}分钟`);
+    if (!data || data.success === false) {
+      if (page === 0) return { ok: false, items: [], total: 0, error: 'TapTap 接口暂不可达' };
+      break;
     }
 
-    const deviceText = String(m.device || '').trim();
-    items.push({
-      source: 'taptap_review',
-      item_type: 'review',
-      external_id: `taptap_rev_${appId}_${revId}`,
-      parent_external_id: '',
-      title: score > 0 ? `TapTap ${score}星评价` : 'TapTap 玩家评价',
-      content: rawText || `给出 ${score} 星评价`,
-      author_name: String(m.author?.user?.name || 'TapTap 玩家').trim(),
-      author_openid: m.author?.user?.id ? `taptap_${m.author.user.id}` : '',
-      author_avatar: String(m.author?.user?.medium_avatar || m.author?.user?.avatar || ''),
-      author_tags: tags,
-      is_official: false,
-      media_urls: [],
-      device_info: deviceText ? { model: deviceText, platform: 'TapTap' } : null,
-      view_count: Number(m.stat?.pv_total || 0),
-      like_count: Number(m.stat?.supports || 0),
-      reply_count: 0,
-      published_at: Number(m.publish_time || m.created_time || 0) * 1000,
-    });
+    const list = Array.isArray(data.data?.list) ? data.data!.list! : [];
+    total = Number(data.data?.total ?? total ?? list.length);
+
+    for (const row of list) {
+      const m = row?.moment;
+      if (!m) continue;
+      const rev = m.review;
+      const revId = String(rev?.id || m.id_str || '').trim();
+      if (!revId) continue;
+
+      const rawText = String(rev?.contents?.raw_text || rev?.contents?.text || '')
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<[^>]+>/g, '')
+        .trim();
+      const score = Number(rev?.score || 0);
+      if (!rawText && !score) continue;
+
+      const tags: string[] = [];
+      if (score > 0) tags.push(`TapTap ${score}★`);
+      if (rev?.stage_label) tags.push(String(rev.stage_label));
+      const playMins = Number(m.stat?.mentioned_app_play_time || 0);
+      if (playMins >= 60) {
+        tags.push(`已玩${(playMins / 60).toFixed(1)}小时`);
+      } else if (playMins > 0) {
+        tags.push(`已玩${playMins}分钟`);
+      }
+
+      const deviceText = String(m.device || '').trim();
+      items.push({
+        source: 'taptap_review',
+        item_type: 'review',
+        external_id: `taptap_rev_${appId}_${revId}`,
+        parent_external_id: '',
+        title: score > 0 ? `TapTap ${score}星评价` : 'TapTap 玩家评价',
+        content: rawText || `给出 ${score} 星评价`,
+        author_name: String(m.author?.user?.name || 'TapTap 玩家').trim(),
+        author_openid: m.author?.user?.id ? `taptap_${m.author.user.id}` : '',
+        author_avatar: String(m.author?.user?.medium_avatar || m.author?.user?.avatar || ''),
+        author_tags: tags,
+        is_official: false,
+        media_urls: [],
+        device_info: deviceText ? { model: deviceText, platform: 'TapTap' } : null,
+        view_count: Number(m.stat?.pv_total || 0),
+        like_count: Number(m.stat?.supports || 0),
+        reply_count: 0,
+        published_at: Number(m.publish_time || m.created_time || 0) * 1000,
+      });
+    }
+
+    if (list.length < pageLimit || items.length >= total) break;
   }
 
-  return {
-    ok: true,
-    items,
-    total: Number(data.data?.total ?? items.length),
-  };
+  return { ok: true, items, total };
 }
 
 export async function syncTapTapFeedbackForStudio(targetGameKey?: string): Promise<{

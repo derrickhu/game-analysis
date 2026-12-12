@@ -815,11 +815,11 @@ export async function updateFeedbackItemTriage(
 // DeepSeek AI 深度价值筛选 + 下版本规划建议生成
 // ============================================================================
 
-async function callDeepSeekJson<T>(systemPrompt: string, userPrompt: string): Promise<{ ok: boolean; model: string; data?: T; error?: string }> {
+async function callDeepSeekJson<T>(systemPrompt: string, userPrompt: string, maxTimeoutMs = 34_000): Promise<{ ok: boolean; model: string; data?: T; error?: string }> {
   const apiKey = (process.env.DEEPSEEK_API_KEY || '').trim();
   const baseUrl = (process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com').replace(/\/+$/, '');
   const model = (process.env.DEEPSEEK_MODEL || 'deepseek-chat').trim();
-  const timeoutMs = Math.max(15_000, Math.min(90_000, Number(process.env.DEEPSEEK_TIMEOUT_MS || 45_000)));
+  const timeoutMs = Math.max(12_000, Math.min(maxTimeoutMs, Number(process.env.DEEPSEEK_TIMEOUT_MS || maxTimeoutMs)));
   if (!apiKey) {
     return { ok: false, model: 'heuristic', error: 'DEEPSEEK_API_KEY 未配置，已自动降级为规则引擎' };
   }
@@ -1114,8 +1114,8 @@ export async function generateFeedbackRoadmapPlan(opts: {
   const windowDays = rawWin <= 0 ? 0 : Math.max(7, Math.min(3650, rawWin));
   const sinceTs = windowDays > 0 ? Date.now() - windowDays * 86_400_000 : 0;
 
-  // 先确保未分诊的反馈已过一遍 AI 分诊
-  await runAiTriageForFeedback({ game_key: gameKey, force_recheck: false, limit: 40 }).catch(() => {});
+  // 仅快速补评最近 10 条未分诊项，避免阻塞 60s 网关超时
+  await runAiTriageForFeedback({ game_key: gameKey, force_recheck: false, limit: 10 }).catch(() => {});
 
   const pool = await getMysqlPool();
   const where = ['is_official = 0'];
@@ -1131,7 +1131,7 @@ export async function generateFeedbackRoadmapPlan(opts: {
   const [rows] = await pool.query(
     `SELECT * FROM player_feedback_items
       WHERE ${where.join(' AND ')}
-      ORDER BY published_at DESC, ai_value_score DESC
+      ORDER BY ai_is_valuable DESC, ai_value_score DESC, published_at DESC
       LIMIT 80`,
     params,
   );
@@ -1144,7 +1144,8 @@ export async function generateFeedbackRoadmapPlan(opts: {
   }
 
   const gameLabel = gameKey === 'all' ? '全工作室已接入游戏' : getGameDescriptor(gameKey)?.displayName || gameKey;
-  const payload = items.slice(0, 50).map((x) => ({
+  const candidatePool = valuable.length > 0 ? valuable : items;
+  const payload = candidatePool.slice(0, 28).map((x) => ({
     id: x.id,
     game: getGameDescriptor(x.game_key)?.displayName || x.game_key,
     source: x.source,

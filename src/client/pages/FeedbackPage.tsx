@@ -302,7 +302,7 @@ export function FeedbackPage() {
       }>('/api/manage/feedback/ai-triage', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ game_key: selectedGame, force_recheck: forceRecheck, limit: 80 }),
+        body: JSON.stringify({ game_key: selectedGame, force_recheck: forceRecheck, limit: 25 }),
       });
       if (res.triaged_count === 0) {
         message.info('当前所有玩家反馈均已完成 AI 筛选评分');

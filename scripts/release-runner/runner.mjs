@@ -33,6 +33,7 @@ import {
   markMpSessionExpired,
   normalizeChromeUserAgent,
   pickWechatDevSubmitCard,
+  probeWechatMpFilingHeadless,
   probeWechatMpSessionHeadless,
   saveMpSession,
   scrapeWechatMpVersionPage,
@@ -42,8 +43,14 @@ import {
 import {
   collectGameCircleForApp,
   collectMpUserFeedbackForSession,
+  collectTapTapReviewsForApp,
   initGamempGateway,
 } from './wx-feedback-collector.mjs';
+
+const TAPTAP_APP_IDS = {
+  petTower: 859665,
+  huahua: 941565,
+};
 import {
   WX_CHANNELS_SESSION_DIR,
   pollSavedWxChannelsSessions,
@@ -2241,6 +2248,14 @@ async function syncFeedbackForSavedWechatGames({ targetGameKey = '', verbose = f
           channels.push(mp.channel);
         }
 
+        // 3) TapTap 公网玩家评价（本机直采，零登录，规避云主机 IP 限流）
+        const tapAppId = TAPTAP_APP_IDS[gInfo.gameKey];
+        if (tapAppId) {
+          const tap = await collectTapTapReviewsForApp(tapAppId, 40);
+          items.push(...tap.items);
+          channels.push(tap.channel);
+        }
+
         if (!channels.length) continue;
 
         const ingestRes = await apiReq('POST', '/api/manage/feedback/ingest', {
@@ -2254,7 +2269,15 @@ async function syncFeedbackForSavedWechatGames({ targetGameKey = '', verbose = f
         totalFetched += fetched;
         totalInserted += inserted;
         const chSummary = channels
-          .map((c) => `${c.source === 'wechat_game_circle' ? '游戏圈' : '用户反馈'}:${c.status}(${c.fetched_count})`)
+          .map((c) => {
+            const label =
+              c.source === 'wechat_game_circle'
+                ? '游戏圈'
+                : c.source === 'taptap_review'
+                  ? 'TapTap'
+                  : '用户反馈';
+            return `${label}:${c.status}(${c.fetched_count})`;
+          })
           .join(' | ');
         console.log(
           `[wx-feedback] ✅ ${name}(${gInfo.gameKey}) 同步完成 | ${chSummary} | 新增=${inserted} 更新=${ingestRes?.updated || 0}`,
@@ -2372,6 +2395,30 @@ async function main() {
   }
   if (argv.includes('--wx-status')) {
     await pollSavedWechatMpSessions({ includeExpired: true, verbose: true });
+    if (headlessBrowser) await headlessBrowser.close().catch(() => {});
+    return;
+  }
+  if (argv.includes('--wx-filing')) {
+    const gameArg = argv.find((a) => a !== '--wx-filing' && !a.startsWith('-')) || '';
+    const targets = gameArg
+      ? [findStudioWxGame(gameArg) || { gameKey: gameArg, displayName: gameArg }]
+      : listSavedMpSessions().map((s) => ({ gameKey: s.gameKey, displayName: s.displayName || s.gameKey }));
+    if (targets.length === 0) {
+      console.log('[wx-filing] 尚无已绑定的微信 MP 会话，请先运行: node scripts/release-runner/runner.mjs --wx-login mohuo');
+      return;
+    }
+    const browser = await ensureHeadlessBrowser();
+    for (const t of targets) {
+      const res = await probeWechatMpFilingHeadless(browser, t.gameKey, t.displayName);
+      if (res.ok) {
+        const f = res.filing;
+        console.log(
+          `[wx-filing] ✅ ${t.displayName} (${t.gameKey}) | 资质=${f.qualification_status} | 小游戏备案=${f.game_filing_status} | 小程序备案=${f.icp_filing_status} | 版本提审=${f.version_submit_ready ? '已解锁' : '未解锁'} | Set-Cookie=${res.setCookieCount} (${res.cookieTtl?.summary || ''})`,
+        );
+      } else {
+        console.log(`[wx-filing] ⚠️  ${t.displayName} (${t.gameKey}) | ${res.reason}`);
+      }
+    }
     if (headlessBrowser) await headlessBrowser.close().catch(() => {});
     return;
   }
