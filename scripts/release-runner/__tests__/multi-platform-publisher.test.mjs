@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   SOCIAL_PLATFORMS,
+  KUAISHOU_JOYRIDE_SHIELD_CSS,
   buildAutoFirstCommentText,
   classifySocialPublishError,
   formatFirstCommentReceipt,
@@ -14,6 +15,7 @@ import {
   computeVerifyModalClip,
   computeXhsPublishBtnClickPoint,
   dedupeStorageCookies,
+  detectKuaishouBlankContentCrash,
   evaluateBilibiliPostSubmit,
   evaluateDouyinEditorReadiness,
   evaluateDouyinPostSubmit,
@@ -736,4 +738,57 @@ test('快手发布页上传完成门禁、DIV主发布键筛选与提交后验�
   assert.equal(ksFmt.tags.length, 4);
   assert.equal((ksFmt.body.match(/#[^\s#]+/g) || []).length, 4);
   assert.ok(ksFmt.body.includes('#宋江别慌张'), '裁剪快手超限标签时必须保留游戏名标签');
+});
+
+test('快手白屏防线（根治 Job #169）：禁止 el.remove() 撕裂 React Portal，纯 CSS 穿透屏蔽 + 白屏自愈判定', () => {
+  const srcPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../multi-platform-publisher.mjs');
+  const src = fs.readFileSync(srcPath, 'utf8');
+
+  // 严禁在 dismissKuaishouOverlays 内对 React 管理的 Joyride Portal 调用 .remove()，避免 React unmount 抛 removeChild NotFoundError 引发右侧内容区白屏
+  const fnMatch = src.match(/async function dismissKuaishouOverlays\([\s\S]*?\n\}/);
+  assert.ok(fnMatch, '应存在 dismissKuaishouOverlays 实现');
+  assert.doesNotMatch(fnMatch[0], /\.remove\s*\(/);
+  assert.match(KUAISHOU_JOYRIDE_SHIELD_CSS, /#react-joyride-portal/);
+  assert.match(KUAISHOU_JOYRIDE_SHIELD_CSS, /pointer-events:\s*none\s*!important/);
+  assert.match(src, /__ks_joyride_shield__/);
+
+  // 复现 Job #169 白屏现场：左侧菜单与页脚版权仍在，但内容区无上传框也无描述框 -> 必须精准判白屏触发自动刷新恢复
+  assert.equal(
+    detectKuaishouBlankContentCrash({
+      url: 'https://cp.kuaishou.com/article/publish/video',
+      hasDesc: false,
+      hasUploadInput: false,
+      bodyText: '快手 创作者服务平台 发布作品 首页 内容管理 互动管理 数据中心 成长中心 创作服务 其他服务 www.kuaishou.com 2019-2026 All rights Reserved 京ICP备15023266号-136',
+    }),
+    true,
+  );
+
+  // 正常上传中/编辑器已就绪/初始上传页/登录页绝不误判为白屏
+  assert.equal(
+    detectKuaishouBlankContentCrash({
+      url: 'https://cp.kuaishou.com/article/publish/video',
+      hasDesc: true,
+      hasUploadInput: false,
+      bodyText: '发布视频 作品描述 发布',
+    }),
+    false,
+  );
+  assert.equal(
+    detectKuaishouBlankContentCrash({
+      url: 'https://cp.kuaishou.com/article/publish/video',
+      hasDesc: false,
+      hasUploadInput: true,
+      bodyText: '上传视频 拖动视频到此处',
+    }),
+    false,
+  );
+  assert.equal(
+    detectKuaishouBlankContentCrash({
+      url: 'https://passport.kuaishou.com/pc/account/login',
+      hasDesc: false,
+      hasUploadInput: false,
+      bodyText: '扫码登录',
+    }),
+    false,
+  );
 });
