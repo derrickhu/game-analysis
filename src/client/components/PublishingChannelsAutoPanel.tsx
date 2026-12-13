@@ -1671,6 +1671,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
                       { key: 'huahua', label: '花花妙屋' },
                       { key: 'hotpot', label: '别捞水果' },
                       { key: 'petTower', label: '灵宠消消塔' },
+                      { key: 'dresssort', label: '一裙又一裙' },
                     ].map((g) => (
                       <Button
                         key={g.key}

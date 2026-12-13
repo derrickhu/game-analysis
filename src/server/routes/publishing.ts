@@ -74,6 +74,7 @@ import {
 import {
   deleteCreatorOutreach,
   getCreatorOutreachOverview,
+  getPublishingExposureFunnel,
   getStudioEcosystemAudit,
   upsertCreatorOutreach,
   type UpsertCreatorOutreachInput,
@@ -1097,6 +1098,19 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
   app.get('/api/publishing/ecosystem-audit', async (_request, reply) => {
     try {
       return await getStudioEcosystemAudit();
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // ── M8.3 五平台曝光 → 48h 搜一搜进游脉冲 & 6 大爆款基因实时赛马漏斗 ───────────
+  app.get('/api/publishing/exposure-funnel', async (request, reply) => {
+    const q = (request.query || {}) as { days?: string };
+    try {
+      return await getPublishingExposureFunnel(q.days ? Number(q.days) : 14);
     } catch (error) {
       return reply.code(400).send({
         ok: false,

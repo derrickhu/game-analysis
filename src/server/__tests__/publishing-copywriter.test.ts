@@ -89,8 +89,8 @@ test('6 大爆款钩子角度（含 M7.3 热游/经典玩法平替借势）× 5 
   }
 });
 
-test('M7.3 灵宠消消塔/营救宋江/墨字防线/别捞水果「热游平替借势」× 5 平台（20 套）均达 S 级 100 分且零假口令', async () => {
-  for (const game_key of ['petTower', 'songjiang', 'blackrosa', 'hotpot']) {
+test('M7.3/M8.1 灵宠消消塔/营救宋江/墨字防线/别捞水果/一裙又一裙「热游平替借势」× 5 平台（25 套）均达 S 级 100 分且零假口令', async () => {
+  for (const game_key of ['petTower', 'songjiang', 'blackrosa', 'hotpot', 'dresssort']) {
     for (const platform of ALL_PLATFORMS) {
       const res = await generateTier0PlatformCopy({
         game_key,

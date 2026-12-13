@@ -45,6 +45,7 @@ import {
 } from '../../shared/publishing-executive-summary';
 import { AnalyticsChart } from './AnalyticsChart';
 import { GameIcon } from './GameIcon';
+import { PublishingExposureFunnelCard } from './PublishingExposureFunnelCard';
 
 const { Text, Title } = Typography;
 
@@ -914,6 +915,12 @@ export function PublishingPortfolioPanel({
           </Card>
         </Col>
       </Row>
+
+      {/* 3.5) M8.3 五平台曝光 → 48h 搜一搜进游脉冲 × 6 大爆款基因赛马榜 */}
+      <PublishingExposureFunnelCard
+        onDrillGame={onDrillGame}
+        onNavigatePillar={onNavigatePillar}
+      />
 
       {/* 4) 全公司 15 游发行优先级总表 */}
       <Card

@@ -65,6 +65,7 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
   const [platformFilter, setPlatformFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [gameScope, setGameScope] = useState<'all' | 'current'>('all');
+  const [inboundOnly, setInboundOnly] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<CreatorOutreachRecord | null>(null);
   const [saving, setSaving] = useState(false);
@@ -86,9 +87,26 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
     void load();
   }, [load]);
 
+  const inboundClaims = useMemo(() => {
+    const list = data?.creators || [];
+    return list.filter(
+      (c) =>
+        String(c.notes || '').includes('领料站自助认领') ||
+        String(c.notes || '').includes('自助报名') ||
+        c.status === 'replied',
+    );
+  }, [data?.creators]);
+
   const visibleCreators = useMemo(() => {
     const list = data?.creators || [];
     return list.filter((c) => {
+      if (inboundOnly) {
+        const isInbound =
+          String(c.notes || '').includes('领料站自助认领') ||
+          String(c.notes || '').includes('自助报名') ||
+          c.status === 'replied';
+        if (!isInbound) return false;
+      }
       if (platformFilter !== 'all' && c.platform !== platformFilter) return false;
       if (statusFilter !== 'all' && c.status !== statusFilter) return false;
       if (gameScope === 'current' && selectedGameKey && c.target_game_key !== selectedGameKey) {
@@ -96,7 +114,7 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
       }
       return true;
     });
-  }, [data?.creators, platformFilter, statusFilter, gameScope, selectedGameKey]);
+  }, [data?.creators, inboundOnly, platformFilter, statusFilter, gameScope, selectedGameKey]);
 
   const handleStatusChange = async (row: CreatorOutreachRecord, nextStatus: CreatorOutreachStatus) => {
     try {
@@ -116,9 +134,24 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
     }
   };
 
-  const handleCopyDm = async (row: CreatorOutreachRecord) => {
+  const handleCopyDm = async (row: CreatorOutreachRecord, markContacted = false) => {
     try {
       await navigator.clipboard?.writeText(row.dm_template);
+      if (markContacted && row.status === 'queued') {
+        const res = await fetchJson<{ ok: boolean; error?: string }>(
+          `/api/publishing/cps/outreach/${row.id}`,
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ status: 'contacted' }),
+          },
+        );
+        if (res.ok) {
+          message.success(`✅ 已复制「${row.creator_name}」私信话术，并自动推进为「已发私信」！`);
+          await load();
+          return;
+        }
+      }
       message.success(`已复制「${row.creator_name}」私信话术（内含免登录领料站链接）`);
     } catch {
       message.warning('当前浏览器不支持自动复制，请点编辑按钮手动复制');
@@ -280,18 +313,18 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
     {
       title: '快捷操作',
       key: 'ops',
-      width: 132,
+      width: 178,
       render: (_, r) => (
         <Space size={4}>
-          <Tooltip title="一键复制可直接发送的私信话术">
+          <Tooltip title={r.status === 'queued' ? '一键复制私信话术，并自动将状态标为「已发私信」' : '一键复制可直接发送的私信话术'}>
             <Button
               size="small"
               type="primary"
               ghost
               icon={<CopyOutlined />}
-              onClick={() => void handleCopyDm(r)}
+              onClick={() => void handleCopyDm(r, r.status === 'queued')}
             >
-              复制
+              {r.status === 'queued' ? '复制并已发' : '复制'}
             </Button>
           </Tooltip>
           <Tooltip title="编辑真实达人账号 / 备注 / 出片链接">
@@ -446,6 +479,112 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
           </Space>
         }
       />
+
+      {/* M8.2 Top 6 高单产现金牛官方 CPS 任务一键建单卡 + 自助认领雷达 */}
+      <Card
+        size="small"
+        title={
+          <Space wrap size={8}>
+            <span>🎯 Top 6 高单产现金牛官方 CPS / 发行人任务一键建单卡</span>
+            <Tag color="gold" style={{ margin: 0 }}>按 14d 百新产值排序 · 0 押金纯分成</Tag>
+            {inboundClaims.length > 0 && (
+              <Tag
+                color="cyan"
+                style={{ margin: 0, cursor: 'pointer', fontWeight: 700 }}
+                onClick={() => setInboundOnly((v) => !v)}
+              >
+                📥 领料站新认领 / 已回 {inboundClaims.length} 位{inboundOnly ? '（已筛选）' : ' · 点我查看'}
+              </Tag>
+            )}
+          </Space>
+        }
+      >
+        <Row gutter={[8, 8]}>
+          {[
+            {
+              key: 'songjiang',
+              name: '营救宋江',
+              revTag: '百新 ¥32+ (#1 印钞机)',
+              pct: '45%-55% 短视频 / 35% 服务商',
+              taskTitle: '【45%-55%高变现王牌】水墨汉字×麻将听牌塔防《营救宋江》附30fps无水印母带与B站60s参考',
+            },
+            {
+              key: 'dresssort',
+              name: '一裙又一裙',
+              revTag: '百新 ¥22+ (#2 女性高单产)',
+              pct: '45%-55% 纯CPS',
+              taskTitle: '【45%-55%强迫症治愈爆款】高定衣帽间整理换装《一裙又一裙》小红书/视频号女性向高转化',
+            },
+            {
+              key: 'petTower',
+              name: '灵宠消消塔',
+              revTag: '百新 ¥19+ (#3 转珠平替)',
+              pct: '45%-55% 微信+抖音双端',
+              taskTitle: '【45%-55%经典转珠平替】7×6自由转珠国风灵宠爬塔《灵宠消消塔》老转珠党高完播高留存',
+            },
+            {
+              key: 'huahua',
+              name: '花花妙屋',
+              revTag: '百新 ¥18+ (#4 治愈花房)',
+              pct: '45%-55% 微信+抖音双端',
+              taskTitle: '【45%-55%治愈模拟高单产】手绘阳光玻璃花房《花花妙屋》附30fps实机+小红书4图参考',
+            },
+            {
+              key: 'biehuang',
+              name: '宋江别慌张',
+              revTag: '百新 ¥15+ (全司最大盘)',
+              pct: '50%-60% 冲榜高佣',
+              taskTitle: '【50%-60%冲榜高佣】Q萌手办水浒二合清屏《宋江别慌张》附10套防查重脚本+真福利口令',
+            },
+            {
+              key: 'blackrosa',
+              name: '墨字防线',
+              revTag: '百新 ¥13+ (高eCPM割草)',
+              pct: '45%-55% 纯CPS',
+              taskTitle: '【45%-55%高eCPM割草】汉字当炮弹守城《墨字防线》附30fps清屏母带与60s机制拆解',
+            },
+          ].map((item) => (
+            <Col xs={24} md={12} xl={8} key={item.key}>
+              <div
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  background: 'rgba(15, 23, 42, 0.72)',
+                  border: '1px solid rgba(148, 163, 184, 0.22)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 4,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                  <Space size={6}>
+                    <Text strong style={{ color: '#f8fafc' }}>《{item.name}》</Text>
+                    <Tag color="green" style={{ margin: 0, fontSize: 11 }}>{item.revTag}</Tag>
+                  </Space>
+                  <Button
+                    size="small"
+                    type="link"
+                    icon={<CopyOutlined />}
+                    style={{ padding: 0, height: 'auto' }}
+                    onClick={() => {
+                      const brief = [
+                        `【任务标题】${item.taskTitle}`,
+                        `【建议分成】${item.pct}（0 押金纯按有效活跃后付）`,
+                        `【免登录达人领料站（30fps无水印母带+防查重脚本）】https://www.luckygua.cn/game-analysis/creator-kit/${item.key}`,
+                      ].join('\n');
+                      navigator.clipboard?.writeText(brief);
+                      message.success(`已复制《${item.name}》官方 CPS 任务配置，可直接贴进微信/抖音任务后台！`);
+                    }}
+                  >
+                    复制任务包
+                  </Button>
+                </div>
+                <Text type="secondary" style={{ fontSize: 11 }}>{item.pct}</Text>
+              </div>
+            </Col>
+          ))}
+        </Row>
+      </Card>
 
       {/* M3.2 Part B: 20 位高匹配达人冷启私信建联台账 CRM */}
       <Card

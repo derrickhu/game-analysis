@@ -18,11 +18,16 @@ import {
   type PublisherPlatform,
   type StudioEcosystemAuditResponse,
 } from '../shared/publishing';
+import {
+  buildExposureToInstallFunnel,
+  type ExposureFunnelReport,
+} from '../shared/publishing-exposure-funnel';
 import { getConfig } from './config';
 import { listPublicCreatorKitCatalog } from './creator-kit';
 import { getMysqlPool, isMysqlMode } from './db';
-import { listMatrixCrossPromoRules } from './publishing-db';
+import { getPublishingPortfolioOverview, listMatrixCrossPromoRules } from './publishing-db';
 import { toShanghaiDateKey } from './time';
+import { listWxChannelsAccounts } from './wx-channels-db';
 import { listWxCpsSceneConfigsMap } from './wx-cps-db';
 
 const CREATOR_KIT_BASE = 'https://www.luckygua.cn/game-analysis/creator-kit';
@@ -945,4 +950,72 @@ export async function getStudioEcosystemAudit(): Promise<StudioEcosystemAuditRes
     total_games: games.length,
     games,
   };
+}
+
+/**
+ * M8.3 顶级发行「曝光 → 进游 48h 转化脉冲 & 6 大爆款基因实时赛马漏斗」：
+ * 将五平台官方实时作品曝光与互动、已发表任务归属、48h 实时新增/搜一搜脉冲、
+ * 14 天百新变现及公开达人领料站母带完备度打通，一眼锁定赢家基因与高单产曝光缺口。
+ */
+export async function getPublishingExposureFunnel(days = 14): Promise<ExposureFunnelReport> {
+  assertMysql();
+  const safeDays = Math.max(2, Math.min(30, Math.round(Number(days) || 14)));
+  const pool = await getMysqlPool();
+  const [accounts, portfolio, jobRows] = await Promise.all([
+    listWxChannelsAccounts(),
+    getPublishingPortfolioOverview({ days: safeDays }),
+    pool
+      .query<mysql.RowDataPacket[]>(
+        `SELECT id, game_key, platform, creative_id, short_title, published_feed_id
+           FROM wx_channels_publish_jobs
+          WHERE action = 'publish_video' AND status = 'succeeded' AND publish_mode <> 'draft'
+          ORDER BY id DESC LIMIT 400`,
+      )
+      .then(([rows]) => rows)
+      .catch(() => [] as mysql.RowDataPacket[]),
+  ]);
+
+  const publishedJobs = (jobRows || []).map((r) => ({
+    id: Number(r.id),
+    game_key: resolveCanonicalGameKey(String(r.game_key || '')),
+    platform: (VALID_PLATFORMS.has(String(r.platform) as PublisherPlatform)
+      ? String(r.platform)
+      : 'wx_channels') as PublisherPlatform,
+    creative_id: String(r.creative_id || ''),
+    short_title: String(r.short_title || ''),
+    published_feed_id: String(r.published_feed_id || ''),
+  }));
+
+  const pulse = portfolio.realtime_pulse;
+  return buildExposureToInstallFunnel({
+    windowDays: safeDays,
+    accounts,
+    publishedJobs,
+    portfolioGames: (portfolio.games || []).map((g) => ({
+      game_key: g.game_key,
+      display_name: g.display_name,
+      new_users: g.new_users,
+      real_revenue_cny: g.real_revenue_cny,
+      rev_per_100_new_cny: Number(g.rev_per_100_new_cny || 0),
+      exposure_verdict: g.exposure_verdict,
+    })),
+    pulseSummary: {
+      today_new_users: pulse?.today_new_users ?? 0,
+      yesterday_same_hour_new_users: pulse?.yesterday_same_hour_new_users ?? 0,
+      today_wx_search_users: pulse?.today_wx_search_users ?? 0,
+      yesterday_wx_search_users: pulse?.yesterday_wx_search_users ?? 0,
+    },
+    gamePulse48h: (pulse?.game_pulse_48h || []).map((gp) => ({
+      game_key: gp.game_key,
+      today_new: gp.today_new,
+      yesterday_new: gp.yesterday_new,
+      today_wx_search: gp.today_wx_search,
+      yesterday_wx_search: gp.yesterday_wx_search,
+    })),
+    creatorKitCatalog: listPublicCreatorKitCatalog().map((k) => ({
+      game_key: k.game_key,
+      video_count: k.video_count,
+      script_count: k.script_count,
+    })),
+  });
 }
