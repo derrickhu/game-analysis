@@ -38,7 +38,9 @@ import { getConfig } from './config';
 import {
   analyzeCreatorConversationWithAi,
   buildVariedIcebreakerDm,
+  classifyDmDeliveryError,
   heuristicAnalyzeCreatorReply,
+  nextShanghaiMorningMs,
   resolveAutoOutreachStatus,
 } from './creator-inbox-ai';
 import { listPublicCreatorKitCatalog } from './creator-kit';
@@ -876,12 +878,93 @@ export async function purgeFakeTemplateCreators(): Promise<{ deleted: number }> 
   return { deleted: Number(res.affectedRows || 0) };
 }
 
-export async function getCreatorDmDailyQuota(
-  dailyCapPerPlatform = 15,
-): Promise<Partial<Record<PublisherPlatform, CreatorDmDailyQuota>>> {
+const DM_AUTOPILOT_SETTINGS_KEY = 'creator_dm_autopilot_policy';
+
+export interface PlatformDmPolicy {
+  daily_cap: number;
+  cooldown_until: number;
+  cooldown_reason: string;
+}
+
+type DmAutopilotPolicyMap = Record<'bilibili' | 'douyin', PlatformDmPolicy>;
+
+const DEFAULT_DM_AUTOPILOT_POLICY: DmAutopilotPolicyMap = {
+  bilibili: { daily_cap: 50, cooldown_until: 0, cooldown_reason: '' },
+  douyin: { daily_cap: 35, cooldown_until: 0, cooldown_reason: '' },
+};
+
+export async function getDmAutopilotPolicy(): Promise<DmAutopilotPolicyMap> {
+  const base: DmAutopilotPolicyMap = {
+    bilibili: { ...DEFAULT_DM_AUTOPILOT_POLICY.bilibili },
+    douyin: { ...DEFAULT_DM_AUTOPILOT_POLICY.douyin },
+  };
+  if (!isMysqlMode()) return base;
   await ensureEcosystemTables();
   const pool = await getMysqlPool();
-  const cap = Math.max(1, Math.min(30, Math.round(Number(dailyCapPerPlatform) || 15)));
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT payload_json FROM publishing_partner_settings WHERE setting_key = ? LIMIT 1`,
+    [DM_AUTOPILOT_SETTINGS_KEY],
+  );
+  if (!rows.length) return base;
+  try {
+    const parsed = JSON.parse(String(rows[0].payload_json || '{}')) as Partial<DmAutopilotPolicyMap>;
+    const now = Date.now();
+    for (const p of ['bilibili', 'douyin'] as const) {
+      if (parsed[p]) {
+        const cap = Math.max(5, Math.min(120, Math.round(Number(parsed[p]!.daily_cap) || base[p].daily_cap)));
+        const until = Number(parsed[p]!.cooldown_until || 0);
+        const activeCooldown = until > now;
+        base[p] = {
+          daily_cap: cap,
+          cooldown_until: activeCooldown ? until : 0,
+          cooldown_reason: activeCooldown ? String(parsed[p]!.cooldown_reason || '') : '',
+        };
+      }
+    }
+  } catch {
+    // ignore malformed json
+  }
+  return base;
+}
+
+async function saveDmAutopilotPolicy(policy: DmAutopilotPolicyMap): Promise<DmAutopilotPolicyMap> {
+  await ensureEcosystemTables();
+  const pool = await getMysqlPool();
+  const now = Date.now();
+  await pool.query(
+    `INSERT INTO publishing_partner_settings (setting_key, payload_json, updated_at)
+     VALUES (?, ?, ?)
+     ON DUPLICATE KEY UPDATE payload_json = VALUES(payload_json), updated_at = VALUES(updated_at)`,
+    [DM_AUTOPILOT_SETTINGS_KEY, JSON.stringify(policy), now],
+  );
+  return policy;
+}
+
+export async function updateDmAutopilotPolicy(input: {
+  bilibili_cap?: number;
+  douyin_cap?: number;
+  clear_cooldown?: boolean;
+}): Promise<DmAutopilotPolicyMap> {
+  const cur = await getDmAutopilotPolicy();
+  if (input.bilibili_cap !== undefined) {
+    cur.bilibili.daily_cap = Math.max(5, Math.min(120, Math.round(Number(input.bilibili_cap) || 50)));
+  }
+  if (input.douyin_cap !== undefined) {
+    cur.douyin.daily_cap = Math.max(5, Math.min(120, Math.round(Number(input.douyin_cap) || 35)));
+  }
+  if (input.clear_cooldown) {
+    cur.bilibili.cooldown_until = 0;
+    cur.bilibili.cooldown_reason = '';
+    cur.douyin.cooldown_until = 0;
+    cur.douyin.cooldown_reason = '';
+  }
+  return saveDmAutopilotPolicy(cur);
+}
+
+export async function getCreatorDmDailyQuota(): Promise<Partial<Record<PublisherPlatform, CreatorDmDailyQuota>>> {
+  await ensureEcosystemTables();
+  const pool = await getMysqlPool();
+  const policy = await getDmAutopilotPolicy();
   const todayStart = new Date(`${toShanghaiDateKey(Date.now())}T00:00:00+08:00`).getTime();
 
   const [sentRows] = await pool.query<mysql.RowDataPacket[]>(
@@ -898,21 +981,37 @@ export async function getCreatorDmDailyQuota(
       GROUP BY platform`,
     [],
   );
+  const [pendingRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT platform, COUNT(1) AS cnt
+       FROM cps_creator_outreach
+      WHERE can_direct_dm = 1
+        AND status = 'queued'
+        AND dm_job_status IN ('', 'failed')
+        AND (platform_uid <> '' OR profile_url <> '')
+      GROUP BY platform`,
+    [],
+  );
 
   const sentMap = new Map<string, number>();
   for (const r of sentRows) sentMap.set(String(r.platform || ''), Number(r.cnt || 0));
   const queuedMap = new Map<string, number>();
   for (const r of queuedRows) queuedMap.set(String(r.platform || ''), Number(r.cnt || 0));
+  const pendingMap = new Map<string, number>();
+  for (const r of pendingRows) pendingMap.set(String(r.platform || ''), Number(r.cnt || 0));
 
   const out: Partial<Record<PublisherPlatform, CreatorDmDailyQuota>> = {};
-  for (const p of ['bilibili', 'douyin'] as PublisherPlatform[]) {
+  for (const p of ['bilibili', 'douyin'] as const) {
     const sent = sentMap.get(p) || 0;
     const queued = queuedMap.get(p) || 0;
+    const cap = policy[p].daily_cap;
     out[p] = {
       sent,
       queued,
       cap,
-      remaining: Math.max(0, cap - sent - queued),
+      remaining: Math.max(0, cap - sent),
+      pending_uncontacted: pendingMap.get(p) || 0,
+      cooldown_until: policy[p].cooldown_until || 0,
+      cooldown_reason: policy[p].cooldown_reason || '',
     };
   }
   return out;
@@ -922,20 +1021,25 @@ export interface BatchBlastCreatorInput {
   ids?: number[];
   platform?: 'all' | PublisherPlatform;
   limit?: number;
+  queue_all?: boolean;
   target_game_key?: string;
   copy_mode?: 'auto_varied' | 'custom';
   custom_template?: string;
   dry_run?: boolean;
-  daily_cap?: number;
 }
 
+/**
+ * 全自动无卡点入队群发引擎：
+ * - 绝不因为今日已发满而拒绝入队！支持「一键全入队」（无论剩 30 位还是 500 位），
+ * - 今日按平台安全上限（B站 50/天、抖音 35/天）双通道并行全速发出，超出当日配额的自动留队列次日 09:05 自动续发。
+ */
 export async function batchBlastCreatorIcebreakers(
   input: BatchBlastCreatorInput,
 ): Promise<CreatorBatchBlastResponse> {
   await ensureEcosystemTables();
   const pool = await getMysqlPool();
-  const dailyCap = Math.max(1, Math.min(30, Math.round(Number(input.daily_cap) || 15)));
-  const limit = Math.max(1, Math.min(30, Math.round(Number(input.limit) || 10)));
+  const queueAll = Boolean(input.queue_all);
+  const limit = queueAll ? 500 : Math.max(1, Math.min(500, Math.round(Number(input.limit) || 500)));
   const dryRun = Boolean(input.dry_run);
   const copyMode = input.copy_mode === 'custom' ? 'custom' : 'auto_varied';
   const customTemplate = copyMode === 'custom' ? String(input.custom_template || '').trim() : '';
@@ -943,11 +1047,7 @@ export async function batchBlastCreatorIcebreakers(
 
   const partner = await getCreatorPartnerContact().catch(() => DEFAULT_CREATOR_PARTNER_CONTACT);
   const bdWechat = partner.wechat_id || 'pansy_xy';
-  const quotaBefore = await getCreatorDmDailyQuota(dailyCap);
-  const remainingByPlatform = new Map<PublisherPlatform, number>([
-    ['bilibili', quotaBefore.bilibili?.remaining ?? dailyCap],
-    ['douyin', quotaBefore.douyin?.remaining ?? dailyCap],
-  ]);
+  const quotaBefore = await getCreatorDmDailyQuota();
 
   let candidateRows: mysql.RowDataPacket[] = [];
   const explicitIds = Array.isArray(input.ids)
@@ -981,7 +1081,7 @@ export async function batchBlastCreatorIcebreakers(
           follower_count DESC,
           id ASC
         LIMIT ?`,
-      [...platFilter, limit * 2],
+      [...platFilter, limit],
     );
     candidateRows = rows;
   }
@@ -989,8 +1089,14 @@ export async function batchBlastCreatorIcebreakers(
   const now = Date.now();
   const preview: CreatorBatchBlastPreviewItem[] = [];
   let queued = 0;
-  let skippedCap = 0;
   let skippedIneligible = 0;
+  let estimatedToday = 0;
+  let estimatedOverflow = 0;
+
+  const todaySpareByPlatform = new Map<PublisherPlatform, number>([
+    ['bilibili', Math.max(0, (quotaBefore.bilibili?.remaining ?? 50) - (quotaBefore.bilibili?.queued ?? 0))],
+    ['douyin', Math.max(0, (quotaBefore.douyin?.remaining ?? 35) - (quotaBefore.douyin?.queued ?? 0))],
+  ]);
 
   for (let i = 0; i < candidateRows.length; i += 1) {
     if (explicitIds.length === 0 && queued >= limit) break;
@@ -1004,12 +1110,6 @@ export async function batchBlastCreatorIcebreakers(
       creator.dm_job_status !== 'sent';
     if (!dmEligible) {
       skippedIneligible += 1;
-      continue;
-    }
-
-    const left = remainingByPlatform.get(creator.platform) ?? 0;
-    if (left <= 0) {
-      skippedCap += 1;
       continue;
     }
 
@@ -1040,7 +1140,14 @@ export async function batchBlastCreatorIcebreakers(
       );
     }
 
-    remainingByPlatform.set(creator.platform, left - 1);
+    const spare = todaySpareByPlatform.get(creator.platform) ?? 0;
+    if (spare > 0) {
+      estimatedToday += 1;
+      todaySpareByPlatform.set(creator.platform, spare - 1);
+    } else {
+      estimatedOverflow += 1;
+    }
+
     queued += 1;
     preview.push({
       id: creator.id,
@@ -1053,13 +1160,15 @@ export async function batchBlastCreatorIcebreakers(
     });
   }
 
-  const dmQuotaAfter = dryRun ? quotaBefore : await getCreatorDmDailyQuota(dailyCap);
+  const dmQuotaAfter = dryRun ? quotaBefore : await getCreatorDmDailyQuota();
   return {
     ok: true,
     dry_run: dryRun,
     queued,
-    skipped_cap: skippedCap,
+    skipped_cap: 0,
     skipped_ineligible: skippedIneligible,
+    estimated_today: estimatedToday,
+    estimated_overflow_next_days: estimatedOverflow,
     preview,
     dm_quota_today: dmQuotaAfter,
   };
@@ -1138,22 +1247,23 @@ export async function queueCreatorDirectDm(
 
 export async function claimNextCreatorDmJob(
   platforms?: PublisherPlatform[],
-  dailyCapPerPlatform = 15,
+  dailyCapOverride?: number,
 ): Promise<CreatorOutreachRecord | null> {
   await ensureEcosystemTables();
   const pool = await getMysqlPool();
   const now = Date.now();
   const todayStart = new Date(`${toShanghaiDateKey(now)}T00:00:00+08:00`).getTime();
+  const policy = await getDmAutopilotPolicy();
 
-  // Recover stale sending jobs > 5 minutes
+  // Recover stale sending jobs > 5 minutes back to queued so nothing is lost on runner restart
   await pool.query(
     `UPDATE cps_creator_outreach
-        SET dm_job_status = 'failed', dm_last_error = '执行器超时未回执，可重新派发', updated_at = ?
+        SET dm_job_status = 'queued', dm_last_error = '执行器重启自动重排', updated_at = ?
       WHERE dm_job_status = 'sending' AND updated_at < ?`,
     [now, now - 5 * 60_000],
   );
 
-  const allowed = (platforms && platforms.length ? platforms : ['bilibili', 'douyin', 'xiaohongshu', 'kuaishou']) as PublisherPlatform[];
+  const allowed = (platforms && platforms.length ? platforms : ['bilibili', 'douyin']) as PublisherPlatform[];
   const [sentCounts] = await pool.query<mysql.RowDataPacket[]>(
     `SELECT platform, COUNT(1) AS cnt
        FROM cps_creator_outreach
@@ -1165,7 +1275,17 @@ export async function claimNextCreatorDmJob(
   for (const row of sentCounts) {
     countMap.set(String(row.platform || ''), Number(row.cnt || 0));
   }
-  const eligiblePlatforms = allowed.filter((p) => (countMap.get(p) || 0) < dailyCapPerPlatform);
+  const eligiblePlatforms = allowed.filter((p) => {
+    const platPolicy = p === 'bilibili' || p === 'douyin' ? policy[p] : null;
+    if (platPolicy && platPolicy.cooldown_until > now) return false;
+    const cap =
+      dailyCapOverride && dailyCapOverride > 0
+        ? dailyCapOverride
+        : platPolicy
+          ? platPolicy.daily_cap
+          : 35;
+    return (countMap.get(p) || 0) < cap;
+  });
   if (!eligiblePlatforms.length) return null;
 
   const placeholders = eligiblePlatforms.map(() => '?').join(', ');
@@ -1233,14 +1353,38 @@ export async function completeCreatorDmJob(
       [now, preview, now, nextStatus, now, now, id],
     );
   } else {
-    await pool.query(
-      `UPDATE cps_creator_outreach
-          SET dm_job_status = 'failed',
-              dm_last_error = ?,
-              updated_at = ?
-        WHERE id = ?`,
-      [cleanStr(result.error || '发送失败', 255), now, id],
-    );
+    const classified = classifyDmDeliveryError(before.platform, result.error || '');
+    if (
+      (classified.category === 'daily_limit' || classified.category === 'temp_throttle') &&
+      (before.platform === 'bilibili' || before.platform === 'douyin')
+    ) {
+      // 命中真实平台限流/上限：自动把该平台转入冷却，并把当前达人原样退回 queued 队列，绝不丢单！
+      const policy = await getDmAutopilotPolicy();
+      policy[before.platform].cooldown_until =
+        classified.category === 'daily_limit'
+          ? nextShanghaiMorningMs(now, 9, 5)
+          : now + Math.max(10, classified.cooldownMinutes) * 60_000;
+      policy[before.platform].cooldown_reason = classified.reason;
+      await saveDmAutopilotPolicy(policy).catch(() => {});
+
+      await pool.query(
+        `UPDATE cps_creator_outreach
+            SET dm_job_status = 'queued',
+                dm_last_error = ?,
+                updated_at = ?
+          WHERE id = ?`,
+        [cleanStr(classified.reason, 255), now, id],
+      );
+    } else {
+      await pool.query(
+        `UPDATE cps_creator_outreach
+            SET dm_job_status = 'failed',
+                dm_last_error = ?,
+                updated_at = ?
+          WHERE id = ?`,
+        [cleanStr(result.error || '发送失败', 255), now, id],
+      );
+    }
   }
   const [rows] = await pool.query<mysql.RowDataPacket[]>(
     `SELECT * FROM cps_creator_outreach WHERE id = ? LIMIT 1`,
@@ -2033,7 +2177,11 @@ export async function getCreatorOutreachOverview(filters?: {
   });
 
   const partnerContact = await getCreatorPartnerContact().catch(() => ({ ...DEFAULT_CREATOR_PARTNER_CONTACT }));
-  const dmQuotaToday = await getCreatorDmDailyQuota(15).catch(() => ({}));
+  const dmQuotaToday: Partial<Record<PublisherPlatform, CreatorDmDailyQuota>> =
+    await getCreatorDmDailyQuota().catch(() => ({}));
+  const dmPendingUncontactedCount =
+    Number(dmQuotaToday.bilibili?.pending_uncontacted || 0) +
+    Number(dmQuotaToday.douyin?.pending_uncontacted || 0);
 
   return {
     ok: true,
@@ -2045,6 +2193,7 @@ export async function getCreatorOutreachOverview(filters?: {
     dm_ready_count: dmReadyCount,
     dm_queued_count: dmQueuedCount,
     dm_sent_count: dmSentCount,
+    dm_pending_uncontacted_count: dmPendingUncontactedCount,
     total_unread_messages: totalUnreadMessages,
     replied_threads_count: repliedThreadsCount,
     platform_counts: platformCounts,

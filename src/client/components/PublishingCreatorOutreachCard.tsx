@@ -131,11 +131,11 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
   const [selectedRowKeys, setSelectedRowKeys] = useState<number[]>([]);
   const [dispatchingDm, setDispatchingDm] = useState(false);
 
-  // 一键批量破冰群发弹窗状态
+  // 一键批量破冰群发弹窗状态（默认 queue_all=true，全部剩余待破冰一键全入队，不再让人手选！）
   const [blastOpen, setBlastOpen] = useState(false);
   const [blastScope, setBlastScope] = useState<'auto' | 'selected'>('auto');
   const [blastPlatform, setBlastPlatform] = useState<'all' | 'bilibili' | 'douyin'>('all');
-  const [blastLimit, setBlastLimit] = useState<number>(10);
+  const [blastLimit, setBlastLimit] = useState<number>(500);
   const [blastGameKey, setBlastGameKey] = useState<string>('');
   const [blastCopyMode, setBlastCopyMode] = useState<'auto_varied' | 'custom'>('auto_varied');
   const [blastCustomTemplate, setBlastCustomTemplate] = useState<string>(
@@ -144,6 +144,8 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
   const [blastPreview, setBlastPreview] = useState<CreatorBatchBlastResponse | null>(null);
   const [blastPreviewLoading, setBlastPreviewLoading] = useState(false);
   const [blastSubmitting, setBlastSubmitting] = useState(false);
+  const [quickQueueingAll, setQuickQueueingAll] = useState(false);
+  const [savingPolicy, setSavingPolicy] = useState(false);
   const [cancellingQueue, setCancellingQueue] = useState(false);
 
   const [modalOpen, setModalOpen] = useState(false);
@@ -387,8 +389,78 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
   const directCount = data?.direct_contact_count ?? 0;
   const dmSentCount = data?.dm_sent_count ?? 0;
   const dmReadyCount = data?.dm_ready_count ?? 0;
+  const dmPendingUncontactedCount = data?.dm_pending_uncontacted_count ?? 0;
   const platformCounts = data?.platform_counts || {};
   const dmQuota = data?.dm_quota_today || {};
+
+  const biliCap = dmQuota.bilibili?.cap ?? 50;
+  const dyCap = dmQuota.douyin?.cap ?? 35;
+  const activeCooldownNote = [dmQuota.bilibili?.cooldown_reason, dmQuota.douyin?.cooldown_reason]
+    .filter(Boolean)
+    .join('；');
+
+  // 零骚操作：一键把全部剩余待破冰达人直接全量送进自动跨天队列
+  const handleQuickQueueAllPending = async () => {
+    setQuickQueueingAll(true);
+    try {
+      const targetPlat =
+        platformFilter === 'bilibili' || platformFilter === 'douyin' ? platformFilter : 'all';
+      const res = await fetchJson<CreatorBatchBlastResponse>('/api/publishing/cps/outreach/batch-blast', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          dry_run: false,
+          queue_all: true,
+          platform: targetPlat,
+          copy_mode: 'auto_varied',
+        }),
+      });
+      if (res.queued <= 0) {
+        message.info('当前所有可私信达人均已入队或已发出，无需重复操作');
+      } else {
+        const overflow = res.estimated_overflow_next_days ?? 0;
+        message.success(
+          overflow > 0
+            ? `已一键全部入队 ${res.queued} 位达人！今日先并发发出 ${res.estimated_today ?? 0} 位，剩余 ${overflow} 位自动留队明日 09:05 续发`
+            : `已一键全部入队 ${res.queued} 位达人！B站与抖音双通道并发自动发出，预计今天全部触达完成`,
+        );
+      }
+      setSelectedRowKeys([]);
+      await load();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '全量入队失败');
+    } finally {
+      setQuickQueueingAll(false);
+    }
+  };
+
+  const handleSetSpeedPreset = async (bili: number, dy: number) => {
+    setSavingPolicy(true);
+    try {
+      await fetchJson('/api/publishing/cps/outreach/dm-policy', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bilibili_cap: bili, douyin_cap: dy, clear_cooldown: true }),
+      });
+      message.success(`已切换自动日发上限：B站 ${bili}/天 · 抖音 ${dy}/天`);
+      await load();
+      if (blastOpen) {
+        await fetchBlastPreview({
+          scope: blastScope,
+          platform: blastPlatform,
+          limit: blastLimit,
+          gameKey: blastGameKey,
+          copyMode: blastCopyMode,
+          customTemplate: blastCustomTemplate,
+          ids: selectedDmEligibleIds,
+        });
+      }
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '保存日发速度失败');
+    } finally {
+      setSavingPolicy(false);
+    }
+  };
 
   const selectedDmEligibleIds = useMemo(() => {
     const set = new Set(selectedRowKeys);
@@ -422,6 +494,7 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             dry_run: true,
+            queue_all: opts.scope === 'auto' && opts.limit >= 500,
             ids: opts.scope === 'selected' ? opts.ids : undefined,
             platform: opts.scope === 'auto' ? opts.platform : undefined,
             limit: opts.limit,
@@ -484,6 +557,7 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           dry_run: false,
+          queue_all: blastScope === 'auto' && blastLimit >= 500,
           ids: blastScope === 'selected' ? selectedDmEligibleIds : undefined,
           platform: blastScope === 'auto' ? blastPlatform : undefined,
           limit: blastLimit,
@@ -493,10 +567,13 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
         }),
       });
       if (res.queued <= 0) {
-        message.warning('当前没有可入队的达人（可能已达今日安全配额或均已发送过）');
+        message.warning('当前没有待破冰达人（均已在发送队列或已发送过）');
       } else {
+        const overflow = res.estimated_overflow_next_days ?? 0;
         message.success(
-          `已将 ${res.queued} 位达人加入破冰群发队列！本机执行器将按 45–80 秒拟人间隔自动发出，发完与收到回复后状态全自动更新`,
+          overflow > 0
+            ? `已全部入队 ${res.queued} 位达人！今日并发先发 ${res.estimated_today ?? 0} 位，剩余 ${overflow} 位次日 09:05 自动续发`
+            : `已全部入队 ${res.queued} 位达人！B站/抖音双通道并发发送中，送达和收到回复后状态自动更新`,
         );
       }
       setBlastOpen(false);
@@ -891,15 +968,33 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
                 style={{ width: 96 }}
                 options={[{ value: 'all', label: '全部进度' }, ...STATUS_OPTIONS]}
               />
+              {dmPendingUncontactedCount > 0 && selectedDmEligibleIds.length === 0 ? (
+                <Popconfirm
+                  title={`一键把剩余 ${dmPendingUncontactedCount} 位待破冰达人全部加入自动跨天队列？`}
+                  description={`B站（${biliCap}/天）与抖音（${dyCap}/天）双通道并发发送；超当日上限自动次日 09:05 续发，无需再手选`}
+                  okText="全部自动入队"
+                  cancelText="取消"
+                  onConfirm={() => void handleQuickQueueAllPending()}
+                >
+                  <Button
+                    size="small"
+                    type="primary"
+                    icon={<RocketOutlined />}
+                    loading={quickQueueingAll}
+                  >
+                    一键全部自动破冰 ({dmPendingUncontactedCount})
+                  </Button>
+                </Popconfirm>
+              ) : null}
               <Button
                 size="small"
-                type="primary"
-                icon={<RocketOutlined />}
+                type={selectedDmEligibleIds.length > 0 ? 'primary' : 'default'}
+                icon={selectedDmEligibleIds.length > 0 ? <RocketOutlined /> : undefined}
                 onClick={openBlastModal}
               >
                 {selectedDmEligibleIds.length > 0
-                  ? `一键群发已选 (${selectedDmEligibleIds.length})`
-                  : '一键批量破冰'}
+                  ? `群发已选 (${selectedDmEligibleIds.length})`
+                  : '群发设置/调速'}
               </Button>
               <Button size="small" icon={<DownloadOutlined />} onClick={handleExportCsv}>
                 导出
@@ -926,24 +1021,38 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
           ) : null
         }
       >
-        {dmQueuedCount > 0 && (
+        {(dmQueuedCount > 0 || activeCooldownNote) && (
           <Alert
-            type="info"
+            type={activeCooldownNote ? 'warning' : 'info'}
             showIcon
             style={{ marginBottom: 12 }}
             message={
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                <span>
-                  后台正在安全限频群发破冰私信：当前队列剩余 <strong>{dmQueuedCount}</strong> 位（每 45–80 秒拟人间隔自动发送，送达后状态自动变为「已发私信」）
-                </span>
-                <Popconfirm
-                  title="确定暂停并撤销尚未发出的排队私信？（已发出的不会撤回）"
-                  onConfirm={() => void handleCancelQueuedDms()}
-                >
-                  <Button size="small" danger icon={<PauseCircleOutlined />} loading={cancellingQueue}>
-                    暂停未发队列
-                  </Button>
-                </Popconfirm>
+                <Space size={10} wrap style={{ fontSize: 12 }}>
+                  <span>
+                    <strong>全自动队列运行中</strong>（剩 <strong>{dmQueuedCount}</strong> 位排队，B站/抖音双通道并发，超配额自动跨天 09:05 续发）
+                  </span>
+                  <Tag color="magenta" style={{ margin: 0 }}>
+                    B站 今日 {dmQuota.bilibili?.sent ?? 0}/{biliCap} · 排队 {dmQuota.bilibili?.queued ?? 0}
+                  </Tag>
+                  <Tag color="cyan" style={{ margin: 0 }}>
+                    抖音 今日 {dmQuota.douyin?.sent ?? 0}/{dyCap} · 排队 {dmQuota.douyin?.queued ?? 0}
+                  </Tag>
+                  {activeCooldownNote && <Text type="warning">{activeCooldownNote}</Text>}
+                </Space>
+                <Space size={6}>
+                  <Button size="small" onClick={openBlastModal}>调速/设置</Button>
+                  {dmQueuedCount > 0 && (
+                    <Popconfirm
+                      title="确定暂停并撤销尚未发出的排队私信？（已发出的不会撤回）"
+                      onConfirm={() => void handleCancelQueuedDms()}
+                    >
+                      <Button size="small" danger icon={<PauseCircleOutlined />} loading={cancellingQueue}>
+                        暂停未发队列
+                      </Button>
+                    </Popconfirm>
+                  )}
+                </Space>
               </div>
             }
           />
@@ -1131,12 +1240,12 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
       {/* 一键批量破冰群发弹窗 */}
       <Modal
         open={blastOpen}
-        title="🚀 一键批量破冰群发（自动差异化防风控 · 状态全自动流转）"
+        title="🚀 全自动跨天破冰队列（一键全入队 · 双平台并发 · 遇限流自动续发）"
         onCancel={() => setBlastOpen(false)}
-        width={680}
+        width={700}
         footer={[
           <Button key="cancel" onClick={() => setBlastOpen(false)}>
-            取消
+            关闭
           </Button>,
           <Button
             key="go"
@@ -1146,41 +1255,62 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
             disabled={!blastPreview || blastPreview.queued <= 0}
             onClick={() => void handleConfirmBatchBlast()}
           >
-            确认群发 {blastPreview?.queued ?? 0} 位（拟人限频发出）
+            一键入队全部 {blastPreview?.queued ?? 0} 位（跨天自动发完）
           </Button>,
         ]}
       >
         <Space direction="vertical" size={14} style={{ width: '100%' }}>
-          {/* 今日安全配额条 */}
+          {/* 双平台实时配额 & 日发速度切换条（绝不拦截入队！） */}
           <div
             style={{
               display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
+              flexDirection: 'column',
               gap: 8,
-              padding: '8px 12px',
+              padding: '10px 12px',
               borderRadius: 8,
               background: 'rgba(15, 23, 42, 0.45)',
               border: '1px solid rgba(148, 163, 184, 0.2)',
               fontSize: 12,
             }}
           >
-            <Space size={12} wrap>
-              <span>
-                <Tag color="magenta" style={{ marginRight: 4 }}>B站</Tag>
-                今日已用 {(dmQuota.bilibili?.sent ?? 0) + (dmQuota.bilibili?.queued ?? 0)}/{dmQuota.bilibili?.cap ?? 15}，
-                还能发 <strong style={{ color: '#38bdf8' }}>{dmQuota.bilibili?.remaining ?? 15}</strong> 位
-              </span>
-              <span>
-                <Tag color="cyan" style={{ marginRight: 4 }}>抖音</Tag>
-                今日已用 {(dmQuota.douyin?.sent ?? 0) + (dmQuota.douyin?.queued ?? 0)}/{dmQuota.douyin?.cap ?? 15}，
-                还能发 <strong style={{ color: '#38bdf8' }}>{dmQuota.douyin?.remaining ?? 15}</strong> 位
-              </span>
-            </Space>
-            <Text type="secondary" style={{ fontSize: 11 }}>
-              每条间隔 45–80 秒防封号 · 自动跳过已发达人
-            </Text>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+              <Space size={12} wrap>
+                <span>
+                  <Tag color="magenta" style={{ marginRight: 4 }}>B站</Tag>
+                  今日已发 <strong>{dmQuota.bilibili?.sent ?? 0}</strong>/{biliCap} · 排队 <strong>{dmQuota.bilibili?.queued ?? 0}</strong> · 未入队 <strong>{dmQuota.bilibili?.pending_uncontacted ?? 0}</strong>
+                </span>
+                <span>
+                  <Tag color="cyan" style={{ marginRight: 4 }}>抖音</Tag>
+                  今日已发 <strong>{dmQuota.douyin?.sent ?? 0}</strong>/{dyCap} · 排队 <strong>{dmQuota.douyin?.queued ?? 0}</strong> · 未入队 <strong>{dmQuota.douyin?.pending_uncontacted ?? 0}</strong>
+                </span>
+              </Space>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+              <Space size={6} wrap>
+                <Text type="secondary" style={{ fontSize: 11 }}>自动日发速度：</Text>
+                {[
+                  { label: '稳健 (B站30/抖音25)', bili: 30, dy: 25 },
+                  { label: '标准推荐 (B站50/抖音35)', bili: 50, dy: 35 },
+                  { label: '高速冲刺 (B站80/抖音50)', bili: 80, dy: 50 },
+                ].map((preset) => {
+                  const active = biliCap === preset.bili && dyCap === preset.dy;
+                  return (
+                    <Button
+                      key={preset.label}
+                      size="small"
+                      type={active ? 'primary' : 'default'}
+                      loading={savingPolicy}
+                      onClick={() => void handleSetSpeedPreset(preset.bili, preset.dy)}
+                    >
+                      {preset.label}
+                    </Button>
+                  );
+                })}
+              </Space>
+              <Text type="secondary" style={{ fontSize: 11 }}>
+                遇真实平台限流自动冷却不丢单 · 超日配额次日 09:05 自动续发
+              </Text>
+            </div>
           </div>
 
           {/* 发送范围 */}
@@ -1193,7 +1323,7 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
                 value={blastScope}
                 onChange={(e) => setBlastScope(e.target.value)}
                 options={[
-                  { value: 'auto', label: '智能选未联系达人' },
+                  { value: 'auto', label: '自动全选剩余未联系达人' },
                   {
                     value: 'selected',
                     label: `已勾选 (${selectedDmEligibleIds.length})`,
@@ -1227,24 +1357,23 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
                   value={blastPlatform}
                   onChange={(e) => setBlastPlatform(e.target.value)}
                   options={[
-                    { value: 'all', label: 'B站 + 抖音双端' },
+                    { value: 'all', label: 'B站 + 抖音双端并发' },
                     { value: 'bilibili', label: '仅 B 站' },
                     { value: 'douyin', label: '仅 抖音' },
                   ]}
                 />
               </Col>
               <Col xs={24} sm={12}>
-                <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>本次群发人数</Text>
+                <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>入队数量</Text>
                 <Radio.Group
                   size="small"
                   optionType="button"
                   value={blastLimit}
                   onChange={(e) => setBlastLimit(Number(e.target.value))}
                   options={[
-                    { value: 5, label: '5 位' },
-                    { value: 10, label: '10 位（推荐）' },
-                    { value: 15, label: '15 位' },
-                    { value: 30, label: '双端满额' },
+                    { value: 500, label: '全部剩余（推荐·跨天自动发）' },
+                    { value: 20, label: '20 位' },
+                    { value: 10, label: '10 位' },
                   ]}
                 />
               </Col>
@@ -1298,8 +1427,10 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
           >
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
               <Text strong style={{ fontSize: 12 }}>
-                实际发出预览（本次将入队 {blastPreview?.queued ?? 0} 位
-                {(blastPreview?.skipped_cap ?? 0) > 0 ? ` · 超今日安全配额跳过 ${blastPreview?.skipped_cap} 位` : ''}）
+                实际发出预览（本次全部入队 {blastPreview?.queued ?? 0} 位
+                {(blastPreview?.estimated_overflow_next_days ?? 0) > 0
+                  ? ` · 今日先发 ${blastPreview?.estimated_today ?? 0} 位，剩余 ${blastPreview?.estimated_overflow_next_days} 位明日 09:05 自动续发`
+                  : ' · 预计今日双通道并发全发完'}）
               </Text>
               {blastPreviewLoading && <Spin size="small" />}
             </div>

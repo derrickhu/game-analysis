@@ -1408,6 +1408,9 @@ export interface CreatorDmDailyQuota {
   queued: number;
   cap: number;
   remaining: number;
+  pending_uncontacted?: number;
+  cooldown_until?: number;
+  cooldown_reason?: string;
 }
 
 export interface CreatorBatchBlastPreviewItem {
@@ -1426,6 +1429,8 @@ export interface CreatorBatchBlastResponse {
   queued: number;
   skipped_cap: number;
   skipped_ineligible: number;
+  estimated_today?: number;
+  estimated_overflow_next_days?: number;
   preview: CreatorBatchBlastPreviewItem[];
   dm_quota_today: Partial<Record<PublisherPlatform, CreatorDmDailyQuota>>;
 }
@@ -1440,6 +1445,7 @@ export interface CreatorOutreachOverviewResponse {
   dm_ready_count?: number;
   dm_queued_count?: number;
   dm_sent_count?: number;
+  dm_pending_uncontacted_count?: number;
   total_unread_messages?: number;
   replied_threads_count?: number;
   platform_counts?: Partial<Record<PublisherPlatform, { total: number; unread: number; dm_ready: number; direct: number }>>;

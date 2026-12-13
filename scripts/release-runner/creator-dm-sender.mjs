@@ -215,7 +215,27 @@ async function sendBrowserProfileDm(job) {
     } else {
       await page.keyboard.press('Enter');
     }
-    await page.waitForTimeout(2000);
+    await page.waitForTimeout(2200);
+
+    // 检测平台发信后的真实限流/隐私弹窗提示，避免静默漏发或触风控继续连发
+    const postToast = await page
+      .evaluate(() => {
+        const text = (document.body?.innerText || '').slice(-2000);
+        const patterns = [
+          /今日.*上限|当日.*上限|陌生人私信.*上限|达到上限|超过.*次数限制|明天再试|次日再试/,
+          /发送过于频繁|操作过于频繁|操作频繁|频率过快|请稍后再试|安全验证|拖动滑块/,
+          /对方已开启隐私|无法向对方发送|仅接受关注|暂不接收陌生人私信|已将你拉黑/,
+        ];
+        for (const re of patterns) {
+          const m = text.match(re);
+          if (m) return m[0];
+        }
+        return '';
+      })
+      .catch(() => '');
+    if (postToast) {
+      return { ok: false, error: `${platform} 平台提示：${postToast}` };
+    }
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };

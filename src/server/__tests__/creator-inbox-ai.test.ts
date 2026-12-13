@@ -3,8 +3,10 @@ import test from 'node:test';
 
 import {
   buildVariedIcebreakerDm,
+  classifyDmDeliveryError,
   extractContactFromReply,
   heuristicAnalyzeCreatorReply,
+  nextShanghaiMorningMs,
   resolveAutoOutreachStatus,
 } from '../creator-inbox-ai';
 
@@ -135,4 +137,21 @@ test('buildVariedIcebreakerDm generates 6 distinct anti-spam human copies and ex
     custom,
     '你好阿虚-Kurv，《扫荡菜场》比例40% 注册 + 30% 回流，链接https://www.luckygua.cn/game-analysis/creator-kit/jiancai，微信pansy_xy',
   );
+});
+
+test('classifyDmDeliveryError distinguishes daily_limit, temp_throttle & permanent_target cleanly', () => {
+  const daily = classifyDmDeliveryError('bilibili', 'B站私信返回(21020): 今日陌生人私信已达上限');
+  assert.equal(daily.category, 'daily_limit');
+
+  const throttle = classifyDmDeliveryError('douyin', 'douyin 平台提示：发送过于频繁，请稍后再试');
+  assert.equal(throttle.category, 'temp_throttle');
+  assert.equal(throttle.cooldownMinutes, 20);
+
+  const privacy = classifyDmDeliveryError('bilibili', 'B站私信返回(21026): 对方设置了不接收陌生人私信');
+  assert.equal(privacy.category, 'permanent_target');
+
+  // Morning schedule always lands in future at 09:05 CST (01:05 UTC)
+  const nightMs = Date.parse('2026-12-13T14:30:00Z'); // 22:30 CST
+  const nextMorning = nextShanghaiMorningMs(nightMs, 9, 5);
+  assert.equal(new Date(nextMorning).toISOString(), '2026-12-14T01:05:00.000Z');
 });

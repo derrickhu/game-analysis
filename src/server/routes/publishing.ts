@@ -92,6 +92,7 @@ import {
   refreshCreatorAiDraft,
   saveCreatorPartnerContact,
   syncCreatorInboxBatch,
+  updateDmAutopilotPolicy,
   upsertCreatorOutreach,
   type BatchBlastCreatorInput,
   type SyncInboxThreadInput,
@@ -1209,6 +1210,24 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
     }
   });
 
+  // 调整各平台每日自动配额或手动清除冷却（跨天排队策略）
+  app.put('/api/publishing/cps/outreach/dm-policy', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as {
+        bilibili_cap?: number;
+        douyin_cap?: number;
+        clear_cooldown?: boolean;
+      };
+      const policy = await updateDmAutopilotPolicy(body);
+      return { ok: true, policy };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
   app.post('/api/publishing/cps/outreach/runner/claim-dm', async (request, reply) => {
     try {
       const body = (request.body || {}) as { platforms?: string[]; daily_cap?: number };
@@ -1217,7 +1236,10 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
             ['bilibili', 'douyin', 'xiaohongshu', 'kuaishou'].includes(p),
           ) as ('bilibili' | 'douyin' | 'xiaohongshu' | 'kuaishou')[])
         : undefined;
-      const cap = Math.max(1, Math.min(30, Number(body.daily_cap) || 15));
+      const cap =
+        body.daily_cap !== undefined && Number(body.daily_cap) > 0
+          ? Math.max(1, Math.min(120, Number(body.daily_cap)))
+          : undefined;
       const job = await claimNextCreatorDmJob(platforms, cap);
       return { ok: true, job };
     } catch (error) {

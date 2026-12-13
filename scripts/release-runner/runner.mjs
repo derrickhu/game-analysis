@@ -2332,16 +2332,20 @@ async function pollWxChannelsBackground({ verbose = false } = {}) {
   }
 }
 
-let creatorDmPolling = false;
-let nextCreatorDmAllowedAt = 0;
-async function pollCreatorDmQueue() {
-  if (creatorDmPolling) return;
-  if (Date.now() < nextCreatorDmAllowedAt) return;
-  creatorDmPolling = true;
+const creatorDmLaneBusy = new Set();
+const nextCreatorDmAllowedByPlatform = {
+  bilibili: 0,
+  douyin: 0,
+};
+
+async function pollCreatorDmPlatformLane(platform) {
+  if (creatorDmLaneBusy.has(platform)) return;
+  if (Date.now() < (nextCreatorDmAllowedByPlatform[platform] || 0)) return;
+  creatorDmLaneBusy.add(platform);
   try {
+    // 不再硬编码 daily_cap:15，完全以服务端动态策略（B站50/天、抖音35/天 + 自动限流冷却）为准
     const claimed = await apiReq('POST', '/api/publishing/cps/outreach/runner/claim-dm', {
-      platforms: ['bilibili', 'douyin', 'xiaohongshu', 'kuaishou'],
-      daily_cap: 15,
+      platforms: [platform],
     }).catch(() => null);
     const job = claimed?.ok ? claimed.job : null;
     if (!job) return;
@@ -2352,19 +2356,32 @@ async function pollCreatorDmQueue() {
       external_msg_id: res.external_msg_id || '',
       error: res.error || '',
     }).catch(() => {});
-    // 拟人化随机间隔（45–82 秒）防止批量群发触发平台风控，同时让首条能在 15 秒内迅速发出
-    const jitterMs = 45_000 + Math.floor(Math.random() * 37_000);
-    nextCreatorDmAllowedAt = Date.now() + jitterMs;
+    // 双平台独立并发冷却：B站纯接口 22–42s、抖音浏览器 30–55s，互不阻塞，综合吞吐翻倍
+    const jitterMs =
+      platform === 'bilibili'
+        ? 22_000 + Math.floor(Math.random() * 20_000)
+        : 30_000 + Math.floor(Math.random() * 25_000);
+    nextCreatorDmAllowedByPlatform[platform] = Date.now() + jitterMs;
     if (res.ok) {
-      console.log(`[creator-dm] ✅ 私信已送达 #${job.id} (${job.creator_name}) · 下条冷却 ${Math.round(jitterMs / 1000)}s`);
+      console.log(
+        `[creator-dm] ✅ 私信已送达 #${job.id} [${platform}] (${job.creator_name}) · 本通道冷却 ${Math.round(jitterMs / 1000)}s`,
+      );
     } else {
-      console.warn(`[creator-dm] ⚠️ 私信失败 #${job.id} (${job.creator_name}): ${res.error}`);
+      console.warn(`[creator-dm] ⚠️ 私信未送达 #${job.id} [${platform}] (${job.creator_name}): ${res.error}`);
     }
   } catch (err) {
-    console.warn(`[creator-dm] poll warn: ${err.message}`);
+    console.warn(`[creator-dm] [${platform}] poll warn: ${err.message}`);
   } finally {
-    creatorDmPolling = false;
+    creatorDmLaneBusy.delete(platform);
   }
+}
+
+async function pollCreatorDmQueue() {
+  // B站与抖音双通道独立并发推进，互不互相拖慢
+  await Promise.all([
+    pollCreatorDmPlatformLane('bilibili'),
+    pollCreatorDmPlatformLane('douyin'),
+  ]);
 }
 
 let creatorReplyPolling = false;

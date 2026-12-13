@@ -124,6 +124,70 @@ export function buildVariedIcebreakerDm(opts: {
   return variants[idx];
 }
 
+export type DmErrorCategory = 'daily_limit' | 'temp_throttle' | 'permanent_target';
+
+/**
+ * 精准识别平台真实风控/限流信号 vs 单达人隐私关闭：
+ * - daily_limit：命中平台当日上限 → 自动休眠至次日 09:05 CST 并把当前达人退回队列不丢单；
+ * - temp_throttle：命中短时频率保护/验证码 → 自动冷却 20 分钟后原队列继续，不丢单；
+ * - permanent_target：对方关陌生人私信/拉黑/找不到按钮 → 只标失败这 1 位，其余队列照常推进。
+ */
+export function classifyDmDeliveryError(platform: string, errorText: string): {
+  category: DmErrorCategory;
+  cooldownMinutes: number;
+  reason: string;
+} {
+  const err = String(errorText || '').trim();
+  const label = platform === 'bilibili' ? 'B站' : platform === 'douyin' ? '抖音' : platform;
+
+  // 1. 平台当日私信上限
+  if (
+    /\((?:21015|21020|21018)\)/.test(err) ||
+    /今日.*上限|当日.*上限|达到上限|明天再试|次日再试|陌生人私信.*上限|超过.*次数限制/i.test(err)
+  ) {
+    return {
+      category: 'daily_limit',
+      cooldownMinutes: 0, // caller uses nextShanghaiMorningMs()
+      reason: `${label}已触及今日平台发送上限，剩余队列已保底，明日 09:05 自动续发`,
+    };
+  }
+
+  // 2. 平台短时频率过快 / 验证码 / 临时风控
+  if (
+    /\((?:21016|21046|21047|-509|-412)\)/.test(err) ||
+    /频率过快|过于频繁|操作频繁|发送太快|稍后再试|风控|验证码|安全验证|请求过于频繁|HTTP 429/i.test(err)
+  ) {
+    return {
+      category: 'temp_throttle',
+      cooldownMinutes: 20,
+      reason: `${label}触发短时频率保护，自动冷却 20 分钟后继续发送剩余队列`,
+    };
+  }
+
+  // 3. 单个目标达人关闭陌生人私信或会话问题，不中断整个队列
+  return {
+    category: 'permanent_target',
+    cooldownMinutes: 0,
+    reason: err || '发送失败',
+  };
+}
+
+/**
+ * 计算下一次北京时间 09:05 的毫秒时间戳（用于命中当日平台上限后跨天自动续发）
+ */
+export function nextShanghaiMorningMs(nowMs = Date.now(), hour = 9, minute = 5): number {
+  const cstOffsetMs = 8 * 3600_000;
+  const cstNow = new Date(nowMs + cstOffsetMs);
+  const y = cstNow.getUTCFullYear();
+  const m = cstNow.getUTCMonth();
+  const d = cstNow.getUTCDate();
+  const todayTargetUtc = Date.UTC(y, m, d, hour, minute, 0, 0) - cstOffsetMs;
+  if (todayTargetUtc > nowMs + 60_000) {
+    return todayTargetUtc;
+  }
+  return Date.UTC(y, m, d + 1, hour, minute, 0, 0) - cstOffsetMs;
+}
+
 export function extractContactFromReply(text: string): { wechat: string; email: string } {
   const s = String(text || '').replace(/\s+/g, ' ').trim();
   let email = '';
