@@ -72,7 +72,8 @@ export async function pullBilibiliInboxThreads({ limit = 25 } = {}) {
   const threads = [];
   for (const s of sessions) {
     const talkerId = String(s.talker_id || '').trim();
-    if (!talkerId || talkerId === myUid) continue;
+    // Skip Bilibili internal system notification bot IDs (844424930131xxx) and self
+    if (!talkerId || talkerId === myUid || /^844424930131/.test(talkerId)) continue;
 
     // Fetch messages for this thread
     const mr = await fetch(
@@ -113,6 +114,8 @@ export async function pullBilibiliInboxThreads({ limit = 25 } = {}) {
       .reverse();
 
     if (!parsedMsgs.length) continue;
+    // Skip pure auto-greeting fan-thank threads (e.g. "谢谢你的喜欢～") so only real creator talks enter CRM
+    if (parsedMsgs.every((m) => /^谢谢你的喜欢|^感谢关注/.test(m.content))) continue;
     threads.push({
       platform: 'bilibili',
       platform_uid: talkerId,
