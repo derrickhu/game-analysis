@@ -788,7 +788,7 @@ const BIEHUANG_CURATED_PIECES: Record<string, CuratedBundle> = {
       kuaishou: {
         short_title: '摸鱼被老板逮个正着，他看完也上头了',
         description: '本来手心都冒汗了，结果老板瞅见满星武松三秒清一整屏，站背后愣是看完了整局！换你先拉满哪位好汉？',
-        tags: ['搞笑日常', '水浒', '极度解压', '塔防游戏', '宋江别慌张'],
+        tags: ['搞笑日常', '水浒', '极度解压', '宋江别慌张'],
         pinned_comment: (code) =>
           `问游戏名的兄弟看这里：微信搜《宋江别慌张》免下载直接玩，左上角头像 → 口令兑换输【${code}】领开局补给。`,
       },
@@ -831,7 +831,7 @@ const BIEHUANG_CURATED_PIECES: Record<string, CuratedBundle> = {
       kuaishou: {
         short_title: '水浒手办突然亮金光，满星清屏太爽了',
         description: '32位梁山好汉全是圆滚滚手办画风，同名一拖秒升星，花荣武松齐放大招三秒清空一整屏！你最中意哪位好汉？',
-        tags: ['水浒', '国风', '极度解压', '塔防游戏', '宋江别慌张'],
+        tags: ['水浒', '国风', '极度解压', '宋江别慌张'],
         pinned_comment: (code) =>
           `问游戏名的兄弟看这里：微信搜《宋江别慌张》免下载即玩，左上角头像 → 口令兑换输【${code}】领开局补给。`,
       },
@@ -874,7 +874,7 @@ const BIEHUANG_CURATED_PIECES: Record<string, CuratedBundle> = {
       kuaishou: {
         short_title: '说好玩两分钟，媳妇抢过去死活不撒手',
         description: '眼看城墙剩最后一点血要输，最后两秒拖出满星武松一拳全清！这解压手感根本停不下来，你们能撑到第几波？',
-        tags: ['搞笑日常', '极限翻盘', '水浒', '塔防游戏', '宋江别慌张'],
+        tags: ['搞笑日常', '极限翻盘', '水浒', '宋江别慌张'],
         pinned_comment: (code) =>
           `问游戏名的兄弟：微信搜《宋江别慌张》免下载直接玩，左上角头像 → 口令兑换输【${code}】领开局补给！`,
       },
@@ -1055,11 +1055,16 @@ function buildDeterministicFallback(
   if (curated && (!input.angle || input.angle === 'auto' || input.angle === curated.angle)) {
     const p = curated.byPlatform[plat] || curated.byPlatform.douyin;
     const short_title = clampTitle(p.short_title, plat);
+    const maxTags = PLATFORM_COPY_LIMITS[plat].tagMax;
+    const tags =
+      p.tags.length > maxTags && maxTags >= 2
+        ? [...p.tags.slice(0, maxTags - 1), p.tags[p.tags.length - 1]]
+        : p.tags.slice(0, maxTags);
     const pinned_comment = p.pinned_comment(giftCode);
     const lint = lintPublishingCopy(plat, {
       short_title,
       description: p.description,
-      tags: p.tags,
+      tags,
       pinned_comment,
     });
     return {
@@ -1069,7 +1074,7 @@ function buildDeterministicFallback(
       angle: curated.angle,
       short_title,
       description: p.description,
-      tags: p.tags,
+      tags,
       gift_code: giftCode,
       pinned_comment,
       rationale: curated.rationale,
@@ -1331,7 +1336,7 @@ const PLATFORM_STYLE_BRIEF: Record<PublisherPlatform, string> = {
 - 标题：严格 8-28 个字，直给爽点、反差冲突或挑战悬念（如“城墙剩一丝血翻盘”“3秒清屏真解压”）。
 - 正文：短而有力！严格 18-65 字，接地气口语 + 末尾抛出接地气互动问句（如“换你先派谁上？”“这关你能过吗？”），**绝不提左下角、绝不在正文写微信搜和口令明细**！
 - 置顶首评：真诚实在的回复——「问游戏名的兄弟看这里：微信搜《游戏名》免下载直接玩，左上角头像 → 口令兑换输【口令】领开局补给」。
-- 标签：3-5 个接地气高流量标签（如 搞笑日常/极度解压/水浒/塔防游戏 + 游戏名）。`,
+- 标签：3-4 个接地气高流量标签（快手平台硬上限 4 个，如 搞笑日常/极度解压/水浒 + 游戏名）。`,
 
   xiaohongshu: `目标平台：【小红书】
 - 核心受众：看重真实生活切片、审美细节、搭子安利，极度反感官方硬广与“新宠/挖到宝/神器/求试玩”。

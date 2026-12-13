@@ -227,15 +227,43 @@ export function sanitizePlatformTitle(platform, raw, fallback = '宋江别慌张
 }
 
 export function formatPlatformCaption(platform, description, tags = []) {
-  const body = String(description || '').trim();
-  const cleanTags = (Array.isArray(tags) ? tags : [])
-    .map((t) => String(t).replace(/^#+/, '').trim())
-    .filter(Boolean)
-    .slice(0, platform === 'bilibili' ? 10 : 5);
+  let body = String(description || '').trim();
+  const maxTags = platform === 'bilibili' ? 10 : platform === 'kuaishou' ? 4 : 5;
+  const deduped = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(tags) ? tags : []) {
+    const t = String(raw || '').replace(/^#+/, '').trim();
+    if (!t || seen.has(t)) continue;
+    seen.add(t);
+    deduped.push(t);
+  }
+  // 快手官方硬上限 4 个话题标签：超出时保留前 (maxTags - 1) 个 + 最后一个（通常为游戏名标签）
+  const cleanTags =
+    deduped.length > maxTags && maxTags >= 2
+      ? [...deduped.slice(0, maxTags - 1), deduped[deduped.length - 1]]
+      : deduped.slice(0, maxTags);
   if (platform === 'bilibili') {
     return { body, tags: cleanTags };
   }
-  const missing = cleanTags.filter((t) => !body.includes(`#${t}`));
+  // 统计正文里已有的 #话题，确保快手正文 + 追加标签总数绝不突破官方 4 标签硬红线
+  const existingInline = [];
+  const inlineMatches = body.match(/#[^\s#]+/g) || [];
+  for (const m of inlineMatches) {
+    const norm = m.replace(/^#+/, '').trim();
+    if (norm && !existingInline.includes(norm)) existingInline.push(norm);
+  }
+  if (platform === 'kuaishou' && existingInline.length > maxTags) {
+    let kept = 0;
+    body = body
+      .replace(/#[^\s#]+/g, (m) => {
+        kept += 1;
+        return kept <= maxTags ? m : '';
+      })
+      .replace(/[ \t]{2,}/g, ' ')
+      .trim();
+  }
+  const remainSlots = Math.max(0, maxTags - Math.min(existingInline.length, maxTags));
+  const missing = cleanTags.filter((t) => !body.includes(`#${t}`)).slice(0, remainSlots);
   const suffix = missing.length ? `\n\n${missing.map((t) => `#${t}`).join(' ')}` : '';
   return { body: `${body}${suffix}`.trim(), tags: cleanTags };
 }

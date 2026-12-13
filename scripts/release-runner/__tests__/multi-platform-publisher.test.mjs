@@ -712,4 +712,16 @@ test('快手发布页上传完成门禁、DIV主发布键筛选与提交后验�
     evaluateKuaishouPostSubmit({ url: 'https://cp.kuaishou.com/article/publish/video', bodyText: '', apiOk: true }).done,
     true,
   );
+
+  // 6) 快手官方硬限制最多 4 个 #话题，超出时自动裁剪到 4 个且保留末尾游戏名标签
+  const ksFmt = formatPlatformCaption('kuaishou', '三秒清屏太爽了', [
+    '强迫症舒适',
+    '极度解压',
+    '视觉享受',
+    '水浒',
+    '宋江别慌张',
+  ]);
+  assert.equal(ksFmt.tags.length, 4);
+  assert.equal((ksFmt.body.match(/#[^\s#]+/g) || []).length, 4);
+  assert.ok(ksFmt.body.includes('#宋江别慌张'), '裁剪快手超限标签时必须保留游戏名标签');
 });
