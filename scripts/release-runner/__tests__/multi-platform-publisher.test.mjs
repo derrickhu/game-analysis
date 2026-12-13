@@ -638,4 +638,12 @@ test('快手创作者回归防线：禁止误贴重复鉴权块触发 url is not
     ok: false,
     reason: '',
   });
+
+  // 快手鉴权必须使用 POST /rest/pc/authority/account/current（GET 会恒返回 result=10001）
+  assert.match(
+    src,
+    /fetchAuthJson\('https:\/\/cp\.kuaishou\.com\/rest\/pc\/authority\/account\/current',\s*\{\s*method:\s*'POST',\s*body:\s*'\{\}'/s,
+  );
+  // 快手二维码截取必须过滤无 qr/scan 特征的已登录态装饰图
+  assert.match(src, /plat === 'kuaishou' && !\/qr\|scan\/i\.test/);
 });

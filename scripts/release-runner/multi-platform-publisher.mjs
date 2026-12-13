@@ -408,9 +408,10 @@ export async function capturePlatformQrDetail(platform, page) {
             /qr/i.test(cls) ||
             /qr/i.test(src);
           if (!looksLikeQr) continue;
-          // 跳过装饰球/左侧插画（抖音/小红书右侧为登录框）
+          // 跳过装饰球/左侧插画（抖音/小红书右侧为登录框）；快手严禁把已登录首页的 112×112 无 alt 空态插图误判为二维码
           if (plat === 'douyin' && !isDataImg && r.x < 350) continue;
           if (plat === 'xiaohongshu' && r.x < 450) continue;
+          if (plat === 'kuaishou' && !/qr|scan/i.test(`${alt} ${cls} ${isDataImg ? '' : src}`)) continue;
           candidates.push({
             el,
             src,
@@ -741,21 +742,29 @@ async function checkPlatformLoggedIn(platform, page, context) {
     .catch(() => '');
 
   let apiJson = null;
-  const fetchAuthJson = async (apiUrl) => {
+  const fetchAuthJson = async (apiUrl, reqOpts = {}) => {
     try {
-      return await page.evaluate(async (u) => {
-        const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 8000);
-        try {
-          const r = await fetch(u, { credentials: 'include', signal: ctrl.signal });
-          if (!r.ok) return null;
-          return await r.json();
-        } catch {
-          return null;
-        } finally {
-          clearTimeout(t);
-        }
-      }, apiUrl);
+      return await page.evaluate(
+        async ({ u, method, body }) => {
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), 8000);
+          try {
+            const init = { method: method || 'GET', credentials: 'include', signal: ctrl.signal };
+            if (body !== undefined) {
+              init.headers = { 'Content-Type': 'application/json' };
+              init.body = typeof body === 'string' ? body : JSON.stringify(body);
+            }
+            const r = await fetch(u, init);
+            if (!r.ok) return null;
+            return await r.json();
+          } catch {
+            return null;
+          } finally {
+            clearTimeout(t);
+          }
+        },
+        { u: apiUrl, method: reqOpts.method || 'GET', body: reqOpts.body },
+      );
     } catch {
       return null;
     }
@@ -766,9 +775,11 @@ async function checkPlatformLoggedIn(platform, page, context) {
       (await fetchAuthJson('https://creator.douyin.com/web/api/media/user/info/')) ||
       (await fetchAuthJson('https://creator.douyin.com/aweme/v1/creator/pc/user/info/'));
   } else if (platform === 'kuaishou' && url.includes('cp.kuaishou.com')) {
-    apiJson =
-      (await fetchAuthJson('https://cp.kuaishou.com/rest/cp/creator/pc/authority/account/current')) ||
-      (await fetchAuthJson('https://cp.kuaishou.com/rest/pc/authority/account/current'));
+    // 快手创作者后台鉴权接口必须使用 POST {}（GET 会固定返回 result=10001 "网络不畅"）
+    apiJson = await fetchAuthJson('https://cp.kuaishou.com/rest/pc/authority/account/current', {
+      method: 'POST',
+      body: '{}',
+    });
   } else if (platform === 'xiaohongshu' && url.includes('creator.xiaohongshu.com')) {
     apiJson = await fetchAuthJson('https://creator.xiaohongshu.com/api/galaxy/user/info');
   } else if (platform === 'bilibili' && url.includes('bilibili.com') && !url.includes('passport.bilibili.com')) {
@@ -1043,15 +1054,23 @@ async function scrapePlatformAccountStats(platform, page) {
 
     if (platform === 'kuaishou') {
       let ksAccountJson = null;
+      let ksCoreUser = null;
+      let ksHomeInfo = null;
       let ksWorksList = [];
       const onKsResp = async (res) => {
         const u = res.url();
         if (res.status() !== 200) return;
         try {
-          if (/\/rest\/(?:cp\/creator\/)?pc\/authority\/account\/current/i.test(u)) {
+          if (/\/rest\/(?:v2\/creator\/|cp\/creator\/)?pc\/authority\/account\/current/i.test(u)) {
             const j = await res.json();
-            if (j && (j.result === 1 || j.data)) ksAccountJson = j;
-          } else if (/\/rest\/cp\/works\/.*\/list/i.test(u)) {
+            if (j && j.result === 1 && j.data) ksAccountJson = j;
+          } else if (/\/rest\/cp\/creator\/pc\/home\/userInfo/i.test(u)) {
+            const j = await res.json();
+            if (j?.result === 1 && j?.data?.coreUserInfo) ksCoreUser = j.data.coreUserInfo;
+          } else if (/\/rest\/cp\/creator\/pc\/home\/infoV2/i.test(u)) {
+            const j = await res.json();
+            if (j?.result === 1 && j?.data) ksHomeInfo = j.data;
+          } else if (/\/rest\/cp\/works\/.*\/photo\/list/i.test(u)) {
             const j = await res.json();
             const arr = j?.data?.list || j?.data?.works || j?.list || [];
             if (Array.isArray(arr) && arr.length >= ksWorksList.length) {
@@ -1063,7 +1082,24 @@ async function scrapePlatformAccountStats(platform, page) {
       page.on('response', onKsResp);
       try {
         await page.goto(SOCIAL_PLATFORMS.kuaishou.homeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
-        await sleep(2500);
+        await sleep(2800);
+        if (!ksAccountJson) {
+          ksAccountJson = await page
+            .evaluate(async () => {
+              try {
+                const r = await fetch('https://cp.kuaishou.com/rest/pc/authority/account/current', {
+                  method: 'POST',
+                  credentials: 'include',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: '{}',
+                });
+                return r.ok ? await r.json() : null;
+              } catch {
+                return null;
+              }
+            })
+            .catch(() => null);
+        }
         const homeData = await page.evaluate(() => {
           const txt = document.body?.innerText || '';
           const pickNum = (re) => {
@@ -1086,7 +1122,7 @@ async function scrapePlatformAccountStats(platform, page) {
 
         const acct = ksAccountJson?.data || ksAccountJson?.userInfo || {};
         const posts = ksWorksList.slice(0, 20).map((it) => {
-          const ct = Number(it.createTime || it.publishTime || it.timestamp || 0);
+          const ct = Number(it.uploadTime || it.createTime || it.publishTime || it.timestamp || 0);
           const caption = String(it.caption || it.title || it.workTitle || '').trim();
           return {
             feed_id: String(it.photoId || it.workId || it.id || ''),
@@ -1099,14 +1135,16 @@ async function scrapePlatformAccountStats(platform, page) {
             comment_count: Number(it.commentCount || it.stat?.commentCount || 0),
             forward_count: Number(it.shareCount || it.forwardCount || it.stat?.shareCount || 0),
             fav_count: Number(it.collectCount || it.stat?.collectCount || 0),
-            cover_url: String(it.coverUrl || it.cover || ''),
+            cover_url: String(it.publishCoverUrl || it.coverUrl || it.cover || ''),
           };
         });
 
-        stats.nickname = String(acct.userName || acct.nickName || homeData.nickname || '快手创作者').trim();
-        stats.finder_username = String(acct.userId || acct.kwaiId || '');
-        stats.avatar_url = String(acct.avatar || acct.headUrl || '');
-        stats.fans_count = Number(acct.fansCount || homeData.fans || 0);
+        stats.nickname = String(
+          ksCoreUser?.userName || ksHomeInfo?.userName || acct.userName || acct.nickName || homeData.nickname || '快手创作者',
+        ).trim();
+        stats.finder_username = String(ksCoreUser?.userId || ksHomeInfo?.userId || acct.userId || acct.kwaiId || '');
+        stats.avatar_url = String(ksCoreUser?.headUrl || acct.userAvatar || acct.avatar || acct.headUrl || '');
+        stats.fans_count = Number(ksCoreUser?.fansNum ?? ksHomeInfo?.fansCnt ?? acct.fansCount ?? homeData.fans ?? 0);
         stats.feeds_count = Math.max(Number(acct.workCount || homeData.feeds || 0), posts.length);
         stats.recent_posts = posts;
       } finally {
