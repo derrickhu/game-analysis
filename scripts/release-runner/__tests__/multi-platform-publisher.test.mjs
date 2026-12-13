@@ -18,6 +18,7 @@ import {
   evaluateDouyinEditorReadiness,
   evaluateDouyinPostSubmit,
   evaluatePlatformAuthTruth,
+  evaluatePlatformCommentApiResult,
   findMatchingDouyinWork,
   formatPlatformCaption,
   inspectVerifyModalText,
@@ -605,4 +606,36 @@ test('M2.2 自动首评文本清洗与回执格式化：草稿跳过、超长截
     ' · 首评待补发(稿件审核中暂不可评)',
   );
   assert.equal(formatFirstCommentReceipt({ ok: false, skipped: true }), '');
+});
+
+test('快手创作者回归防线：禁止误贴重复鉴权块触发 url is not defined，且全链路登录/评论契约安全', () => {
+  const srcPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../multi-platform-publisher.mjs');
+  const src = fs.readFileSync(srcPath, 'utf8');
+  const passportChecks = src.match(/url\.includes\('passport\.kuaishou\.com'\)/g) || [];
+  assert.equal(passportChecks.length, 1, 'evaluatePlatformAuthTruth 之外不得重复出现 passport.kuaishou.com 未定义 url 鉴权块');
+
+  // 快手未登录态首页与扫码页真值校验
+  assert.equal(
+    evaluatePlatformAuthTruth('kuaishou', {
+      url: 'https://cp.kuaishou.com/profile',
+      bodyText: '快手创作者服务平台 立即登录 上传视频',
+      hasAuthCookie: false,
+    }).loggedIn,
+    false,
+  );
+  assert.equal(
+    evaluatePlatformAuthTruth('kuaishou', {
+      url: 'https://cp.kuaishou.com/profile',
+      bodyText: '快手APP，扫码登录 打开 快手APP 扫一扫登录',
+      hasAuthCookie: false,
+    }).loggedIn,
+    false,
+  );
+
+  // 评论结果评估对 kuaishou 不得抛 ReferenceError
+  assert.deepEqual(evaluatePlatformCommentApiResult('kuaishou', { result: 1 }), {
+    decided: false,
+    ok: false,
+    reason: '',
+  });
 });
