@@ -23,14 +23,17 @@ import {
   evaluateKuaishouPostSubmit,
   evaluatePlatformAuthTruth,
   evaluatePlatformCommentApiResult,
+  extractKuaishouPhotoIdFromPayload,
   findMatchingDouyinWork,
   formatPlatformCaption,
   inspectVerifyModalText,
+  matchLatestKuaishouWork,
   matchesFileInputAccept,
   normalizePublisherPlatform,
   parseBilibiliVerifyResponse,
   pickKuaishouActionButtonCandidate,
   pickVerifyLeafCandidate,
+  resolveKuaishouFeedsCount,
   sanitizePlatformTitle,
   splitDouyinCaptionAndTags,
   summarizeSocialCookieTtl,
@@ -791,4 +794,84 @@ test('快手白屏防线（根治 Job #169）：禁止 el.remove() 撕裂 React 
     }),
     false,
   );
+});
+
+test('resolveKuaishouFeedsCount rejects promotional 610000 DOM spike and prefers API/synced count', () => {
+  // 复现 2026-12-13 日志线上缺陷：首页横幅「61万作品激励」被误抓成 610000，而实际同步作品为 10 条
+  assert.equal(
+    resolveKuaishouFeedsCount({
+      acctWorkCount: 0,
+      coreWorkCount: 0,
+      homeWorkCount: 0,
+      photoListTotal: 0,
+      domFeedsCount: 610000,
+      syncedPostsCount: 10,
+      syncIsComplete: false,
+    }),
+    10,
+  );
+
+  // 即使 photo/list 未返回，也不采信 >=10000 的无佐证 DOM 飙升
+  assert.equal(
+    resolveKuaishouFeedsCount({
+      domFeedsCount: 610000,
+      syncedPostsCount: 0,
+    }),
+    0,
+  );
+
+  // 有官方 API 计数或真实列表总数时正常采信
+  assert.equal(
+    resolveKuaishouFeedsCount({
+      photoListTotal: 17,
+      domFeedsCount: 610000,
+      syncedPostsCount: 10,
+      syncIsComplete: false,
+    }),
+    17,
+  );
+
+  // 全量同步完成时以实际全量条数为准
+  assert.equal(
+    resolveKuaishouFeedsCount({
+      domFeedsCount: 25,
+      syncedPostsCount: 14,
+      syncIsComplete: true,
+    }),
+    14,
+  );
+});
+
+test('extractKuaishouPhotoIdFromPayload and matchLatestKuaishouWork capture feedId accurately and Fail-Closed', () => {
+  assert.equal(extractKuaishouPhotoIdFromPayload({ result: 1, data: { photoId: '3xnmw7way39ekqa' } }), '3xnmw7way39ekqa');
+  assert.equal(extractKuaishouPhotoIdFromPayload({ result: 1, data: { work: { workId: '3xabc123' } } }), '3xabc123');
+  assert.equal(extractKuaishouPhotoIdFromPayload({ result: 1, data: { photo: { photoId: '3xnested99' } } }), '3xnested99');
+  assert.equal(extractKuaishouPhotoIdFromPayload({ result: 1, data: { id: 0 } }), '');
+
+  const startedAt = 1797164400000;
+  const works = [
+    {
+      photoId: '3xnmw7way39ekqa',
+      caption: '夜宵摊打赌切水果！烈阳金刃一刀劈空果槽太爽了 #别捞水果',
+      uploadTime: startedAt + 12_000,
+    },
+    {
+      photoId: '3xoldwork111111',
+      caption: '前天发的老视频',
+      uploadTime: startedAt - 86_400_000,
+    },
+  ];
+
+  const hit = matchLatestKuaishouWork(works, {
+    publishStartedAt: startedAt,
+    titleText: '夜宵摊打赌切水果！烈阳金刃一刀劈空果槽太爽了',
+  });
+  assert.equal(hit.feedId, '3xnmw7way39ekqa');
+
+  // Fail-Closed：若列表中仅有 1 天前的旧视频，绝不误把旧视频 feedId 绑到刚发布的新任务上
+  const miss = matchLatestKuaishouWork([works[1]], {
+    publishStartedAt: startedAt,
+    titleText: '刚发的全新视频',
+  });
+  assert.equal(miss.feedId, '');
 });

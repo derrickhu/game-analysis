@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_MAC_CHROME_UA, normalizeChromeUserAgent } from './wx-mp-session.mjs';
+import { tryWithSocialProfileLock, withSocialProfileLock } from './social-profile-lock.mjs';
 
 export const WX_CHANNELS_SESSION_DIR = path.join(
   os.homedir(),
@@ -23,6 +24,15 @@ export const WX_CHANNELS_SESSION_DIR = path.join(
   'luckygua-release-runner',
   'wx-channels-sessions',
 );
+
+export const WX_CHANNELS_PROFILE_DIR = path.join(
+  os.homedir(),
+  '.config',
+  'luckygua-release-runner',
+  'social-profiles',
+);
+
+const MAC_CHROME_PATH = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
 export const WX_CHANNELS_HOME_URL = 'https://channels.weixin.qq.com/platform';
 export const WX_CHANNELS_LOGIN_URL = 'https://channels.weixin.qq.com/login.html';
@@ -42,6 +52,107 @@ export function cleanAccountKey(accountKey = 'luckygua_official') {
 
 export function getChannelsSessionFilePath(accountKey = 'luckygua_official') {
   return path.join(WX_CHANNELS_SESSION_DIR, `${cleanAccountKey(accountKey)}.json`);
+}
+
+export function getChannelsProfileDir(accountKey = 'luckygua_official') {
+  return path.join(WX_CHANNELS_PROFILE_DIR, `wx_channels__${cleanAccountKey(accountKey)}`);
+}
+
+/**
+ * CAS 守卫：后台巡检判定视频号登录态失效前，二次核验期间是否已被并发 bind_login / 发片任务刷新了更新的活态会话。
+ */
+export function shouldMarkChannelsSessionExpired(beforeSession, latestSession, isBusy = false) {
+  if (isBusy) return false;
+  const beforeAlive = Number(beforeSession?.lastAliveAt || 0);
+  const latestAlive = Number(latestSession?.lastAliveAt || 0);
+  if (latestAlive > beforeAlive) return false;
+  return true;
+}
+
+/**
+ * 为微信视频号账号创建「单一持久设备指纹」Chrome 上下文（与抖音/快手/小红书/B站保持同一套防踢基线）：
+ * - 登录绑定、发片与每 10 分钟保活共享同一份 `social-profiles/wx_channels__<accountKey>` 持久化 Profile，
+ *   完整保留 IndexedDB / Cache / localStorage(_finger_print_device_id) / Cookie Jar，杜绝临时上下文横跳触发 300334；
+ * - 自动清理已死 Chrome 进程遗留的 SingletonLock；
+ * - 持久化 Profile 已持有有效 sessionid 时绝不用旧 JSON 快照覆盖，仅首次迁移时导入一次。
+ */
+async function createChannelsContext(
+  browser,
+  session,
+  { accountKey = 'luckygua_official', persistent = true, resetCookies = false, viewport = { width: 1360, height: 900 } } = {},
+) {
+  const ua = normalizeChromeUserAgent(session?.userAgent || DEFAULT_MAC_CHROME_UA);
+  const opts = {
+    userAgent: ua,
+    viewport,
+    locale: 'zh-CN',
+    timezoneId: 'Asia/Shanghai',
+  };
+
+  if (persistent && typeof browser?.browserType === 'function') {
+    try {
+      const profileDir = getChannelsProfileDir(accountKey);
+      fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+      try {
+        const lockPath = path.join(profileDir, 'SingletonLock');
+        const linkTarget = fs.readlinkSync(lockPath);
+        const pidMatch = String(linkTarget || '').match(/-(\d+)$/);
+        if (pidMatch) {
+          const lockPid = Number(pidMatch[1]);
+          let alive = false;
+          try {
+            process.kill(lockPid, 0);
+            alive = true;
+          } catch {}
+          if (!alive) {
+            fs.unlinkSync(lockPath);
+          }
+        }
+      } catch {}
+
+      const launchOpts = {
+        ...opts,
+        headless: true,
+        args: [
+          '--no-proxy-server',
+          '--disable-blink-features=AutomationControlled',
+          '--no-first-run',
+          '--no-default-browser-check',
+        ],
+      };
+      if (fs.existsSync(MAC_CHROME_PATH)) launchOpts.executablePath = MAC_CHROME_PATH;
+      const ctx = await browser.browserType().launchPersistentContext(profileDir, launchOpts);
+      await ctx.addInitScript(() => {
+        Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+      });
+
+      if (resetCookies) {
+        await ctx.clearCookies().catch(() => {});
+      } else {
+        const currentCookies = await ctx.cookies().catch(() => []);
+        const currentTtl = summarizeChannelsCookieTtl({ cookies: currentCookies });
+        const savedCookies = Array.isArray(session?.storageState?.cookies) ? session.storageState.cookies : [];
+        if (!currentTtl.hasSessionId && savedCookies.length > 0) {
+          await ctx.addCookies(savedCookies).catch(() => {});
+        }
+      }
+      return ctx;
+    } catch (err) {
+      console.warn(
+        `[wx-channels-profile] ${accountKey} 启动持久化 Profile 降级为临时上下文: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  const ctxOpts = { ...opts };
+  if (!resetCookies && session?.storageState?.cookies?.length) {
+    ctxOpts.storageState = session.storageState;
+  }
+  const ctx = await browser.newContext(ctxOpts);
+  await ctx.addInitScript(() => {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+  });
+  return ctx;
 }
 
 export function loadChannelsSession(accountKey = 'luckygua_official') {
@@ -617,41 +728,40 @@ async function ensureChannelsLoggedIn(page, ctx, job, helpers) {
  */
 export async function runWxChannelsAccountJob(browser, job, helpers) {
   const { reportProgress } = helpers;
-  const saved = loadChannelsSession(job.account_key);
-  const ctxOpts = {
-    userAgent: normalizeChromeUserAgent(saved?.userAgent || DEFAULT_MAC_CHROME_UA),
-    viewport: { width: 1360, height: 900 },
-    locale: 'zh-CN',
-  };
-  // bind_login 走全新干净上下文以便切换/绑定任意视频号；sync_account 复用已存会话
-  if (saved?.storageState?.cookies?.length && job.action !== 'bind_login') {
-    ctxOpts.storageState = saved.storageState;
-  }
+  const accountKey = cleanAccountKey(job.account_key);
 
-  const ctx = await browser.newContext(ctxOpts);
-  try {
-    const page = await ctx.newPage();
-    await reportProgress({
-      status: 'running',
-      step_text:
-        job.action === 'bind_login'
-          ? '正在打开微信视频号助手核验登录态 / 拉取官方二维码…'
-          : '正在拉取微信视频号最新粉丝数与作品数据…',
+  return withSocialProfileLock('wx_channels', accountKey, async () => {
+    const saved = loadChannelsSession(accountKey);
+    const ctx = await createChannelsContext(browser, job.action === 'sync_account' ? saved : null, {
+      accountKey,
+      persistent: true,
+      resetCookies: job.action === 'bind_login',
+      viewport: { width: 1360, height: 900 },
     });
+    try {
+      const page = ctx.pages()[0] || (await ctx.newPage());
+      await reportProgress({
+        status: 'running',
+        step_text:
+          job.action === 'bind_login'
+            ? '正在打开微信视频号助手核验登录态 / 拉取官方二维码…'
+            : '正在拉取微信视频号最新粉丝数与作品数据…',
+      });
 
-    const { auth, posts } = await ensureChannelsLoggedIn(page, ctx, job, helpers);
-    const shot = await screenshotJpegDataUrl(page, false);
+      const { auth, posts } = await ensureChannelsLoggedIn(page, ctx, job, helpers);
+      const shot = await screenshotJpegDataUrl(page, false);
 
-    await reportProgress({
-      status: 'succeeded',
-      step_text: `✅ 视频号「${auth.nickname}」已在线（粉丝 ${auth.fansCount} · 作品 ${auth.feedsCount} · 已拉取近期 ${posts.length} 条数据）`,
-      scan_hint: '',
-      qr_image_data_url: '',
-      result_screenshot_data_url: shot,
-    });
-  } finally {
-    await ctx.close().catch(() => {});
-  }
+      await reportProgress({
+        status: 'succeeded',
+        step_text: `✅ 视频号「${auth.nickname}」已在线（粉丝 ${auth.fansCount} · 作品 ${auth.feedsCount} · 已拉取近期 ${posts.length} 条数据）`,
+        scan_hint: '',
+        qr_image_data_url: '',
+        result_screenshot_data_url: shot,
+      });
+    } finally {
+      await ctx.close().catch(() => {});
+    }
+  });
 }
 
 /**
@@ -829,23 +939,14 @@ async function tryConfigureScheduleTime(page, scheduledAt, reportProgress) {
  */
 export async function runWxChannelsPublishJob(browser, job, helpers) {
   const { reportProgress, isCancelled, pushAccountSync } = helpers;
+  const accountKey = cleanAccountKey(job.account_key);
   const tmpDir = path.join(os.tmpdir(), `wx_channels_job_${job.id}_${Date.now()}`);
   const videoPath = path.join(tmpDir, `${(job.creative_id || `video_${job.id}`).replace(/[^a-zA-Z0-9_-]/g, '_')}.mp4`);
   const coverPath = path.join(tmpDir, 'cover.jpg');
 
-  const saved = loadChannelsSession(job.account_key);
-  const ctxOpts = {
-    userAgent: normalizeChromeUserAgent(saved?.userAgent || DEFAULT_MAC_CHROME_UA),
-    viewport: { width: 1360, height: 920 },
-    locale: 'zh-CN',
-  };
-  if (saved?.storageState?.cookies?.length) {
-    ctxOpts.storageState = saved.storageState;
-  }
-
   let ctx = null;
   try {
-    // Step 1: 下载 COS 高清成片
+    // Step 1: 下载 COS 高清成片（持锁前先下载，避免阻塞同车道保活）
     await reportProgress({
       status: 'running',
       step_text: '步骤 1/6：正在从 COS CDN 拉取已过审 1080p 高清成片…',
@@ -856,14 +957,21 @@ export async function runWxChannelsPublishJob(browser, job, helpers) {
       await downloadFileToTemp(job.cover_url, coverPath).catch(() => {});
     }
 
-    // Step 2: 校验视频号登录态（未登录则自动推二维码至 GameOS 等待老板扫码）
-    ctx = await browser.newContext(ctxOpts);
-    const page = await ctx.newPage();
-    await reportProgress({
-      status: 'running',
-      step_text: `步骤 2/6：素材已就绪 (${mb} MB)，正在核验视频号登录态…`,
-    });
-    const { auth } = await ensureChannelsLoggedIn(page, ctx, job, helpers);
+    // Step 2–6: 在账号级互斥锁下使用单一持久设备指纹 Profile 执行登录态核验、上传、发布与首评
+    await withSocialProfileLock('wx_channels', accountKey, async () => {
+      const saved = loadChannelsSession(accountKey);
+      ctx = await createChannelsContext(browser, saved, {
+        accountKey,
+        persistent: true,
+        viewport: { width: 1360, height: 920 },
+      });
+      try {
+        const page = ctx.pages()[0] || (await ctx.newPage());
+        await reportProgress({
+          status: 'running',
+          step_text: `步骤 2/6：素材已就绪 (${mb} MB)，正在核验视频号登录态…`,
+        });
+        const { auth } = await ensureChannelsLoggedIn(page, ctx, job, helpers);
     const beforePosts = await fetchChannelsRecentPostsInPage(page);
     const beforeIds = new Set(beforePosts.map((p) => p.feed_id).filter(Boolean));
 
@@ -1182,6 +1290,13 @@ export async function runWxChannelsPublishJob(browser, job, helpers) {
       scan_hint: '',
       qr_image_data_url: '',
       result_screenshot_data_url: receiptShot,
+    });
+      } finally {
+        if (ctx) {
+          await ctx.close().catch(() => {});
+          ctx = null;
+        }
+      }
     });
   } finally {
     if (ctx) await ctx.close().catch(() => {});
@@ -1601,65 +1716,80 @@ export async function pollSavedWxChannelsSessions(browser, { pushAccountSync, is
 
   const results = [];
   for (const s of sessions) {
-    const key = s.accountKey;
+    const key = cleanAccountKey(s.accountKey);
     if (typeof isLaneBusy === 'function' && isLaneBusy('wx_channels', key)) {
       if (verbose) console.log(`[wx-channels-poll] 跳过忙碌车道 wx_channels/${key}`);
       continue;
     }
-    const ctx = await browser.newContext({
-      userAgent: normalizeChromeUserAgent(s.userAgent || DEFAULT_MAC_CHROME_UA),
-      viewport: { width: 1360, height: 900 },
-      locale: 'zh-CN',
-      storageState: s.storageState,
-    });
-    try {
-      const page = await ctx.newPage();
-      await page.goto(WX_CHANNELS_HOME_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 });
-      await page.waitForTimeout(2000);
-      let auth = await probeChannelsAuthInPage(page);
-      if (!auth.loggedIn && !page.url().includes('/login')) {
-        await page.waitForTimeout(3000);
-        await page.goto(WX_CHANNELS_HOME_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
-        await page.waitForTimeout(2500);
-        auth = await probeChannelsAuthInPage(page);
+    const locked = await tryWithSocialProfileLock('wx_channels', key, async () => {
+      if (typeof isLaneBusy === 'function' && isLaneBusy('wx_channels', key)) {
+        if (verbose) console.log(`[wx-channels-poll] 跳过忙碌车道 wx_channels/${key}`);
+        return null;
       }
-      if (auth.loggedIn) {
-        const posts = await fetchChannelsRecentPostsInPage(page);
-        const saved = await persistChannelsContextSession(ctx, key, auth, posts);
-        await pushAccountSync(key, {
-          nickname: auth.nickname,
-          finder_username: auth.finderUsername,
-          avatar_url: auth.avatarUrl,
-          fans_count: auth.fansCount,
-          feeds_count: Math.max(Number(auth.feedsCount || 0), posts.length),
-          session_alive: true,
-          cookie_ttl_summary: saved.cookieTtlSummary,
-          recent_posts: posts,
-          sync_is_complete: Boolean(posts.__syncIsComplete),
-        });
-        console.log(
-          `[wx-channels-poll] ✅ ${auth.nickname}(${key}) 保活成功 | 粉丝=${auth.fansCount} 作品=${Math.max(Number(auth.feedsCount || 0), posts.length)} 近期同步=${posts.length}条(full=${Boolean(posts.__syncIsComplete)}) | ${saved.cookieTtlSummary}`,
-        );
-        results.push({ accountKey: key, alive: true, nickname: auth.nickname, posts: posts.length });
-      } else {
+      const beforeSession = loadChannelsSession(key) || s;
+      const ctx = await createChannelsContext(browser, beforeSession, {
+        accountKey: key,
+        persistent: true,
+        viewport: { width: 1360, height: 900 },
+      });
+      try {
+        const page = ctx.pages()[0] || (await ctx.newPage());
+        await page.goto(WX_CHANNELS_HOME_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+        await page.waitForTimeout(2000);
+        let auth = await probeChannelsAuthInPage(page);
+        if (!auth.loggedIn && !page.url().includes('/login')) {
+          await page.waitForTimeout(3000);
+          await page.goto(WX_CHANNELS_HOME_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
+          await page.waitForTimeout(2500);
+          auth = await probeChannelsAuthInPage(page);
+        }
+        if (auth.loggedIn) {
+          const posts = await fetchChannelsRecentPostsInPage(page);
+          const saved = await persistChannelsContextSession(ctx, key, auth, posts);
+          await pushAccountSync(key, {
+            nickname: auth.nickname,
+            finder_username: auth.finderUsername,
+            avatar_url: auth.avatarUrl,
+            fans_count: auth.fansCount,
+            feeds_count: Math.max(Number(auth.feedsCount || 0), posts.length),
+            session_alive: true,
+            cookie_ttl_summary: saved.cookieTtlSummary,
+            recent_posts: posts,
+            sync_is_complete: Boolean(posts.__syncIsComplete),
+          });
+          console.log(
+            `[wx-channels-poll] ✅ ${auth.nickname}(${key}) 保活成功 | 粉丝=${auth.fansCount} 作品=${Math.max(Number(auth.feedsCount || 0), posts.length)} 近期同步=${posts.length}条(full=${Boolean(posts.__syncIsComplete)}) | ${saved.cookieTtlSummary}`,
+          );
+          return { accountKey: key, alive: true, nickname: auth.nickname, posts: posts.length };
+        }
+        const busyNow = typeof isLaneBusy === 'function' && isLaneBusy('wx_channels', key);
+        if (!shouldMarkChannelsSessionExpired(beforeSession, loadChannelsSession(key), busyNow)) {
+          if (verbose) console.log(`[wx-channels-poll] 跳过过期写回（会话已被并发任务刷新）wx_channels/${key}`);
+          return null;
+        }
         saveChannelsSession(key, {
           alive: false,
           lastError: '微信视频号会话已过期，请在 GameOS「视频号自动发行」点击扫码续期',
         });
         await pushAccountSync(key, {
-          nickname: s.nickname || '',
+          nickname: beforeSession.nickname || '',
           session_alive: false,
           last_error: '微信视频号会话已过期，请在 GameOS 点击「扫码绑定/登录视频号」续期',
         });
-        console.warn(`[wx-channels-poll] ⚠️ ${s.nickname || key} 登录态已过期`);
-        results.push({ accountKey: key, alive: false, nickname: s.nickname || '' });
+        console.warn(`[wx-channels-poll] ⚠️ ${beforeSession.nickname || key} 登录态已过期`);
+        return { accountKey: key, alive: false, nickname: beforeSession.nickname || '' };
+      } catch (err) {
+        console.warn(`[wx-channels-poll] ⚠️ ${key} 巡检异常: ${err.message}`);
+        return { accountKey: key, alive: false, error: err.message };
+      } finally {
+        await ctx.close().catch(() => {});
       }
-    } catch (err) {
-      console.warn(`[wx-channels-poll] ⚠️ ${key} 巡检异常: ${err.message}`);
-      results.push({ accountKey: key, alive: false, error: err.message });
-    } finally {
-      await ctx.close().catch(() => {});
+    });
+    if (!locked.acquired) {
+      if (verbose) console.log(`[wx-channels-poll] 跳过锁占用车道 wx_channels/${key}`);
+      continue;
     }
+    if (locked.value) results.push(locked.value);
   }
   return results;
 }

@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_MAC_CHROME_UA, normalizeChromeUserAgent } from './wx-mp-session.mjs';
+import { tryWithSocialProfileLock, withSocialProfileLock } from './social-profile-lock.mjs';
 
 export const SOCIAL_SESSION_DIR = path.join(
   os.homedir(),
@@ -1219,6 +1220,7 @@ async function scrapePlatformAccountStats(platform, page) {
       let ksAccountJson = null;
       let ksCoreUser = null;
       let ksHomeInfo = null;
+      let ksPhotoListTotal = 0;
       const ksWorkMap = new Map();
       let ksHasMore = null;
       const onKsResp = async (res) => {
@@ -1237,6 +1239,12 @@ async function scrapePlatformAccountStats(platform, page) {
           } else if (/\/rest\/cp\/works\/.*\/photo\/list/i.test(u)) {
             const j = await res.json();
             const arr = j?.data?.list || j?.data?.works || j?.list || [];
+            const totalCandidate = Number(
+              j?.data?.totalCount ?? j?.data?.total ?? j?.data?.workCount ?? j?.data?.allCount ?? 0,
+            );
+            if (Number.isFinite(totalCandidate) && totalCandidate > ksPhotoListTotal) {
+              ksPhotoListTotal = Math.round(totalCandidate);
+            }
             if (j?.data && 'pcursor' in j.data) {
               ksHasMore = String(j.data.pcursor || '') !== 'no_more' && String(j.data.pcursor || '') !== '';
             }
@@ -1279,11 +1287,18 @@ async function scrapePlatformAccountStats(platform, page) {
             if (raw.includes('w') || raw.includes('万')) return Math.round(parseFloat(raw) * 10000);
             return Math.round(parseFloat(raw) || 0);
           };
+          const pickExactInt = (re) => {
+            const m = txt.match(re);
+            if (!m) return 0;
+            const n = parseInt(String(m[1] || '').replace(/,/g, ''), 10);
+            return Number.isFinite(n) && n > 0 ? n : 0;
+          };
           const nameEl = document.querySelector('[class*="user-name"], [class*="nickname"], [class*="name"], .header-user-name');
           return {
             nickname: (nameEl?.textContent || '').trim().slice(0, 40),
             fans: pickNum(/([0-9.,万w]+)\s*粉丝/) || pickNum(/粉丝[^\d]{0,6}([0-9.,万w]+)/),
-            feeds: pickNum(/([0-9.,万w]+)\s*作品/) || pickNum(/全部作品[^\d]{0,6}([0-9.,万w]+)/),
+            // 严禁用宽泛的 `([0-9.,万w]+)\s*作品` 正则，避免误抓首页活动横幅里的「61万 作品激励」导致作品数暴涨成 610000
+            feeds: pickExactInt(/全部作品\s*[（(]?\s*(\d{1,5})\s*[）)]?/) || pickExactInt(/已发布\s*[（(]?\s*(\d{1,5})\s*[）)]?/),
           };
         });
 
@@ -1302,6 +1317,16 @@ async function scrapePlatformAccountStats(platform, page) {
             staleScrolls = 0;
           }
         }
+        const manageDomFeeds = await page
+          .evaluate(() => {
+            const txt = document.body?.innerText || '';
+            const m =
+              txt.match(/全部作品\s*[（(]?\s*(\d{1,5})\s*[）)]?/) ||
+              txt.match(/已发布\s*[（(]?\s*(\d{1,5})\s*[）)]?/) ||
+              txt.match(/共\s*(\d{1,5})\s*个作品/);
+            return m ? parseInt(m[1], 10) || 0 : 0;
+          })
+          .catch(() => 0);
 
         const acct = ksAccountJson?.data || ksAccountJson?.userInfo || {};
         const posts = Array.from(ksWorkMap.values())
@@ -1324,15 +1349,24 @@ async function scrapePlatformAccountStats(platform, page) {
             };
           });
 
+        const syncIsComplete = posts.length > 0 && ksHasMore === false;
         stats.nickname = String(
           ksCoreUser?.userName || ksHomeInfo?.userName || acct.userName || acct.nickName || homeData.nickname || '快手创作者',
         ).trim();
         stats.finder_username = String(ksCoreUser?.userId || ksHomeInfo?.userId || acct.userId || acct.kwaiId || '');
         stats.avatar_url = String(ksCoreUser?.headUrl || acct.userAvatar || acct.avatar || acct.headUrl || '');
         stats.fans_count = Number(ksCoreUser?.fansNum ?? ksHomeInfo?.fansCnt ?? acct.fansCount ?? homeData.fans ?? 0);
-        stats.feeds_count = Math.max(Number(acct.workCount || homeData.feeds || 0), posts.length);
+        stats.feeds_count = resolveKuaishouFeedsCount({
+          acctWorkCount: Number(acct.workCount || 0),
+          coreWorkCount: Number(ksCoreUser?.workCount ?? ksCoreUser?.photoCount ?? ksCoreUser?.workNum ?? 0),
+          homeWorkCount: Number(ksHomeInfo?.workCount ?? ksHomeInfo?.photoCount ?? ksHomeInfo?.workNum ?? 0),
+          photoListTotal: ksPhotoListTotal,
+          domFeedsCount: manageDomFeeds || homeData.feeds || 0,
+          syncedPostsCount: posts.length,
+          syncIsComplete,
+        });
         stats.recent_posts = posts;
-        stats.sync_is_complete = posts.length > 0 && ksHasMore === false;
+        stats.sync_is_complete = syncIsComplete;
       } finally {
         page.off('response', onKsResp);
       }
@@ -1570,16 +1604,17 @@ export async function runSocialAccountJob(browser, job, helpers) {
   if (!meta) throw new Error(`不支持的平台: ${job.platform}`);
 
   const accountKey = cleanSocialAccountKey(platform, job.account_key);
-  const saved = loadSocialSession(platform, accountKey);
-  const context = await createSocialContext(browser, job.action === 'sync_account' ? saved : null, {
-    platform,
-    accountKey,
-    persistent: true,
-    resetCookies: job.action === 'bind_login',
-  });
-  const page = context.pages()[0] || (await context.newPage());
+  return withSocialProfileLock(platform, accountKey, async () => {
+    const saved = loadSocialSession(platform, accountKey);
+    const context = await createSocialContext(browser, job.action === 'sync_account' ? saved : null, {
+      platform,
+      accountKey,
+      persistent: true,
+      resetCookies: job.action === 'bind_login',
+    });
+    const page = context.pages()[0] || (await context.newPage());
 
-  try {
+    try {
     if (job.action === 'sync_account') {
       await helpers.reportProgress({ status: 'running', step_text: `正在核验${meta.label}服务端登录态并拉取播放数据…` });
       await page.goto(meta.homeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
@@ -1660,9 +1695,10 @@ export async function runSocialAccountJob(browser, job, helpers) {
       qr_image_data_url: '',
       scan_hint: '',
     });
-  } finally {
-    await context.close().catch(() => {});
-  }
+    } finally {
+      await context.close().catch(() => {});
+    }
+  });
 }
 
 /**
@@ -2512,6 +2548,106 @@ export function findMatchingDouyinWork(rawItems = [], { titleText = '', bodyText
 }
 
 /**
+ * 纯函数汇总快手作品总数：优先可信 API 字段，彻底拦截首页活动横幅误抓（如「61万 作品激励」→ 610000）。
+ */
+export function resolveKuaishouFeedsCount({
+  acctWorkCount = 0,
+  coreWorkCount = 0,
+  homeWorkCount = 0,
+  photoListTotal = 0,
+  domFeedsCount = 0,
+  syncedPostsCount = 0,
+  syncIsComplete = false,
+} = {}) {
+  const synced = Math.max(0, Math.round(Number(syncedPostsCount) || 0));
+  const apiCandidates = [coreWorkCount, homeWorkCount, photoListTotal, acctWorkCount]
+    .map((v) => Math.round(Number(v) || 0))
+    .filter((v) => Number.isFinite(v) && v > 0);
+  if (apiCandidates.length > 0) {
+    return Math.max(apiCandidates[0], synced);
+  }
+  if (syncIsComplete && synced > 0) {
+    return synced;
+  }
+  const dom = Math.max(0, Math.round(Number(domFeedsCount) || 0));
+  // 拦截未经 API 佐证的异常 DOM 飙升（例如首页宣传横幅「61万作品」被误解析为 610000）
+  if (synced > 0 && dom > Math.max(500, synced * 20)) {
+    return synced;
+  }
+  if (synced === 0 && dom >= 10_000) {
+    return 0;
+  }
+  return Math.max(dom, synced);
+}
+
+/**
+ * 从快手发布提交接口响应中安全提取 photoId / workId（兼容新版 useNewPublish 嵌套结构）。
+ */
+export function extractKuaishouPhotoIdFromPayload(payload) {
+  if (!payload || typeof payload !== 'object') return '';
+  const candidates = [
+    payload?.data?.photoId,
+    payload?.data?.photoIdStr,
+    payload?.data?.workId,
+    payload?.data?.work?.photoId,
+    payload?.data?.work?.workId,
+    payload?.data?.photo?.photoId,
+    payload?.data?.photo?.id,
+    payload?.data?.id,
+    payload?.photoId,
+    payload?.workId,
+  ];
+  for (const raw of candidates) {
+    const s = String(raw ?? '').trim();
+    if (s && s !== '0' && s !== 'undefined' && s !== 'null') return s;
+  }
+  return '';
+}
+
+/**
+ * 从快手作品管理列表中精准匹配刚提交发布的作品（优先标题指纹 + 发布时间窗，Fail-Closed 绝不误绑旧作品）。
+ */
+export function matchLatestKuaishouWork(works = [], { publishStartedAt = 0, titleText = '' } = {}) {
+  if (!Array.isArray(works) || works.length === 0) {
+    return { work: null, feedId: '' };
+  }
+  const extractId = (it) => String(it?.photoId || it?.workId || it?.id || '').trim();
+  const extractMs = (it) => {
+    const ct = Number(it?.uploadTime || it?.createTime || it?.publishTime || it?.timestamp || 0);
+    if (!Number.isFinite(ct) || ct <= 0) return 0;
+    return ct > 1e12 ? ct : ct * 1000;
+  };
+  const titleFp = normalizeCommentMatchFp(titleText);
+  const needles = [titleFp.slice(0, 14), titleFp.slice(0, 8)].filter((s) => s.length >= 4);
+  const minMs = publishStartedAt > 0 ? publishStartedAt - 180_000 : 0;
+
+  if (needles.length > 0) {
+    const byTitleAndTime = works.find((it) => {
+      const capFp = normalizeCommentMatchFp(it?.caption || it?.title || it?.workTitle || '');
+      if (!capFp || !needles.some((n) => capFp.includes(n))) return false;
+      const ms = extractMs(it);
+      return minMs === 0 || ms === 0 || ms >= minMs;
+    });
+    if (byTitleAndTime) {
+      return { work: byTitleAndTime, feedId: extractId(byTitleAndTime) };
+    }
+  }
+
+  if (minMs > 0) {
+    const byTime = works.find((it) => {
+      const ms = extractMs(it);
+      return ms >= minMs;
+    });
+    if (byTime) {
+      return { work: byTime, feedId: extractId(byTime) };
+    }
+    return { work: null, feedId: '' };
+  }
+
+  return { work: works[0], feedId: extractId(works[0]) };
+}
+
+/**
  * 纯函数判定快手创作者发布页（cp.kuaishou.com/article/publish/video）是否真正完成视频上传并进入可发布态。
  * 根因防御（Job #135 + 实测 DOM）：
  * 1) 快手在上传 0% 时就会渲染 `#work-description-edit`、`重新上传` 和可点击态 `发布` DIV，绝不能凭「重新上传」提前放行！
@@ -2938,15 +3074,17 @@ export async function runSocialPublishJob(browser, job, helpers) {
   if (!meta) throw new Error(`不支持的平台: ${job.platform}`);
 
   const accountKey = cleanSocialAccountKey(platform, job.account_key);
-  const saved = loadSocialSession(platform, accountKey);
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `luckygua_${platform}_${job.id}_`));
-  const context = await createSocialContext(browser, saved, {
-    platform,
-    accountKey,
-    persistent: true,
-  });
-  const page = context.pages()[0] || (await context.newPage());
+  return withSocialProfileLock(platform, accountKey, async () => {
+    const saved = loadSocialSession(platform, accountKey);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `luckygua_${platform}_${job.id}_`));
+    const context = await createSocialContext(browser, saved, {
+      platform,
+      accountKey,
+      persistent: true,
+    });
+    const page = context.pages()[0] || (await context.newPage());
 
   let stage = 'init';
   let authRecovered = false;
@@ -3432,9 +3570,7 @@ export async function runSocialPublishJob(browser, job, helpers) {
           const rc = Number(j?.result ?? j?.code ?? -1);
           if (rc === 1 || rc === 0 || j?.success === true) {
             ksApiOk = true;
-            const pid = String(
-              j?.data?.photoId || j?.data?.photoIdStr || j?.data?.workId || j?.photoId || j?.data?.id || '',
-            ).trim();
+            const pid = extractKuaishouPhotoIdFromPayload(j);
             if (pid) ksPhotoId = pid;
           } else {
             const msg = String(j?.message || j?.error_msg || j?.msg || `result=${rc}`);
@@ -3772,27 +3908,38 @@ export async function runSocialPublishJob(browser, job, helpers) {
         }
         if (ksPhotoId) verifiedFeedId = ksPhotoId;
 
-        // 3) 正式发布后进入作品管理页核验并立即回流最新作品到经分大盘
+        // 3) 正式发布后进入作品管理页核验并立即回流最新作品到 GameOS 大盘
         if (!isDraft) {
           stage = 'verify_kuaishou_work_list';
           await helpers.reportProgress({
             status: 'running',
             step_text: '正在快手「作品管理」列表核验该视频已入库并同步数据…',
           });
-          await page
-            .goto(SOCIAL_PLATFORMS.kuaishou.manageUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 })
-            .catch(() => {});
-          await sleep(3500);
+          // 若发布后 SPA 已自行跳至作品管理页但尚未截获最新 photo/list，则显式 reload 避免 goto 同 URL 空操作
+          const alreadyOnManage = /cp\.kuaishou\.com\/article\/manage/i.test(page.url());
+          if (alreadyOnManage && ksManageWorks.length === 0) {
+            await page.reload({ waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
+          } else if (!alreadyOnManage) {
+            await page
+              .goto(SOCIAL_PLATFORMS.kuaishou.manageUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 })
+              .catch(() => {});
+          }
+          const verifyListDeadline = Date.now() + 8_500;
+          let matchedKs = matchLatestKuaishouWork(ksManageWorks, {
+            publishStartedAt: ksPublishStartedAt,
+            titleText,
+          });
+          while (Date.now() < verifyListDeadline && (!verifiedFeedId && !matchedKs.feedId)) {
+            await sleep(500);
+            matchedKs = matchLatestKuaishouWork(ksManageWorks, {
+              publishStartedAt: ksPublishStartedAt,
+              titleText,
+            });
+          }
+          if (!verifiedFeedId && matchedKs.feedId) {
+            verifiedFeedId = matchedKs.feedId;
+          }
           if (ksManageWorks.length > 0) {
-            const latest =
-              ksManageWorks.find((it) => {
-                const ct = Number(it.uploadTime || it.createTime || it.publishTime || 0);
-                const ms = ct > 1e12 ? ct : ct * 1000;
-                return ms >= ksPublishStartedAt - 120_000;
-              }) || ksManageWorks[0];
-            if (!verifiedFeedId && latest) {
-              verifiedFeedId = String(latest.photoId || latest.workId || latest.id || '').trim();
-            }
             if (typeof helpers.pushAccountSync === 'function') {
               const freshPosts = ksManageWorks.slice(0, 20).map((it) => {
                 const ct = Number(it.uploadTime || it.createTime || it.publishTime || it.timestamp || 0);
@@ -4620,7 +4767,7 @@ export async function runSocialPublishJob(browser, job, helpers) {
         commentText: autoCommentText,
       });
       console.log(
-        `[first-comment][${platform}] job=${job.id} feed=${verifiedFeedId || '-'} ok=${commentRes.ok} pinned=${Boolean(commentRes.pinned)} api=${commentRes.apiUrl || '-'} reason=${commentRes.reason || '-'}`,
+        `[first-comment][${platform}] job=${job.id} feed=${verifiedFeedId || '-'} ok=${commentRes.ok} skipped=${Boolean(commentRes.skipped)} pinned=${Boolean(commentRes.pinned)} api=${commentRes.apiUrl || '-'} reason=${commentRes.reason || '-'}`,
       );
       commentReceipt = formatFirstCommentReceipt(commentRes);
     }
@@ -4662,10 +4809,11 @@ export async function runSocialPublishJob(browser, job, helpers) {
     const wrapped = new Error(enrichedMsg);
     wrapped.failScreenshot = failShot;
     throw wrapped;
-  } finally {
-    await context.close().catch(() => {});
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
+    } finally {
+      await context.close().catch(() => {});
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 }
 
 /**
@@ -5305,65 +5453,83 @@ export async function pollSavedSocialSessions(browser, { pushAccountSync, isLane
       if (verbose) console.log(`[social-poll] 跳过忙碌车道 ${s.platform}/${s.accountKey}`);
       continue;
     }
-    const context = await createSocialContext(browser, s, {
-      platform: s.platform,
-      accountKey: s.accountKey,
-      persistent: true,
-    });
-    const page = context.pages()[0] || (await context.newPage());
-    try {
-      await page.goto(meta.homeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
-      await sleep(3000);
-      let chk = await checkPlatformLoggedIn(s.platform, page, context);
-      if (!chk.loggedIn && !/\/login|passport\./i.test(String(chk.url || ''))) {
-        await sleep(3000);
+    const locked = await tryWithSocialProfileLock(s.platform, s.accountKey, async () => {
+      if (typeof isLaneBusy === 'function' && isLaneBusy(s.platform, s.accountKey)) {
+        if (verbose) console.log(`[social-poll] 跳过忙碌车道 ${s.platform}/${s.accountKey}`);
+        return null;
+      }
+      const beforeSession = loadSocialSession(s.platform, s.accountKey) || s;
+      const context = await createSocialContext(browser, beforeSession, {
+        platform: s.platform,
+        accountKey: s.accountKey,
+        persistent: true,
+      });
+      const page = context.pages()[0] || (await context.newPage());
+      try {
         await page.goto(meta.homeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
         await sleep(3000);
-        chk = await checkPlatformLoggedIn(s.platform, page, context);
-      }
-      if (!chk.loggedIn) {
-        const reason = chk.reason || `${meta.label}会话已过期，请在经分点击「扫码绑定」续期`;
-        console.warn(`[social-poll] ⚠️ ${meta.label}(${s.accountKey}) 真鉴权离线：${reason}`);
+        let chk = await checkPlatformLoggedIn(s.platform, page, context);
+        if (!chk.loggedIn && !/\/login|passport\./i.test(String(chk.url || ''))) {
+          await sleep(3000);
+          await page.goto(meta.homeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
+          await sleep(3000);
+          chk = await checkPlatformLoggedIn(s.platform, page, context);
+        }
+        if (!chk.loggedIn) {
+          const busyNow = typeof isLaneBusy === 'function' && isLaneBusy(s.platform, s.accountKey);
+          const latestAfter = loadSocialSession(s.platform, s.accountKey);
+          if (busyNow || Number(latestAfter?.updatedAt || 0) > Number(beforeSession?.updatedAt || 0)) {
+            if (verbose) console.log(`[social-poll] 跳过离线回写（会话已被并发任务刷新）${s.platform}/${s.accountKey}`);
+            return null;
+          }
+          const reason = chk.reason || `${meta.label}会话已过期，请在 GameOS 点击「扫码绑定」续期`;
+          console.warn(`[social-poll] ⚠️ ${meta.label}(${s.accountKey}) 真鉴权离线：${reason}`);
+          await pushAccountSync?.({
+            platform: s.platform,
+            account_key: s.accountKey,
+            session_alive: false,
+            last_error: reason,
+          });
+          return { platform: s.platform, accountKey: s.accountKey, alive: false, reason };
+        }
+        const stats = await scrapePlatformAccountStats(s.platform, page);
+        const storageState = await context.storageState();
+        const ttl = summarizeSocialCookieTtl(s.platform, storageState);
+        saveSocialSession(s.platform, s.accountKey, {
+          storageState,
+          nickname: stats.nickname || beforeSession.nickname,
+          finderUsername: stats.finder_username || beforeSession.finderUsername,
+        });
         await pushAccountSync?.({
           platform: s.platform,
           account_key: s.accountKey,
-          session_alive: false,
-          last_error: reason,
+          nickname: stats.nickname || beforeSession.nickname || meta.label,
+          finder_username: stats.finder_username || beforeSession.finderUsername || '',
+          avatar_url: stats.avatar_url || '',
+          fans_count: stats.fans_count,
+          feeds_count: stats.feeds_count,
+          session_alive: true,
+          cookie_ttl_summary: ttl.summary,
+          recent_posts: stats.recent_posts,
+          sync_is_complete: Boolean(stats.sync_is_complete),
+          last_error: '',
         });
-        results.push({ platform: s.platform, accountKey: s.accountKey, alive: false, reason });
-        continue;
+        console.log(
+          `[social-poll] ✅ ${meta.label}(${stats.nickname || s.accountKey}) 保活成功 | 粉丝=${stats.fans_count} 作品=${stats.feeds_count} 近期同步=${(stats.recent_posts || []).length}条(full=${Boolean(stats.sync_is_complete)}) | ${ttl.summary}`,
+        );
+        return { platform: s.platform, accountKey: s.accountKey, alive: true, stats };
+      } catch (err) {
+        if (verbose) console.warn(`[social-poll] ${meta.label} 巡检异常: ${err.message}`);
+        return null;
+      } finally {
+        await context.close().catch(() => {});
       }
-      const stats = await scrapePlatformAccountStats(s.platform, page);
-      const storageState = await context.storageState();
-      const ttl = summarizeSocialCookieTtl(s.platform, storageState);
-      saveSocialSession(s.platform, s.accountKey, {
-        storageState,
-        nickname: stats.nickname || s.nickname,
-        finderUsername: stats.finder_username || s.finderUsername,
-      });
-      await pushAccountSync?.({
-        platform: s.platform,
-        account_key: s.accountKey,
-        nickname: stats.nickname || s.nickname || meta.label,
-        finder_username: stats.finder_username || s.finderUsername || '',
-        avatar_url: stats.avatar_url || '',
-        fans_count: stats.fans_count,
-        feeds_count: stats.feeds_count,
-        session_alive: true,
-        cookie_ttl_summary: ttl.summary,
-        recent_posts: stats.recent_posts,
-        sync_is_complete: Boolean(stats.sync_is_complete),
-        last_error: '',
-      });
-      console.log(
-        `[social-poll] ✅ ${meta.label}(${stats.nickname || s.accountKey}) 保活成功 | 粉丝=${stats.fans_count} 作品=${stats.feeds_count} 近期同步=${(stats.recent_posts || []).length}条(full=${Boolean(stats.sync_is_complete)}) | ${ttl.summary}`,
-      );
-      results.push({ platform: s.platform, accountKey: s.accountKey, alive: true, stats });
-    } catch (err) {
-      if (verbose) console.warn(`[social-poll] ${meta.label} 巡检异常: ${err.message}`);
-    } finally {
-      await context.close().catch(() => {});
+    });
+    if (!locked.acquired) {
+      if (verbose) console.log(`[social-poll] 跳过锁占用车道 ${s.platform}/${s.accountKey}`);
+      continue;
     }
+    if (locked.value) results.push(locked.value);
   }
   return results;
 }
