@@ -459,10 +459,20 @@ export async function capturePlatformQrDetail(platform, page) {
             /qr/i.test(cls) ||
             /qr/i.test(src);
           if (!looksLikeQr) continue;
-          // 跳过装饰球/左侧插画（抖音/小红书右侧为登录框）；快手严禁把已登录首页的 112×112 无 alt 空态插图误判为二维码
+          // 跳过装饰球/左侧插画（抖音/小红书右侧为登录框）；快手严禁把已登录首页的 112×112 无 alt 空态插图误判为二维码，
+          // 但允许命中「快手APP，扫码验证」弹窗居中出现的正方形 data:image/png 或 >=140px 验证二维码！
           if (plat === 'douyin' && !isDataImg && r.x < 350) continue;
           if (plat === 'xiaohongshu' && r.x < 450) continue;
-          if (plat === 'kuaishou' && !/qr|scan/i.test(`${alt} ${cls} ${isDataImg ? '' : src}`)) continue;
+          if (plat === 'kuaishou') {
+            const hasQrAttr = /qr|scan/i.test(`${alt} ${cls} ${isDataImg ? '' : src}`);
+            const inCenteredVerifyModal =
+              r.width >= 140 &&
+              r.x >= 320 &&
+              r.x <= 880 &&
+              (/扫码验证|扫一扫/.test(document.body?.innerText || '') ||
+                Boolean(el.closest('[role="dialog"], [class*="modal"], [class*="dialog"], [class*="verify"]')));
+            if (!hasQrAttr && !inCenteredVerifyModal) continue;
+          }
           candidates.push({
             el,
             src,
@@ -1802,14 +1812,16 @@ async function detectSecurityAcrossFrames(page) {
         );
         const matched = hasVerifyDom || hasGeetestDom || new RegExp(reSrc).test(txt);
         const hasSmsToggle = /使用原设备扫码/.test(txt);
+        const hasQrModal = /扫码验证|扫一扫[\s\S]{0,16}验证|打开[\s\S]{0,16}扫一扫|扫描二维码|使用原设备扫码/.test(txt);
         const hasSmsModal =
           hasVerifyDom || /请完成短信验证|接收短信验证码|获取验证码|请输入验证码/.test(txt);
         const modalTxt = (verifyRoot?.innerText || '') + '\n' + txt.slice(0, 1200);
-        return { matched, hasSmsToggle, hasSmsModal, hasGeetestDom, modalTxt };
+        return { matched, hasSmsToggle, hasQrModal, hasSmsModal, hasGeetestDom, modalTxt };
       }, SECURITY_PROMPT_REGEX.source)
       .catch(() => ({
         matched: false,
         hasSmsToggle: false,
+        hasQrModal: false,
         hasSmsModal: false,
         hasGeetestDom: false,
         modalTxt: '',
@@ -1822,6 +1834,7 @@ async function detectSecurityAcrossFrames(page) {
   return {
     matched: false,
     hasSmsToggle: false,
+    hasQrModal: false,
     hasSmsModal: false,
     hasGeetestDom: false,
     maskedPhone: '',
@@ -1955,7 +1968,7 @@ async function captureVerifyModalScreenshot(page, frame) {
         addEl(el, 'geetest');
       }
 
-      // 2) 定位短信验证弹窗内部白色卡片（跳过 .base-verify-bg 全屏遮罩）
+      // 2) 定位短信/扫码验证弹窗内部白色卡片（跳过 .base-verify-bg 全屏遮罩）
       const root = document.querySelector(
         '.base-verify.sms-verify, .base-verify.risk-captcha, .sms-verify, [role="dialog"]',
       );
@@ -1965,7 +1978,20 @@ async function captureVerifyModalScreenshot(page, frame) {
           const cls = String(el.className || '');
           if (/bg|mask|backdrop|overlay/i.test(cls)) continue;
           const txt = (el.innerText || '').trim();
-          if (/验证码|请完成/.test(txt)) {
+          if (/验证码|请完成|扫码验证|扫一扫/.test(txt)) {
+            addEl(el, 'dialog');
+          }
+        }
+      }
+      // 3) 兼容快手等无 role="dialog" 的居中「快手APP，扫码验证」卡片
+      if (out.length === 0) {
+        for (const el of document.querySelectorAll('div, section')) {
+          const cls = String(el.className || '');
+          if (/bg|mask|backdrop|overlay/i.test(cls)) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width < 220 || r.width > 640 || r.height < 220 || r.height > 640) continue;
+          const txt = (el.innerText || '').trim();
+          if (/扫码验证|扫一扫/.test(txt) && txt.length <= 220) {
             addEl(el, 'dialog');
           }
         }
@@ -2138,7 +2164,7 @@ async function executeSmsVerifyCommand(frame, page, cmd, apiEvents = []) {
   return { acted: false, message: '' };
 }
 
-async function waitIfSecurityPrompt(platform, page, helpers) {
+async function waitIfSecurityPrompt(platform, page, helpers, { resumeStepText = '' } = {}) {
   const meta = SOCIAL_PLATFORMS[platform];
   let state = await detectSecurityAcrossFrames(page);
   if (!state.matched) return false;
@@ -2204,7 +2230,7 @@ async function waitIfSecurityPrompt(platform, page, helpers) {
         await helpers
           .reportProgress({
             status: 'running',
-            step_text: `${meta.label}安全验证已通过，正在核验最终发布结果…`,
+            step_text: resumeStepText || `${meta.label}安全验证已通过，正在核验最终发布结果…`,
             scan_hint: '',
             qr_image_data_url: '',
           })
@@ -2246,10 +2272,11 @@ async function waitIfSecurityPrompt(platform, page, helpers) {
       if (Date.now() - lastShot >= 3500) {
         lastShot = Date.now();
         const qrDetail = await capturePlatformQrDetail(platform, page);
-        const isQrMode = qrDetail.isRealQr && !state.hasSmsModal && !state.hasGraphicCaptcha;
-        const imgData = isQrMode
-          ? qrDetail.dataUrl
-          : await captureVerifyModalScreenshot(page, state.frame || page);
+        const isQrMode = (qrDetail.isRealQr || Boolean(state.hasQrModal)) && !state.hasSmsModal && !state.hasGraphicCaptcha;
+        const imgData =
+          qrDetail.isRealQr && isQrMode
+            ? qrDetail.dataUrl
+            : await captureVerifyModalScreenshot(page, state.frame || page);
 
         const activeNotice = Date.now() < customNoticeUntil ? customNotice : '';
         const phoneTag = state.maskedPhone ? `（绑定手机 ${state.maskedPhone}）` : '';
@@ -3381,13 +3408,35 @@ export async function runSocialPublishJob(browser, job, helpers) {
       try {
         await found.input.setInputFiles(localFiles[0]);
 
-        // 1) 严格等待视频真实上传完成（<video> 预览就绪或 finish API 200，且页面不再显示「上传中」），并实时汇报上传进度
+        // 1) 严格等待视频真实上传完成（<video> 预览就绪或 finish API 200，且页面不再显示「上传中」），
+        //    同步巡检「快手APP，扫码验证」等上传期风控弹窗（根治 Job #141 在 0% 被弹窗卡死 4 分钟超时）并实时汇报耗时与分片进度
         stage = 'upload_wait';
-        const editorDeadline = Date.now() + 240_000;
+        let uploadStartedAt = Date.now();
+        let editorDeadline = uploadStartedAt + 240_000;
         let ksEditorReady = false;
         let lastProgressReported = '';
+        let lastProgressAt = 0;
+        let postVerifyAt = 0;
+        let reuploadAfterVerifyDone = false;
         while (Date.now() < editorDeadline) {
           if (await helpers.isCancelled()) throw new Error('任务已取消');
+
+          // 关键防线：快手会在上传 0% 瞬间弹出「快手APP，扫码验证」并锁死上传，必须立刻截码推给 GameOS 扫码放行！
+          const uploadSec = await detectSecurityAcrossFrames(page);
+          if (uploadSec.matched) {
+            const passed = await waitIfSecurityPrompt(platform, page, helpers, {
+              resumeStepText: '快手扫码验证已通过，正在继续直连上传 1080p 视频…',
+            });
+            if (passed) {
+              postVerifyAt = Date.now();
+              uploadStartedAt = postVerifyAt;
+              editorDeadline = postVerifyAt + 240_000;
+              lastProgressReported = '';
+              lastProgressAt = 0;
+            }
+            continue;
+          }
+
           const domState = await page
             .evaluate(() => {
               const txt = document.body?.innerText || '';
@@ -3417,13 +3466,45 @@ export async function runSocialPublishJob(browser, job, helpers) {
             ksEditorReady = true;
             break;
           }
+
+          // 若扫码验证放行后，原 0% 上传任务被快手前端挂起超过 18 秒无分片推进，自动触发一次重新选文件恢复上传
+          if (
+            postVerifyAt > 0 &&
+            !reuploadAfterVerifyDone &&
+            ksFragmentsDone === 0 &&
+            (!domState.uploadPct || domState.uploadPct === '0%') &&
+            Date.now() - postVerifyAt >= 18_000
+          ) {
+            reuploadAfterVerifyDone = true;
+            await helpers
+              .reportProgress({
+                status: 'running',
+                step_text: '快手扫码验证已放行，正在重新触发 1080p 视频直连上传…',
+              })
+              .catch(() => {});
+            try {
+              const retryInput = page.locator('input[type="file"]').first();
+              if ((await retryInput.count()) > 0) {
+                await retryInput.setInputFiles(localFiles[0]);
+              }
+            } catch {}
+            uploadStartedAt = Date.now();
+            editorDeadline = uploadStartedAt + 240_000;
+            lastProgressReported = '';
+            lastProgressAt = 0;
+            await sleep(1500);
+            continue;
+          }
+
+          const elapsedSec = Math.max(1, Math.round((Date.now() - uploadStartedAt) / 1000));
           const progHint = domState.uploadPct
-            ? `正在向快手创作者平台直连上传 1080p 视频（${domState.uploadPct}${ksFragmentsDone > 0 ? ` · 已完成 ${ksFragmentsDone} 分片` : ''}）…`
+            ? `正在向快手创作者平台直连上传 1080p 视频（${domState.uploadPct}${ksFragmentsDone > 0 ? ` · 已完成 ${ksFragmentsDone} 分片` : ''} · 已耗时 ${elapsedSec}s）…`
             : ksFragmentsDone > 0
-              ? `正在向快手创作者平台直连上传 1080p 视频（已完成 ${ksFragmentsDone} 分片，等待转码就绪）…`
+              ? `正在向快手创作者平台直连上传 1080p 视频（已完成 ${ksFragmentsDone} 分片，等待转码就绪 · 已耗时 ${elapsedSec}s）…`
               : '';
-          if (progHint && progHint !== lastProgressReported) {
+          if (progHint && (progHint !== lastProgressReported || Date.now() - lastProgressAt >= 10_000)) {
             lastProgressReported = progHint;
+            lastProgressAt = Date.now();
             await helpers.reportProgress({ status: 'running', step_text: progHint }).catch(() => {});
           }
           await sleep(1500);

@@ -647,8 +647,13 @@ test('快手创作者回归防线：禁止误贴重复鉴权块触发 url is not
     src,
     /fetchAuthJson\('https:\/\/cp\.kuaishou\.com\/rest\/pc\/authority\/account\/current',\s*\{\s*method:\s*'POST',\s*body:\s*'\{\}'/s,
   );
-  // 快手二维码截取必须过滤无 qr/scan 特征的已登录态装饰图
-  assert.match(src, /plat === 'kuaishou' && !\/qr\|scan\/i\.test/);
+  // 快手二维码截取必须过滤无 qr/scan 特征的已登录态装饰图，同时放行「快手APP，扫码验证」弹窗居中二维码
+  assert.match(src, /hasQrAttr\s*=\s*\/qr\|scan\/i\.test/);
+  assert.match(src, /inCenteredVerifyModal/);
+  // 快手上传等待阶段（upload_wait）必须实时巡检「快手APP，扫码验证」弹窗并切入 awaiting_scan（根治 Job #141 卡 0% 4分钟超时）
+  assert.match(src, /const uploadSec = await detectSecurityAcrossFrames\(page\)/);
+  assert.match(src, /reuploadAfterVerifyDone/);
+  assert.match(src, /hasQrModal/);
   // 快手首传必须清理 react-joyride-portal 新手引导蒙层，防止拦截文案框点击
   assert.match(src, /#react-joyride-portal/);
   // 快手按钮定位不得因内部纯 <span>发布</span> 误排主按钮，且必须先 scrollIntoView 滚入视口再测坐标点击
