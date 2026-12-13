@@ -6,7 +6,7 @@
   --ga-bg-solid: #111623;
   --ga-bg-muted: rgba(30, 38, 58, 0.72);
   --ga-bg-subtle: rgba(22, 28, 44, 0.72);
-  --ga-header-bg: rgba(9, 12, 20, 0.76);
+  --ga-header-bg: #090c14;
   --ga-border: rgba(148, 163, 184, 0.14);
   --ga-border-subtle: rgba(148, 163, 184, 0.08);
   --ga-border-strong: rgba(148, 163, 184, 0.26);
@@ -124,9 +124,8 @@ code,
   padding: 0 24px !important;
   background: var(--ga-header-bg) !important;
   border-bottom: 1px solid var(--ga-border);
-  box-shadow: inset 0 1px 0 var(--ga-specular);
-  backdrop-filter: blur(20px) saturate(180%);
-  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  box-shadow: inset 0 1px 0 var(--ga-specular), 0 4px 16px rgba(0, 0, 0, 0.22);
+  isolation: isolate;
   transition: background-color 0.25s ease, border-color 0.25s ease;
 }
 
