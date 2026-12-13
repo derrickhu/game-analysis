@@ -4,7 +4,6 @@ import {
   Button,
   Empty,
   Input,
-  Select,
   Space,
   Spin,
   Tag,
@@ -41,14 +40,14 @@ const INTENT_META: Record<Exclude<CreatorAiIntent, ''>, { label: string; color: 
   neutral: { label: '待跟进', color: 'blue' },
 };
 
-const STATUS_OPTIONS: Array<{ value: CreatorOutreachStatus; label: string }> = [
-  { value: 'queued', label: '待破冰' },
-  { value: 'contacted', label: '已发私信' },
-  { value: 'replied', label: '对方已回' },
-  { value: 'kit_sent', label: '已发合作页' },
-  { value: 'published', label: '已出片' },
-  { value: 'declined', label: '暂不合作' },
-];
+const STATUS_TAG_META: Record<CreatorOutreachStatus, { label: string; color: string }> = {
+  queued: { label: '待破冰', color: 'default' },
+  contacted: { label: '已发私信', color: 'processing' },
+  replied: { label: '对方已回', color: 'cyan' },
+  kit_sent: { label: '已发资料', color: 'purple' },
+  published: { label: '已出片', color: 'success' },
+  declined: { label: '暂不合作', color: 'error' },
+};
 
 function formatShortTime(ts?: number | null): string {
   if (!ts) return '';
@@ -77,7 +76,6 @@ interface Props {
   bdWechat: string;
   initialCreatorId?: number | null;
   onRefreshAll: () => Promise<void>;
-  onStatusChange: (row: CreatorOutreachRecord, nextStatus: CreatorOutreachStatus) => Promise<void>;
 }
 
 export function PublishingCreatorInboxPane({
@@ -85,7 +83,6 @@ export function PublishingCreatorInboxPane({
   bdWechat,
   initialCreatorId,
   onRefreshAll,
-  onStatusChange,
 }: Props) {
   const [threadFilter, setThreadFilter] = useState<'all' | 'unread' | 'high'>('all');
   const [activeId, setActiveId] = useState<number | null>(initialCreatorId ?? null);
@@ -423,13 +420,11 @@ export function PublishingCreatorInboxPane({
                 )}
               </Space>
               <Space size={6}>
-                <Select
-                  size="small"
-                  value={activeCreator.status}
-                  style={{ width: 112 }}
-                  options={STATUS_OPTIONS}
-                  onChange={(v) => void onStatusChange(activeCreator, v as CreatorOutreachStatus)}
-                />
+                <Tooltip title="状态由系统根据发信、回复、发资料与微信CPS跑量自动流转，无需手动修改">
+                  <Tag color={STATUS_TAG_META[activeCreator.status]?.color || 'default'} style={{ margin: 0 }}>
+                    {STATUS_TAG_META[activeCreator.status]?.label || activeCreator.status}
+                  </Tag>
+                </Tooltip>
                 <Button
                   size="small"
                   icon={<ReloadOutlined />}

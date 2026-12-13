@@ -10,6 +10,9 @@ import {
   STUDIO_GALAXIES,
   resolveGameGalaxy,
   type CreatorAiIntent,
+  type CreatorBatchBlastPreviewItem,
+  type CreatorBatchBlastResponse,
+  type CreatorDmDailyQuota,
   type CreatorDmJobStatus,
   type CreatorEntityType,
   type CreatorMessageDirection,
@@ -32,7 +35,12 @@ import {
   type ExposureFunnelReport,
 } from '../shared/publishing-exposure-funnel';
 import { getConfig } from './config';
-import { analyzeCreatorConversationWithAi } from './creator-inbox-ai';
+import {
+  analyzeCreatorConversationWithAi,
+  buildVariedIcebreakerDm,
+  heuristicAnalyzeCreatorReply,
+  resolveAutoOutreachStatus,
+} from './creator-inbox-ai';
 import { listPublicCreatorKitCatalog } from './creator-kit';
 import { getMysqlPool, isMysqlMode } from './db';
 import { getPublishingPortfolioOverview, listMatrixCrossPromoRules } from './publishing-db';
@@ -641,8 +649,14 @@ export async function upsertCreatorOutreach(
     const existing = mapOutreachRow(existingRows[0] as Record<string, unknown>);
     const nextPlatform =
       input.platform && VALID_PLATFORMS.has(input.platform) ? input.platform : existing.platform;
-    const nextStatus =
+    const nextPublishedUrl =
+      input.published_url !== undefined ? cleanStr(input.published_url, 512) : existing.published_url;
+    let nextStatus =
       input.status && VALID_OUTREACH_STATUSES.has(input.status) ? input.status : existing.status;
+    // 填入了上线视频链接时自动流转为已出片，免人工重复切状态
+    if (!input.status && nextPublishedUrl && nextPublishedUrl !== existing.published_url) {
+      nextStatus = resolveAutoOutreachStatus(nextStatus, { type: 'published_detected' });
+    }
     const nextEntity: CreatorEntityType =
       input.entity_type === 'mcn' || input.entity_type === 'creator'
         ? input.entity_type
@@ -707,7 +721,7 @@ export async function upsertCreatorOutreach(
         input.kit_url !== undefined ? cleanStr(input.kit_url, 512) : kitUrl(nextGameKey),
         input.dm_template !== undefined ? String(input.dm_template).trim() : existing.dm_template,
         nextStatus,
-        input.published_url !== undefined ? cleanStr(input.published_url, 512) : existing.published_url,
+        nextPublishedUrl,
         input.notes !== undefined ? cleanStr(input.notes, 255) : existing.notes,
         nextLastContacted,
         now,
@@ -862,6 +876,221 @@ export async function purgeFakeTemplateCreators(): Promise<{ deleted: number }> 
   return { deleted: Number(res.affectedRows || 0) };
 }
 
+export async function getCreatorDmDailyQuota(
+  dailyCapPerPlatform = 15,
+): Promise<Partial<Record<PublisherPlatform, CreatorDmDailyQuota>>> {
+  await ensureEcosystemTables();
+  const pool = await getMysqlPool();
+  const cap = Math.max(1, Math.min(30, Math.round(Number(dailyCapPerPlatform) || 15)));
+  const todayStart = new Date(`${toShanghaiDateKey(Date.now())}T00:00:00+08:00`).getTime();
+
+  const [sentRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT platform, COUNT(1) AS cnt
+       FROM cps_creator_outreach
+      WHERE dm_sent_at >= ?
+      GROUP BY platform`,
+    [todayStart],
+  );
+  const [queuedRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT platform, COUNT(1) AS cnt
+       FROM cps_creator_outreach
+      WHERE dm_job_status IN ('queued', 'sending')
+      GROUP BY platform`,
+    [],
+  );
+
+  const sentMap = new Map<string, number>();
+  for (const r of sentRows) sentMap.set(String(r.platform || ''), Number(r.cnt || 0));
+  const queuedMap = new Map<string, number>();
+  for (const r of queuedRows) queuedMap.set(String(r.platform || ''), Number(r.cnt || 0));
+
+  const out: Partial<Record<PublisherPlatform, CreatorDmDailyQuota>> = {};
+  for (const p of ['bilibili', 'douyin'] as PublisherPlatform[]) {
+    const sent = sentMap.get(p) || 0;
+    const queued = queuedMap.get(p) || 0;
+    out[p] = {
+      sent,
+      queued,
+      cap,
+      remaining: Math.max(0, cap - sent - queued),
+    };
+  }
+  return out;
+}
+
+export interface BatchBlastCreatorInput {
+  ids?: number[];
+  platform?: 'all' | PublisherPlatform;
+  limit?: number;
+  target_game_key?: string;
+  copy_mode?: 'auto_varied' | 'custom';
+  custom_template?: string;
+  dry_run?: boolean;
+  daily_cap?: number;
+}
+
+export async function batchBlastCreatorIcebreakers(
+  input: BatchBlastCreatorInput,
+): Promise<CreatorBatchBlastResponse> {
+  await ensureEcosystemTables();
+  const pool = await getMysqlPool();
+  const dailyCap = Math.max(1, Math.min(30, Math.round(Number(input.daily_cap) || 15)));
+  const limit = Math.max(1, Math.min(30, Math.round(Number(input.limit) || 10)));
+  const dryRun = Boolean(input.dry_run);
+  const copyMode = input.copy_mode === 'custom' ? 'custom' : 'auto_varied';
+  const customTemplate = copyMode === 'custom' ? String(input.custom_template || '').trim() : '';
+  const overrideGameKey = input.target_game_key ? resolveCanonicalGameKey(cleanStr(input.target_game_key, 32)) : '';
+
+  const partner = await getCreatorPartnerContact().catch(() => DEFAULT_CREATOR_PARTNER_CONTACT);
+  const bdWechat = partner.wechat_id || 'pansy_xy';
+  const quotaBefore = await getCreatorDmDailyQuota(dailyCap);
+  const remainingByPlatform = new Map<PublisherPlatform, number>([
+    ['bilibili', quotaBefore.bilibili?.remaining ?? dailyCap],
+    ['douyin', quotaBefore.douyin?.remaining ?? dailyCap],
+  ]);
+
+  let candidateRows: mysql.RowDataPacket[] = [];
+  const explicitIds = Array.isArray(input.ids)
+    ? input.ids.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0)
+    : [];
+
+  if (explicitIds.length > 0) {
+    const ph = explicitIds.map(() => '?').join(', ');
+    const [rows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT * FROM cps_creator_outreach WHERE id IN (${ph}) ORDER BY FIELD(id, ${ph})`,
+      [...explicitIds, ...explicitIds],
+    );
+    candidateRows = rows;
+  } else {
+    const platFilter =
+      input.platform && (input.platform === 'bilibili' || input.platform === 'douyin')
+        ? [input.platform]
+        : ['bilibili', 'douyin'];
+    const ph = platFilter.map(() => '?').join(', ');
+    // 智能择优：优先选 3K–500K 中腰部高响应达人，其次高粉号，严格跳过已发/排队中/已回复/已婉拒
+    const [rows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT * FROM cps_creator_outreach
+        WHERE can_direct_dm = 1
+          AND platform IN (${ph})
+          AND status = 'queued'
+          AND dm_job_status IN ('', 'failed')
+          AND (platform_uid <> '' OR profile_url <> '')
+        ORDER BY
+          (follower_count BETWEEN 3000 AND 500000) DESC,
+          (contact_wechat <> '' OR contact_email <> '') DESC,
+          follower_count DESC,
+          id ASC
+        LIMIT ?`,
+      [...platFilter, limit * 2],
+    );
+    candidateRows = rows;
+  }
+
+  const now = Date.now();
+  const preview: CreatorBatchBlastPreviewItem[] = [];
+  let queued = 0;
+  let skippedCap = 0;
+  let skippedIneligible = 0;
+
+  for (let i = 0; i < candidateRows.length; i += 1) {
+    if (explicitIds.length === 0 && queued >= limit) break;
+    const creator = mapOutreachRow(candidateRows[i] as Record<string, unknown>);
+    const dmEligible =
+      creator.can_direct_dm &&
+      (creator.platform === 'bilibili' || creator.platform === 'douyin') &&
+      Boolean(creator.platform_uid || creator.profile_url) &&
+      creator.dm_job_status !== 'queued' &&
+      creator.dm_job_status !== 'sending' &&
+      creator.dm_job_status !== 'sent';
+    if (!dmEligible) {
+      skippedIneligible += 1;
+      continue;
+    }
+
+    const left = remainingByPlatform.get(creator.platform) ?? 0;
+    if (left <= 0) {
+      skippedCap += 1;
+      continue;
+    }
+
+    const gameKey = overrideGameKey || creator.target_game_key || 'biehuang';
+    const displayName = getGameDescriptor(gameKey)?.displayName || gameKey;
+    const resolvedKitUrl = kitUrl(gameKey);
+    const msg = buildVariedIcebreakerDm({
+      creatorName: creator.creator_name,
+      gameKey,
+      displayName,
+      kitUrl: resolvedKitUrl,
+      bdWechat,
+      variantIndex: creator.id + i,
+      customTemplate: copyMode === 'custom' ? customTemplate : undefined,
+    });
+
+    if (!dryRun) {
+      await pool.query(
+        `UPDATE cps_creator_outreach
+            SET target_game_key = ?,
+                kit_url = ?,
+                dm_template = ?,
+                dm_job_status = 'queued',
+                dm_last_error = '',
+                updated_at = ?
+          WHERE id = ?`,
+        [gameKey, resolvedKitUrl, msg, now, creator.id],
+      );
+    }
+
+    remainingByPlatform.set(creator.platform, left - 1);
+    queued += 1;
+    preview.push({
+      id: creator.id,
+      creator_name: creator.creator_name,
+      platform: creator.platform,
+      follower_count: creator.follower_count,
+      target_game_key: gameKey,
+      target_display_name: displayName,
+      message: msg,
+    });
+  }
+
+  const dmQuotaAfter = dryRun ? quotaBefore : await getCreatorDmDailyQuota(dailyCap);
+  return {
+    ok: true,
+    dry_run: dryRun,
+    queued,
+    skipped_cap: skippedCap,
+    skipped_ineligible: skippedIneligible,
+    preview,
+    dm_quota_today: dmQuotaAfter,
+  };
+}
+
+export async function cancelQueuedCreatorDms(ids?: number[]): Promise<{ cancelled: number }> {
+  await ensureEcosystemTables();
+  const pool = await getMysqlPool();
+  const now = Date.now();
+  const cleanIds = Array.isArray(ids)
+    ? ids.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0)
+    : [];
+  if (cleanIds.length > 0) {
+    const ph = cleanIds.map(() => '?').join(', ');
+    const [res] = await pool.query<mysql.ResultSetHeader>(
+      `UPDATE cps_creator_outreach
+          SET dm_job_status = '', dm_last_error = '', updated_at = ?
+        WHERE dm_job_status = 'queued' AND id IN (${ph})`,
+      [now, ...cleanIds],
+    );
+    return { cancelled: Number(res.affectedRows || 0) };
+  }
+  const [res] = await pool.query<mysql.ResultSetHeader>(
+    `UPDATE cps_creator_outreach
+        SET dm_job_status = '', dm_last_error = '', updated_at = ?
+      WHERE dm_job_status = 'queued'`,
+    [now],
+  );
+  return { cancelled: Number(res.affectedRows || 0) };
+}
+
 export async function queueCreatorDirectDm(
   ids: number[],
   customMessage?: string,
@@ -982,6 +1211,7 @@ export async function completeCreatorDmJob(
   if (result.ok) {
     const extId = cleanStr(result.external_msg_id || `init_dm_${id}_${now}`, 128);
     const preview = cleanStr(before.dm_template || '', 240);
+    const nextStatus = resolveAutoOutreachStatus(before.status, { type: 'dm_sent' });
     await pool.query(
       `INSERT INTO creator_outreach_messages
         (creator_id, platform, platform_uid, external_msg_id, direction, sender_name, content, sent_at, send_status, send_error, created_at)
@@ -996,11 +1226,11 @@ export async function completeCreatorDmJob(
               last_message_preview = ?,
               last_message_direction = 'outbound',
               last_message_at = ?,
-              status = IF(status = 'queued', 'contacted', status),
+              status = ?,
               last_contacted_at = COALESCE(last_contacted_at, ?),
               updated_at = ?
         WHERE id = ?`,
-      [now, preview, now, now, now, id],
+      [now, preview, now, nextStatus, now, now, id],
     );
   } else {
     await pool.query(
@@ -1070,6 +1300,12 @@ export async function queueCreatorReplyMessage(
     throw new Error(`平台 ${creator.platform} 暂不支持站内自动回复，请加商务微信或发邮件`);
   }
   const now = Date.now();
+  const partner = await getCreatorPartnerContact().catch(() => DEFAULT_CREATOR_PARTNER_CONTACT);
+  const nextStatus = resolveAutoOutreachStatus(creator.status, {
+    type: 'outbound_reply',
+    content: cleanContent,
+    bdWechat: partner.wechat_id || 'pansy_xy',
+  });
   const [ins] = await pool.query<mysql.ResultSetHeader>(
     `INSERT INTO creator_outreach_messages
       (creator_id, platform, platform_uid, external_msg_id, direction, sender_name, content, sent_at, send_status, send_error, created_at)
@@ -1082,9 +1318,11 @@ export async function queueCreatorReplyMessage(
             last_message_preview = ?,
             last_message_direction = 'outbound',
             last_message_at = ?,
+            status = ?,
+            last_contacted_at = COALESCE(last_contacted_at, ?),
             updated_at = ?
       WHERE id = ?`,
-    [cleanStr(cleanContent, 240), now, now, creatorId],
+    [cleanStr(cleanContent, 240), now, nextStatus, now, now, creatorId],
   );
   const [mRows] = await pool.query<mysql.RowDataPacket[]>(
     `SELECT * FROM creator_outreach_messages WHERE id = ? LIMIT 1`,
@@ -1226,12 +1464,19 @@ export async function refreshCreatorAiDraft(creatorId: number): Promise<CreatorO
     })),
   });
   const now = Date.now();
+  const nextStatus = resolveAutoOutreachStatus(creator.status, {
+    type: 'ai_analyzed',
+    intent: analysis.intent,
+    extractedWechat: analysis.extracted_wechat,
+    extractedEmail: analysis.extracted_email,
+  });
   await pool.query(
     `UPDATE cps_creator_outreach
         SET ai_intent = ?,
             ai_intent_reason = ?,
             ai_draft_reply = ?,
             ai_analyzed_at = ?,
+            status = ?,
             contact_wechat = IF(contact_wechat = '' AND ? <> '', ?, contact_wechat),
             contact_email = IF(contact_email = '' AND ? <> '', ?, contact_email),
             updated_at = ?
@@ -1241,6 +1486,7 @@ export async function refreshCreatorAiDraft(creatorId: number): Promise<CreatorO
       cleanStr(analysis.reason, 128),
       analysis.draft_reply,
       now,
+      nextStatus,
       analysis.extracted_wechat,
       analysis.extracted_wechat,
       analysis.extracted_email,
@@ -1374,39 +1620,66 @@ export async function syncCreatorInboxBatch(
       }
     }
 
-    // Recompute thread head from latest stored message
+    // Recompute thread head from latest stored message + auto-advance status (filtering auto-reply noise!)
     const [latestRows] = await pool.query<mysql.RowDataPacket[]>(
       `SELECT direction, content, sent_at FROM creator_outreach_messages
         WHERE creator_id = ? ORDER BY sent_at DESC, id DESC LIMIT 1`,
       [creatorId],
     );
+    let hasSubstantiveInbound = false;
     if (latestRows.length) {
       const latest = latestRows[0];
-      const nextStatusSql =
-        addedInboundForThread > 0
-          ? `IF(status IN ('queued', 'contacted'), 'replied', status)`
-          : `status`;
+      const latestContent = String(latest.content || '');
+      const latestDir = String(latest.direction || 'outbound');
+      const currentStatus = (VALID_OUTREACH_STATUSES.has(String(creatorRow.status) as CreatorOutreachStatus)
+        ? String(creatorRow.status)
+        : 'queued') as CreatorOutreachStatus;
+
+      let unreadDelta = 0;
+      let nextStatus = currentStatus;
+      if (addedInboundForThread > 0) {
+        const fast = heuristicAnalyzeCreatorReply({
+          creatorName: String(creatorRow.creator_name || name),
+          gameKey: String(creatorRow.target_game_key || 'biehuang'),
+          displayName: getGameDescriptor(String(creatorRow.target_game_key || 'biehuang'))?.displayName || '宋江别慌张',
+          kitUrl: String(creatorRow.kit_url || kitUrl('biehuang')),
+          bdWechat: 'pansy_xy',
+          latestInbound: latestDir === 'inbound' ? latestContent : '',
+        });
+        if (fast.intent !== 'auto_reply') {
+          hasSubstantiveInbound = true;
+          unreadDelta = addedInboundForThread;
+          nextStatus = resolveAutoOutreachStatus(currentStatus, {
+            type: 'inbound_message',
+            intent: fast.intent,
+            extractedWechat: fast.extracted_wechat,
+            extractedEmail: fast.extracted_email,
+          });
+        }
+      }
+
       await pool.query(
         `UPDATE cps_creator_outreach
             SET unread_count = unread_count + ?,
                 last_message_preview = ?,
                 last_message_direction = ?,
                 last_message_at = ?,
-                status = ${nextStatusSql},
+                status = ?,
                 updated_at = ?
           WHERE id = ?`,
         [
-          addedInboundForThread,
-          cleanStr(String(latest.content || ''), 240),
-          String(latest.direction || 'outbound'),
+          unreadDelta,
+          cleanStr(latestContent, 240),
+          latestDir,
           Number(latest.sent_at || now),
+          nextStatus,
           now,
           creatorId,
         ],
       );
     }
 
-    if (addedInboundForThread > 0) {
+    if (addedInboundForThread > 0 && hasSubstantiveInbound) {
       await refreshCreatorAiDraft(creatorId).catch(() => null);
       analyzed += 1;
     }
@@ -1426,6 +1699,47 @@ export async function deleteCreatorOutreach(id: number): Promise<boolean> {
   return res.affectedRows > 0;
 }
 
+async function reconcileAutoPublishedFromWxCps(pool: mysql.Pool): Promise<void> {
+  try {
+    const [activePartners] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT partner_name, MAX(last_seen_date) AS latest_date
+         FROM wx_cps_partners
+        WHERE partner_name <> ''
+          AND (video_count > 0 OR reg_new_users > 0 OR total_revenue_cny > 0)
+        GROUP BY partner_name`,
+    );
+    if (!activePartners.length) return;
+    const latestByName = new Map<string, string>();
+    for (const row of activePartners) {
+      const key = String(row.partner_name || '').trim().toLowerCase();
+      const dt = String(row.latest_date || '').trim();
+      if (key && dt) latestByName.set(key, dt);
+    }
+    const [contactedRows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT id, creator_name, last_contacted_at
+         FROM cps_creator_outreach
+        WHERE status IN ('contacted', 'replied', 'kit_sent')
+          AND last_contacted_at IS NOT NULL`,
+    );
+    const now = Date.now();
+    for (const c of contactedRows) {
+      const key = String(c.creator_name || '').trim().toLowerCase();
+      const latestSeen = latestByName.get(key);
+      if (!latestSeen) continue;
+      const contactedDay = toShanghaiDateKey(Number(c.last_contacted_at));
+      // 仅当建联日期当天或之后在微信 CPS 实结表中出现真实跑量，才自动升级为「已出片」
+      if (latestSeen >= contactedDay) {
+        await pool.query(
+          `UPDATE cps_creator_outreach SET status = 'published', updated_at = ? WHERE id = ?`,
+          [now, Number(c.id)],
+        );
+      }
+    }
+  } catch {
+    // non-fatal background reconciliation
+  }
+}
+
 export async function getCreatorOutreachOverview(filters?: {
   platform?: string;
   status?: string;
@@ -1433,6 +1747,7 @@ export async function getCreatorOutreachOverview(filters?: {
 }): Promise<CreatorOutreachOverviewResponse> {
   await ensureEcosystemTables();
   const pool = await getMysqlPool();
+  await reconcileAutoPublishedFromWxCps(pool);
 
   const [allRows] = await pool.query<mysql.RowDataPacket[]>(
     `SELECT * FROM cps_creator_outreach
@@ -1718,6 +2033,7 @@ export async function getCreatorOutreachOverview(filters?: {
   });
 
   const partnerContact = await getCreatorPartnerContact().catch(() => ({ ...DEFAULT_CREATOR_PARTNER_CONTACT }));
+  const dmQuotaToday = await getCreatorDmDailyQuota(15).catch(() => ({}));
 
   return {
     ok: true,
@@ -1732,6 +2048,7 @@ export async function getCreatorOutreachOverview(filters?: {
     total_unread_messages: totalUnreadMessages,
     replied_threads_count: repliedThreadsCount,
     platform_counts: platformCounts,
+    dm_quota_today: dmQuotaToday,
     summary_by_status: summaryByStatus,
     creators: filtered,
     partner_contact: partnerContact,

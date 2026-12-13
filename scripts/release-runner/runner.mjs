@@ -2333,8 +2333,10 @@ async function pollWxChannelsBackground({ verbose = false } = {}) {
 }
 
 let creatorDmPolling = false;
+let nextCreatorDmAllowedAt = 0;
 async function pollCreatorDmQueue() {
   if (creatorDmPolling) return;
+  if (Date.now() < nextCreatorDmAllowedAt) return;
   creatorDmPolling = true;
   try {
     const claimed = await apiReq('POST', '/api/publishing/cps/outreach/runner/claim-dm', {
@@ -2350,8 +2352,11 @@ async function pollCreatorDmQueue() {
       external_msg_id: res.external_msg_id || '',
       error: res.error || '',
     }).catch(() => {});
+    // 拟人化随机间隔（45–82 秒）防止批量群发触发平台风控，同时让首条能在 15 秒内迅速发出
+    const jitterMs = 45_000 + Math.floor(Math.random() * 37_000);
+    nextCreatorDmAllowedAt = Date.now() + jitterMs;
     if (res.ok) {
-      console.log(`[creator-dm] ✅ 私信已送达 #${job.id} (${job.creator_name})`);
+      console.log(`[creator-dm] ✅ 私信已送达 #${job.id} (${job.creator_name}) · 下条冷却 ${Math.round(jitterMs / 1000)}s`);
     } else {
       console.warn(`[creator-dm] ⚠️ 私信失败 #${job.id} (${job.creator_name}): ${res.error}`);
     }
@@ -2869,10 +2874,10 @@ async function main() {
   setInterval(() => {
     void syncWxCpsForAllGames().catch(() => {});
   }, WX_CPS_POLL_INTERVAL_MS);
-  // 受控低频站内达人首轮私信队列（每 45 秒最多发 1 条）
+  // 受控拟人化站内达人首轮私信队列（每 15 秒检查首条快速启动，发完后按 45–82 秒随机冷却防风控）
   setInterval(() => {
     void pollCreatorDmQueue().catch(() => {});
-  }, 45_000);
+  }, 15_000);
   // 达人收件箱续聊回复队列（每 12 秒快速送达负责人确认的回复）
   setInterval(() => {
     void pollCreatorReplyQueue().catch(() => {});

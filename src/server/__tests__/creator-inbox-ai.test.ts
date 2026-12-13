@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { extractContactFromReply, heuristicAnalyzeCreatorReply } from '../creator-inbox-ai';
+import {
+  buildVariedIcebreakerDm,
+  extractContactFromReply,
+  heuristicAnalyzeCreatorReply,
+  resolveAutoOutreachStatus,
+} from '../creator-inbox-ai';
 
 test('extractContactFromReply extracts real WeChat ID and email without false positives', () => {
   const r1 = extractContactFromReply('有兴趣，加我微信 wx_gamer889 备注小游戏');
@@ -62,4 +67,72 @@ test('heuristicAnalyzeCreatorReply classifies auto_reply, high_intent, asking_fe
     latestInbound: '不好意思最近档期满了暂不接广',
   });
   assert.equal(declined.intent, 'declined');
+});
+
+test('resolveAutoOutreachStatus drives full lifecycle automatically without manual dropdown edits', () => {
+  assert.equal(resolveAutoOutreachStatus('queued', { type: 'dm_sent' }), 'contacted');
+  assert.equal(resolveAutoOutreachStatus('queued', { type: 'copy_contact' }), 'contacted');
+
+  // Auto-reply greetings must NEVER flip contacted -> replied
+  assert.equal(
+    resolveAutoOutreachStatus('contacted', { type: 'inbound_message', intent: 'auto_reply' }),
+    'contacted',
+  );
+
+  // Real reply advances to replied
+  assert.equal(
+    resolveAutoOutreachStatus('contacted', { type: 'inbound_message', intent: 'high_intent' }),
+    'replied',
+  );
+
+  // Sending kit URL or WeChat pansy_xy automatically advances to kit_sent
+  assert.equal(
+    resolveAutoOutreachStatus('replied', {
+      type: 'outbound_reply',
+      content: '干净实机素材在 https://www.luckygua.cn/game-analysis/creator-kit/biehuang ，加微信 pansy_xy 聊',
+      bdWechat: 'pansy_xy',
+    }),
+    'kit_sent',
+  );
+
+  // Explicit decline flips to declined, unless already published
+  assert.equal(resolveAutoOutreachStatus('contacted', { type: 'ai_analyzed', intent: 'declined' }), 'declined');
+  assert.equal(resolveAutoOutreachStatus('published', { type: 'ai_analyzed', intent: 'declined' }), 'published');
+
+  // Published URL or live CPS traffic upgrades to published
+  assert.equal(resolveAutoOutreachStatus('kit_sent', { type: 'published_detected' }), 'published');
+});
+
+test('buildVariedIcebreakerDm generates 6 distinct anti-spam human copies and expands custom placeholders', () => {
+  const seen = new Set<string>();
+  const banned = /(母带|防查重|赋能|矩阵|S级)/;
+  for (let i = 0; i < 6; i += 1) {
+    const msg = buildVariedIcebreakerDm({
+      creatorName: '老芒果OL',
+      gameKey: 'biehuang',
+      displayName: '宋江别慌张',
+      kitUrl: 'https://www.luckygua.cn/game-analysis/creator-kit/biehuang',
+      bdWechat: 'pansy_xy',
+      variantIndex: i,
+    });
+    assert.ok(msg.includes('老芒果OL'));
+    assert.ok(msg.includes('宋江别慌张'));
+    assert.ok(msg.includes('pansy_xy'));
+    assert.ok(!banned.test(msg), `unexpected AI jargon in variant ${i}: ${msg}`);
+    seen.add(msg);
+  }
+  assert.equal(seen.size, 6);
+
+  const custom = buildVariedIcebreakerDm({
+    creatorName: '阿虚-Kurv',
+    gameKey: 'jiancai',
+    displayName: '扫荡菜场',
+    kitUrl: 'https://www.luckygua.cn/game-analysis/creator-kit/jiancai',
+    bdWechat: 'pansy_xy',
+    customTemplate: '你好{达人名}，{游戏名}比例{比例}，链接{合作页}，微信{微信}',
+  });
+  assert.equal(
+    custom,
+    '你好阿虚-Kurv，《扫荡菜场》比例40% 注册 + 30% 回流，链接https://www.luckygua.cn/game-analysis/creator-kit/jiancai，微信pansy_xy',
+  );
 });

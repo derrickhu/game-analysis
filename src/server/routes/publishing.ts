@@ -73,7 +73,9 @@ import {
   renderPublicCreatorKitIndexHtml,
 } from '../creator-kit';
 import {
+  batchBlastCreatorIcebreakers,
   batchUpsertCreatorOutreach,
+  cancelQueuedCreatorDms,
   claimNextCreatorDmJob,
   claimNextCreatorReplyMessage,
   completeCreatorDmJob,
@@ -91,6 +93,7 @@ import {
   saveCreatorPartnerContact,
   syncCreatorInboxBatch,
   upsertCreatorOutreach,
+  type BatchBlastCreatorInput,
   type SyncInboxThreadInput,
   type UpsertCreatorOutreachInput,
 } from '../publishing-ecosystem';
@@ -1170,6 +1173,33 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
       const body = (request.body || {}) as { ids?: number[]; custom_message?: string };
       const ids = Array.isArray(body.ids) ? body.ids : [];
       const res = await queueCreatorDirectDm(ids, body.custom_message);
+      return { ok: true, ...res };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // 一键批量破冰群发（支持 dry_run 实时预览 + 6 套差异化防风控话术 + 今日安全配额硬顶）
+  app.post('/api/publishing/cps/outreach/batch-blast', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as BatchBlastCreatorInput;
+      return await batchBlastCreatorIcebreakers(body);
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // 安全刹车：一键暂停/撤销排队中尚未发出的站内私信
+  app.post('/api/publishing/cps/outreach/cancel-queued-dm', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as { ids?: number[] };
+      const res = await cancelQueuedCreatorDms(body.ids);
       return { ok: true, ...res };
     } catch (error) {
       return reply.code(400).send({

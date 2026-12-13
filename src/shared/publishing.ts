@@ -1403,6 +1403,33 @@ export interface LiveCommissionGapRow {
   task_title: string;
 }
 
+export interface CreatorDmDailyQuota {
+  sent: number;
+  queued: number;
+  cap: number;
+  remaining: number;
+}
+
+export interface CreatorBatchBlastPreviewItem {
+  id: number;
+  creator_name: string;
+  platform: PublisherPlatform;
+  follower_count: number;
+  target_game_key: string;
+  target_display_name: string;
+  message: string;
+}
+
+export interface CreatorBatchBlastResponse {
+  ok: true;
+  dry_run: boolean;
+  queued: number;
+  skipped_cap: number;
+  skipped_ineligible: number;
+  preview: CreatorBatchBlastPreviewItem[];
+  dm_quota_today: Partial<Record<PublisherPlatform, CreatorDmDailyQuota>>;
+}
+
 export interface CreatorOutreachOverviewResponse {
   ok: true;
   total_creators: number;
@@ -1416,6 +1443,7 @@ export interface CreatorOutreachOverviewResponse {
   total_unread_messages?: number;
   replied_threads_count?: number;
   platform_counts?: Partial<Record<PublisherPlatform, { total: number; unread: number; dm_ready: number; direct: number }>>;
+  dm_quota_today?: Partial<Record<PublisherPlatform, CreatorDmDailyQuota>>;
   summary_by_status: Record<CreatorOutreachStatus, number>;
   creators: CreatorOutreachRecord[];
   partner_contact?: CreatorPartnerContact;

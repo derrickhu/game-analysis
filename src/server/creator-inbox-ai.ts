@@ -6,7 +6,7 @@
  * 3. 严禁虚构高佣或承诺未审批的坑位费：严格锚定线上实设比例与商务微信（pansy_xy）。
  */
 
-import type { CreatorAiIntent, CreatorOutreachMessage } from '../shared/publishing';
+import type { CreatorAiIntent, CreatorOutreachMessage, CreatorOutreachStatus } from '../shared/publishing';
 
 export interface CreatorReplyAnalysis {
   intent: CreatorAiIntent;
@@ -15,6 +15,113 @@ export interface CreatorReplyAnalysis {
   extracted_wechat: string;
   extracted_email: string;
   model: string;
+}
+
+export type AutoOutreachStatusEvent =
+  | { type: 'dm_sent' }
+  | { type: 'copy_contact' }
+  | { type: 'inbound_message'; intent?: CreatorAiIntent; extractedWechat?: string; extractedEmail?: string }
+  | { type: 'ai_analyzed'; intent: CreatorAiIntent; extractedWechat?: string; extractedEmail?: string }
+  | { type: 'outbound_reply'; content: string; bdWechat?: string }
+  | { type: 'published_detected' };
+
+/**
+ * 全自动达人建联状态机（无需人工逐条改下拉框）：
+ * queued(待破冰) -> contacted(已触达) -> replied(对方已回) -> kit_sent(已发资料/推进中) -> published(已出片)
+ * 任何未出片状态收到明确婉拒自动流转 -> declined(暂不合作)
+ */
+export function resolveAutoOutreachStatus(
+  current: CreatorOutreachStatus,
+  event: AutoOutreachStatusEvent,
+): CreatorOutreachStatus {
+  if (event.type === 'published_detected') {
+    return 'published';
+  }
+  if (current === 'published') {
+    return 'published';
+  }
+
+  if (event.type === 'dm_sent' || event.type === 'copy_contact') {
+    return current === 'queued' ? 'contacted' : current;
+  }
+
+  if (event.type === 'inbound_message' || event.type === 'ai_analyzed') {
+    const intent = event.intent || '';
+    if (intent === 'auto_reply') {
+      return current;
+    }
+    if (intent === 'declined') {
+      return 'declined';
+    }
+    if (current === 'queued' || current === 'contacted' || current === 'declined') {
+      return 'replied';
+    }
+    return current;
+  }
+
+  if (event.type === 'outbound_reply') {
+    const text = String(event.content || '').trim();
+    const wx = String(event.bdWechat || 'pansy_xy').trim();
+    const sentResourceOrContact =
+      /creator-kit|luckygua\.cn|变现任务|发行人计划|素材|挂载|录屏/i.test(text) ||
+      (wx.length >= 4 && text.toLowerCase().includes(wx.toLowerCase()));
+    if (sentResourceOrContact && (current === 'replied' || current === 'contacted' || current === 'queued')) {
+      return 'kit_sent';
+    }
+    if (current === 'queued') {
+      return 'contacted';
+    }
+    return current;
+  }
+
+  return current;
+}
+
+/**
+ * 批量破冰防风控差异化真人话术生成器：
+ * - 自动按 creatorId/variantIndex 轮换 6 套自然口语模板，避免一字不差群发被平台限流；
+ * - 支持自定义群发模板并自动替换 {达人名} / {游戏名} / {比例} / {合作页} / {微信}。
+ */
+export function buildVariedIcebreakerDm(opts: {
+  creatorName: string;
+  gameKey: string;
+  displayName: string;
+  kitUrl: string;
+  bdWechat?: string;
+  variantIndex?: number;
+  customTemplate?: string;
+}): string {
+  const name = String(opts.creatorName || '').trim() || '你好';
+  const gameName = String(opts.displayName || opts.gameKey || '宋江别慌张').trim();
+  const wx = String(opts.bdWechat || 'pansy_xy').trim();
+  const link = String(opts.kitUrl || '').trim();
+  const rateShort =
+    opts.gameKey === 'jiancai'
+      ? '40% 注册 + 30% 回流'
+      : opts.gameKey === 'hotpot'
+        ? '35% 注册 + 15% 回流'
+        : '45% 注册 + 45% 30天回流';
+
+  if (opts.customTemplate && opts.customTemplate.trim()) {
+    return opts.customTemplate
+      .trim()
+      .replace(/\{达人名\}/g, name)
+      .replace(/\{游戏名\}/g, `《${gameName}》`)
+      .replace(/\{比例\}/g, rateShort)
+      .replace(/\{合作页\}/g, link)
+      .replace(/\{微信\}/g, wx);
+  }
+
+  const variants: string[] = [
+    `${name}你好，刷到你平时发的游戏内容很对口。我们是深圳幸运呱研发团队，新出的小游戏《${gameName}》刚把微信视频号 CPS 拉满到 ${rateShort}（0 押金官方次日结算），想问下近期接小游戏挂链合作吗？方便的话加我微信 ${wx}，实机素材放这里：${link}`,
+    `哈喽 ${name}，打扰一下～我们自家做了一款休闲小游戏《${gameName}》，目前微信视频号直接搜就能挂，比例给到顶格 ${rateShort}（抖音也能挂，不用垫资）。如果你平时有做小游戏推荐，可以看看实机画面 ${link} ，感兴趣加微 ${wx} 聊呀。`,
+    `${name}你好呀，看你频道游戏向内容质量很高！我们是深圳幸运呱工作室，《${gameName}》最近刚开最高档纯 CPS 分成（${rateShort}，微信官方自动结算），素材和实机录屏都备好了：${link} 。有空合作的话直接回我或者加微信 ${wx} 都行。`,
+    `你好 ${name}，冒昧私信！我们团队自研的《${gameName}》刚上线小游戏推广，微信视频号变现任务给到 ${rateShort}，纯官方结算不收任何费用。不知道你这边平时接不接这类休闲小游戏？干净录屏在 ${link} ，加我微信 ${wx} 随时发你。`,
+    `${name}老师好，关注到你经常分享有趣的小游戏～我们是深圳幸运呱团队，刚把《${gameName}》的微信 CPS 比例调到了 ${rateShort}（满级官方分成，30天回流也算）。有兴趣体验下吗？实机介绍页：${link} ，商务微信 ${wx}。`,
+    `嗨 ${name}，刷到你的游戏视频来碰碰运气合作！我们自研的《${gameName}》现在微信视频号挂载给到 ${rateShort}，0 押金官方自动打款，剪辑用的干净实机画面都整理好了（${link}）。如果近期有档期，欢迎加微信 ${wx} 细聊～`,
+  ];
+  const idx = Math.abs(Math.trunc(opts.variantIndex ?? 0)) % variants.length;
+  return variants[idx];
 }
 
 export function extractContactFromReply(text: string): { wechat: string; email: string } {

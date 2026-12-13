@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Alert,
   Badge,
   Button,
   Card,
@@ -9,10 +10,12 @@ import {
   InputNumber,
   Modal,
   Popconfirm,
+  Radio,
   Row,
   Segmented,
   Select,
   Space,
+  Spin,
   Statistic,
   Table,
   Tag,
@@ -29,8 +32,10 @@ import {
   LinkOutlined,
   MailOutlined,
   MessageOutlined,
+  PauseCircleOutlined,
   PlusOutlined,
   ReloadOutlined,
+  RocketOutlined,
   SendOutlined,
   WechatOutlined,
 } from '@ant-design/icons';
@@ -39,6 +44,8 @@ import type { ColumnsType } from 'antd/es/table';
 import { ALL_GAMES } from '../../shared/games';
 import {
   PUBLISHER_PLATFORM_META,
+  type CreatorAiIntent,
+  type CreatorBatchBlastResponse,
   type CreatorEntityType,
   type CreatorOutreachOverviewResponse,
   type CreatorOutreachRecord,
@@ -51,13 +58,21 @@ import { PublishingCreatorInboxPane } from './PublishingCreatorInboxPane';
 
 const { Text } = Typography;
 
-const STATUS_META: Record<CreatorOutreachStatus, { label: string; color: string }> = {
-  queued: { label: '待破冰', color: 'default' },
-  contacted: { label: '已发私信', color: 'processing' },
-  replied: { label: '对方已回', color: 'cyan' },
-  kit_sent: { label: '已发合作页', color: 'purple' },
-  published: { label: '已出片', color: 'success' },
-  declined: { label: '暂不合作', color: 'error' },
+const STATUS_META: Record<CreatorOutreachStatus, { label: string; color: string; hint: string }> = {
+  queued: { label: '待破冰', color: 'default', hint: '尚未联系；点群发或单发后自动流转' },
+  contacted: { label: '已发私信', color: 'processing', hint: '系统已送达首轮私信或已复制直联话术' },
+  replied: { label: '对方已回', color: 'cyan', hint: '自动拉回对方真人回复，点「回消息」一键跟进' },
+  kit_sent: { label: '已发资料', color: 'purple', hint: '已发出合作页素材链接或商务微信，跟进上线中' },
+  published: { label: '已出片', color: 'success', hint: '已挂链接或微信 CPS 后台检测到跑量' },
+  declined: { label: '暂不合作', color: 'error', hint: 'AI 自动识别对方婉拒，免再打扰' },
+};
+
+const INTENT_MINI: Record<Exclude<CreatorAiIntent, ''>, { label: string; color: string }> = {
+  high_intent: { label: '高意向', color: 'green' },
+  asking_fee: { label: '问报价', color: 'gold' },
+  declined: { label: '婉拒', color: 'red' },
+  auto_reply: { label: '自动回复', color: 'default' },
+  neutral: { label: '待跟进', color: 'blue' },
 };
 
 const STATUS_OPTIONS = (Object.keys(STATUS_META) as CreatorOutreachStatus[]).map((k) => ({
@@ -116,6 +131,21 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
   const [selectedRowKeys, setSelectedRowKeys] = useState<number[]>([]);
   const [dispatchingDm, setDispatchingDm] = useState(false);
 
+  // 一键批量破冰群发弹窗状态
+  const [blastOpen, setBlastOpen] = useState(false);
+  const [blastScope, setBlastScope] = useState<'auto' | 'selected'>('auto');
+  const [blastPlatform, setBlastPlatform] = useState<'all' | 'bilibili' | 'douyin'>('all');
+  const [blastLimit, setBlastLimit] = useState<number>(10);
+  const [blastGameKey, setBlastGameKey] = useState<string>('');
+  const [blastCopyMode, setBlastCopyMode] = useState<'auto_varied' | 'custom'>('auto_varied');
+  const [blastCustomTemplate, setBlastCustomTemplate] = useState<string>(
+    '{达人名}你好，刷到你的游戏视频很对胃口。我们是深圳幸运呱自研团队，{游戏名}刚把微信视频号 CPS 拉满到 {比例}（0 押金官方自动结算），素材都在 {合作页} ，有兴趣加微信 {微信} 细聊～',
+  );
+  const [blastPreview, setBlastPreview] = useState<CreatorBatchBlastResponse | null>(null);
+  const [blastPreviewLoading, setBlastPreviewLoading] = useState(false);
+  const [blastSubmitting, setBlastSubmitting] = useState(false);
+  const [cancellingQueue, setCancellingQueue] = useState(false);
+
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<CreatorOutreachRecord | null>(null);
   const [saving, setSaving] = useState(false);
@@ -141,6 +171,16 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
     void load();
   }, [load]);
 
+  // 队列正在后台群发时，每 20 秒自动刷新进度，看着状态自己从「排队中」跳到「已发私信」
+  const dmQueuedCount = data?.dm_queued_count ?? 0;
+  useEffect(() => {
+    if (dmQueuedCount <= 0) return;
+    const timer = window.setInterval(() => {
+      void load();
+    }, 20_000);
+    return () => window.clearInterval(timer);
+  }, [dmQueuedCount, load]);
+
   // If there are unread messages on first load, default to Inbox!
   const didAutoFocusRef = useState({ done: false })[0];
   useEffect(() => {
@@ -160,27 +200,6 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
       message.warning('当前浏览器不支持自动复制，请点编辑手动复制');
     }
   };
-
-  const handleStatusChange = useCallback(
-    async (row: CreatorOutreachRecord, nextStatus: CreatorOutreachStatus) => {
-      try {
-        const res = await fetchJson<{ ok: boolean; error?: string }>(
-          `/api/publishing/cps/outreach/${row.id}`,
-          {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ status: nextStatus }),
-          },
-        );
-        if (!res.ok) throw new Error(res.error || '更新失败');
-        message.success(`「${row.creator_name}」已更新为：${STATUS_META[nextStatus].label}`);
-        await load();
-      } catch (err) {
-        message.error(err instanceof Error ? err.message : '更新状态失败');
-      }
-    },
-    [load],
-  );
 
   const handleCopyAndAdvance = async (row: CreatorOutreachRecord, text: string, label: string) => {
     await copyText(text, `已复制「${row.creator_name}」${label}`);
@@ -208,7 +227,7 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
       );
       if (!res.ok) throw new Error(res.error || '派发私信失败');
       message.success(
-        `已派发 ${res.queued} 条站内私信至本机执行器（自动限频发送，对方回复将自动拉回「消息收件箱」）`,
+        `已派发 ${res.queued} 条站内私信至本机执行器（拟人限频自动发送，发完状态自动更新）`,
       );
       setSelectedRowKeys([]);
       await load();
@@ -216,6 +235,22 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
       message.error(err instanceof Error ? err.message : '派发站内私信失败');
     } finally {
       setDispatchingDm(false);
+    }
+  };
+
+  const handleCancelQueuedDms = async () => {
+    setCancellingQueue(true);
+    try {
+      const res = await fetchJson<{ ok: boolean; cancelled: number }>(
+        '/api/publishing/cps/outreach/cancel-queued-dm',
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) },
+      );
+      message.success(`已暂停并撤销 ${res.cancelled} 条待发私信（已发出的不受影响）`);
+      await load();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '暂停队列失败');
+    } finally {
+      setCancellingQueue(false);
     }
   };
 
@@ -353,13 +388,126 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
   const dmSentCount = data?.dm_sent_count ?? 0;
   const dmReadyCount = data?.dm_ready_count ?? 0;
   const platformCounts = data?.platform_counts || {};
+  const dmQuota = data?.dm_quota_today || {};
 
   const selectedDmEligibleIds = useMemo(() => {
     const set = new Set(selectedRowKeys);
     return visibleCreators
-      .filter((c) => set.has(c.id) && c.can_direct_dm && c.dm_job_status !== 'sending')
+      .filter(
+        (c) =>
+          set.has(c.id) &&
+          c.can_direct_dm &&
+          (c.platform === 'bilibili' || c.platform === 'douyin') &&
+          c.dm_job_status !== 'queued' &&
+          c.dm_job_status !== 'sending' &&
+          c.dm_job_status !== 'sent',
+      )
       .map((c) => c.id);
   }, [selectedRowKeys, visibleCreators]);
+
+  const fetchBlastPreview = useCallback(
+    async (opts: {
+      scope: 'auto' | 'selected';
+      platform: 'all' | 'bilibili' | 'douyin';
+      limit: number;
+      gameKey: string;
+      copyMode: 'auto_varied' | 'custom';
+      customTemplate: string;
+      ids: number[];
+    }) => {
+      setBlastPreviewLoading(true);
+      try {
+        const res = await fetchJson<CreatorBatchBlastResponse>('/api/publishing/cps/outreach/batch-blast', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            dry_run: true,
+            ids: opts.scope === 'selected' ? opts.ids : undefined,
+            platform: opts.scope === 'auto' ? opts.platform : undefined,
+            limit: opts.limit,
+            target_game_key: opts.gameKey || undefined,
+            copy_mode: opts.copyMode,
+            custom_template: opts.copyMode === 'custom' ? opts.customTemplate : undefined,
+          }),
+        });
+        setBlastPreview(res);
+      } catch (err) {
+        setBlastPreview(null);
+        message.error(err instanceof Error ? err.message : '加载群发预览失败');
+      } finally {
+        setBlastPreviewLoading(false);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!blastOpen) return;
+    const t = window.setTimeout(() => {
+      void fetchBlastPreview({
+        scope: blastScope,
+        platform: blastPlatform,
+        limit: blastLimit,
+        gameKey: blastGameKey,
+        copyMode: blastCopyMode,
+        customTemplate: blastCustomTemplate,
+        ids: selectedDmEligibleIds,
+      });
+    }, 180);
+    return () => window.clearTimeout(t);
+  }, [
+    blastOpen,
+    blastScope,
+    blastPlatform,
+    blastLimit,
+    blastGameKey,
+    blastCopyMode,
+    blastCustomTemplate,
+    selectedDmEligibleIds,
+    fetchBlastPreview,
+  ]);
+
+  const openBlastModal = () => {
+    const hasSelected = selectedDmEligibleIds.length > 0;
+    setBlastScope(hasSelected ? 'selected' : 'auto');
+    if (!hasSelected && (platformFilter === 'bilibili' || platformFilter === 'douyin')) {
+      setBlastPlatform(platformFilter);
+    }
+    setBlastOpen(true);
+  };
+
+  const handleConfirmBatchBlast = async () => {
+    setBlastSubmitting(true);
+    try {
+      const res = await fetchJson<CreatorBatchBlastResponse>('/api/publishing/cps/outreach/batch-blast', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          dry_run: false,
+          ids: blastScope === 'selected' ? selectedDmEligibleIds : undefined,
+          platform: blastScope === 'auto' ? blastPlatform : undefined,
+          limit: blastLimit,
+          target_game_key: blastGameKey || undefined,
+          copy_mode: blastCopyMode,
+          custom_template: blastCopyMode === 'custom' ? blastCustomTemplate : undefined,
+        }),
+      });
+      if (res.queued <= 0) {
+        message.warning('当前没有可入队的达人（可能已达今日安全配额或均已发送过）');
+      } else {
+        message.success(
+          `已将 ${res.queued} 位达人加入破冰群发队列！本机执行器将按 45–80 秒拟人间隔自动发出，发完与收到回复后状态全自动更新`,
+        );
+      }
+      setBlastOpen(false);
+      setSelectedRowKeys([]);
+      await load();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '批量群发入队失败');
+    } finally {
+      setBlastSubmitting(false);
+    }
+  };
 
   // 极简 4 列：只保留核心信息，一眼扫完
   const rosterCols: ColumnsType<CreatorOutreachRecord> = [
@@ -460,18 +608,31 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
       },
     },
     {
-      title: '进度',
+      title: '自动进度',
       key: 'status',
-      width: 122,
-      render: (_, r) => (
-        <Select
-          size="small"
-          value={r.status}
-          style={{ width: 108 }}
-          options={STATUS_OPTIONS}
-          onChange={(v) => void handleStatusChange(r, v as CreatorOutreachStatus)}
-        />
-      ),
+      width: 126,
+      render: (_, r) => {
+        const meta = STATUS_META[r.status] || STATUS_META.queued;
+        const intentMeta = r.ai_intent ? INTENT_MINI[r.ai_intent] : null;
+        return (
+          <Space direction="vertical" size={3}>
+            <Tooltip title={`${meta.hint}（全自动流转，无需手改）`}>
+              {r.dm_job_status === 'sending' ? (
+                <Tag color="processing" style={{ margin: 0 }}>正在发送…</Tag>
+              ) : r.dm_job_status === 'queued' ? (
+                <Tag color="gold" style={{ margin: 0 }}>群发排队中</Tag>
+              ) : (
+                <Tag color={meta.color} style={{ margin: 0 }}>{meta.label}</Tag>
+              )}
+            </Tooltip>
+            {intentMeta && r.ai_intent !== 'auto_reply' && (
+              <Tag color={intentMeta.color} style={{ margin: 0, fontSize: 10, lineHeight: '16px' }}>
+                AI · {intentMeta.label}
+              </Tag>
+            )}
+          </Space>
+        );
+      },
     },
     {
       title: '操作',
@@ -730,16 +891,16 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
                 style={{ width: 96 }}
                 options={[{ value: 'all', label: '全部进度' }, ...STATUS_OPTIONS]}
               />
-              {selectedDmEligibleIds.length > 0 && (
-                <Popconfirm
-                  title={`向选中的 ${selectedDmEligibleIds.length} 位达人派发站内破冰私信？（安全限频发送）`}
-                  onConfirm={() => void handleQueueDirectDm(selectedDmEligibleIds)}
-                >
-                  <Button size="small" type="primary" icon={<SendOutlined />} loading={dispatchingDm}>
-                    批量发私信 ({selectedDmEligibleIds.length})
-                  </Button>
-                </Popconfirm>
-              )}
+              <Button
+                size="small"
+                type="primary"
+                icon={<RocketOutlined />}
+                onClick={openBlastModal}
+              >
+                {selectedDmEligibleIds.length > 0
+                  ? `一键群发已选 (${selectedDmEligibleIds.length})`
+                  : '一键批量破冰'}
+              </Button>
               <Button size="small" icon={<DownloadOutlined />} onClick={handleExportCsv}>
                 导出
               </Button>
@@ -765,6 +926,29 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
           ) : null
         }
       >
+        {dmQueuedCount > 0 && (
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message={
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <span>
+                  后台正在安全限频群发破冰私信：当前队列剩余 <strong>{dmQueuedCount}</strong> 位（每 45–80 秒拟人间隔自动发送，送达后状态自动变为「已发私信」）
+                </span>
+                <Popconfirm
+                  title="确定暂停并撤销尚未发出的排队私信？（已发出的不会撤回）"
+                  onConfirm={() => void handleCancelQueuedDms()}
+                >
+                  <Button size="small" danger icon={<PauseCircleOutlined />} loading={cancellingQueue}>
+                    暂停未发队列
+                  </Button>
+                </Popconfirm>
+              </div>
+            }
+          />
+        )}
+
         {workspaceTab === 'inbox' && (
           <PublishingCreatorInboxPane
             creators={
@@ -775,7 +959,6 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
             bdWechat={bdWechat}
             initialCreatorId={focusedInboxId}
             onRefreshAll={load}
-            onStatusChange={handleStatusChange}
           />
         )}
 
@@ -926,18 +1109,236 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
             <Input.TextArea rows={3} />
           </Form.Item>
           <Row gutter={12}>
-            <Col span={12}>
-              <Form.Item name="published_url" label="已上线合作视频链接">
+            <Col span={10}>
+              <Form.Item name="published_url" label="已上线合作视频链接（填入自动标为已出片）">
                 <Input />
               </Form.Item>
             </Col>
-            <Col span={12}>
+            <Col span={7}>
+              <Form.Item name="status" label="状态（通常自动流转）">
+                <Select options={STATUS_OPTIONS} />
+              </Form.Item>
+            </Col>
+            <Col span={7}>
               <Form.Item name="notes" label="备注">
                 <Input />
               </Form.Item>
             </Col>
           </Row>
         </Form>
+      </Modal>
+
+      {/* 一键批量破冰群发弹窗 */}
+      <Modal
+        open={blastOpen}
+        title="🚀 一键批量破冰群发（自动差异化防风控 · 状态全自动流转）"
+        onCancel={() => setBlastOpen(false)}
+        width={680}
+        footer={[
+          <Button key="cancel" onClick={() => setBlastOpen(false)}>
+            取消
+          </Button>,
+          <Button
+            key="go"
+            type="primary"
+            icon={<SendOutlined />}
+            loading={blastSubmitting}
+            disabled={!blastPreview || blastPreview.queued <= 0}
+            onClick={() => void handleConfirmBatchBlast()}
+          >
+            确认群发 {blastPreview?.queued ?? 0} 位（拟人限频发出）
+          </Button>,
+        ]}
+      >
+        <Space direction="vertical" size={14} style={{ width: '100%' }}>
+          {/* 今日安全配额条 */}
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: 8,
+              padding: '8px 12px',
+              borderRadius: 8,
+              background: 'rgba(15, 23, 42, 0.45)',
+              border: '1px solid rgba(148, 163, 184, 0.2)',
+              fontSize: 12,
+            }}
+          >
+            <Space size={12} wrap>
+              <span>
+                <Tag color="magenta" style={{ marginRight: 4 }}>B站</Tag>
+                今日已用 {(dmQuota.bilibili?.sent ?? 0) + (dmQuota.bilibili?.queued ?? 0)}/{dmQuota.bilibili?.cap ?? 15}，
+                还能发 <strong style={{ color: '#38bdf8' }}>{dmQuota.bilibili?.remaining ?? 15}</strong> 位
+              </span>
+              <span>
+                <Tag color="cyan" style={{ marginRight: 4 }}>抖音</Tag>
+                今日已用 {(dmQuota.douyin?.sent ?? 0) + (dmQuota.douyin?.queued ?? 0)}/{dmQuota.douyin?.cap ?? 15}，
+                还能发 <strong style={{ color: '#38bdf8' }}>{dmQuota.douyin?.remaining ?? 15}</strong> 位
+              </span>
+            </Space>
+            <Text type="secondary" style={{ fontSize: 11 }}>
+              每条间隔 45–80 秒防封号 · 自动跳过已发达人
+            </Text>
+          </div>
+
+          {/* 发送范围 */}
+          <Row gutter={[12, 10]} align="middle">
+            <Col xs={24} sm={12}>
+              <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>发送对象</Text>
+              <Radio.Group
+                size="small"
+                optionType="button"
+                value={blastScope}
+                onChange={(e) => setBlastScope(e.target.value)}
+                options={[
+                  { value: 'auto', label: '智能选未联系达人' },
+                  {
+                    value: 'selected',
+                    label: `已勾选 (${selectedDmEligibleIds.length})`,
+                    disabled: selectedDmEligibleIds.length === 0,
+                  },
+                ]}
+              />
+            </Col>
+            <Col xs={24} sm={12}>
+              <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>主推游戏</Text>
+              <Select
+                size="small"
+                style={{ width: '100%' }}
+                value={blastGameKey}
+                onChange={setBlastGameKey}
+                options={[
+                  { value: '', label: '按达人画像自动匹配（推荐）' },
+                  ...ALL_GAMES.map((g) => ({ value: g.gameKey, label: `统一推《${g.displayName}》` })),
+                ]}
+              />
+            </Col>
+          </Row>
+
+          {blastScope === 'auto' && (
+            <Row gutter={[12, 10]} align="middle">
+              <Col xs={24} sm={12}>
+                <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>目标平台</Text>
+                <Radio.Group
+                  size="small"
+                  optionType="button"
+                  value={blastPlatform}
+                  onChange={(e) => setBlastPlatform(e.target.value)}
+                  options={[
+                    { value: 'all', label: 'B站 + 抖音双端' },
+                    { value: 'bilibili', label: '仅 B 站' },
+                    { value: 'douyin', label: '仅 抖音' },
+                  ]}
+                />
+              </Col>
+              <Col xs={24} sm={12}>
+                <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>本次群发人数</Text>
+                <Radio.Group
+                  size="small"
+                  optionType="button"
+                  value={blastLimit}
+                  onChange={(e) => setBlastLimit(Number(e.target.value))}
+                  options={[
+                    { value: 5, label: '5 位' },
+                    { value: 10, label: '10 位（推荐）' },
+                    { value: 15, label: '15 位' },
+                    { value: 30, label: '双端满额' },
+                  ]}
+                />
+              </Col>
+            </Row>
+          )}
+
+          {/* 话术策略 */}
+          <div>
+            <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>破冰话术模式</Text>
+            <Radio.Group
+              size="small"
+              value={blastCopyMode}
+              onChange={(e) => setBlastCopyMode(e.target.value)}
+              options={[
+                { value: 'auto_varied', label: '自动轮换 6 套真人破冰话术（推荐 · 避免一模一样被限流）' },
+                { value: 'custom', label: '自定义统一模板' },
+              ]}
+            />
+            {blastCopyMode === 'custom' && (
+              <div style={{ marginTop: 8 }}>
+                <Input.TextArea
+                  rows={3}
+                  value={blastCustomTemplate}
+                  onChange={(e) => setBlastCustomTemplate(e.target.value)}
+                  placeholder="支持自动替换变量：{达人名} {游戏名} {比例} {合作页} {微信}"
+                />
+                <Space size={4} wrap style={{ marginTop: 6 }}>
+                  <Text type="secondary" style={{ fontSize: 11 }}>点击插入变量：</Text>
+                  {['{达人名}', '{游戏名}', '{比例}', '{合作页}', '{微信}'].map((tok) => (
+                    <Tag
+                      key={tok}
+                      style={{ cursor: 'pointer', margin: 0, fontSize: 11 }}
+                      onClick={() => setBlastCustomTemplate((prev) => `${prev}${tok}`)}
+                    >
+                      {tok}
+                    </Tag>
+                  ))}
+                </Space>
+              </div>
+            )}
+          </div>
+
+          {/* 实时发送预览 */}
+          <div
+            style={{
+              padding: '10px 12px',
+              borderRadius: 10,
+              background: 'rgba(15, 23, 42, 0.55)',
+              border: '1px solid rgba(56, 189, 248, 0.25)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+              <Text strong style={{ fontSize: 12 }}>
+                实际发出预览（本次将入队 {blastPreview?.queued ?? 0} 位
+                {(blastPreview?.skipped_cap ?? 0) > 0 ? ` · 超今日安全配额跳过 ${blastPreview?.skipped_cap} 位` : ''}）
+              </Text>
+              {blastPreviewLoading && <Spin size="small" />}
+            </div>
+            {!blastPreviewLoading && (!blastPreview || blastPreview.preview.length === 0) ? (
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                暂无符合条件的待破冰达人（可能今日配额已满或所选达人均已发送过）。
+              </Text>
+            ) : (
+              <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                {(blastPreview?.preview || []).slice(0, 3).map((item) => (
+                  <div
+                    key={item.id}
+                    style={{
+                      padding: '7px 10px',
+                      borderRadius: 8,
+                      background: 'rgba(30, 41, 59, 0.7)',
+                      fontSize: 12,
+                      lineHeight: 1.5,
+                    }}
+                  >
+                    <Space size={6} style={{ marginBottom: 3 }}>
+                      <Tag color={PUBLISHER_PLATFORM_META[item.platform]?.tagColor || 'blue'} style={{ margin: 0, fontSize: 10 }}>
+                        {PUBLISHER_PLATFORM_META[item.platform]?.shortLabel || item.platform}
+                      </Tag>
+                      <Text strong style={{ fontSize: 12 }}>{item.creator_name}</Text>
+                      <Tag color="geekblue" style={{ margin: 0, fontSize: 10 }}>{item.target_display_name}</Tag>
+                    </Space>
+                    <div style={{ color: '#cbd5e1' }}>{item.message}</div>
+                  </div>
+                ))}
+                {(blastPreview?.preview.length || 0) > 3 && (
+                  <Text type="secondary" style={{ fontSize: 11 }}>
+                    … 以及其余 {(blastPreview?.preview.length || 0) - 3} 位达人（每位均按不同开场白自动生成）
+                  </Text>
+                )}
+              </Space>
+            )}
+          </div>
+        </Space>
       </Modal>
 
       {/* 商务联系配置 */}
