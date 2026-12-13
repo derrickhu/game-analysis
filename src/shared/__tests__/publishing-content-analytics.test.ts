@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   computeContentPipelineAnalytics,
+  pickPreferredPlatformJob,
   resolveContentDirection,
   type ContentPieceLike,
 } from '../publishing-content-analytics';
@@ -339,4 +340,119 @@ test('computeContentPipelineAnalytics flags missing_on_platform when synced plat
   ];
   const freshAnalytics = computeContentPipelineAnalytics({ pieces: [pieceMissing], accounts: freshSyncAccounts });
   assert.equal(freshAnalytics.piecePerfByKey['bh_kpi_short']?.platforms.douyin?.missing_on_platform, false);
+});
+
+test('pickPreferredPlatformJob preserves succeeded job over newer accidental pending_review draft and prefers active/feed_id', () => {
+  const succeededWx = makeJob({
+    id: 8,
+    platform: 'wx_channels',
+    creative_id: 'biehuang_cinema_h4_devlog_v3',
+    status: 'succeeded',
+    published_feed_id: 'export/UzFfBgAAxNiKOEkadEP_old',
+  });
+  const duplicatePending = makeJob({
+    id: 132,
+    platform: 'wx_channels',
+    creative_id: 'biehuang_cinema_h4_devlog_v3',
+    status: 'pending_review',
+    published_feed_id: '',
+  });
+  const activeRepublish = makeJob({
+    id: 140,
+    platform: 'wx_channels',
+    creative_id: 'biehuang_cinema_h4_devlog_v3',
+    status: 'running',
+    published_feed_id: '',
+  });
+  const failedRetry = makeJob({
+    id: 139,
+    platform: 'wx_channels',
+    creative_id: 'biehuang_cinema_h4_devlog_v3',
+    status: 'failed',
+    published_feed_id: '',
+  });
+
+  // Regardless of scan order (id DESC or ASC), succeeded #8 must NOT be masked by newer pending_review #132 or failed #139
+  assert.equal(pickPreferredPlatformJob(duplicatePending, succeededWx).id, 8);
+  assert.equal(pickPreferredPlatformJob(succeededWx, duplicatePending).id, 8);
+  assert.equal(pickPreferredPlatformJob(failedRetry, succeededWx).id, 8);
+  assert.equal(pickPreferredPlatformJob(succeededWx, failedRetry).id, 8);
+
+  // Active in-flight republish must take precedence so live progress is visible
+  assert.equal(pickPreferredPlatformJob(succeededWx, activeRepublish).id, 140);
+  assert.equal(pickPreferredPlatformJob(activeRepublish, succeededWx).id, 140);
+
+  // Between two succeeded jobs, prefer the one with real published_feed_id
+  const succNoFeed = makeJob({ id: 18, platform: 'xiaohongshu', status: 'succeeded', published_feed_id: '' });
+  const succWithFeed = makeJob({ id: 95, platform: 'xiaohongshu', status: 'succeeded', published_feed_id: '6b1d7a7900' });
+  assert.equal(pickPreferredPlatformJob(succNoFeed, succWithFeed).id, 95);
+  assert.equal(pickPreferredPlatformJob(succWithFeed, succNoFeed).id, 95);
+});
+
+test('computeContentPipelineAnalytics matches WeChat Channels posts by title when export/ feed_id rotates', () => {
+  const piece: ContentPieceLike = {
+    piece_key: 'biehuang_cinema_h4_devlog_v3',
+    creative_id: 'biehuang_cinema_h4_devlog_v3',
+    title: '【旧v3已归档】32位梁山好汉做成潮玩手办！满屏清屏实机展示',
+    summary: '把32位水浒好汉做成Q萌手办',
+    hook_type: 'H4_DEVLOG',
+    media_type: 'video',
+    creative_status: 'archived',
+    applicable_platforms: ['wx_channels', 'douyin', 'kuaishou', 'xiaohongshu', 'bilibili'],
+    jobs_by_platform: {
+      wx_channels: makeJob({
+        id: 8,
+        platform: 'wx_channels',
+        creative_id: 'biehuang_cinema_h4_devlog_v3',
+        short_title: '把32位水浒好汉做成Q萌手办',
+        gift_code: 'WXC04',
+        status: 'succeeded',
+        published_feed_id: 'export/UzFfBgAAxNiKOEkadEP_old_session_token',
+      }),
+    },
+  };
+
+  const accounts: WxChannelsAccountRecord[] = [
+    {
+      platform: 'wx_channels',
+      account_key: 'luckygua_official',
+      nickname: '幸运呱呱哒',
+      finder_username: '',
+      avatar_url: '',
+      fans_count: 10,
+      feeds_count: 11,
+      session_alive: true,
+      runner_id: 'mac',
+      cookie_ttl_summary: 'ok',
+      last_synced_at: 1_797_142_000_000,
+      last_alive_at: 1_797_142_000_000,
+      last_error: '',
+      updated_at: 1_797_142_000_000,
+      recent_posts: [
+        {
+          feed_id: 'export/UzFfBgAAxMeKEAl4c0P_new_session_token',
+          title: '把32位水浒好汉做成Q萌手办',
+          description: '昨天收到好几位玩家吐槽第 5 关有点卡手',
+          create_time: 1_797_054_500_000,
+          status_label: '已发表',
+          play_count: 289,
+          like_count: 0,
+          comment_count: 0,
+          forward_count: 0,
+          fav_count: 0,
+        },
+      ],
+    },
+  ];
+
+  const res = computeContentPipelineAnalytics({ pieces: [piece], accounts });
+  const wxPerf = res.piecePerfByKey['biehuang_cinema_h4_devlog_v3']?.platforms.wx_channels;
+  assert.equal(wxPerf?.job_id, 8);
+  assert.equal(wxPerf?.plays, 289);
+  assert.equal(wxPerf?.match_confidence, 'title');
+  assert.equal(wxPerf?.missing_on_platform, false);
+  const wxAffinity = res.platformAffinities.find((r) => r.platform === 'wx_channels');
+  assert.equal(wxAffinity?.published_slots, 1);
+  assert.equal(wxAffinity?.tracked_slots, 1);
+  assert.equal(wxAffinity?.total_plays, 289);
 });

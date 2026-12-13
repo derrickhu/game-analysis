@@ -79,6 +79,7 @@ import {
 } from '../../shared/publishing-async-state';
 import {
   computeContentPipelineAnalytics,
+  pickPreferredPlatformJob,
   type ContentPerfTier,
   type PiecePlatformPerf,
 } from '../../shared/publishing-content-analytics';
@@ -639,7 +640,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
       });
     }
 
-    // 2) 将所有发片单按 creative_id 合并挂载到对应母片的 4 个平台槽位（同平台保留最新任务）
+    // 2) 将所有发片单按 creative_id 合并挂载到对应母片的各平台槽位（按执行中 > 已发 > 待批准 > 失败优先级选取，绝不被误建草稿覆盖已发状态）
     const sortedJobs = [...videoJobs].sort((a, b) => b.id - a.id);
     for (const j of sortedJobs) {
       const p = (j.platform || 'wx_channels') as PublisherPlatform;
@@ -678,9 +679,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
       if (j.status === 'running' || j.status === 'awaiting_scan') {
         piece.active_job_ids.push(j.id);
       }
-      if (!piece.jobs_by_platform[p]) {
-        piece.jobs_by_platform[p] = j;
-      }
+      piece.jobs_by_platform[p] = pickPreferredPlatformJob(piece.jobs_by_platform[p], j);
     }
 
     // 按优先级排序：赢家母片 / 视频优先 / 最新更新优先
@@ -882,7 +881,11 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
         },
       );
       if (!res.ok || !res.job) throw new Error(res.error || '排入平台失败');
-      message.success(`已为「${PUBLISHER_PLATFORM_META[platform].shortLabel}」按顶级平台原生标准生成标题、正文与置顶首评！`);
+      if (res.job.status === 'succeeded') {
+        message.info(`「${PUBLISHER_PLATFORM_META[platform].shortLabel}」已有已发记录（#${res.job.id}），已为你同步最新已发状态`);
+      } else {
+        message.success(`已为「${PUBLISHER_PLATFORM_META[platform].shortLabel}」按顶级平台原生标准生成标题、正文与置顶首评！`);
+      }
       await loadOverview();
       setDrawerJobId(res.job.id);
     } catch (err) {
@@ -1296,6 +1299,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
             mount_minigame_appid: sourceJob.mount_minigame_appid || '',
             require_minigame_mount: Boolean(sourceJob.require_minigame_mount),
             declare_original: Boolean(sourceJob.declare_original),
+            allow_duplicate: true,
           }),
         },
       );

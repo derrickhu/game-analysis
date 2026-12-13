@@ -435,6 +435,7 @@ export interface CreateWxChannelsJobInput {
   require_minigame_mount?: boolean;
   declare_original?: boolean;
   auto_queue?: boolean;
+  allow_duplicate?: boolean;
   actor?: string;
 }
 
@@ -476,6 +477,23 @@ export async function createWxChannelsJob(
       [platform, accountKey, action],
     );
     if (active[0]) return mapJobRow(active[0]);
+  }
+
+  // 防重复排单兜底：同一游戏 + 同一母片 + 同一平台若已存在执行中/已发布/待批准单，默认幂等返回原单，
+  // 避免旧标签页或重复点击为已发布视频误建重复 pending_review 草稿（显式「一键重发」可传 allow_duplicate/auto_queue）
+  const creativeIdClean = cleanStr(input.creative_id, 128);
+  if (action === 'publish_video' && creativeIdClean && !input.allow_duplicate && !input.auto_queue) {
+    const [existingSlot] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT * FROM wx_channels_publish_jobs
+        WHERE game_key = ? AND creative_id = ? AND platform = ? AND action = 'publish_video'
+          AND status IN ('running', 'awaiting_scan', 'queued', 'succeeded', 'pending_review')
+        ORDER BY FIELD(status, 'running', 'awaiting_scan', 'queued', 'succeeded', 'pending_review') ASC,
+                 (published_feed_id <> '') DESC,
+                 id DESC
+        LIMIT 1`,
+      [gameKey, creativeIdClean, platform],
+    );
+    if (existingSlot[0]) return mapJobRow(existingSlot[0]);
   }
 
   const tags = Array.isArray(input.tags)
@@ -576,28 +594,59 @@ export async function getWxChannelsJob(
   return rows[0] ? mapJobRow(rows[0], opts) : null;
 }
 
-export async function listWxChannelsJobs(opts?: {
+export function buildListWxChannelsJobsQuery(opts?: {
   gameKey?: string;
   accountKey?: string;
+  actions?: WxChannelsJobAction[];
   limit?: number;
-  omitLargeImages?: boolean;
-}): Promise<WxChannelsPublishJobRecord[]> {
-  await ensureWxChannelsTables();
-  await expireStaleJobs().catch(() => {});
-  const pool = await getMysqlPool();
+}): { sql: string; params: unknown[] } {
   const where: string[] = [];
   const params: unknown[] = [];
+  const validActions = Array.isArray(opts?.actions)
+    ? Array.from(new Set(opts.actions.filter((a) => VALID_ACTIONS.has(a))))
+    : [];
+
+  if (validActions.length > 0) {
+    where.push(`action IN (${validActions.map(() => '?').join(', ')})`);
+    params.push(...validActions);
+  }
+
   if (opts?.gameKey) {
-    where.push('(game_key = ? OR action IN ("bind_login", "sync_account"))');
+    const includesAccountAction =
+      validActions.length === 0 ||
+      validActions.includes('bind_login') ||
+      validActions.includes('sync_account');
+    if (includesAccountAction) {
+      where.push('(game_key = ? OR action IN ("bind_login", "sync_account"))');
+    } else {
+      where.push('game_key = ?');
+    }
     params.push(resolveCanonicalGameKey(opts.gameKey));
   }
   if (opts?.accountKey) {
     where.push('account_key = ?');
     params.push(cleanAccountKey(opts.accountKey));
   }
-  const limit = Math.max(1, Math.min(100, Number(opts?.limit || 40)));
+  const limit = Math.max(1, Math.min(500, Number(opts?.limit || 100)));
   const sql = `SELECT * FROM wx_channels_publish_jobs ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`;
-  const [rows] = await pool.query<mysql.RowDataPacket[]>(sql, [...params, limit]);
+  return { sql, params: [...params, limit] };
+}
+
+export async function listWxChannelsJobs(opts?: {
+  gameKey?: string;
+  accountKey?: string;
+  actions?: WxChannelsJobAction[];
+  limit?: number;
+  omitLargeImages?: boolean;
+  skipExpire?: boolean;
+}): Promise<WxChannelsPublishJobRecord[]> {
+  await ensureWxChannelsTables();
+  if (!opts?.skipExpire) {
+    await expireStaleJobs().catch(() => {});
+  }
+  const pool = await getMysqlPool();
+  const { sql, params } = buildListWxChannelsJobsQuery(opts);
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(sql, params);
   return rows.map((r) => mapJobRow(r, { omitLargeImages: opts?.omitLargeImages !== false }));
 }
 
@@ -1238,11 +1287,35 @@ export async function deleteWxChannelsContentPiece(
 
 export async function getWxChannelsOverview(gameKey?: string): Promise<WxChannelsOverviewResponse> {
   await ensureWxChannelsTables();
-  const [runnerSummary, accounts, jobs] = await Promise.all([
+  await expireStaleJobs().catch(() => {});
+  // 严格拆分「视频/图文发布任务」与「扫码绑定/数据同步日志」两条查询配额，
+  // 杜绝全局跨游戏 bind_login/sync_account 挤占 LIMIT 导致早期已发视频被截断而显示为「未排期/没发」。
+  const [runnerSummary, accounts, videoJobs, accountJobs] = await Promise.all([
     getRunnerStatusSummary(),
     listWxChannelsAccounts(),
-    listWxChannelsJobs({ gameKey, limit: 40, omitLargeImages: true }),
+    listWxChannelsJobs({
+      gameKey,
+      actions: ['publish_video'],
+      limit: 300,
+      omitLargeImages: true,
+      skipExpire: true,
+    }),
+    listWxChannelsJobs({
+      actions: ['bind_login', 'sync_account'],
+      limit: 25,
+      omitLargeImages: true,
+      skipExpire: true,
+    }),
   ]);
+
+  const seenIds = new Set<number>();
+  const jobs = [...videoJobs, ...accountJobs]
+    .filter((j) => {
+      if (seenIds.has(j.id)) return false;
+      seenIds.add(j.id);
+      return true;
+    })
+    .sort((a, b) => b.id - a.id);
 
   return {
     ok: true,

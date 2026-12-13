@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  buildListWxChannelsJobsQuery,
   isActiveWxChannelsJobStatus,
   normalizeDeletePieceTargets,
   WxChannelsError,
@@ -55,4 +56,27 @@ test('normalizeDeletePieceTargets 正确清洗、去重 jobIds 并保留 deleteC
   assert.equal(byJobOnly.creativeId, '');
   assert.deepEqual(byJobOnly.jobIds, [99]);
   assert.equal(byJobOnly.deleteCreative, false);
+});
+
+test('buildListWxChannelsJobsQuery 将 publish_video 与 bind_login/sync_account 隔离查询并支持大配额', () => {
+  const videoOnly = buildListWxChannelsJobsQuery({
+    gameKey: 'biehuang',
+    actions: ['publish_video'],
+    limit: 300,
+  });
+  assert.match(videoOnly.sql, /action IN \(\?\)/);
+  assert.match(videoOnly.sql, /\bgame_key = \?/);
+  assert.doesNotMatch(videoOnly.sql, /OR action IN/);
+  assert.deepEqual(videoOnly.params, ['publish_video', 'biehuang', 300]);
+
+  const accountOnly = buildListWxChannelsJobsQuery({
+    actions: ['bind_login', 'sync_account'],
+    limit: 25,
+  });
+  assert.match(accountOnly.sql, /action IN \(\?, \?\)/);
+  assert.doesNotMatch(accountOnly.sql, /game_key/);
+  assert.deepEqual(accountOnly.params, ['bind_login', 'sync_account', 25]);
+
+  const capped = buildListWxChannelsJobsQuery({ limit: 9999 });
+  assert.equal(capped.params[capped.params.length - 1], 500);
 });

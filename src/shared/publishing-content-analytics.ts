@@ -22,6 +22,43 @@ import {
   type WxChannelsPublishJobRecord,
 } from './publishing';
 
+const PLATFORM_JOB_STATUS_PRIORITY: Record<string, number> = {
+  running: 6,
+  awaiting_scan: 6,
+  queued: 5,
+  succeeded: 4,
+  pending_review: 3,
+  failed: 2,
+  rejected: 1,
+  cancelled: 0,
+};
+
+/**
+ * 同一母片在同一平台存在多条历史任务时，按权威状态优先级选出展示代表任务：
+ *   执行/排队中 (running/awaiting_scan/queued) > 已发布 (succeeded) > 待批准 (pending_review) > 失败/拒绝/取消。
+ * 同为已发布时优先保留带有真实平台 published_feed_id 的记录，其次按最新 id 优先，
+ * 避免误建的待批准草稿或失败单把真实已发作品覆盖显示为「未发/待批准」。
+ */
+export function pickPreferredPlatformJob(
+  existing: WxChannelsPublishJobRecord | undefined,
+  candidate: WxChannelsPublishJobRecord,
+): WxChannelsPublishJobRecord {
+  if (!existing) return candidate;
+  const existingRank = PLATFORM_JOB_STATUS_PRIORITY[existing.status] ?? 0;
+  const candidateRank = PLATFORM_JOB_STATUS_PRIORITY[candidate.status] ?? 0;
+  if (candidateRank !== existingRank) {
+    return candidateRank > existingRank ? candidate : existing;
+  }
+  if (existing.status === 'succeeded' && candidate.status === 'succeeded') {
+    const existingHasFeed = Boolean(String(existing.published_feed_id || '').trim());
+    const candidateHasFeed = Boolean(String(candidate.published_feed_id || '').trim());
+    if (candidateHasFeed !== existingHasFeed) {
+      return candidateHasFeed ? candidate : existing;
+    }
+  }
+  return candidate.id > existing.id ? candidate : existing;
+}
+
 export interface ContentPieceLike {
   piece_key: string;
   creative_id: string;
