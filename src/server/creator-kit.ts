@@ -466,6 +466,16 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
         url: `${CDN_BASE}/publishing/review/songjiang/v3/songjiang_sgrade_h2_v4.mp4`,
       },
       {
+        id: 'sj_bili_devlog_v7',
+        label: '【B 站横屏 59s 开发实录 v7】把麻将听牌揉进宋画水墨塔防 + 少华龙蛇阵清屏 & 评论投票',
+        badge: '16:9 横屏 DevLog',
+        resolution: '1920×1080 · 30fps',
+        duration_hint: '58.8s · 18.4 MB',
+        watermark_free: false,
+        usage_tip: '专供 B 站/中长视频 UP 主参考的深度机制拆解结构（麻将听牌博弈 × 汉字召好汉 × 少华龙蛇阵清屏 + 评论区合体技投票）。',
+        url: `${CDN_BASE}/publishing/review/songjiang/bili_devlog_v7/songjiang_bili_devlog_v7.mp4`,
+      },
+      {
         id: 'sj_ref_h3',
         label: '【S 级样片 v6】千万别让对象碰 · 抢手机十连爆红金 → 桃花村宿命对决',
         badge: '情侣真香 · 100分',
@@ -476,7 +486,38 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
         url: `${CDN_BASE}/publishing/review/songjiang/v3/songjiang_sgrade_h3_v4.mp4`,
       },
     ],
-    images: [],
+    images: [
+      {
+        id: 'sj_xhs_v7_1',
+        label: '小红书 3:4 对比图文 1 · 麻将听牌 × 水墨塔防封面',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/songjiang/xhs_v7/slide_1.jpg`,
+      },
+      {
+        id: 'sj_xhs_v7_2',
+        label: '小红书 3:4 对比图文 2 · 听牌豪赌金字 × 少华龙蛇阵清屏',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/songjiang/xhs_v7/slide_2.jpg`,
+      },
+      {
+        id: 'sj_xhs_v7_3',
+        label: '小红书 3:4 对比图文 3 · 108 将大漆金边好汉谱 & 十连聚义',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/songjiang/xhs_v7/slide_3.jpg`,
+      },
+      {
+        id: 'sj_xhs_v7_4',
+        label: '小红书 3:4 对比图文 4 · 微信搜一搜直达体验指南',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/songjiang/xhs_v7/slide_4.jpg`,
+      },
+      {
+        id: 'sj_bili_devlog_v7_cover',
+        label: 'B 站 16:9 横屏开发日志封面 · 麻将听牌 × 宋画水墨塔防',
+        aspect: '1920×1080',
+        url: `${CDN_BASE}/publishing/review/songjiang/bili_devlog_v7/songjiang_bili_devlog_v7_cover.jpg`,
+      },
+    ],
     gift_codes: [],
     scripts: [
       {
@@ -560,7 +601,32 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
         url: `${CDN_BASE}/publishing/review/blackrosa/v3/blackrosa_sgrade_h3_v4.mp4`,
       },
     ],
-    images: [],
+    images: [
+      {
+        id: 'br_xhs_v7_1',
+        label: '小红书 3:4 对比图文 1 · 汉字当炮弹守城强迫症解压封面',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/blackrosa/xhs_v7/slide_1.jpg`,
+      },
+      {
+        id: 'br_xhs_v7_2',
+        label: '小红书 3:4 对比图文 2 · 冰+火霜火清屏 / 万+箭满屏箭雨',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/blackrosa/xhs_v7/slide_2.jpg`,
+      },
+      {
+        id: 'br_xhs_v7_3',
+        label: '小红书 3:4 对比图文 3 · 无尽 70 波 × 关底 Boss 六炮齐射',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/blackrosa/xhs_v7/slide_3.jpg`,
+      },
+      {
+        id: 'br_xhs_v7_4',
+        label: '小红书 3:4 对比图文 4 · 微信搜一搜直达体验指南',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/blackrosa/xhs_v7/slide_4.jpg`,
+      },
+    ],
     gift_codes: [],
     scripts: [
       {
@@ -810,7 +876,32 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
         url: `${CDN_BASE}/publishing/review/hotpot/v6/hotpot_sgrade_h1_v6.mp4`,
       },
     ],
-    images: [],
+    images: [
+      {
+        id: 'hp_xhs_v7_1',
+        label: '小红书 3:4 对比图文 1 · 抓大鹅轻松平替 · 水果锅三连捞封面',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/hotpot/xhs_v7/slide_1.jpg`,
+      },
+      {
+        id: 'hp_xhs_v7_2',
+        label: '小红书 3:4 对比图文 2 · 神勺连捞 ×6! 暴爽连击爆金币实机',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/hotpot/xhs_v7/slide_2.jpg`,
+      },
+      {
+        id: 'hp_xhs_v7_3',
+        label: '小红书 3:4 对比图文 3 · 手绘水彩鲜果 × 3 分钟零压力解压',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/hotpot/xhs_v7/slide_3.jpg`,
+      },
+      {
+        id: 'hp_xhs_v7_4',
+        label: '小红书 3:4 对比图文 4 · 微信搜一搜直达体验指南',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/hotpot/xhs_v7/slide_4.jpg`,
+      },
+    ],
     gift_codes: [],
     scripts: [
       {
@@ -829,34 +920,71 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
   },
   {
     game_key: 'petTower',
-    tier_badge: 'T1 萌宠高单产 · 爬塔消除',
-    genre_tag: 'Q 萌灵宠 · 策略消除爬塔',
-    one_liner: '收集超萌灵宠一路消除爬塔！既有萌宠收集乐趣，又有连消清屏快感。',
+    tier_badge: 'T1 萌宠高单产 · 自由转珠爬塔',
+    genre_tag: '国风灵宠 · 7×6 自由转珠消除爬塔',
+    one_liner: '爱玩经典自由转珠的看过来！一笔拉珠走位搓出 ×28.4 倍连击炸屏，收集山海国风灵宠一路爬通天塔。',
     selling_points: [
-      '单用户变现表现优秀，萌宠画风男女老少通吃',
-      '连消触发灵宠合击特效，画面丰富色彩明快',
+      '真自由拖拽转珠手感（7×6 大盘留足走位空间，双消/十字/五色倍率叠乘至 ×28.4 炸屏），转珠党一秒上手',
+      '山海国风手绘灵宠（UR 雷纹玉蝉/剑舞破界斩等）收集进阶 + 五行克制通天塔肉鸽爬塔',
+      '单用户变现扎实，免下载 3 分钟一局，小红书「经典转珠平替」实测播放放大 5–30 倍',
     ],
-    target_audience: '18–40 岁萌宠/轻度消除与收集养成玩家',
+    target_audience: '18–40 岁转珠老玩家、国风萌宠收集与策略消除爬塔玩家',
     recommended_shortvideo_pct: '45%–55%',
     recommended_fuwu_pct: '30%–40%',
-    incentive_note: '萌宠赛道高转化，适合宠物/轻休闲类创作者。',
+    incentive_note: '经典转珠平替 + 国风灵宠双钩子高转化，极适合小红书图文种草与策略/萌宠类短视频达人。',
     videos: [],
-    images: [],
+    images: [
+      {
+        id: 'pt_xhs_v7_1',
+        label: '小红书 3:4 对比图文 1 · 经典转珠手感党必看国风爬塔封面',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/petTower/xhs_v7/slide_1.jpg`,
+      },
+      {
+        id: 'pt_xhs_v7_2',
+        label: '小红书 3:4 对比图文 2 · 7×6 自由走珠 ×28.4 连击 + UR 破界斩',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/petTower/xhs_v7/slide_2.jpg`,
+      },
+      {
+        id: 'pt_xhs_v7_3',
+        label: '小红书 3:4 对比图文 3 · UR 雷纹玉蝉觉醒 & 通天塔肉鸽爬塔',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/petTower/xhs_v7/slide_3.jpg`,
+      },
+      {
+        id: 'pt_xhs_v7_4',
+        label: '小红书 3:4 对比图文 4 · 微信搜一搜直达体验指南',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/petTower/xhs_v7/slide_4.jpg`,
+      },
+    ],
     gift_codes: [],
     scripts: [
       {
         id: 'PT01',
+        persona_key: 'comparative',
+        persona_label: '经典转珠平替 / 高意向精准种草',
+        title: '爱玩智龙迷城的看过来！微信里就能单手搓 7×6 国风自由转珠',
+        hook_0_3s: '特写手指一笔拖着灵珠在 7×6 大盘丝滑走位拉出 8 连击：「老转珠党懂这个一笔走全场的手感含金量吧！」',
+        body_4_12s: '展示双消/十字/五色倍率叠乘 ×28.4 炸屏，紧接 UR 灵宠觉醒奥义清场与通天塔爬塔构筑。',
+        cta_13_18s: '「不占内存 3 分钟一把，微信搜《灵宠消消塔》直接开搓，评论区晒晒你最高一笔几连！」',
+        recommended_code: '',
+        tags: ['转珠游戏', '智龙迷城', '灵宠消消塔'],
+      },
+      {
+        id: 'PT02',
         persona_key: 'satisfy',
         persona_label: '萌宠解压 / 连消爬塔',
-        title: '这群小灵宠一边卖萌一边帮你连消爬塔，太解压了',
-        hook_0_3s: '满屏萌宠连消触发彩虹技能清屏：「又萌又爽的小游戏终于被我找到了！」',
+        title: '这群国风小灵宠一边卖萌一边帮你连消爬塔，太解压了',
+        hook_0_3s: '满屏萌宠连消触发彩虹技能清屏：「又萌又爽的国风转珠小游戏终于找到了！」',
         body_4_12s: '展示解锁新灵宠与层层闯关快感。',
-        cta_13_18s: '「点左下角微信免下载，领你的第一只小灵宠！」',
+        cta_13_18s: '「微信搜《灵宠消消塔》即点即玩，领你的第一只国风小灵宠！」',
         recommended_code: '',
         tags: ['萌宠游戏', '消除爬塔', '灵宠消消塔'],
       },
     ],
-    mp_task_title: '【45%-55%高单产萌宠】灵宠连消爬塔《灵宠消消塔》画风可爱高转化，纯CPS零风险！',
+    mp_task_title: '【45%-55%高单产转珠萌宠】7×6 自由转珠爬塔《灵宠消消塔》老转珠党必停滑，纯CPS零风险！',
   },
 ];
 

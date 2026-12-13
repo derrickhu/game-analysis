@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  buildStaggeredPreviewSummary,
   computeGoldenHourSlotMs,
   formatCstDateTime,
   isQueuedJobReadyToClaim,
@@ -104,4 +105,43 @@ test('人工点击立即发布/重试时一律清空残留或抽屉默认预填�
   assert.equal(resolveEffectiveScheduledAt('schedule', '2026-12-13 18:00', '', false), '2026-12-13 18:00');
   // 智能错峰批量排期显式传 allowStaggeredSchedule=true 时保留错峰窗口
   assert.equal(resolveEffectiveScheduledAt('publish_now', '2026-12-13 18:00', '', true), '2026-12-13 18:00');
+});
+
+test('M7.1 排期预演汇总器：输出分平台窗口摘要、跨游戏穿插集合并按发射时间升序排列', () => {
+  const nowMs = parseCstDateTimeMs('2026-12-13 21:00')!;
+  const inputJobs = [
+    { id: 101, platform: 'xiaohongshu' as const, game_key: 'petTower', short_title: '爱玩智龙迷城的看过来！国风转珠平替', media_type: 'images' as const, creative_id: 'pettower_xhs_v7', publish_mode: 'publish_now' as const },
+    { id: 102, platform: 'xiaohongshu' as const, game_key: 'songjiang', short_title: '爱玩合成塔防的看过来！水墨汉字平替', media_type: 'images' as const, creative_id: 'songjiang_xhs_v7', publish_mode: 'publish_now' as const },
+    { id: 103, platform: 'bilibili' as const, game_key: 'songjiang', short_title: '把108位水浒好汉做成汉字兵实录', media_type: 'video' as const, creative_id: 'songjiang_bili_v7', publish_mode: 'publish_now' as const },
+  ];
+  const plan = planStaggeredBatchSchedule(inputJobs, { nowMs, staggerHours: 4, skipDuplicateTitles: true });
+  const preview = buildStaggeredPreviewSummary({
+    assignments: plan.assignments,
+    candidatesById: new Map(inputJobs.map((j) => [j.id, j])),
+    totalSelected: 4,
+    staggerHours: 4,
+    nowMs,
+    skippedDuplicates: [{ id: 104, platform: 'douyin', short_title: '重复片', reason: '已发布过同母片' }],
+  });
+
+  assert.equal(preview.total_selected, 4);
+  assert.equal(preview.approved_count, 3);
+  assert.equal(preview.stagger_hours, 4);
+  assert.equal(preview.now_cst, '2026-12-13 21:00');
+  assert.equal(preview.skipped_duplicates.length, 1);
+
+  // 小红书第 2 条 21:00+4h=01:00 -> 自动顺延至次日 09:00，且两条立即发射排在前面
+  assert.equal(preview.assignments[0].scheduledAt, '');
+  assert.equal(preview.assignments[1].scheduledAt, '');
+  assert.equal(preview.assignments[2].id, 102);
+  assert.equal(preview.assignments[2].scheduledAt, '2026-12-14 09:00');
+
+  const xhsSum = preview.per_platform_summary.find((s) => s.platform === 'xiaohongshu');
+  assert.ok(xhsSum);
+  assert.equal(xhsSum.count, 2);
+  assert.equal(xhsSum.immediate_count, 1);
+  assert.equal(xhsSum.staggered_count, 1);
+  assert.equal(xhsSum.first_at, '立即发送');
+  assert.equal(xhsSum.last_at, '2026-12-14 09:00');
+  assert.deepEqual(xhsSum.game_keys, ['petTower', 'songjiang']);
 });

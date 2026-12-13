@@ -160,6 +160,39 @@ interface GeneratedCopyResponse {
   error?: string;
 }
 
+interface StaggerPreviewAssignmentRow {
+  id: number;
+  platform: PublisherPlatform;
+  game_key: string;
+  short_title: string;
+  media_type: PublisherMediaType;
+  creative_id: string;
+  slotIndex: number;
+  scheduledAt: string;
+}
+
+interface StaggerPreviewPlatformSummaryRow {
+  platform: PublisherPlatform;
+  count: number;
+  immediate_count: number;
+  staggered_count: number;
+  first_at: string;
+  last_at: string;
+  game_keys: string[];
+}
+
+interface StaggerPreviewResponse {
+  ok: boolean;
+  total_selected: number;
+  approved_count: number;
+  stagger_hours: number;
+  now_cst: string;
+  assignments: StaggerPreviewAssignmentRow[];
+  skipped_duplicates: Array<{ id: number; platform: string; short_title: string; reason: string }>;
+  per_platform_summary: StaggerPreviewPlatformSummaryRow[];
+  error?: string;
+}
+
 interface ContentPieceRow {
   piece_key: string;
   creative_id: string;
@@ -350,6 +383,14 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
   const [createOpen, setCreateOpen] = useState(false);
   const [createSaving, setCreateSaving] = useState(false);
   const [createForm] = Form.useForm();
+
+  // 智能错峰排期预演与发射台弹窗（支持当前游戏 / 全工作室跨游戏穿插 + 2h/4h/6h 间隔）
+  const [staggerModalOpen, setStaggerModalOpen] = useState(false);
+  const [staggerScope, setStaggerScope] = useState<'current_game' | 'all_pending'>('all_pending');
+  const [staggerHoursChoice, setStaggerHoursChoice] = useState<2 | 4 | 6>(4);
+  const [staggerPreviewLoading, setStaggerPreviewLoading] = useState(false);
+  const [staggerPreview, setStaggerPreview] = useState<StaggerPreviewResponse | null>(null);
+  const [staggerPreviewError, setStaggerPreviewError] = useState<string | null>(null);
 
   const uiFocusRef = useRef({
     activeModalJobId: null as number | null,
@@ -1160,13 +1201,64 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
     }
   };
 
+  /** 预演智能错峰排期（纯只读：展示 4 层防重拦截结果 + 跨游戏穿插顺序 + 每条精确 CST 发射时间） */
+  const loadStaggerPreview = useCallback(
+    async (scope: 'current_game' | 'all_pending', hours: 2 | 4 | 6, selectedJobIds?: number[]) => {
+      setStaggerPreviewLoading(true);
+      setStaggerPreviewError(null);
+      try {
+        const ids = selectedJobIds ?? matrixStats.allPendingJobIds;
+        if (scope === 'current_game' && ids.length === 0) {
+          setStaggerPreview({
+            ok: true,
+            total_selected: 0,
+            approved_count: 0,
+            stagger_hours: hours,
+            now_cst: dayjs().format('YYYY-MM-DD HH:mm'),
+            assignments: [],
+            skipped_duplicates: [],
+            per_platform_summary: [],
+          });
+          return;
+        }
+        const res = await fetchJson<StaggerPreviewResponse>('/api/publishing/channels/jobs/preview-stagger', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(
+            scope === 'all_pending'
+              ? { scope: 'all_pending', stagger_hours: hours, skip_duplicate_titles: true }
+              : { scope: 'selected', job_ids: ids, stagger_hours: hours, skip_duplicate_titles: true },
+          ),
+        });
+        if (!res.ok) throw new Error(res.error || '加载排期预演失败');
+        setStaggerPreview(res);
+      } catch (err) {
+        setStaggerPreviewError(err instanceof Error ? err.message : '加载排期预演失败');
+        setStaggerPreview(null);
+      } finally {
+        setStaggerPreviewLoading(false);
+      }
+    },
+    [matrixStats.allPendingJobIds],
+  );
+
+  const handleOpenStaggerModal = () => {
+    const initialScope: 'current_game' | 'all_pending' =
+      matrixStats.allPendingJobIds.length > 0 ? 'current_game' : 'all_pending';
+    setStaggerScope(initialScope);
+    setStaggerHoursChoice(4);
+    setStaggerModalOpen(true);
+    void loadStaggerPreview(initialScope, 4, matrixStats.allPendingJobIds);
+  };
+
   /** 一键批准某支母片所有待审平台（或全局全部待审，支持智能错峰防判重） */
   const handleBatchApprove = async (
     jobIds: number[],
     label: string,
-    opts?: { staggerHours?: number; skipDuplicateTitles?: boolean },
+    opts?: { staggerHours?: number; skipDuplicateTitles?: boolean; scope?: 'selected' | 'all_pending' },
   ) => {
-    if (!jobIds.length) {
+    const scope = opts?.scope === 'all_pending' ? 'all_pending' : 'selected';
+    if (scope === 'selected' && !jobIds.length) {
       message.info('当前没有待批准的发片单');
       return;
     }
@@ -1184,7 +1276,8 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          job_ids: jobIds,
+          scope,
+          job_ids: scope === 'all_pending' ? undefined : jobIds,
           publish_mode: 'publish_now',
           stagger_hours: staggerHours > 0 ? staggerHours : undefined,
           skip_duplicate_titles: opts?.skipDuplicateTitles ?? true,
@@ -1203,6 +1296,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
           `🚀 ${label}已提交 ${res.approved ?? 0} 个平台进入后台并行队列（跨平台同时发片）${dupCount > 0 ? `，🛡️ 防重保护自动跳过 ${dupCount} 条已发/重复单` : ''}`,
         );
       }
+      setStaggerModalOpen(false);
       await loadOverview({ silent: true });
     } catch (err) {
       message.error(err instanceof Error ? err.message : '批量批准失败');
@@ -1576,6 +1670,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
                       { key: 'jiancai', label: '扫荡菜场' },
                       { key: 'huahua', label: '花花妙屋' },
                       { key: 'hotpot', label: '别捞水果' },
+                      { key: 'petTower', label: '灵宠消消塔' },
                     ].map((g) => (
                       <Button
                         key={g.key}
@@ -1916,21 +2011,16 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
                 ✨ AI 顶级洗稿全部待审
               </Button>
             </Tooltip>
-            <Tooltip title="顶级发行防判重排期：跨游戏穿插、单平台每隔 4 小时自动释放 1 条、自动跳过凌晨 00:30-08:30 低效时段，并自动拦截同平台近 14 天重复标题">
+            <Tooltip title="打开智能错峰排期预演台：透明查看 4 层防重拦截、跨游戏穿插顺序与每条精确 CST 发射时间（支持 2h/4h/6h 间隔与全工作室跨游放量），确认后一键启动">
               <Button
                 size="small"
                 type="primary"
                 icon={<RocketOutlined />}
                 loading={batchSubmitting}
-                disabled={!overview?.runner_online || matrixStats.allPendingJobIds.length === 0}
-                onClick={() =>
-                  void handleBatchApprove(matrixStats.allPendingJobIds, '全部待审', {
-                    staggerHours: 4,
-                    skipDuplicateTitles: true,
-                  })
-                }
+                disabled={!overview?.runner_online}
+                onClick={handleOpenStaggerModal}
                 style={
-                  !overview?.runner_online || matrixStats.allPendingJobIds.length === 0
+                  !overview?.runner_online
                     ? {
                         background: 'rgba(148, 163, 184, 0.16)',
                         borderColor: 'rgba(148, 163, 184, 0.3)',
@@ -1939,7 +2029,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
                     : undefined
                 }
               >
-                🧠 一键智能错峰发全部待审 ({matrixStats.allPendingJobIds.length})
+                🧠 智能错峰排期预演与放量 ({matrixStats.allPendingJobIds.length})
               </Button>
             </Tooltip>
             <Tooltip title="立即把全部待审任务放进并行队列，不做 4h 错峰间隔（适合少量测试）">
@@ -3918,6 +4008,280 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
             )}
           </Space>
         ) : null}
+      </Modal>
+
+      {/* 🧠 智能错峰排期预演与发射台弹窗 */}
+      <Modal
+        title={
+          <Space size={8}>
+            <span>🧠 智能错峰排期预演与发射台</span>
+            <Tag color="cyan" style={{ margin: 0 }}>
+              4 层防判重 · 跨游穿插 · 避凌晨
+            </Tag>
+          </Space>
+        }
+        open={staggerModalOpen}
+        onCancel={() => setStaggerModalOpen(false)}
+        width={920}
+        footer={
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <Text style={{ fontSize: 12, color: '#94a3b8' }}>
+              {staggerPreview
+                ? `本次预演基准时间 ${staggerPreview.now_cst} CST · 预计入队 ${staggerPreview.approved_count} 条${staggerPreview.skipped_duplicates.length > 0 ? ` · 防重自动拦截 ${staggerPreview.skipped_duplicates.length} 条` : ''}`
+                : '正在实时计算防重与黄金时段排期…'}
+            </Text>
+            <Space>
+              <Button onClick={() => setStaggerModalOpen(false)}>先不发射</Button>
+              <Button
+                type="primary"
+                icon={<RocketOutlined />}
+                loading={batchSubmitting}
+                disabled={!staggerPreview || staggerPreview.approved_count === 0 || staggerPreviewLoading}
+                onClick={() => {
+                  const ids = (staggerPreview?.assignments || []).map((a) => a.id);
+                  void handleBatchApprove(
+                    ids,
+                    staggerScope === 'all_pending' ? '全工作室跨游戏待审' : `《${gameDisplayName}》待审`,
+                    {
+                      staggerHours: staggerHoursChoice,
+                      skipDuplicateTitles: true,
+                      scope: 'selected',
+                    },
+                  );
+                }}
+              >
+                🚀 确认启动智能错峰排期（入队 {staggerPreview?.approved_count ?? 0} 条）
+              </Button>
+            </Space>
+          </div>
+        }
+      >
+        <Space direction="vertical" size={14} style={{ width: '100%' }}>
+          {/* 4 步机制透明图解 */}
+          <div
+            style={{
+              padding: '10px 14px',
+              borderRadius: 10,
+              background: 'rgba(15, 23, 42, 0.85)',
+              border: '1px solid rgba(56, 189, 248, 0.25)',
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))',
+              gap: 10,
+            }}
+          >
+            <div>
+              <div style={{ fontSize: 12, fontWeight: 700, color: '#38bdf8' }}>① 4 层零重复防线</div>
+              <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
+                自动核对活跃队列、30天已发单、平台线上作品库与批内标题，撞车直接拦截
+              </div>
+            </div>
+            <div>
+              <div style={{ fontSize: 12, fontWeight: 700, color: '#a78bfa' }}>② 跨游戏轮询穿插</div>
+              <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
+                同平台按 A→B→C 轮流排不同游戏，绝不连续发同一款产品被算法判营销号
+              </div>
+            </div>
+            <div>
+              <div style={{ fontSize: 12, fontWeight: 700, color: '#fbbf24' }}>③ 黄金时段自动跳凌晨</div>
+              <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
+                各平台第 1 条立即发，后续每 +{staggerHoursChoice}h 放 1 条，落入 00:30–08:30 自动顺延至次日 09:00
+              </div>
+            </div>
+            <div>
+              <div style={{ fontSize: 12, fontWeight: 700, color: '#34d399' }}>④ 5 平台并行到点放行</div>
+              <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
+                服务端时间门禁守护 queued 队列，到点后 Mac 执行器 5 车道并发自动上传
+              </div>
+            </div>
+          </div>
+
+          {/* 范围 + 错峰间隔双控条 */}
+          <Row justify="space-between" align="middle" gutter={[12, 8]}>
+            <Col>
+              <Space wrap size={8} align="center">
+                <Text style={{ fontSize: 12, color: '#cbd5e1', fontWeight: 600 }}>放量范围：</Text>
+                <Segmented
+                  size="small"
+                  value={staggerScope}
+                  onChange={(val) => {
+                    const nextScope = val as 'current_game' | 'all_pending';
+                    setStaggerScope(nextScope);
+                    void loadStaggerPreview(nextScope, staggerHoursChoice);
+                  }}
+                  options={[
+                    { label: `当前游戏（${gameDisplayName} · ${matrixStats.allPendingJobIds.length}）`, value: 'current_game' },
+                    { label: '🌐 全工作室跨游穿插（全部待审）', value: 'all_pending' },
+                  ]}
+                />
+              </Space>
+            </Col>
+            <Col>
+              <Space wrap size={8} align="center">
+                <Text style={{ fontSize: 12, color: '#cbd5e1', fontWeight: 600 }}>单平台错峰间隔：</Text>
+                <Segmented
+                  size="small"
+                  value={staggerHoursChoice}
+                  onChange={(val) => {
+                    const nextH = Number(val) as 2 | 4 | 6;
+                    setStaggerHoursChoice(nextH);
+                    void loadStaggerPreview(staggerScope, nextH);
+                  }}
+                  options={[
+                    { label: '2h（冲量）', value: 2 },
+                    { label: '4h（推荐·防判重）', value: 4 },
+                    { label: '6h（长尾精耕）', value: 6 },
+                  ]}
+                />
+              </Space>
+            </Col>
+          </Row>
+
+          {staggerPreviewError && (
+            <Alert type="error" showIcon message="排期预演加载失败" description={staggerPreviewError} />
+          )}
+
+          {staggerPreviewLoading ? (
+            <div style={{ textAlign: 'center', padding: '36px 0' }}>
+              <Spin tip="正在运行 4 层防重体检 + 黄金时段排期计算…" />
+            </div>
+          ) : staggerPreview ? (
+            <>
+              {/* 分平台排期摘要条 */}
+              {staggerPreview.per_platform_summary.length > 0 && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                  {staggerPreview.per_platform_summary.map((ps) => {
+                    const pMeta = PUBLISHER_PLATFORM_META[ps.platform] || PUBLISHER_PLATFORM_META.wx_channels;
+                    return (
+                      <div
+                        key={ps.platform}
+                        style={{
+                          padding: '6px 10px',
+                          borderRadius: 8,
+                          background: 'rgba(30, 41, 59, 0.72)',
+                          border: `1px solid ${PLATFORM_ACCENT[ps.platform]}55`,
+                          fontSize: 12,
+                        }}
+                      >
+                        <Tag color={pMeta.tagColor} style={{ marginRight: 6 }}>
+                          {pMeta.shortLabel}
+                        </Tag>
+                        <Text strong style={{ color: '#f8fafc' }}>{ps.count} 条</Text>
+                        <Text style={{ color: '#94a3b8', marginLeft: 6, fontSize: 11 }}>
+                          {ps.first_at === ps.last_at ? ps.first_at : `${ps.first_at} → ${ps.last_at}`}
+                        </Text>
+                        {ps.game_keys.length > 1 && (
+                          <Tag color="purple" style={{ marginLeft: 6, marginRight: 0, fontSize: 10 }}>
+                            {ps.game_keys.length}游穿插
+                          </Tag>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* 防重拦截提醒 */}
+              {staggerPreview.skipped_duplicates.length > 0 && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  message={`🛡️ 4 层防重闸门已自动拦截 ${staggerPreview.skipped_duplicates.length} 条重复/已发任务（不会重复发布）`}
+                  description={
+                    <div style={{ maxHeight: 110, overflowY: 'auto', fontSize: 12 }}>
+                      {staggerPreview.skipped_duplicates.map((d) => {
+                        const pMeta =
+                          PUBLISHER_PLATFORM_META[d.platform as PublisherPlatform] || PUBLISHER_PLATFORM_META.wx_channels;
+                        return (
+                          <div key={`${d.id}-${d.platform}`} style={{ marginBottom: 3 }}>
+                            <Tag color={pMeta.tagColor} style={{ marginRight: 4 }}>{pMeta.shortLabel}</Tag>
+                            <Text code>#{d.id}</Text> {d.short_title} — <Text type="secondary">{d.reason}</Text>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  }
+                />
+              )}
+
+              {/* 逐条发射时间线表 */}
+              {staggerPreview.assignments.length === 0 ? (
+                <Empty
+                  description={
+                    staggerScope === 'current_game'
+                      ? `《${gameDisplayName}》当前没有可入队的待审任务，可切换到上方「🌐 全工作室跨游穿插」查看其它游戏待审队列`
+                      : '当前全工作室暂无可入队的待审任务'
+                  }
+                  style={{ padding: '24px 0' }}
+                />
+              ) : (
+                <Table<StaggerPreviewAssignmentRow>
+                  size="small"
+                  rowKey="id"
+                  pagination={{ pageSize: 10, hideOnSinglePage: true }}
+                  scroll={{ y: 310 }}
+                  dataSource={staggerPreview.assignments}
+                  columns={[
+                    {
+                      title: '预计发射时间 (CST)',
+                      dataIndex: 'scheduledAt',
+                      width: 158,
+                      render: (v: string) =>
+                        v ? (
+                          <Tag color="blue" icon={<ClockCircleOutlined />} style={{ margin: 0 }}>
+                            {v}
+                          </Tag>
+                        ) : (
+                          <Tag color="green" icon={<ThunderboltOutlined />} style={{ margin: 0, fontWeight: 700 }}>
+                            🔥 立即发射
+                          </Tag>
+                        ),
+                    },
+                    {
+                      title: '平台',
+                      dataIndex: 'platform',
+                      width: 92,
+                      render: (p: PublisherPlatform) => {
+                        const m = PUBLISHER_PLATFORM_META[p] || PUBLISHER_PLATFORM_META.wx_channels;
+                        return <Tag color={m.tagColor} style={{ margin: 0 }}>{m.shortLabel}</Tag>;
+                      },
+                    },
+                    {
+                      title: '游戏',
+                      dataIndex: 'game_key',
+                      width: 104,
+                      render: (gk: string) => {
+                        const gName = ALL_GAMES.find((g) => g.gameKey === gk)?.displayName || gk;
+                        return <Tag color="geekblue" style={{ margin: 0 }}>{gName}</Tag>;
+                      },
+                    },
+                    {
+                      title: '形态',
+                      dataIndex: 'media_type',
+                      width: 72,
+                      render: (mt: PublisherMediaType) =>
+                        mt === 'images' ? (
+                          <Tag color="magenta" style={{ margin: 0 }}>图文</Tag>
+                        ) : (
+                          <Tag color="cyan" style={{ margin: 0 }}>视频</Tag>
+                        ),
+                    },
+                    {
+                      title: '作品标题',
+                      dataIndex: 'short_title',
+                      ellipsis: true,
+                      render: (t: string, r) => (
+                        <Space size={6}>
+                          <Text type="secondary" style={{ fontSize: 11 }}>#{r.id}</Text>
+                          <Text style={{ color: '#e2e8f0' }}>{t}</Text>
+                        </Space>
+                      ),
+                    },
+                  ]}
+                />
+              )}
+            </>
+          ) : null}
+        </Space>
       </Modal>
 
       {/* 手动新增发片单弹窗 */}

@@ -41,6 +41,7 @@ import {
   deleteWxChannelsJob,
   getWxChannelsJob,
   getWxChannelsOverview,
+  previewStaggeredBatchSchedule,
   publishPieceAcrossAllPlatforms,
   reviewAndDispatchWxChannelsJob,
   submitWxChannelsVerifyCommand,
@@ -531,20 +532,54 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
     }
   });
 
+  app.post('/api/publishing/channels/jobs/preview-stagger', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as {
+        job_ids?: number[];
+        scope?: 'selected' | 'all_pending';
+        game_key?: string;
+        stagger_hours?: number;
+        skip_duplicate_titles?: boolean;
+      };
+      const scope = body.scope === 'all_pending' ? 'all_pending' : 'selected';
+      if (scope === 'selected' && (!Array.isArray(body.job_ids) || body.job_ids.length === 0)) {
+        return reply.code(400).send({ ok: false, error: '请提供非空 job_ids 列表，或设置 scope="all_pending"' });
+      }
+      const res = await previewStaggeredBatchSchedule({
+        jobIds: body.job_ids,
+        scope,
+        gameKey: body.game_key,
+        staggerHours: body.stagger_hours ?? 4,
+        skipDuplicateTitles: body.skip_duplicate_titles,
+      });
+      return { ok: true, ...res };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
   app.post('/api/publishing/channels/jobs/approve-batch', async (request, reply) => {
     try {
       const body = (request.body || {}) as {
         job_ids?: number[];
+        scope?: 'selected' | 'all_pending';
+        game_key?: string;
         publish_mode?: 'draft' | 'publish_now' | 'schedule';
         stagger_hours?: number;
         skip_duplicate_titles?: boolean;
         actor?: string;
       };
-      if (!Array.isArray(body.job_ids) || body.job_ids.length === 0) {
-        return reply.code(400).send({ ok: false, error: '请提供非空 job_ids 列表' });
+      const scope = body.scope === 'all_pending' ? 'all_pending' : 'selected';
+      if (scope === 'selected' && (!Array.isArray(body.job_ids) || body.job_ids.length === 0)) {
+        return reply.code(400).send({ ok: false, error: '请提供非空 job_ids 列表，或设置 scope="all_pending"' });
       }
       const res = await batchApproveWxChannelsJobs({
         jobIds: body.job_ids,
+        scope,
+        gameKey: body.game_key,
         publishMode: body.publish_mode,
         staggerHours: body.stagger_hours,
         skipDuplicateTitles: body.skip_duplicate_titles,

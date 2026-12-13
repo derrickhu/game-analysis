@@ -71,8 +71,9 @@ test('《宋江别慌张》全 6 支母片 × 4 平台（24 套）均达到 S �
   }
 });
 
-test('5 大爆款钩子角度 × 4 平台（20 套）通用引擎均达 S 级零红线', async () => {
+test('6 大爆款钩子角度（含 M7.3 热游/经典玩法平替借势）× 5 平台通用引擎均达 S 级零红线', async () => {
   const angles = COPY_ANGLE_OPTIONS.map((o) => o.value).filter((v): v is Exclude<CopyAngle, 'auto'> => v !== 'auto');
+  assert.ok(angles.includes('comparative_substitute'), 'must include 6th comparative_substitute hook angle');
   for (const angle of angles) {
     for (const platform of ALL_PLATFORMS) {
       const res = await generateTier0PlatformCopy({
@@ -84,6 +85,30 @@ test('5 大爆款钩子角度 × 4 平台（20 套）通用引擎均达 S 级零
       });
       assert.equal(res.lint.grade, 'S', `${angle}/${platform}: ${JSON.stringify(res.lint)}`);
       assert.equal(res.lint.issues.filter((i) => i.severity === 'error').length, 0);
+    }
+  }
+});
+
+test('M7.3 灵宠消消塔/营救宋江/墨字防线/别捞水果「热游平替借势」× 5 平台（20 套）均达 S 级 100 分且零假口令', async () => {
+  for (const game_key of ['petTower', 'songjiang', 'blackrosa', 'hotpot']) {
+    for (const platform of ALL_PLATFORMS) {
+      const res = await generateTier0PlatformCopy({
+        game_key,
+        platform,
+        creative_id: `${game_key}_comparative_v7`,
+        angle: 'comparative_substitute',
+        prefer_fast: true,
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.angle, 'comparative_substitute');
+      assert.equal(res.lint.grade, 'S', `${game_key}/${platform}: ${JSON.stringify(res.lint)}`);
+      assert.equal(res.lint.score, 100, `${game_key}/${platform} issues: ${JSON.stringify(res.lint.issues)}`);
+      assert.equal(res.gift_code, '', `${game_key}/${platform} must not fabricate gift code`);
+      assert.ok(!res.description.includes('暗号放评论区置顶'), `${game_key}/${platform} must not hint fake gift code`);
+      assert.ok(
+        res.short_title.length <= PLATFORM_COPY_LIMITS[platform].titleMax,
+        `${game_key}/${platform} title too long: ${res.short_title}`,
+      );
     }
   }
 });

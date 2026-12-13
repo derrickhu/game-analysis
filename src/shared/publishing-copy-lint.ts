@@ -6,7 +6,8 @@ export type CopyAngle =
   | 'oddly_satisfying'
   | 'commute_slice'
   | 'challenge_debate'
-  | 'craft_real';
+  | 'craft_real'
+  | 'comparative_substitute';
 
 export interface CopyAngleMeta {
   value: CopyAngle;
@@ -51,6 +52,12 @@ export const COPY_ANGLE_OPTIONS: CopyAngleMeta[] = [
     label: '🎨 审美/机制实录 · 只炫细节不卖惨',
     shortLabel: '细节实录',
     desc: '聊盲盒手办质感、弹道打击感与配阵巧思，绝不提AI、绝不卖惨',
+  },
+  {
+    value: 'comparative_substitute',
+    label: '🏷️ 热游/经典玩法平替借势',
+    shortLabel: '玩法平替借势',
+    desc: '以经典/热游同赛道核心手感做客观平替对比（不拉踩竞品），精准承接垂类搜索与种草流量',
   },
 ];
 
