@@ -179,6 +179,7 @@ export const ALL_GAMES: GameDescriptor[] = [
     gameKey: 'blackrosa',
     displayName: '墨字防线',
     wechatAppId: 'wxad27f529c95e582c',
+    douyinAppId: 'tte70791ba797641fd07',
     workspaceDir: 'black-rosa',
     hasAnalyticsSdk: true,
     hasSnapshotIngest: false,
