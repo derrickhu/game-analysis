@@ -75,6 +75,7 @@ import {
 } from './multi-platform-publisher.mjs';
 import { collectAllGamesWxCps } from './wx-cps-collector.mjs';
 import { dispatchCreatorDirectDm } from './creator-dm-sender.mjs';
+import { pullBilibiliInboxThreads, pullDouyinInboxThreads } from './creator-inbox-sync.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER_VERSION = '2.0.0';
@@ -2346,6 +2347,7 @@ async function pollCreatorDmQueue() {
     const res = await dispatchCreatorDirectDm(job);
     await apiReq('POST', `/api/publishing/cps/outreach/runner/${job.id}/dm-result`, {
       ok: Boolean(res.ok),
+      external_msg_id: res.external_msg_id || '',
       error: res.error || '',
     }).catch(() => {});
     if (res.ok) {
@@ -2357,6 +2359,78 @@ async function pollCreatorDmQueue() {
     console.warn(`[creator-dm] poll warn: ${err.message}`);
   } finally {
     creatorDmPolling = false;
+  }
+}
+
+let creatorReplyPolling = false;
+async function pollCreatorReplyQueue() {
+  if (creatorReplyPolling) return;
+  creatorReplyPolling = true;
+  try {
+    const claimed = await apiReq('POST', '/api/publishing/cps/outreach/runner/claim-reply', {
+      platforms: ['bilibili', 'douyin'],
+    }).catch(() => null);
+    const job = claimed?.ok ? claimed.job : null;
+    if (!job?.message || !job?.creator) return;
+    console.log(
+      `[creator-reply] 💬 发送续聊回复 msg#${job.message.id} -> [${job.creator.platform}] ${job.creator.creator_name}`,
+    );
+    const res = await dispatchCreatorDirectDm(job.creator, job.message.content);
+    await apiReq('POST', `/api/publishing/cps/outreach/runner/reply/${job.message.id}/result`, {
+      ok: Boolean(res.ok),
+      external_msg_id: res.external_msg_id || '',
+      error: res.error || '',
+    }).catch(() => {});
+    if (res.ok) {
+      console.log(`[creator-reply] ✅ 回复已送达 msg#${job.message.id} (${job.creator.creator_name})`);
+    } else {
+      console.warn(`[creator-reply] ⚠️ 回复失败 msg#${job.message.id}: ${res.error}`);
+    }
+  } catch (err) {
+    console.warn(`[creator-reply] poll warn: ${err.message}`);
+  } finally {
+    creatorReplyPolling = false;
+  }
+}
+
+let creatorInboxSyncing = false;
+let lastDouyinInboxSyncAt = 0;
+async function syncCreatorInboxesBackground({ forceDouyin = false } = {}) {
+  if (creatorInboxSyncing) return;
+  creatorInboxSyncing = true;
+  try {
+    const threads = [];
+    const biliThreads = await pullBilibiliInboxThreads({ limit: 25 }).catch(() => []);
+    threads.push(...biliThreads);
+
+    // 抖音收件箱每 15 分钟巡检一次已联系过的抖音达人（省浏览器资源）
+    if (forceDouyin || Date.now() - lastDouyinInboxSyncAt > 15 * 60_000) {
+      lastDouyinInboxSyncAt = Date.now();
+      const dyOverview = await apiReq('GET', '/api/publishing/cps/outreach?platform=douyin').catch(() => null);
+      const contactedDy = (dyOverview?.creators || [])
+        .filter((c) => c.status !== 'queued' || c.dm_job_status === 'sent')
+        .map((c) => c.creator_name)
+        .slice(0, 15);
+      if (contactedDy.length) {
+        const dyThreads = await pullDouyinInboxThreads({ knownNames: contactedDy }).catch(() => []);
+        threads.push(...dyThreads);
+      }
+    }
+
+    if (threads.length) {
+      const synced = await apiReq('POST', '/api/publishing/cps/outreach/runner/sync-inbox', {
+        threads,
+      }).catch(() => null);
+      if (synced?.ok && (synced.new_messages > 0 || synced.new_inbound > 0)) {
+        console.log(
+          `[creator-inbox] 📥 同步达人收件箱：新消息 ${synced.new_messages} 条（对方新回复 ${synced.new_inbound} 条 · AI分析 ${synced.analyzed} 条）`,
+        );
+      }
+    }
+  } catch (err) {
+    console.warn(`[creator-inbox] sync warn: ${err.message}`);
+  } finally {
+    creatorInboxSyncing = false;
   }
 }
 
@@ -2795,10 +2869,21 @@ async function main() {
   setInterval(() => {
     void syncWxCpsForAllGames().catch(() => {});
   }, WX_CPS_POLL_INTERVAL_MS);
-  // 受控低频站内达人私信队列（每 45 秒最多发 1 条、仅执行负责人明确在 GameOS 勾选派发的任务）
+  // 受控低频站内达人首轮私信队列（每 45 秒最多发 1 条）
   setInterval(() => {
     void pollCreatorDmQueue().catch(() => {});
   }, 45_000);
+  // 达人收件箱续聊回复队列（每 12 秒快速送达负责人确认的回复）
+  setInterval(() => {
+    void pollCreatorReplyQueue().catch(() => {});
+  }, 12_000);
+  // 达人收件箱双向回复自动同步（启动 20 秒后首轮同步，此后每 3 分钟静默拉取 B站/抖音新回复）
+  setTimeout(() => {
+    void syncCreatorInboxesBackground().catch(() => {});
+  }, 20_000);
+  setInterval(() => {
+    void syncCreatorInboxesBackground().catch(() => {});
+  }, 3 * 60_000);
   // 休眠唤醒立即抢救保活：若 macOS 休眠导致时钟跳变 > 90 秒，醒来第一时间立刻刷新所有微信 MP / 视频号会话
   setInterval(() => {
     const now = Date.now();

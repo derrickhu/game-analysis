@@ -75,16 +75,23 @@ import {
 import {
   batchUpsertCreatorOutreach,
   claimNextCreatorDmJob,
+  claimNextCreatorReplyMessage,
   completeCreatorDmJob,
+  completeCreatorReplyMessage,
   deleteCreatorOutreach,
+  getCreatorMessages,
   getCreatorOutreachOverview,
   getCreatorPartnerContact,
   getPublishingExposureFunnel,
   getStudioEcosystemAudit,
   purgeFakeTemplateCreators,
   queueCreatorDirectDm,
+  queueCreatorReplyMessage,
+  refreshCreatorAiDraft,
   saveCreatorPartnerContact,
+  syncCreatorInboxBatch,
   upsertCreatorOutreach,
+  type SyncInboxThreadInput,
   type UpsertCreatorOutreachInput,
 } from '../publishing-ecosystem';
 import {
@@ -1197,9 +1204,115 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
       return reply.code(400).send({ ok: false, error: '无效的达人记录 ID' });
     }
     try {
-      const body = (request.body || {}) as { ok?: boolean; error?: string };
-      const creator = await completeCreatorDmJob(id, { ok: Boolean(body.ok), error: body.error });
+      const body = (request.body || {}) as { ok?: boolean; error?: string; external_msg_id?: string };
+      const creator = await completeCreatorDmJob(id, {
+        ok: Boolean(body.ok),
+        error: body.error,
+        external_msg_id: body.external_msg_id,
+      });
       return { ok: true, creator };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // ── 统一达人收件箱 · 双向消息历史 / 一键续聊 / AI 草稿 / 执行器同步 ─────────────
+  app.get('/api/publishing/cps/outreach/:id/messages', async (request, reply) => {
+    const id = Number((request.params as { id: string }).id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的达人记录 ID' });
+    }
+    const q = (request.query || {}) as { mark_read?: string };
+    const markRead = q.mark_read !== '0' && q.mark_read !== 'false';
+    const data = await getCreatorMessages(id, markRead);
+    if (!data) return reply.code(404).send({ ok: false, error: '达人记录不存在' });
+    return data;
+  });
+
+  app.post('/api/publishing/cps/outreach/:id/reply', async (request, reply) => {
+    const id = Number((request.params as { id: string }).id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的达人记录 ID' });
+    }
+    try {
+      const body = (request.body || {}) as { content?: string };
+      const res = await queueCreatorReplyMessage(id, String(body.content || ''));
+      return { ok: true, ...res };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/cps/outreach/:id/ai-draft', async (request, reply) => {
+    const id = Number((request.params as { id: string }).id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的达人记录 ID' });
+    }
+    try {
+      const creator = await refreshCreatorAiDraft(id);
+      if (!creator) return reply.code(404).send({ ok: false, error: '达人记录不存在' });
+      return { ok: true, creator };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/cps/outreach/runner/sync-inbox', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as { threads?: SyncInboxThreadInput[] };
+      const threads = Array.isArray(body.threads) ? body.threads : [];
+      const res = await syncCreatorInboxBatch(threads);
+      return { ok: true, ...res };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/cps/outreach/runner/claim-reply', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as { platforms?: string[] };
+      const platforms = Array.isArray(body.platforms)
+        ? (body.platforms.filter((p) => ['bilibili', 'douyin', 'wx_channels'].includes(p)) as (
+            | 'bilibili'
+            | 'douyin'
+            | 'wx_channels'
+          )[])
+        : undefined;
+      const job = await claimNextCreatorReplyMessage(platforms);
+      return { ok: true, job };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/cps/outreach/runner/reply/:msgId/result', async (request, reply) => {
+    const msgId = Number((request.params as { msgId: string }).msgId);
+    if (!Number.isInteger(msgId) || msgId <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的消息 ID' });
+    }
+    try {
+      const body = (request.body || {}) as { ok?: boolean; external_msg_id?: string; error?: string };
+      const msg = await completeCreatorReplyMessage(msgId, {
+        ok: Boolean(body.ok),
+        external_msg_id: body.external_msg_id,
+        error: body.error,
+      });
+      return { ok: true, message: msg };
     } catch (error) {
       return reply.code(400).send({
         ok: false,

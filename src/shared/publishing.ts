@@ -1302,6 +1302,24 @@ export type CreatorOutreachStatus =
 
 export type CreatorEntityType = 'creator' | 'mcn';
 export type CreatorDmJobStatus = '' | 'queued' | 'sending' | 'sent' | 'failed';
+export type CreatorAiIntent = '' | 'high_intent' | 'asking_fee' | 'declined' | 'auto_reply' | 'neutral';
+export type CreatorMessageDirection = 'outbound' | 'inbound';
+export type CreatorMessageSendStatus = 'queued' | 'sending' | 'sent' | 'failed';
+
+export interface CreatorOutreachMessage {
+  id: number;
+  creator_id: number;
+  platform: PublisherPlatform;
+  platform_uid: string;
+  external_msg_id: string;
+  direction: CreatorMessageDirection;
+  sender_name: string;
+  content: string;
+  sent_at: number;
+  send_status: CreatorMessageSendStatus;
+  send_error: string;
+  created_at: number;
+}
 
 export interface CreatorOutreachRecord {
   id: number;
@@ -1325,6 +1343,14 @@ export interface CreatorOutreachRecord {
   dm_job_status: CreatorDmJobStatus;
   dm_last_error: string;
   dm_sent_at: number | null;
+  unread_count: number;
+  last_message_preview: string;
+  last_message_direction: '' | CreatorMessageDirection;
+  last_message_at: number | null;
+  ai_intent: CreatorAiIntent;
+  ai_intent_reason: string;
+  ai_draft_reply: string;
+  ai_analyzed_at: number | null;
   target_game_key: string;
   target_display_name: string;
   kit_url: string;
@@ -1387,6 +1413,9 @@ export interface CreatorOutreachOverviewResponse {
   dm_ready_count?: number;
   dm_queued_count?: number;
   dm_sent_count?: number;
+  total_unread_messages?: number;
+  replied_threads_count?: number;
+  platform_counts?: Partial<Record<PublisherPlatform, { total: number; unread: number; dm_ready: number; direct: number }>>;
   summary_by_status: Record<CreatorOutreachStatus, number>;
   creators: CreatorOutreachRecord[];
   partner_contact?: CreatorPartnerContact;
@@ -1401,6 +1430,12 @@ export interface CreatorOutreachOverviewResponse {
     douyin_rev_30d_cny: number;
     douyin_games: DouyinCpsReadinessRow[];
   };
+}
+
+export interface CreatorMessagesResponse {
+  ok: true;
+  creator: CreatorOutreachRecord;
+  messages: CreatorOutreachMessage[];
 }
 
 // ── M3.3 全工作室 15 游官方生态与 ASO 体检中心 ────────────────────────────────────

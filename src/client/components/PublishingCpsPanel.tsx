@@ -534,50 +534,43 @@ export function PublishingCpsPanel({ cps, loading, selectedGameKey, onSelectGame
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      {/* 一级视图切换：先推「达人获客架构 + 高佣调价 + 商务直联 + CRM」，再查「微信 CPS 历史实结台账」 */}
-      <Card size="small">
-        <Row justify="space-between" align="middle" gutter={[12, 8]}>
-          <Col>
-            <Segmented
-              value={cpsView}
-              onChange={(v) => setCpsView(v as 'growth_os' | 'wx_ledger')}
-              options={[
-                { label: '🚀 达人获客架构 · 高佣调价与 CRM', value: 'growth_os' },
-                {
-                  label: `📊 微信 CPS 历史实结台账（${totals?.active_games ?? 0} 游有产出 · ¥${(totals?.total_rev ?? 0).toFixed(2)}）`,
-                  value: 'wx_ledger',
-                },
-              ]}
-            />
-          </Col>
-          <Col>
-            <Space wrap size={8}>
-              <Button
-                size="small"
-                type="primary"
-                icon={<LinkOutlined />}
-                href={publicKitPath}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                预览《{activeKitDisplayName}》领料页
-              </Button>
-              <Button
-                size="small"
-                icon={<CopyOutlined />}
-                onClick={() =>
-                  void copyTextWithToast(
-                    'https://www.luckygua.cn/game-analysis/creator-kit',
-                    '已复制全矩阵 8 游公开达人合作总站链接，可直接发给达人或 MCN！',
-                  )
-                }
-              >
-                复制 8 游公开总站链
-              </Button>
-            </Space>
-          </Col>
-        </Row>
-      </Card>
+      {/* 一级极简切换：达人消息与建联 vs CPS 历史流水台账 */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+        <Segmented
+          value={cpsView}
+          onChange={(v) => setCpsView(v as 'growth_os' | 'wx_ledger')}
+          options={[
+            { label: '达人收件箱与建联', value: 'growth_os' },
+            {
+              label: `CPS 实结流水台账（${totals?.active_games ?? 0} 游 · ¥${(totals?.total_rev ?? 0).toFixed(2)}）`,
+              value: 'wx_ledger',
+            },
+          ]}
+        />
+        <Space wrap size={8}>
+          <Button
+            size="small"
+            icon={<LinkOutlined />}
+            href={publicKitPath}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            打开《{activeKitDisplayName}》合作页
+          </Button>
+          <Button
+            size="small"
+            icon={<CopyOutlined />}
+            onClick={() =>
+              void copyTextWithToast(
+                'https://www.luckygua.cn/game-analysis/creator-kit',
+                '已复制 8 游公开合作总站链接',
+              )
+            }
+          >
+            复制合作总站链
+          </Button>
+        </Space>
+      </div>
 
       {cpsView === 'growth_os' ? (
         <PublishingCreatorOutreachCard selectedGameKey={selectedGameKey} />

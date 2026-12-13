@@ -98,11 +98,66 @@ async function sendBilibiliDm(job) {
   });
   const json = await res.json().catch(() => null);
   if (json && Number(json.code) === 0) {
-    return { ok: true };
+    return { ok: true, external_msg_id: String(json.data?.msg_key || '') };
   }
   const errCode = json?.code ?? res.status;
   const errMsg = json?.message || json?.msg || `HTTP ${res.status}`;
   return { ok: false, error: `B站私信返回(${errCode}): ${errMsg}` };
+}
+
+/**
+ * 抖音创作者中心私信续聊（用于已在收件箱里的对话直接回复）
+ */
+async function sendDouyinCreatorChatReply(creatorName, contentText) {
+  const sess = loadPlatformSession('douyin');
+  if (!sess) return { ok: false, error: '未找到本机抖音登录态' };
+  const browser = await chromium.launch({
+    executablePath: CHROME_PATH,
+    headless: true,
+    args: ['--no-sandbox', '--disable-blink-features=AutomationControlled'],
+  });
+  try {
+    const context = await browser.newContext({
+      viewport: { width: 1366, height: 850 },
+      storageState: sess.storageState || { cookies: getCookiesList(sess), origins: [] },
+      userAgent: DEFAULT_UA,
+    });
+    const page = await context.newPage();
+    await page.goto('https://creator.douyin.com/creator-micro/data/following/chat', {
+      waitUntil: 'domcontentloaded',
+      timeout: 22_000,
+    });
+    await page.waitForTimeout(4500);
+
+    const threadItem = page.locator(`text=${creatorName}`).first();
+    if (!(await threadItem.isVisible().catch(() => false))) {
+      return { ok: false, error: 'not_in_chat_list' };
+    }
+    await threadItem.click();
+    await page.waitForTimeout(1800);
+
+    const input = page
+      .locator('textarea, [contenteditable="true"], input[placeholder*="私信"], input[placeholder*="发送"]')
+      .last();
+    if (!(await input.isVisible().catch(() => false))) {
+      return { ok: false, error: '抖音私信窗口未找到输入框' };
+    }
+    await input.click();
+    await page.keyboard.type(contentText, { delay: 16 });
+    await page.waitForTimeout(400);
+    const sendBtn = page.locator('button:has-text("发送"), span:has-text("发送")').last();
+    if (await sendBtn.isVisible().catch(() => false)) {
+      await sendBtn.click();
+    } else {
+      await page.keyboard.press('Enter');
+    }
+    await page.waitForTimeout(1800);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    await browser.close();
+  }
 }
 
 /**
@@ -169,13 +224,21 @@ async function sendBrowserProfileDm(job) {
   }
 }
 
-export async function dispatchCreatorDirectDm(job) {
+export async function dispatchCreatorDirectDm(job, overrideText = '') {
   if (!job || !job.platform) return { ok: false, error: '无效任务' };
-  if (job.platform === 'bilibili') {
-    return sendBilibiliDm(job);
+  const payload = overrideText ? { ...job, dm_template: overrideText } : job;
+  if (payload.platform === 'bilibili') {
+    return sendBilibiliDm(payload);
   }
-  if (job.platform === 'douyin' || job.platform === 'xiaohongshu' || job.platform === 'kuaishou') {
-    return sendBrowserProfileDm(job);
+  if (payload.platform === 'douyin') {
+    if (overrideText && payload.creator_name) {
+      const chatRes = await sendDouyinCreatorChatReply(payload.creator_name, overrideText);
+      if (chatRes.ok || chatRes.error !== 'not_in_chat_list') return chatRes;
+    }
+    return sendBrowserProfileDm(payload);
   }
-  return { ok: false, error: `平台 ${job.platform} 暂不支持自动站内私信，请加商务微信或手动触达` };
+  if (payload.platform === 'xiaohongshu' || payload.platform === 'kuaishou') {
+    return sendBrowserProfileDm(payload);
+  }
+  return { ok: false, error: `平台 ${payload.platform} 暂不支持自动站内私信，请加商务微信或手动触达` };
 }

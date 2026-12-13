@@ -9,8 +9,13 @@ import { ALL_GAMES, getGameDescriptor, resolveCanonicalGameKey } from '../shared
 import {
   STUDIO_GALAXIES,
   resolveGameGalaxy,
+  type CreatorAiIntent,
   type CreatorDmJobStatus,
   type CreatorEntityType,
+  type CreatorMessageDirection,
+  type CreatorMessageSendStatus,
+  type CreatorMessagesResponse,
+  type CreatorOutreachMessage,
   type CreatorOutreachOverviewResponse,
   type CreatorOutreachRecord,
   type CreatorOutreachStatus,
@@ -27,6 +32,7 @@ import {
   type ExposureFunnelReport,
 } from '../shared/publishing-exposure-funnel';
 import { getConfig } from './config';
+import { analyzeCreatorConversationWithAi } from './creator-inbox-ai';
 import { listPublicCreatorKitCatalog } from './creator-kit';
 import { getMysqlPool, isMysqlMode } from './db';
 import { getPublishingPortfolioOverview, listMatrixCrossPromoRules } from './publishing-db';
@@ -362,12 +368,40 @@ export async function ensureEcosystemTables(): Promise<void> {
     ['dm_job_status', `VARCHAR(24) NOT NULL DEFAULT ''`],
     ['dm_last_error', `VARCHAR(255) NOT NULL DEFAULT ''`],
     ['dm_sent_at', `BIGINT NULL`],
+    ['unread_count', `INT NOT NULL DEFAULT 0`],
+    ['last_message_preview', `VARCHAR(255) NOT NULL DEFAULT ''`],
+    ['last_message_direction', `VARCHAR(16) NOT NULL DEFAULT ''`],
+    ['last_message_at', `BIGINT NULL`],
+    ['ai_intent', `VARCHAR(24) NOT NULL DEFAULT ''`],
+    ['ai_intent_reason', `VARCHAR(128) NOT NULL DEFAULT ''`],
+    ['ai_draft_reply', `TEXT NULL`],
+    ['ai_analyzed_at', `BIGINT NULL`],
   ];
   for (const [col, def] of alterSpecs) {
     if (!existingCols.has(col)) {
       await pool.query(`ALTER TABLE cps_creator_outreach ADD COLUMN ${col} ${def}`);
     }
   }
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS creator_outreach_messages (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      creator_id BIGINT UNSIGNED NOT NULL,
+      platform VARCHAR(32) NOT NULL DEFAULT 'bilibili',
+      platform_uid VARCHAR(128) NOT NULL DEFAULT '',
+      external_msg_id VARCHAR(128) NOT NULL DEFAULT '',
+      direction VARCHAR(16) NOT NULL DEFAULT 'outbound',
+      sender_name VARCHAR(128) NOT NULL DEFAULT '',
+      content TEXT NOT NULL,
+      sent_at BIGINT NOT NULL,
+      send_status VARCHAR(24) NOT NULL DEFAULT 'sent',
+      send_error VARCHAR(255) NOT NULL DEFAULT '',
+      created_at BIGINT NOT NULL,
+      KEY idx_com_creator_time (creator_id, sent_at, id),
+      KEY idx_com_status (send_status, platform, created_at),
+      KEY idx_com_ext (platform, external_msg_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS publishing_partner_settings (
@@ -478,6 +512,32 @@ export function buildHumanOutreachDm(opts: {
   return `${greet}，刷到你发的游戏视频很对胃口。我们是深圳幸运呱自研团队，《${displayName}》刚把微信视频号 CPS 拉满到 ${rateDesc}（抖音也能挂，0 押金自动结算）。干净无字幕实机画面整理在这里：${link} ，有兴趣加我微信 ${wx} 细聊。`;
 }
 
+const VALID_AI_INTENTS = new Set<CreatorAiIntent>(['', 'high_intent', 'asking_fee', 'declined', 'auto_reply', 'neutral']);
+
+function mapOutreachMessageRow(r: Record<string, unknown>): CreatorOutreachMessage {
+  const platRaw = String(r.platform || 'bilibili') as PublisherPlatform;
+  const platform: PublisherPlatform = VALID_PLATFORMS.has(platRaw) ? platRaw : 'bilibili';
+  const dirRaw = String(r.direction || 'outbound');
+  const direction: CreatorMessageDirection = dirRaw === 'inbound' ? 'inbound' : 'outbound';
+  const stRaw = String(r.send_status || 'sent');
+  const send_status: CreatorMessageSendStatus =
+    stRaw === 'queued' || stRaw === 'sending' || stRaw === 'failed' ? stRaw : 'sent';
+  return {
+    id: Number(r.id),
+    creator_id: Number(r.creator_id),
+    platform,
+    platform_uid: String(r.platform_uid || ''),
+    external_msg_id: String(r.external_msg_id || ''),
+    direction,
+    sender_name: String(r.sender_name || ''),
+    content: String(r.content || ''),
+    sent_at: Number(r.sent_at || 0),
+    send_status,
+    send_error: String(r.send_error || ''),
+    created_at: Number(r.created_at || 0),
+  };
+}
+
 function mapOutreachRow(r: Record<string, unknown>): CreatorOutreachRecord {
   const platRaw = String(r.platform || 'wx_channels') as PublisherPlatform;
   const platform: PublisherPlatform = VALID_PLATFORMS.has(platRaw) ? platRaw : 'wx_channels';
@@ -485,6 +545,11 @@ function mapOutreachRow(r: Record<string, unknown>): CreatorOutreachRecord {
   const status: CreatorOutreachStatus = VALID_OUTREACH_STATUSES.has(statusRaw) ? statusRaw : 'queued';
   const dmRaw = String(r.dm_job_status || '') as CreatorDmJobStatus;
   const dmJobStatus: CreatorDmJobStatus = VALID_DM_JOB_STATUSES.has(dmRaw) ? dmRaw : '';
+  const intentRaw = String(r.ai_intent || '') as CreatorAiIntent;
+  const aiIntent: CreatorAiIntent = VALID_AI_INTENTS.has(intentRaw) ? intentRaw : '';
+  const dirRaw = String(r.last_message_direction || '');
+  const lastDir: '' | CreatorMessageDirection =
+    dirRaw === 'inbound' ? 'inbound' : dirRaw === 'outbound' ? 'outbound' : '';
   const entityType: CreatorEntityType = String(r.entity_type || '') === 'mcn' ? 'mcn' : 'creator';
   const gameKey = resolveCanonicalGameKey(String(r.target_game_key || 'biehuang'));
   return {
@@ -509,6 +574,14 @@ function mapOutreachRow(r: Record<string, unknown>): CreatorOutreachRecord {
     dm_job_status: dmJobStatus,
     dm_last_error: String(r.dm_last_error || ''),
     dm_sent_at: r.dm_sent_at != null ? Number(r.dm_sent_at) : null,
+    unread_count: Number(r.unread_count || 0),
+    last_message_preview: String(r.last_message_preview || ''),
+    last_message_direction: lastDir,
+    last_message_at: r.last_message_at != null ? Number(r.last_message_at) : null,
+    ai_intent: aiIntent,
+    ai_intent_reason: String(r.ai_intent_reason || ''),
+    ai_draft_reply: String(r.ai_draft_reply || ''),
+    ai_analyzed_at: r.ai_analyzed_at != null ? Number(r.ai_analyzed_at) : null,
     target_game_key: gameKey,
     target_display_name: getGameDescriptor(gameKey)?.displayName || gameKey,
     kit_url: String(r.kit_url || kitUrl(gameKey)),
@@ -894,22 +967,40 @@ export async function claimNextCreatorDmJob(
 
 export async function completeCreatorDmJob(
   id: number,
-  result: { ok: boolean; error?: string },
+  result: { ok: boolean; error?: string; external_msg_id?: string },
 ): Promise<CreatorOutreachRecord | null> {
   await ensureEcosystemTables();
   const pool = await getMysqlPool();
   const now = Date.now();
+  const [beforeRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM cps_creator_outreach WHERE id = ? LIMIT 1`,
+    [id],
+  );
+  if (!beforeRows.length) return null;
+  const before = mapOutreachRow(beforeRows[0] as Record<string, unknown>);
+
   if (result.ok) {
+    const extId = cleanStr(result.external_msg_id || `init_dm_${id}_${now}`, 128);
+    const preview = cleanStr(before.dm_template || '', 240);
+    await pool.query(
+      `INSERT INTO creator_outreach_messages
+        (creator_id, platform, platform_uid, external_msg_id, direction, sender_name, content, sent_at, send_status, send_error, created_at)
+       VALUES (?, ?, ?, ?, 'outbound', '我方', ?, ?, 'sent', '', ?)`,
+      [id, before.platform, before.platform_uid, extId, before.dm_template || '', now, now],
+    );
     await pool.query(
       `UPDATE cps_creator_outreach
           SET dm_job_status = 'sent',
               dm_last_error = '',
               dm_sent_at = ?,
+              last_message_preview = ?,
+              last_message_direction = 'outbound',
+              last_message_at = ?,
               status = IF(status = 'queued', 'contacted', status),
               last_contacted_at = COALESCE(last_contacted_at, ?),
               updated_at = ?
         WHERE id = ?`,
-      [now, now, now, id],
+      [now, preview, now, now, now, id],
     );
   } else {
     await pool.query(
@@ -926,6 +1017,403 @@ export async function completeCreatorDmJob(
     [id],
   );
   return rows.length ? mapOutreachRow(rows[0] as Record<string, unknown>) : null;
+}
+
+export async function getCreatorMessages(
+  creatorId: number,
+  markRead = true,
+): Promise<CreatorMessagesResponse | null> {
+  await ensureEcosystemTables();
+  const pool = await getMysqlPool();
+  const [cRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM cps_creator_outreach WHERE id = ? LIMIT 1`,
+    [creatorId],
+  );
+  if (!cRows.length) return null;
+  if (markRead && Number(cRows[0].unread_count || 0) > 0) {
+    await pool.query(
+      `UPDATE cps_creator_outreach SET unread_count = 0 WHERE id = ?`,
+      [creatorId],
+    );
+    cRows[0].unread_count = 0;
+  }
+  const [mRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM creator_outreach_messages
+      WHERE creator_id = ?
+      ORDER BY sent_at ASC, id ASC
+      LIMIT 120`,
+    [creatorId],
+  );
+  return {
+    ok: true,
+    creator: mapOutreachRow(cRows[0] as Record<string, unknown>),
+    messages: mRows.map((m) => mapOutreachMessageRow(m as Record<string, unknown>)),
+  };
+}
+
+export async function queueCreatorReplyMessage(
+  creatorId: number,
+  content: string,
+): Promise<{ message: CreatorOutreachMessage; creator: CreatorOutreachRecord }> {
+  await ensureEcosystemTables();
+  const pool = await getMysqlPool();
+  const cleanContent = String(content || '').trim();
+  if (!cleanContent) throw new Error('回复内容不能为空');
+
+  const [cRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM cps_creator_outreach WHERE id = ? LIMIT 1`,
+    [creatorId],
+  );
+  if (!cRows.length) throw new Error('达人记录不存在');
+  const creator = mapOutreachRow(cRows[0] as Record<string, unknown>);
+  if (!creator.can_direct_dm && creator.platform !== 'bilibili' && creator.platform !== 'douyin') {
+    throw new Error(`平台 ${creator.platform} 暂不支持站内自动回复，请加商务微信或发邮件`);
+  }
+  const now = Date.now();
+  const [ins] = await pool.query<mysql.ResultSetHeader>(
+    `INSERT INTO creator_outreach_messages
+      (creator_id, platform, platform_uid, external_msg_id, direction, sender_name, content, sent_at, send_status, send_error, created_at)
+     VALUES (?, ?, ?, '', 'outbound', '我方', ?, ?, 'queued', '', ?)`,
+    [creatorId, creator.platform, creator.platform_uid, cleanContent, now, now],
+  );
+  await pool.query(
+    `UPDATE cps_creator_outreach
+        SET unread_count = 0,
+            last_message_preview = ?,
+            last_message_direction = 'outbound',
+            last_message_at = ?,
+            updated_at = ?
+      WHERE id = ?`,
+    [cleanStr(cleanContent, 240), now, now, creatorId],
+  );
+  const [mRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM creator_outreach_messages WHERE id = ? LIMIT 1`,
+    [ins.insertId],
+  );
+  const [freshC] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM cps_creator_outreach WHERE id = ? LIMIT 1`,
+    [creatorId],
+  );
+  return {
+    message: mapOutreachMessageRow(mRows[0] as Record<string, unknown>),
+    creator: mapOutreachRow(freshC[0] as Record<string, unknown>),
+  };
+}
+
+export interface ClaimedReplyJob {
+  message: CreatorOutreachMessage;
+  creator: CreatorOutreachRecord;
+}
+
+export async function claimNextCreatorReplyMessage(
+  platforms?: PublisherPlatform[],
+): Promise<ClaimedReplyJob | null> {
+  await ensureEcosystemTables();
+  const pool = await getMysqlPool();
+  const now = Date.now();
+
+  await pool.query(
+    `UPDATE creator_outreach_messages
+        SET send_status = 'failed', send_error = '执行器超时未回执'
+      WHERE send_status = 'sending' AND created_at < ?`,
+    [now - 5 * 60_000],
+  );
+
+  const allowed = (platforms && platforms.length ? platforms : ['bilibili', 'douyin', 'wx_channels']) as PublisherPlatform[];
+  const placeholders = allowed.map(() => '?').join(', ');
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM creator_outreach_messages
+      WHERE send_status = 'queued' AND direction = 'outbound' AND platform IN (${placeholders})
+      ORDER BY created_at ASC, id ASC
+      LIMIT 1`,
+    allowed,
+  );
+  if (!rows.length) return null;
+  const msgId = Number(rows[0].id);
+  const [upd] = await pool.query<mysql.ResultSetHeader>(
+    `UPDATE creator_outreach_messages SET send_status = 'sending' WHERE id = ? AND send_status = 'queued'`,
+    [msgId],
+  );
+  if (!upd.affectedRows) return null;
+  const [freshM] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM creator_outreach_messages WHERE id = ? LIMIT 1`,
+    [msgId],
+  );
+  const msg = mapOutreachMessageRow(freshM[0] as Record<string, unknown>);
+  const [cRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM cps_creator_outreach WHERE id = ? LIMIT 1`,
+    [msg.creator_id],
+  );
+  if (!cRows.length) return null;
+  return {
+    message: msg,
+    creator: mapOutreachRow(cRows[0] as Record<string, unknown>),
+  };
+}
+
+export async function completeCreatorReplyMessage(
+  msgId: number,
+  result: { ok: boolean; external_msg_id?: string; error?: string },
+): Promise<CreatorOutreachMessage | null> {
+  await ensureEcosystemTables();
+  const pool = await getMysqlPool();
+  const now = Date.now();
+  if (result.ok) {
+    await pool.query(
+      `UPDATE creator_outreach_messages
+          SET send_status = 'sent',
+              send_error = '',
+              external_msg_id = IF(? <> '', ?, external_msg_id),
+              sent_at = ?
+        WHERE id = ?`,
+      [cleanStr(result.external_msg_id || '', 128), cleanStr(result.external_msg_id || '', 128), now, msgId],
+    );
+  } else {
+    await pool.query(
+      `UPDATE creator_outreach_messages
+          SET send_status = 'failed', send_error = ?
+        WHERE id = ?`,
+      [cleanStr(result.error || '发送失败', 255), msgId],
+    );
+  }
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM creator_outreach_messages WHERE id = ? LIMIT 1`,
+    [msgId],
+  );
+  return rows.length ? mapOutreachMessageRow(rows[0] as Record<string, unknown>) : null;
+}
+
+export interface SyncInboxThreadInput {
+  platform: PublisherPlatform;
+  platform_uid?: string;
+  creator_name: string;
+  profile_url?: string;
+  messages: Array<{
+    external_msg_id: string;
+    direction: CreatorMessageDirection;
+    sender_name?: string;
+    content: string;
+    sent_at: number;
+  }>;
+}
+
+export async function refreshCreatorAiDraft(creatorId: number): Promise<CreatorOutreachRecord | null> {
+  await ensureEcosystemTables();
+  const pool = await getMysqlPool();
+  const [cRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM cps_creator_outreach WHERE id = ? LIMIT 1`,
+    [creatorId],
+  );
+  if (!cRows.length) return null;
+  const creator = mapOutreachRow(cRows[0] as Record<string, unknown>);
+  const [mRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT direction, content, sent_at FROM creator_outreach_messages
+      WHERE creator_id = ? ORDER BY sent_at ASC, id ASC LIMIT 20`,
+    [creatorId],
+  );
+  const partner = await getCreatorPartnerContact().catch(() => DEFAULT_CREATOR_PARTNER_CONTACT);
+  const analysis = await analyzeCreatorConversationWithAi({
+    creatorName: creator.creator_name,
+    platform: creator.platform,
+    gameKey: creator.target_game_key,
+    displayName: creator.target_display_name,
+    kitUrl: creator.kit_url,
+    bdWechat: partner.wechat_id || 'pansy_xy',
+    messages: mRows.map((m) => ({
+      direction: m.direction === 'inbound' ? 'inbound' : 'outbound',
+      content: String(m.content || ''),
+      sent_at: Number(m.sent_at || 0),
+    })),
+  });
+  const now = Date.now();
+  await pool.query(
+    `UPDATE cps_creator_outreach
+        SET ai_intent = ?,
+            ai_intent_reason = ?,
+            ai_draft_reply = ?,
+            ai_analyzed_at = ?,
+            contact_wechat = IF(contact_wechat = '' AND ? <> '', ?, contact_wechat),
+            contact_email = IF(contact_email = '' AND ? <> '', ?, contact_email),
+            updated_at = ?
+      WHERE id = ?`,
+    [
+      analysis.intent,
+      cleanStr(analysis.reason, 128),
+      analysis.draft_reply,
+      now,
+      analysis.extracted_wechat,
+      analysis.extracted_wechat,
+      analysis.extracted_email,
+      analysis.extracted_email,
+      now,
+      creatorId,
+    ],
+  );
+  const [fresh] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM cps_creator_outreach WHERE id = ? LIMIT 1`,
+    [creatorId],
+  );
+  return fresh.length ? mapOutreachRow(fresh[0] as Record<string, unknown>) : null;
+}
+
+export async function syncCreatorInboxBatch(
+  threads: SyncInboxThreadInput[],
+): Promise<{ threads_synced: number; new_messages: number; new_inbound: number; analyzed: number }> {
+  await ensureEcosystemTables();
+  const pool = await getMysqlPool();
+  const now = Date.now();
+  let threadsSynced = 0;
+  let newMessages = 0;
+  let newInbound = 0;
+  let analyzed = 0;
+
+  for (const t of threads) {
+    const platRaw = String(t.platform || 'bilibili') as PublisherPlatform;
+    const platform: PublisherPlatform = VALID_PLATFORMS.has(platRaw) ? platRaw : 'bilibili';
+    const uid = cleanStr(t.platform_uid || '', 128);
+    const name = cleanStr(t.creator_name || '', 128);
+    const msgs = Array.isArray(t.messages) ? t.messages.filter((m) => String(m.content || '').trim()) : [];
+    if (!msgs.length || (!uid && !name)) continue;
+
+    // 1. Find matching CRM record by (platform, platform_uid) first, then (platform, creator_name)
+    let creatorRow: Record<string, unknown> | null = null;
+    if (uid) {
+      const [byUid] = await pool.query<mysql.RowDataPacket[]>(
+        `SELECT * FROM cps_creator_outreach WHERE platform = ? AND platform_uid = ? LIMIT 1`,
+        [platform, uid],
+      );
+      if (byUid.length) creatorRow = byUid[0] as Record<string, unknown>;
+    }
+    if (!creatorRow && name) {
+      const [byName] = await pool.query<mysql.RowDataPacket[]>(
+        `SELECT * FROM cps_creator_outreach WHERE platform = ? AND creator_name = ? LIMIT 1`,
+        [platform, name],
+      );
+      if (byName.length) creatorRow = byName[0] as Record<string, unknown>;
+    }
+
+    // Only auto-create unknown inbound threads if they look like a real conversation with us (have outbound or non-spam content)
+    if (!creatorRow) {
+      const hasOurMsg = msgs.some((m) => m.direction === 'outbound');
+      if (!hasOurMsg) continue; // Ignore unsolicited spam ads (like hair care/luxury recycle spam in Douyin inbox!)
+      const created = await upsertCreatorOutreach({
+        entity_type: 'creator',
+        creator_name: name || `${platform}_${uid}`,
+        platform,
+        platform_uid: uid,
+        profile_url: cleanStr(t.profile_url || '', 512),
+        source: `${platform}_inbox`,
+        can_direct_dm: platform === 'bilibili' || platform === 'douyin',
+        target_game_key: 'biehuang',
+        status: 'contacted',
+        notes: '从站内收件箱自动同步的历史沟通会话',
+      });
+      const [fresh] = await pool.query<mysql.RowDataPacket[]>(
+        `SELECT * FROM cps_creator_outreach WHERE id = ? LIMIT 1`,
+        [created.id],
+      );
+      creatorRow = fresh[0] as Record<string, unknown>;
+    }
+
+    const creatorId = Number(creatorRow.id);
+    let addedForThread = 0;
+    let addedInboundForThread = 0;
+
+    for (const m of msgs) {
+      const extId = cleanStr(m.external_msg_id || '', 128);
+      const direction: CreatorMessageDirection = m.direction === 'inbound' ? 'inbound' : 'outbound';
+      const content = String(m.content || '').trim();
+      const sentAt = Number(m.sent_at || now);
+      if (!content) continue;
+
+      // Dedupe by external_msg_id OR (creator_id, direction, content, ~120s window)
+      if (extId) {
+        const [dup] = await pool.query<mysql.RowDataPacket[]>(
+          `SELECT id FROM creator_outreach_messages WHERE platform = ? AND external_msg_id = ? LIMIT 1`,
+          [platform, extId],
+        );
+        if (dup.length) continue;
+      }
+      const [nearDup] = await pool.query<mysql.RowDataPacket[]>(
+        `SELECT id FROM creator_outreach_messages
+          WHERE creator_id = ? AND direction = ? AND content = ? AND ABS(sent_at - ?) < 180000
+          LIMIT 1`,
+        [creatorId, direction, content, sentAt],
+      );
+      if (nearDup.length) {
+        if (extId) {
+          await pool.query(
+            `UPDATE creator_outreach_messages SET external_msg_id = ? WHERE id = ? AND external_msg_id = ''`,
+            [extId, nearDup[0].id],
+          );
+        }
+        continue;
+      }
+
+      await pool.query(
+        `INSERT INTO creator_outreach_messages
+          (creator_id, platform, platform_uid, external_msg_id, direction, sender_name, content, sent_at, send_status, send_error, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'sent', '', ?)`,
+        [
+          creatorId,
+          platform,
+          uid || String(creatorRow.platform_uid || ''),
+          extId,
+          direction,
+          cleanStr(m.sender_name || (direction === 'outbound' ? '我方' : name), 128),
+          content,
+          sentAt,
+          now,
+        ],
+      );
+      addedForThread += 1;
+      newMessages += 1;
+      if (direction === 'inbound') {
+        addedInboundForThread += 1;
+        newInbound += 1;
+      }
+    }
+
+    // Recompute thread head from latest stored message
+    const [latestRows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT direction, content, sent_at FROM creator_outreach_messages
+        WHERE creator_id = ? ORDER BY sent_at DESC, id DESC LIMIT 1`,
+      [creatorId],
+    );
+    if (latestRows.length) {
+      const latest = latestRows[0];
+      const nextStatusSql =
+        addedInboundForThread > 0
+          ? `IF(status IN ('queued', 'contacted'), 'replied', status)`
+          : `status`;
+      await pool.query(
+        `UPDATE cps_creator_outreach
+            SET unread_count = unread_count + ?,
+                last_message_preview = ?,
+                last_message_direction = ?,
+                last_message_at = ?,
+                status = ${nextStatusSql},
+                updated_at = ?
+          WHERE id = ?`,
+        [
+          addedInboundForThread,
+          cleanStr(String(latest.content || ''), 240),
+          String(latest.direction || 'outbound'),
+          Number(latest.sent_at || now),
+          now,
+          creatorId,
+        ],
+      );
+    }
+
+    if (addedInboundForThread > 0) {
+      await refreshCreatorAiDraft(creatorId).catch(() => null);
+      analyzed += 1;
+    }
+    if (addedForThread > 0) threadsSynced += 1;
+  }
+
+  return { threads_synced: threadsSynced, new_messages: newMessages, new_inbound: newInbound, analyzed };
 }
 
 export async function deleteCreatorOutreach(id: number): Promise<boolean> {
@@ -949,7 +1437,9 @@ export async function getCreatorOutreachOverview(filters?: {
   const [allRows] = await pool.query<mysql.RowDataPacket[]>(
     `SELECT * FROM cps_creator_outreach
       ORDER BY
-        FIELD(status, 'published', 'replied', 'kit_sent', 'contacted', 'queued', 'declined'),
+        (unread_count > 0) DESC,
+        FIELD(status, 'replied', 'published', 'kit_sent', 'contacted', 'queued', 'declined'),
+        COALESCE(last_message_at, 0) DESC,
         (contact_wechat <> '' OR contact_email <> '' OR contact_phone <> '') DESC,
         (entity_type = 'mcn') DESC,
         follower_count DESC,
@@ -1084,7 +1574,7 @@ export async function getCreatorOutreachOverview(filters?: {
   const douyinRev7d = round2(douyinGames.reduce((s, x) => s + x.rev_7d_cny, 0));
   const douyinRev30d = round2(douyinGames.reduce((s, x) => s + x.rev_30d_cny, 0));
 
-  // 区分真实可联资产（MCN/个人、有直联微信邮箱、可派站内私信）vs 历史模板位
+  // 区分真实可联资产（MCN/个人、有直联微信邮箱、可派站内私信、未读回复、分平台汇总）
   let realCreatorsCount = 0;
   let templateSlotsCount = 0;
   let mcnCount = 0;
@@ -1092,6 +1582,10 @@ export async function getCreatorOutreachOverview(filters?: {
   let dmReadyCount = 0;
   let dmQueuedCount = 0;
   let dmSentCount = 0;
+  let totalUnreadMessages = 0;
+  let repliedThreadsCount = 0;
+  const platformCounts: Partial<Record<PublisherPlatform, { total: number; unread: number; dm_ready: number; direct: number }>> = {};
+
   for (const c of allCreators) {
     const handle = String(c.contact_handle || '').trim();
     const hasDirect = Boolean(c.contact_wechat || c.contact_email || c.contact_phone);
@@ -1105,6 +1599,15 @@ export async function getCreatorOutreachOverview(filters?: {
       if (c.can_direct_dm) dmReadyCount += 1;
       if (c.dm_job_status === 'queued' || c.dm_job_status === 'sending') dmQueuedCount += 1;
       if (c.dm_job_status === 'sent') dmSentCount += 1;
+      totalUnreadMessages += Number(c.unread_count || 0);
+      if (c.status === 'replied' || c.last_message_direction === 'inbound') repliedThreadsCount += 1;
+
+      const pc = platformCounts[c.platform] || { total: 0, unread: 0, dm_ready: 0, direct: 0 };
+      pc.total += 1;
+      pc.unread += Number(c.unread_count || 0);
+      if (c.can_direct_dm) pc.dm_ready += 1;
+      if (hasDirect) pc.direct += 1;
+      platformCounts[c.platform] = pc;
     }
   }
 
@@ -1226,6 +1729,9 @@ export async function getCreatorOutreachOverview(filters?: {
     dm_ready_count: dmReadyCount,
     dm_queued_count: dmQueuedCount,
     dm_sent_count: dmSentCount,
+    total_unread_messages: totalUnreadMessages,
+    replied_threads_count: repliedThreadsCount,
+    platform_counts: platformCounts,
     summary_by_status: summaryByStatus,
     creators: filtered,
     partner_contact: partnerContact,
