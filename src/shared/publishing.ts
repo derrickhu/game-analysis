@@ -822,6 +822,32 @@ export interface WxChannelsPostSummary {
   forward_count: number;
   fav_count: number;
   cover_url?: string;
+  /** 持久化作品台账稳定主键（跨翻页、跨微信加密 export/ token 轮换不变） */
+  post_key?: string;
+  /** 持久化绑定的内部发布任务 ID（wx_channels_publish_jobs.id） */
+  linked_job_id?: number | null;
+  /** 持久化绑定的游戏 key */
+  linked_game_key?: string;
+  /** 持久化绑定的母片 creative_id */
+  linked_creative_id?: string;
+  /** 首次在平台观测到的时间戳 */
+  first_seen_at?: number;
+  /** 最近一次在平台观测到的时间戳 */
+  last_seen_at?: number;
+  /** 连续全量翻页扫描均未观测到的次数（>=2 才判定疑似平台下架/删除） */
+  missed_full_sync_count?: number;
+}
+
+export interface WxChannelsJobCachedMetrics {
+  feed_id: string;
+  post_key: string;
+  status_label: string;
+  play_count: number;
+  like_count: number;
+  comment_count: number;
+  forward_count: number;
+  fav_count: number;
+  synced_at: number;
 }
 
 export interface WxChannelsAccountRecord {
@@ -871,6 +897,12 @@ export interface WxChannelsPublishJobRecord {
   qr_image_data_url: string;
   result_screenshot_data_url: string;
   published_feed_id: string;
+  /** 持久化绑定的作品台账稳定主键（social_published_posts.post_key） */
+  verified_post_key?: string;
+  /** 最近一次经平台作品库实证确认存在的时间戳（防翻页/短暂同步失败误报未发） */
+  last_verified_on_platform_at?: number | null;
+  /** 持久化的最新真实表现快照（即使作品翻到第 2/3 页也能稳定保留播放与互动数据） */
+  cached_metrics?: WxChannelsJobCachedMetrics | null;
   mount_status: string;
   error_message: string;
   reviewed_by: string;

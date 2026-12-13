@@ -884,6 +884,43 @@ async function scrapePlatformAccountStats(platform, page) {
     fans_count: 0,
     feeds_count: 0,
     recent_posts: [],
+    sync_is_complete: false,
+  };
+
+  const scrollAndAdvanceManageList = async (p) => {
+    return p
+      .evaluate(() => {
+        let clicked = false;
+        // 1) 优先点击「加载更多 / 下一页」或分页器的下一跳按钮（小红书/抖音/快手通用）
+        const btns = [...document.querySelectorAll('button, a, div[role="button"], li, span')];
+        for (const el of btns) {
+          const txt = (el.textContent || '').replace(/\s+/g, '').trim();
+          const cls = String(el.className || '');
+          const r = el.getBoundingClientRect();
+          if (r.width < 12 || r.height < 12 || r.width > 360 || r.height > 72) continue;
+          const isDisabled =
+            el.hasAttribute('disabled') ||
+            el.getAttribute('aria-disabled') === 'true' ||
+            /disabled/i.test(cls);
+          if (isDisabled) continue;
+          if (/^(加载更多|查看更多|下一页)$/.test(txt) || (/next/i.test(cls) && /page|pagination|pager/i.test(cls))) {
+            el.click();
+            clicked = true;
+            break;
+          }
+        }
+        // 2) 同时把 window 与所有可滚动主列表容器滚动到底部，触发无限滚动下一页请求
+        window.scrollTo(0, document.documentElement.scrollHeight || document.body.scrollHeight || 99999);
+        const allEls = document.querySelectorAll('div, main, section');
+        for (const el of allEls) {
+          const st = window.getComputedStyle(el);
+          if ((st.overflowY === 'auto' || st.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 80) {
+            el.scrollTop = el.scrollHeight;
+          }
+        }
+        return clicked;
+      })
+      .catch(() => false);
   };
 
   try {
@@ -891,7 +928,7 @@ async function scrapePlatformAccountStats(platform, page) {
       await page.goto(SOCIAL_PLATFORMS.bilibili.homeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
       await sleep(2500);
       const data = await page.evaluate(async () => {
-        const out = { nickname: '', uid: '', avatar: '', fans: 0, feeds: 0, posts: [] };
+        const out = { nickname: '', uid: '', avatar: '', fans: 0, feeds: 0, posts: [], isComplete: false };
         try {
           const nav = await fetch('https://api.bilibili.com/x/web-interface/nav', { credentials: 'include' }).then((r) => r.json());
           if (nav?.code === 0 && nav.data) {
@@ -907,14 +944,27 @@ async function scrapePlatformAccountStats(platform, page) {
           }
         } catch {}
         try {
-          const arc = await fetch('https://member.bilibili.com/x/web/archives?status=is_pubing,pubed,not_pubed&pn=1&ps=20', { credentials: 'include' }).then((r) => r.json());
-          if (arc?.code === 0 && arc.data) {
-            out.feeds = Number(arc.data.page?.count || (arc.data.arc_audits || []).length || 0);
-            for (const item of (arc.data.arc_audits || []).slice(0, 20)) {
+          const seen = new Set();
+          const pageSize = 30;
+          let totalCount = 0;
+          let fetchedOk = false;
+          for (let pn = 1; pn <= 4; pn += 1) {
+            const arc = await fetch(
+              `https://member.bilibili.com/x/web/archives?status=is_pubing,pubed,not_pubed&pn=${pn}&ps=${pageSize}`,
+              { credentials: 'include' },
+            ).then((r) => r.json());
+            if (arc?.code !== 0 || !arc.data) break;
+            fetchedOk = true;
+            const list = arc.data.arc_audits || [];
+            totalCount = Math.max(totalCount, Number(arc.data.page?.count || list.length || 0));
+            for (const item of list) {
               const a = item.Archive || {};
               const s = item.stat || {};
+              const fid = String(a.bvid || a.aid || '');
+              if (fid && seen.has(fid)) continue;
+              if (fid) seen.add(fid);
               out.posts.push({
-                feed_id: String(a.bvid || a.aid || ''),
+                feed_id: fid,
                 title: String(a.title || ''),
                 description: String(a.desc || ''),
                 create_time: Number(a.ptime || a.ctime || 0) * 1000,
@@ -927,6 +977,14 @@ async function scrapePlatformAccountStats(platform, page) {
                 cover_url: String(a.cover || ''),
               });
             }
+            if (list.length < pageSize || (totalCount > 0 && out.posts.length >= totalCount)) {
+              out.isComplete = true;
+              break;
+            }
+          }
+          out.feeds = Math.max(totalCount, out.posts.length);
+          if (fetchedOk && totalCount === 0 && out.posts.length === 0) {
+            out.isComplete = true;
           }
         } catch {}
         return out;
@@ -937,6 +995,7 @@ async function scrapePlatformAccountStats(platform, page) {
       stats.fans_count = data.fans || 0;
       stats.feeds_count = data.feeds || 0;
       stats.recent_posts = data.posts || [];
+      stats.sync_is_complete = Boolean(data.isComplete);
       return stats;
     }
 
@@ -963,16 +1022,21 @@ async function scrapePlatformAccountStats(platform, page) {
         };
       });
 
-      // 2) 进入内容管理页，拦截官方 /janus/douyin/creator/pc/work_list 抓取每条作品真实播放/点赞/评论/分享/收藏
-      let workListJson = null;
+      // 2) 进入内容管理页，拦截多页 /janus/douyin/creator/pc/work_list 累收全量作品（防翻页丢失旧游作品）
+      const workMap = new Map();
+      let dyTotalCount = 0;
+      let dyHasMore = null;
       const onWorkList = async (res) => {
         const u = res.url();
         if (u.includes('/janus/douyin/creator/pc/work_list') && res.status() === 200) {
           try {
             const j = await res.json();
             const arr = j?.aweme_list || j?.items || [];
-            if (!workListJson || arr.length >= (workListJson.aweme_list || workListJson.items || []).length) {
-              workListJson = j;
+            if (Number(j?.total || 0) > dyTotalCount) dyTotalCount = Number(j.total);
+            if (j && 'has_more' in j) dyHasMore = Boolean(j.has_more);
+            for (const it of arr) {
+              const id = String(it.aweme_id || it.item_id || '').trim();
+              if (id) workMap.set(id, it);
             }
           } catch {}
         }
@@ -980,14 +1044,27 @@ async function scrapePlatformAccountStats(platform, page) {
       page.on('response', onWorkList);
       try {
         await page.goto(SOCIAL_PLATFORMS.douyin.manageUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
-        await sleep(3800);
+        await sleep(3600);
+        let staleScrolls = 0;
+        for (let step = 0; step < 5 && workMap.size < 100; step += 1) {
+          if (dyHasMore === false || (dyTotalCount > 0 && workMap.size >= dyTotalCount)) break;
+          const before = workMap.size;
+          await scrollAndAdvanceManageList(page);
+          await sleep(1900);
+          if (workMap.size === before) {
+            staleScrolls += 1;
+            if (staleScrolls >= 2) break;
+          } else {
+            staleScrolls = 0;
+          }
+        }
       } finally {
         page.off('response', onWorkList);
       }
 
-      const rawItems = workListJson?.aweme_list || workListJson?.items || [];
+      const rawItems = Array.from(workMap.values());
       const posts = [];
-      for (const it of rawItems.slice(0, 20)) {
+      for (const it of rawItems.slice(0, 100)) {
         const st = it.statistics || {};
         const desc = String(it.desc || '').trim();
         const title = String(it.item_title || '').trim() || desc.split(/\r?\n/)[0].slice(0, 48);
@@ -1018,8 +1095,10 @@ async function scrapePlatformAccountStats(platform, page) {
 
       stats.nickname = homeData.nickname || '抖音创作者';
       stats.fans_count = homeData.fans || 0;
-      stats.feeds_count = Math.max(homeData.feeds || 0, Number(workListJson?.total || 0), posts.length);
+      stats.feeds_count = Math.max(homeData.feeds || 0, dyTotalCount, posts.length);
       stats.recent_posts = posts;
+      stats.sync_is_complete =
+        posts.length > 0 && (dyHasMore === false || (dyTotalCount > 0 && posts.length >= dyTotalCount));
       return stats;
     }
 
@@ -1044,9 +1123,11 @@ async function scrapePlatformAccountStats(platform, page) {
         };
       });
 
-      // 2) 进入笔记管理页，拦截官方 /api/galaxy/user/info 与 /api/galaxy/v2/creator/note/user/posted 抓取每篇真实数据
+      // 2) 进入笔记管理页，自动滚动/翻页累收全部 /api/galaxy/v2/creator/note/user/posted 分页（小红书每页仅 10 篇！）
       let userInfoJson = null;
-      let notesJson = null;
+      const xhsNoteMap = new Map();
+      let xhsNextPageCursor = null;
+      let xhsSawResponse = false;
       const onXhsResp = async (res) => {
         const u = res.url();
         if (res.status() !== 200 || !u.includes('creator.xiaohongshu.com')) return;
@@ -1057,8 +1138,15 @@ async function scrapePlatformAccountStats(platform, page) {
         } else if (u.includes('/api/galaxy/v2/creator/note/user/posted')) {
           try {
             const j = await res.json();
-            if (Array.isArray(j?.data?.notes) && (!notesJson || j.data.notes.length >= (notesJson?.data?.notes?.length || 0))) {
-              notesJson = j;
+            if (Array.isArray(j?.data?.notes)) {
+              xhsSawResponse = true;
+              if (j.data.page !== undefined && j.data.page !== null) {
+                xhsNextPageCursor = Number(j.data.page);
+              }
+              for (const n of j.data.notes) {
+                const nid = String(n?.id || '').trim();
+                if (nid) xhsNoteMap.set(nid, n);
+              }
             }
           } catch {}
         }
@@ -1066,15 +1154,28 @@ async function scrapePlatformAccountStats(platform, page) {
       page.on('response', onXhsResp);
       try {
         await page.goto(SOCIAL_PLATFORMS.xiaohongshu.manageUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
-        await sleep(3800);
+        await sleep(3600);
+        let stalePages = 0;
+        for (let step = 0; step < 8 && xhsNoteMap.size < 120; step += 1) {
+          if (xhsNextPageCursor === -1) break;
+          const before = xhsNoteMap.size;
+          await scrollAndAdvanceManageList(page);
+          await sleep(2200);
+          if (xhsNoteMap.size === before) {
+            stalePages += 1;
+            if (stalePages >= 2) break;
+          } else {
+            stalePages = 0;
+          }
+        }
       } finally {
         page.off('response', onXhsResp);
       }
 
       const uData = userInfoJson?.data || {};
-      const rawNotes = Array.isArray(notesJson?.data?.notes) ? notesJson.data.notes : [];
+      const rawNotes = Array.from(xhsNoteMap.values());
       const posts = [];
-      for (const n of rawNotes.slice(0, 20)) {
+      for (const n of rawNotes.slice(0, 120)) {
         const vt = Number(n.visible_time || 0);
         const parsedTime = vt > 0 ? (vt > 1e12 ? vt : vt * 1000) : Date.parse(String(n.time || '').replace(' ', 'T')) || 0;
         const permMsg = String(n.permission_msg || '').trim();
@@ -1100,6 +1201,7 @@ async function scrapePlatformAccountStats(platform, page) {
       stats.fans_count = homeData.fans || 0;
       stats.feeds_count = Math.max(homeData.feeds || 0, posts.length);
       stats.recent_posts = posts;
+      stats.sync_is_complete = Boolean(xhsSawResponse && xhsNextPageCursor === -1);
       return stats;
     }
 
@@ -1107,7 +1209,8 @@ async function scrapePlatformAccountStats(platform, page) {
       let ksAccountJson = null;
       let ksCoreUser = null;
       let ksHomeInfo = null;
-      let ksWorksList = [];
+      const ksWorkMap = new Map();
+      let ksHasMore = null;
       const onKsResp = async (res) => {
         const u = res.url();
         if (res.status() !== 200) return;
@@ -1124,8 +1227,14 @@ async function scrapePlatformAccountStats(platform, page) {
           } else if (/\/rest\/cp\/works\/.*\/photo\/list/i.test(u)) {
             const j = await res.json();
             const arr = j?.data?.list || j?.data?.works || j?.list || [];
-            if (Array.isArray(arr) && arr.length >= ksWorksList.length) {
-              ksWorksList = arr;
+            if (j?.data && 'pcursor' in j.data) {
+              ksHasMore = String(j.data.pcursor || '') !== 'no_more' && String(j.data.pcursor || '') !== '';
+            }
+            if (Array.isArray(arr)) {
+              for (const it of arr) {
+                const pid = String(it.photoId || it.workId || it.id || '').trim();
+                if (pid) ksWorkMap.set(pid, it);
+              }
             }
           }
         } catch {}
@@ -1170,25 +1279,40 @@ async function scrapePlatformAccountStats(platform, page) {
 
         await page.goto(SOCIAL_PLATFORMS.kuaishou.manageUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
         await sleep(3600);
+        let staleScrolls = 0;
+        for (let step = 0; step < 5 && ksWorkMap.size < 100; step += 1) {
+          if (ksHasMore === false) break;
+          const before = ksWorkMap.size;
+          await scrollAndAdvanceManageList(page);
+          await sleep(1900);
+          if (ksWorkMap.size === before) {
+            staleScrolls += 1;
+            if (staleScrolls >= 2) break;
+          } else {
+            staleScrolls = 0;
+          }
+        }
 
         const acct = ksAccountJson?.data || ksAccountJson?.userInfo || {};
-        const posts = ksWorksList.slice(0, 20).map((it) => {
-          const ct = Number(it.uploadTime || it.createTime || it.publishTime || it.timestamp || 0);
-          const caption = String(it.caption || it.title || it.workTitle || '').trim();
-          return {
-            feed_id: String(it.photoId || it.workId || it.id || ''),
-            title: caption.split(/\r?\n/)[0].slice(0, 60),
-            description: caption,
-            create_time: ct > 0 ? (ct > 1e12 ? ct : ct * 1000) : 0,
-            status_label: String(it.statusDesc || it.statusText || (it.isDraft ? '草稿' : '已发布')),
-            play_count: Number(it.playCount || it.viewCount || it.stat?.playCount || 0),
-            like_count: Number(it.likeCount || it.stat?.likeCount || 0),
-            comment_count: Number(it.commentCount || it.stat?.commentCount || 0),
-            forward_count: Number(it.shareCount || it.forwardCount || it.stat?.shareCount || 0),
-            fav_count: Number(it.collectCount || it.stat?.collectCount || 0),
-            cover_url: String(it.publishCoverUrl || it.coverUrl || it.cover || ''),
-          };
-        });
+        const posts = Array.from(ksWorkMap.values())
+          .slice(0, 100)
+          .map((it) => {
+            const ct = Number(it.uploadTime || it.createTime || it.publishTime || it.timestamp || 0);
+            const caption = String(it.caption || it.title || it.workTitle || '').trim();
+            return {
+              feed_id: String(it.photoId || it.workId || it.id || ''),
+              title: caption.split(/\r?\n/)[0].slice(0, 60),
+              description: caption,
+              create_time: ct > 0 ? (ct > 1e12 ? ct : ct * 1000) : 0,
+              status_label: String(it.statusDesc || it.statusText || (it.isDraft ? '草稿' : '已发布')),
+              play_count: Number(it.playCount || it.viewCount || it.stat?.playCount || 0),
+              like_count: Number(it.likeCount || it.stat?.likeCount || 0),
+              comment_count: Number(it.commentCount || it.stat?.commentCount || 0),
+              forward_count: Number(it.shareCount || it.forwardCount || it.stat?.shareCount || 0),
+              fav_count: Number(it.collectCount || it.stat?.collectCount || 0),
+              cover_url: String(it.publishCoverUrl || it.coverUrl || it.cover || ''),
+            };
+          });
 
         stats.nickname = String(
           ksCoreUser?.userName || ksHomeInfo?.userName || acct.userName || acct.nickName || homeData.nickname || '快手创作者',
@@ -1198,6 +1322,7 @@ async function scrapePlatformAccountStats(platform, page) {
         stats.fans_count = Number(ksCoreUser?.fansNum ?? ksHomeInfo?.fansCnt ?? acct.fansCount ?? homeData.fans ?? 0);
         stats.feeds_count = Math.max(Number(acct.workCount || homeData.feeds || 0), posts.length);
         stats.recent_posts = posts;
+        stats.sync_is_complete = posts.length > 0 && ksHasMore === false;
       } finally {
         page.off('response', onKsResp);
       }
@@ -1449,7 +1574,13 @@ export async function runSocialAccountJob(browser, job, helpers) {
       await helpers.reportProgress({ status: 'running', step_text: `正在核验${meta.label}服务端登录态并拉取播放数据…` });
       await page.goto(meta.homeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
       await sleep(3000);
-      const chk = await checkPlatformLoggedIn(platform, page, context);
+      let chk = await checkPlatformLoggedIn(platform, page, context);
+      if (!chk.loggedIn && !/\/login|passport\./i.test(String(chk.url || ''))) {
+        await sleep(3000);
+        await page.goto(meta.homeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
+        await sleep(3000);
+        chk = await checkPlatformLoggedIn(platform, page, context);
+      }
       if (!chk.loggedIn) {
         const reason = chk.reason || `${meta.label}会话已过期，请点击「扫码绑定」续期`;
         await helpers.pushAccountSync({
@@ -1485,6 +1616,7 @@ export async function runSocialAccountJob(browser, job, helpers) {
         session_alive: true,
         cookie_ttl_summary: ttl.summary,
         recent_posts: stats.recent_posts,
+        sync_is_complete: Boolean(stats.sync_is_complete),
         last_error: '',
       });
       const shot = await screenshotDataUrl(page);
@@ -3178,9 +3310,9 @@ export async function runSocialPublishJob(browser, job, helpers) {
                 platform: 'douyin',
                 account_key: accountKey,
                 nickname: saved.nickname || '抖音创作者',
-                feeds_count: freshPosts.length,
                 session_alive: true,
                 recent_posts: freshPosts,
+                sync_is_complete: false,
               })
               .catch(() => {});
           }
@@ -3495,9 +3627,9 @@ export async function runSocialPublishJob(browser, job, helpers) {
                   platform: 'kuaishou',
                   account_key: accountKey,
                   nickname: saved.nickname || '快手创作者',
-                  feeds_count: freshPosts.length,
                   session_alive: true,
                   recent_posts: freshPosts,
+                  sync_is_complete: false,
                 })
                 .catch(() => {});
             }
@@ -3741,9 +3873,9 @@ export async function runSocialPublishJob(browser, job, helpers) {
                   platform: 'xiaohongshu',
                   account_key: accountKey,
                   nickname: saved?.nickname || '小红书创作号',
-                  feeds_count: freshPosts.length,
                   session_alive: true,
                   recent_posts: freshPosts,
+                  sync_is_complete: false,
                 })
                 .catch(() => {});
             }
@@ -4252,9 +4384,10 @@ export async function runSocialPublishJob(browser, job, helpers) {
                   platform: 'bilibili',
                   account_key: accountKey,
                   nickname: saved?.nickname || 'B 站 UP 主',
-                  feeds_count: Number(arch?.data?.page?.count || freshPosts.length),
+                  feeds_count: Number(arch?.data?.page?.count || 0) || undefined,
                   session_alive: true,
                   recent_posts: freshPosts,
+                  sync_is_complete: false,
                 })
                 .catch(() => {});
             }
@@ -4992,7 +5125,13 @@ export async function pollSavedSocialSessions(browser, { pushAccountSync, isLane
     try {
       await page.goto(meta.homeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
       await sleep(3000);
-      const chk = await checkPlatformLoggedIn(s.platform, page, context);
+      let chk = await checkPlatformLoggedIn(s.platform, page, context);
+      if (!chk.loggedIn && !/\/login|passport\./i.test(String(chk.url || ''))) {
+        await sleep(3000);
+        await page.goto(meta.homeUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
+        await sleep(3000);
+        chk = await checkPlatformLoggedIn(s.platform, page, context);
+      }
       if (!chk.loggedIn) {
         const reason = chk.reason || `${meta.label}会话已过期，请在经分点击「扫码绑定」续期`;
         console.warn(`[social-poll] ⚠️ ${meta.label}(${s.accountKey}) 真鉴权离线：${reason}`);
@@ -5024,10 +5163,11 @@ export async function pollSavedSocialSessions(browser, { pushAccountSync, isLane
         session_alive: true,
         cookie_ttl_summary: ttl.summary,
         recent_posts: stats.recent_posts,
+        sync_is_complete: Boolean(stats.sync_is_complete),
         last_error: '',
       });
       console.log(
-        `[social-poll] ✅ ${meta.label}(${stats.nickname || s.accountKey}) 保活成功 | 粉丝=${stats.fans_count} 作品=${stats.feeds_count} 近期同步=${(stats.recent_posts || []).length}条 | ${ttl.summary}`,
+        `[social-poll] ✅ ${meta.label}(${stats.nickname || s.accountKey}) 保活成功 | 粉丝=${stats.fans_count} 作品=${stats.feeds_count} 近期同步=${(stats.recent_posts || []).length}条(full=${Boolean(stats.sync_is_complete)}) | ${ttl.summary}`,
       );
       results.push({ platform: s.platform, accountKey: s.accountKey, alive: true, stats });
     } catch (err) {

@@ -262,13 +262,291 @@ export function resolveContentDirection(piece: Pick<ContentPieceLike, 'hook_type
   return { key: 'GENERAL', ...DIRECTION_CATALOG.GENERAL };
 }
 
-function normalizeMatchText(raw: string): string {
+export function normalizePostMatchText(raw: string): string {
   return String(raw || '')
     .toLowerCase()
     .replace(/#[^\s#]+/g, ' ')
     .replace(/【[^】]*】/g, ' ')
     .replace(/[^\p{L}\p{N}]+/gu, '')
     .trim();
+}
+
+function normalizeMatchText(raw: string): string {
+  return normalizePostMatchText(raw);
+}
+
+/**
+ * 为各平台已发作品生成跨同步、跨翻页、跨微信加密 token 轮换稳定不变的台账主键：
+ * - 小红书 / 抖音 / B 站 / 快手拥有永久不变的原生 ID -> `id:<feed_id>`；
+ * - 微信视频号的 `export/UzFf...` 属于会话级动态密文 ID -> 改用 `wx:<规范化标题>:<发布分钟戳>` 稳定指纹。
+ */
+export function buildStablePostKey(
+  platform: PublisherPlatform | string,
+  post: Pick<WxChannelsPostSummary, 'feed_id' | 'title' | 'description' | 'create_time' | 'post_key'>,
+): string {
+  const existing = String(post.post_key || '').trim();
+  if (existing) return existing.slice(0, 160);
+  const plat = String(platform || 'wx_channels').trim().toLowerCase();
+  const feedId = String(post.feed_id || '').trim();
+  const isVolatileWxToken = plat === 'wx_channels' && feedId.startsWith('export/');
+  if (feedId && !isVolatileWxToken) {
+    return `id:${feedId}`.slice(0, 160);
+  }
+  const norm = normalizePostMatchText(post.title || post.description || '').slice(0, 48);
+  const tsMs = Number(post.create_time || 0);
+  const minBucket = tsMs > 0 ? Math.floor(tsMs / 60_000) : 0;
+  if (norm) {
+    return `${plat === 'wx_channels' ? 'wx' : plat}:${norm}:${minBucket}`.slice(0, 160);
+  }
+  if (feedId) {
+    return `id:${feedId}`.slice(0, 160);
+  }
+  return `${plat}:anon:${minBucket}`.slice(0, 160);
+}
+
+export function isStablePlatformFeedId(platform: PublisherPlatform | string, feedId: string): boolean {
+  const clean = String(feedId || '').trim();
+  if (!clean) return false;
+  if (String(platform || '').trim().toLowerCase() === 'wx_channels' && clean.startsWith('export/')) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 纯函数：将单次平台抓取的作品快照非破坏性合并进既有持久台账。
+ * 核心不变量（从架构层杜绝数据丢失与假阳性）：
+ *   1. 永不因为翻页只拉第 1 页（如小红书 10 条/页）或单次抓取异常返回 [] 而抹除既有历史作品；
+ *   2. 播放量（play_count）采用单调高水位保护，单次平台接口抖动返回 0 绝不覆盖历史真实播放；
+ *   3. 仅当 runner 明确声明 `syncIsComplete=true`（已翻到最后一页）且旧作品时间在扫描范围内仍未出现时，
+ *      才将 `missed_full_sync_count` 加 1，仍保留记录不物理删除。
+ */
+export function mergeAccountPostSnapshots(
+  existingPosts: WxChannelsPostSummary[],
+  incomingPosts: WxChannelsPostSummary[],
+  opts: {
+    platform: PublisherPlatform | string;
+    now: number;
+    syncIsComplete?: boolean;
+    maxRetained?: number;
+  },
+): { merged: WxChannelsPostSummary[]; seenKeys: Set<string>; missedKeys: Set<string> } {
+  const { platform, now, syncIsComplete = false, maxRetained = 300 } = opts;
+  const map = new Map<string, WxChannelsPostSummary>();
+
+  for (const prev of existingPosts || []) {
+    if (!prev) continue;
+    const key = buildStablePostKey(platform, prev);
+    map.set(key, {
+      ...prev,
+      post_key: key,
+      first_seen_at: Number(prev.first_seen_at || prev.last_seen_at || prev.create_time || now),
+      last_seen_at: Number(prev.last_seen_at || prev.create_time || now),
+      missed_full_sync_count: Math.max(0, Number(prev.missed_full_sync_count || 0)),
+    });
+  }
+
+  const seenKeys = new Set<string>();
+  for (const inc of incomingPosts || []) {
+    if (!inc) continue;
+    const key = buildStablePostKey(platform, inc);
+    seenKeys.add(key);
+    const prev = map.get(key);
+    const incPlay = Math.max(0, Math.round(Number(inc.play_count || 0)));
+    const incLike = Math.max(0, Math.round(Number(inc.like_count || 0)));
+    const incComment = Math.max(0, Math.round(Number(inc.comment_count || 0)));
+    const incForward = Math.max(0, Math.round(Number(inc.forward_count || 0)));
+    const incFav = Math.max(0, Math.round(Number(inc.fav_count || 0)));
+    const incHasSignal = incPlay > 0 || incLike > 0 || incComment > 0 || incForward > 0 || incFav > 0;
+
+    if (!prev) {
+      map.set(key, {
+        feed_id: String(inc.feed_id || '').trim(),
+        title: String(inc.title || '').trim(),
+        description: String(inc.description || '').trim(),
+        create_time: Math.max(0, Number(inc.create_time || 0)),
+        status_label: String(inc.status_label || '').trim(),
+        play_count: incPlay,
+        like_count: incLike,
+        comment_count: incComment,
+        forward_count: incForward,
+        fav_count: incFav,
+        cover_url: String(inc.cover_url || '').trim(),
+        post_key: key,
+        linked_job_id: inc.linked_job_id ?? null,
+        linked_game_key: inc.linked_game_key || '',
+        linked_creative_id: inc.linked_creative_id || '',
+        first_seen_at: now,
+        last_seen_at: now,
+        missed_full_sync_count: 0,
+      });
+    } else {
+      const prevPlay = Math.max(0, Number(prev.play_count || 0));
+      const keepPrevEngagement = !incHasSignal && prevPlay > 0;
+      map.set(key, {
+        ...prev,
+        post_key: key,
+        feed_id: String(inc.feed_id || '').trim() || prev.feed_id,
+        title: String(inc.title || '').trim() || prev.title,
+        description: String(inc.description || '').trim() || prev.description,
+        create_time: Number(inc.create_time || 0) > 0 ? Number(inc.create_time) : prev.create_time,
+        status_label: String(inc.status_label || '').trim() || prev.status_label,
+        cover_url: String(inc.cover_url || '').trim() || prev.cover_url,
+        play_count: Math.max(prevPlay, incPlay),
+        like_count: keepPrevEngagement ? prev.like_count : incLike,
+        comment_count: keepPrevEngagement ? prev.comment_count : incComment,
+        forward_count: keepPrevEngagement ? prev.forward_count : incForward,
+        fav_count: keepPrevEngagement ? prev.fav_count : incFav,
+        first_seen_at: Number(prev.first_seen_at || now),
+        last_seen_at: now,
+        missed_full_sync_count: 0,
+      });
+    }
+  }
+
+  const missedKeys = new Set<string>();
+  if (syncIsComplete) {
+    for (const [key, item] of map.entries()) {
+      if (seenKeys.has(key)) continue;
+      // 刚发布 5 分钟内的作品允许平台索引延迟，不计为失踪
+      const ageRef = Math.max(Number(item.first_seen_at || 0), Number(item.create_time || 0));
+      if (ageRef > 0 && now - ageRef < 5 * 60_000) continue;
+      const nextMissed = Math.max(0, Number(item.missed_full_sync_count || 0)) + 1;
+      map.set(key, { ...item, missed_full_sync_count: nextMissed });
+      missedKeys.add(key);
+    }
+  }
+
+  const merged = Array.from(map.values())
+    .sort((a, b) => {
+      const ctDiff = Number(b.create_time || 0) - Number(a.create_time || 0);
+      if (ctDiff !== 0) return ctDiff;
+      return Number(b.last_seen_at || 0) - Number(a.last_seen_at || 0);
+    })
+    .slice(0, Math.max(30, maxRetained));
+
+  return { merged, seenKeys, missedKeys };
+}
+
+export interface ReconciledJobPostBinding {
+  job_id: number;
+  game_key: string;
+  creative_id: string;
+  post_key: string;
+  feed_id: string;
+  confidence: PiecePlatformPerf['match_confidence'];
+  post: WxChannelsPostSummary;
+}
+
+/**
+ * 纯函数：服务端将持久作品台账与已发布任务单做确定性 1 对 1 持久化绑定。
+ * 1) 先锁定已存在持久化关联（linked_job_id / verified_post_key）的配对，绝不被跨游戏/同标题新单劫持；
+ * 2) 再对未绑定的 succeeded 任务单按 scoreJobPostMatch 贪心最优 1 对 1 绑定；
+ * 3) 输出所有应写回 MySQL 的持久化关联与指标缓存。
+ */
+export function reconcileAccountPostsWithJobsPure(
+  posts: WxChannelsPostSummary[],
+  jobs: WxChannelsPublishJobRecord[],
+  platform: PublisherPlatform | string,
+): ReconciledJobPostBinding[] {
+  const succeededJobs = (jobs || [])
+    .filter((j) => j.action === 'publish_video' && (j.status === 'succeeded' || Boolean(j.published_feed_id)))
+    .sort((a, b) => b.id - a.id);
+  if (!succeededJobs.length || !posts.length) return [];
+
+  const postByKey = new Map<string, WxChannelsPostSummary>();
+  for (const p of posts) {
+    const k = buildStablePostKey(platform, p);
+    postByKey.set(k, { ...p, post_key: k });
+  }
+
+  const bindings: ReconciledJobPostBinding[] = [];
+  const usedJobIds = new Set<number>();
+  const usedPostKeys = new Set<string>();
+
+  // Pass 1: Honor existing durable bindings (linked_job_id or job.verified_post_key)
+  for (const job of succeededJobs) {
+    let lockedPost: WxChannelsPostSummary | undefined;
+    if (job.verified_post_key && postByKey.has(job.verified_post_key) && !usedPostKeys.has(job.verified_post_key)) {
+      lockedPost = postByKey.get(job.verified_post_key);
+    }
+    if (!lockedPost) {
+      for (const [k, p] of postByKey.entries()) {
+        if (!usedPostKeys.has(k) && p.linked_job_id && Number(p.linked_job_id) === job.id) {
+          lockedPost = p;
+          break;
+        }
+      }
+    }
+    if (lockedPost && lockedPost.post_key) {
+      usedJobIds.add(job.id);
+      usedPostKeys.add(lockedPost.post_key);
+      bindings.push({
+        job_id: job.id,
+        game_key: job.game_key,
+        creative_id: job.creative_id,
+        post_key: lockedPost.post_key,
+        feed_id: lockedPost.feed_id || job.published_feed_id || '',
+        confidence: 'exact_id',
+        post: lockedPost,
+      });
+    }
+  }
+
+  // Pass 2: Optimal 1-to-1 match for remaining unbound jobs and unbound posts
+  const candidates: Array<{
+    job: WxChannelsPublishJobRecord;
+    post: WxChannelsPostSummary;
+    postKey: string;
+    score: number;
+    confidence: PiecePlatformPerf['match_confidence'];
+  }> = [];
+
+  for (const job of succeededJobs) {
+    if (usedJobIds.has(job.id)) continue;
+    const pseudoPiece: ContentPieceLike = {
+      piece_key: job.creative_id || `job_${job.id}`,
+      creative_id: job.creative_id || '',
+      title: job.short_title || '',
+      summary: job.description || '',
+      hook_type: '',
+      media_type: job.media_type || 'video',
+      creative_status: 'fresh',
+      applicable_platforms: [job.platform],
+      jobs_by_platform: { [job.platform]: job },
+    };
+    for (const [postKey, post] of postByKey.entries()) {
+      if (usedPostKeys.has(postKey)) continue;
+      // Do not steal a post explicitly bound to another job
+      if (post.linked_job_id && Number(post.linked_job_id) !== job.id) continue;
+      const m = scoreJobPostMatch(job, pseudoPiece, post);
+      if (m.score >= 120 || m.confidence === 'exact_id' || m.confidence === 'title' || m.confidence === 'gift_code') {
+        candidates.push({ job, post, postKey, score: m.score, confidence: m.confidence });
+      }
+    }
+  }
+
+  candidates.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return b.job.id - a.job.id;
+  });
+
+  for (const c of candidates) {
+    if (usedJobIds.has(c.job.id) || usedPostKeys.has(c.postKey)) continue;
+    usedJobIds.add(c.job.id);
+    usedPostKeys.add(c.postKey);
+    bindings.push({
+      job_id: c.job.id,
+      game_key: c.job.game_key,
+      creative_id: c.job.creative_id,
+      post_key: c.postKey,
+      feed_id: c.post.feed_id || c.job.published_feed_id || '',
+      confidence: c.confidence,
+      post: c.post,
+    });
+  }
+
+  return bindings;
 }
 
 function buildBigrams(norm: string): Set<string> {
@@ -301,6 +579,22 @@ export function scoreJobPostMatch(
   piece: ContentPieceLike,
   post: WxChannelsPostSummary,
 ): { score: number; confidence: PiecePlatformPerf['match_confidence'] } {
+  // 0) Durable explicit binding in MySQL ledger (highest authority, immune to pagination & token rotation)
+  if (post.linked_job_id && Number(post.linked_job_id) === job.id) {
+    return { score: 1200, confidence: 'exact_id' };
+  }
+  if (job.verified_post_key && post.post_key && job.verified_post_key === post.post_key) {
+    return { score: 1200, confidence: 'exact_id' };
+  }
+  // Never steal a post explicitly bound to another job (unless same game + same creative_id duplicate)
+  if (
+    post.linked_job_id &&
+    Number(post.linked_job_id) !== job.id &&
+    (!post.linked_creative_id || post.linked_creative_id !== job.creative_id)
+  ) {
+    return { score: 0, confidence: 'none' };
+  }
+
   // 1) Exact feed_id match
   if (job.published_feed_id && post.feed_id && job.published_feed_id === post.feed_id) {
     return { score: 1000, confidence: 'exact_id' };
@@ -521,7 +815,26 @@ export function computeContentPipelineAnalytics(params: {
       const job = piece.jobs_by_platform[plat];
       const slotKey = `${piece.piece_key}::${plat}`;
       const matched = matchedBySlot.get(slotKey) || null;
-      const post = matched?.post || null;
+      const livePost = matched?.post || null;
+      // 持久化兜底：即使远端单页同步未返回超老历史作品，只要任务单持有持久化 cached_metrics 快照，绝不把已证实的播放/互动清零或误报「没发」
+      const fallbackCachedPost: WxChannelsPostSummary | null =
+        !livePost && job?.cached_metrics
+          ? {
+              feed_id: job.cached_metrics.feed_id || job.published_feed_id || '',
+              post_key: job.cached_metrics.post_key || job.verified_post_key || '',
+              title: job.short_title || piece.title,
+              description: job.description || '',
+              create_time: Number(job.finished_at || job.updated_at || 0),
+              status_label: job.cached_metrics.status_label || '已发布',
+              play_count: Number(job.cached_metrics.play_count || 0),
+              like_count: Number(job.cached_metrics.like_count || 0),
+              comment_count: Number(job.cached_metrics.comment_count || 0),
+              forward_count: Number(job.cached_metrics.forward_count || 0),
+              fav_count: Number(job.cached_metrics.fav_count || 0),
+              last_seen_at: Number(job.cached_metrics.synced_at || job.last_verified_on_platform_at || 0),
+            }
+          : null;
+      const post = livePost || fallbackCachedPost;
 
       if (job?.status === 'succeeded') {
         publishedCount += 1;
@@ -547,22 +860,32 @@ export function computeContentPipelineAnalytics(params: {
         if (ct <= 0) return minTs;
         return minTs === 0 ? ct : Math.min(minTs, ct);
       }, 0);
+      const reportedFeedsCount = Math.max(0, Number(platAccount?.feeds_count || 0));
+      // 严禁使用「platPosts.length < 20」伪启发式（小红书第1页仅10条，会导致所有第2页老视频全部误报未入库！）：
+      // 仅当账号确实 0 作品、或本次同步时间线确实覆盖到 jobFinishedAt 之前、或已同步条数达到账号总作品数时，才认为覆盖了该任务。
       const syncCoversJob =
         Boolean(platAccount?.session_alive) &&
         Number(platAccount?.last_synced_at || 0) > jobFinishedAt + 3 * 60_000 &&
-        (platPosts.length < 20 || (oldestSyncedPostTime > 0 && oldestSyncedPostTime <= jobFinishedAt));
+        ((platPosts.length === 0 && reportedFeedsCount === 0) ||
+          (oldestSyncedPostTime > 0 && oldestSyncedPostTime <= jobFinishedAt) ||
+          (reportedFeedsCount > 0 && platPosts.length >= reportedFeedsCount && oldestSyncedPostTime === 0));
+
+      const confirmedRemovedByFullSync = Number(livePost?.missed_full_sync_count || 0) >= 2;
+      const previouslyVerified = Boolean(job?.last_verified_on_platform_at) || Boolean(job?.cached_metrics);
 
       const missingOnPlatform = Boolean(
         job?.status === 'succeeded' &&
           job.publish_mode !== 'draft' &&
-          !post &&
-          jobFinishedAt > 0 &&
-          syncCoversJob,
+          (confirmedRemovedByFullSync || (!post && !previouslyVerified && jobFinishedAt > 0 && syncCoversJob)),
       );
 
       const warning =
         detectVisibilityWarning(post) ||
-        (missingOnPlatform ? '平台作品库未查到此片（疑似未发布成功或已被删除，建议重发）' : '');
+        (confirmedRemovedByFullSync
+          ? '连续多次全量同步未在平台作品库查到此片（可能已被平台下架或手动删除）'
+          : missingOnPlatform
+            ? '平台作品库未查到此片（疑似未发布成功或已被删除，建议重发）'
+            : '');
 
       if (hasMetrics) {
         trackedCount += 1;

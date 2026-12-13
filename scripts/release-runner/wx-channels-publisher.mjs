@@ -281,19 +281,38 @@ export async function probeChannelsAuthInPage(page) {
   };
 }
 
-export async function fetchChannelsRecentPostsInPage(page) {
-  const res = await fetchChannelsApiInPage(page, '/cgi-bin/mmfinderassistant-bin/post/post_list', {
-    pageSize: 20,
-    currentPage: 1,
-    onlyUnread: false,
-    userpageType: 3,
-    needAllCommentCount: true,
-    forMcn: false,
-  });
-  if (res?.json && Number(res.json.errCode ?? res.json.errcode ?? -1) === 0) {
-    return parseChannelsPostList(res.json);
+export async function fetchChannelsRecentPostsInPage(page, { maxPages = 5 } = {}) {
+  const all = [];
+  const seen = new Set();
+  const pageSize = 20;
+  let reachedEnd = false;
+  for (let currentPage = 1; currentPage <= Math.max(1, maxPages); currentPage += 1) {
+    const res = await fetchChannelsApiInPage(page, '/cgi-bin/mmfinderassistant-bin/post/post_list', {
+      pageSize,
+      currentPage,
+      onlyUnread: false,
+      userpageType: 3,
+      needAllCommentCount: true,
+      forMcn: false,
+    });
+    if (!res?.json || Number(res.json.errCode ?? res.json.errcode ?? -1) !== 0) {
+      break;
+    }
+    const batch = parseChannelsPostList(res.json);
+    for (const p of batch) {
+      const k = p.feed_id || `${p.title}::${p.create_time}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      all.push(p);
+    }
+    const continueFlag = res.json?.data?.continueFlag;
+    if (batch.length < pageSize || continueFlag === 0) {
+      reachedEnd = true;
+      break;
+    }
   }
-  return [];
+  Object.defineProperty(all, '__syncIsComplete', { value: reachedEnd, enumerable: false });
+  return all;
 }
 
 /**
@@ -1597,7 +1616,13 @@ export async function pollSavedWxChannelsSessions(browser, { pushAccountSync, is
       const page = await ctx.newPage();
       await page.goto(WX_CHANNELS_HOME_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 });
       await page.waitForTimeout(2000);
-      const auth = await probeChannelsAuthInPage(page);
+      let auth = await probeChannelsAuthInPage(page);
+      if (!auth.loggedIn && !page.url().includes('/login')) {
+        await page.waitForTimeout(3000);
+        await page.goto(WX_CHANNELS_HOME_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
+        await page.waitForTimeout(2500);
+        auth = await probeChannelsAuthInPage(page);
+      }
       if (auth.loggedIn) {
         const posts = await fetchChannelsRecentPostsInPage(page);
         const saved = await persistChannelsContextSession(ctx, key, auth, posts);
@@ -1606,13 +1631,14 @@ export async function pollSavedWxChannelsSessions(browser, { pushAccountSync, is
           finder_username: auth.finderUsername,
           avatar_url: auth.avatarUrl,
           fans_count: auth.fansCount,
-          feeds_count: auth.feedsCount,
+          feeds_count: Math.max(Number(auth.feedsCount || 0), posts.length),
           session_alive: true,
           cookie_ttl_summary: saved.cookieTtlSummary,
           recent_posts: posts,
+          sync_is_complete: Boolean(posts.__syncIsComplete),
         });
         console.log(
-          `[wx-channels-poll] ✅ ${auth.nickname}(${key}) 保活成功 | 粉丝=${auth.fansCount} 作品=${auth.feedsCount} 近期同步=${posts.length}条 | ${saved.cookieTtlSummary}`,
+          `[wx-channels-poll] ✅ ${auth.nickname}(${key}) 保活成功 | 粉丝=${auth.fansCount} 作品=${Math.max(Number(auth.feedsCount || 0), posts.length)} 近期同步=${posts.length}条(full=${Boolean(posts.__syncIsComplete)}) | ${saved.cookieTtlSummary}`,
         );
         results.push({ accountKey: key, alive: true, nickname: auth.nickname, posts: posts.length });
       } else {

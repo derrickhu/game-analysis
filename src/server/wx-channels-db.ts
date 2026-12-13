@@ -21,6 +21,14 @@ import { getMysqlPool, isMysqlMode } from './db';
 import { generateTier0PlatformCopy } from './publishing-copywriter';
 import { deletePromoCreative } from './publishing-db';
 import { getRunnerStatusSummary } from './release-runner';
+import {
+  ensureSocialPostLedgerTables,
+  loadDurableAccountPostsMap,
+  parseJobCachedMetrics,
+  reconcileSocialPostLedgerWithJobs,
+  recordPublishedJobReceipt,
+  upsertSocialPostsLedger,
+} from './social-post-ledger';
 
 const VALID_PLATFORMS = new Set<PublisherPlatform>(['wx_channels', 'douyin', 'kuaishou', 'xiaohongshu', 'bilibili']);
 const VALID_MEDIA_TYPES = new Set<PublisherMediaType>(['video', 'images']);
@@ -203,6 +211,7 @@ export async function ensureWxChannelsTables(): Promise<void> {
       'image_urls_json',
       'TEXT NULL AFTER video_url',
     );
+    await ensureSocialPostLedgerTables(pool);
     tablesReady = true;
   })().finally(() => {
     tablesPromise = null;
@@ -276,6 +285,10 @@ function mapJobRow(
     qr_image_data_url: omit ? '' : String(row.qr_image_data_url || ''),
     result_screenshot_data_url: omit ? '' : String(row.result_screenshot_data_url || ''),
     published_feed_id: String(row.published_feed_id || ''),
+    verified_post_key: String(row.verified_post_key || ''),
+    last_verified_on_platform_at:
+      row.last_verified_on_platform_at != null ? Number(row.last_verified_on_platform_at) : null,
+    cached_metrics: parseJobCachedMetrics(row.cached_metrics_json),
     mount_status: String(row.mount_status || ''),
     error_message: String(row.error_message || ''),
     reviewed_by: String(row.reviewed_by || ''),
@@ -310,7 +323,23 @@ export async function listWxChannelsAccounts(): Promise<WxChannelsAccountRecord[
   const [rows] = await pool.query<mysql.RowDataPacket[]>(
     `SELECT * FROM wx_channels_accounts ORDER BY updated_at DESC`,
   );
-  return rows.map((r) => mapAccountRow(r));
+  const accounts = rows.map((r) => mapAccountRow(r));
+  if (accounts.length === 0) return accounts;
+
+  const ledgerByAcct = await loadDurableAccountPostsMap(
+    pool,
+    accounts.map((a) => a.account_key),
+    300,
+  );
+  return accounts.map((acc) => {
+    const durable = ledgerByAcct.get(acc.account_key);
+    if (!durable || durable.length === 0) return acc;
+    return {
+      ...acc,
+      feeds_count: Math.max(acc.feeds_count, durable.length),
+      recent_posts: durable,
+    };
+  });
 }
 
 export interface UpsertWxChannelsAccountInput {
@@ -325,6 +354,8 @@ export interface UpsertWxChannelsAccountInput {
   runner_id?: string;
   cookie_ttl_summary?: string;
   recent_posts?: WxChannelsPostSummary[];
+  /** Runner 明确标记本次是否已完成全量翻页抓取（true 时才对缺席旧作计 missed_full_sync_count） */
+  sync_is_complete?: boolean;
   last_error?: string;
 }
 
@@ -337,9 +368,6 @@ export async function upsertWxChannelsAccountSync(
   const accountKey = cleanAccountKey(input.account_key || defaultAccountKeyForPlatform(platform));
   const now = Date.now();
   const alive = input.session_alive ? 1 : 0;
-  const recentPostsJson = Array.isArray(input.recent_posts)
-    ? JSON.stringify(input.recent_posts.slice(0, 30))
-    : null;
 
   const [existingRows] = await pool.query<mysql.RowDataPacket[]>(
     `SELECT * FROM wx_channels_accounts WHERE account_key = ? LIMIT 1`,
@@ -348,6 +376,24 @@ export async function upsertWxChannelsAccountSync(
   const prev = existingRows[0] ? mapAccountRow(existingRows[0]) : null;
   const resolvedPlatform = input.platform ? platform : (prev?.platform || platform);
 
+  // 非破坏性合并写入独立持久化作品台账（social_published_posts）并自动与发布任务单双向强绑定：
+  // 杜绝翻页截断（如小红书第 1 页仅 10 条）或偶发空同步 [] 抹掉历史已发作品！
+  const ledgerRes = await upsertSocialPostsLedger(pool, {
+    accountKey,
+    platform: resolvedPlatform,
+    incomingPosts: Array.isArray(input.recent_posts) ? input.recent_posts : [],
+    legacyPosts: prev?.recent_posts || [],
+    syncIsComplete: Boolean(input.sync_is_complete),
+    now,
+  });
+  const reconciled = await reconcileSocialPostLedgerWithJobs(pool, {
+    accountKey,
+    platform: resolvedPlatform,
+    now,
+    mapJobRow,
+  });
+  const hydratedPosts = reconciled.durablePosts.length > 0 ? reconciled.durablePosts : ledgerRes.durablePosts;
+
   const nickname = cleanStr(input.nickname, 128) || prev?.nickname || '';
   const finderUsername = cleanStr(input.finder_username, 128) || prev?.finder_username || '';
   const avatarUrl = cleanStr(input.avatar_url, 512) || prev?.avatar_url || '';
@@ -355,13 +401,16 @@ export async function upsertWxChannelsAccountSync(
     input.fans_count !== undefined && Number.isFinite(Number(input.fans_count))
       ? Math.max(0, Math.round(Number(input.fans_count)))
       : (prev?.fans_count ?? 0);
-  const feedsCount =
+  const incomingFeedsCount =
     input.feeds_count !== undefined && Number.isFinite(Number(input.feeds_count))
       ? Math.max(0, Math.round(Number(input.feeds_count)))
       : (prev?.feeds_count ?? 0);
+  const feedsCount = Math.max(incomingFeedsCount, ledgerRes.totalDurablePosts);
   const runnerId = cleanStr(input.runner_id, 96) || prev?.runner_id || '';
   const cookieTtl = cleanStr(input.cookie_ttl_summary, 255) || prev?.cookie_ttl_summary || '';
-  const finalPostsJson = recentPostsJson ?? JSON.stringify(prev?.recent_posts || []);
+  const finalPostsJson = JSON.stringify(
+    (hydratedPosts.length > 0 ? hydratedPosts : prev?.recent_posts || []).slice(0, 100),
+  );
   const lastAliveAt = alive ? now : (prev?.last_alive_at ?? null);
   const lastError = alive ? '' : cleanStr(input.last_error, 512);
 
@@ -410,7 +459,10 @@ export async function upsertWxChannelsAccountSync(
     `SELECT * FROM wx_channels_accounts WHERE account_key = ? LIMIT 1`,
     [accountKey],
   );
-  return mapAccountRow(rows[0]);
+  const mapped = mapAccountRow(rows[0]);
+  return hydratedPosts.length > 0
+    ? { ...mapped, feeds_count: Math.max(mapped.feeds_count, hydratedPosts.length), recent_posts: hydratedPosts }
+    : mapped;
 }
 
 export interface CreateWxChannelsJobInput {
@@ -1086,7 +1138,12 @@ export async function updateWxChannelsJobProgress(
     ...vals,
     input.id,
   ]);
-  return getWxChannelsJob(input.id);
+  const updated = await getWxChannelsJob(input.id);
+  if (updated && updated.action === 'publish_video' && updated.status === 'succeeded') {
+    await recordPublishedJobReceipt(pool, updated, now).catch(() => {});
+    return getWxChannelsJob(input.id);
+  }
+  return updated;
 }
 
 export async function batchApproveWxChannelsJobs(input: {
