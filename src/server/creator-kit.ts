@@ -10,6 +10,7 @@
 
 import { getGameDescriptor, resolveCanonicalGameKey } from '../shared/games';
 import type { CreatorPartnerContact, WxCpsGameScenesStatus } from '../shared/publishing';
+import { renderSingleGameCreatorKitHtml, renderStudioCreatorKitIndexHtml } from './creator-kit-render';
 
 export interface CreatorKitVideoAsset {
   id: string;
@@ -92,8 +93,11 @@ export interface PublicCreatorKitIndexItem {
   tier_badge: string;
   recommended_shortvideo_pct: string;
   video_count: number;
+  image_count?: number;
   script_count: number;
   icon_path: string;
+  cover_image_url?: string;
+  one_liner?: string;
 }
 
 interface CreatorKitSeedEntry {
@@ -125,7 +129,7 @@ const DEFAULT_COMPLIANCE_RULES = [
 const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
   {
     game_key: 'biehuang',
-    tier_badge: 'S 级首推 · 新游冲榜高分佣',
+    tier_badge: '新游重点推荐 · 开放高比例分成',
     genre_tag: '国风 Q 萌水浒 · 肉鸽割草塔防',
     one_liner: '免下载点开即玩！把 32 位水浒好汉做成 Q 萌手办，单手一拖二合升星、3 秒满屏清场超级解压。',
     selling_points: [
@@ -422,7 +426,7 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
   },
   {
     game_key: 'songjiang',
-    tier_badge: 'T1 王牌印钞 · 高留存高变现',
+    tier_badge: '旗舰主力 · 国风策略塔防',
     genre_tag: '宋画水墨 · 汉字拼好汉策略塔防',
     one_liner: '花炊饼招汉字兵、凑字召唤108位梁山好汉！还有「聚义豪赌·差3必大吉」与「少华龙蛇阵」双将合体清屏！',
     selling_points: [
@@ -547,9 +551,9 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
   },
   {
     game_key: 'blackrosa',
-    tier_badge: 'T1 CPS 冠军 · 已验证高 eCPM',
+    tier_badge: '人气畅销 · 暗黑水墨塔防',
     genre_tag: '汉字防御 · 暗黑水墨策略割草',
-    one_liner: '汉字化作刀剑守城！高燃暗黑水墨汉字塔防，已验证全工作室最高 CPS 跑量与高单人产值。',
+    one_liner: '以水墨汉字化作兵刃词条组合守城，冰火雷箭连携清屏，策略深度与解压爽感兼备。',
     selling_points: [
       '全工作室已实证的 CPS 吸金冠军，单用户广告价值与承接力极强',
       '黑底金墨高对比画风，在短视频信息流里极度吸睛、辨识度拉满',
@@ -672,7 +676,7 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
   },
   {
     game_key: 'dresssort',
-    tier_badge: 'T1 女性向主力 · 高转化治愈消除',
+    tier_badge: '女性向主力 · 治愈收纳换装',
     genre_tag: '治愈换装整理 · 轻度解压消除',
     one_liner: '把乱糟糟的衣帽间一条条整理成高定礼服！治愈强迫症的换装收纳消除小游戏。',
     selling_points: [
@@ -767,7 +771,7 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
   },
   {
     game_key: 'huahua',
-    tier_badge: 'T1 高单产治愈 · 花店模拟合成',
+    tier_badge: '治愈系主力 · 模拟合成经营',
     genre_tag: '治愈花艺合成 · 轻度模拟经营',
     one_liner: '在微信里开一家属于自己的治愈花店，合成百种鲜花装扮梦幻妙屋。',
     selling_points: [
@@ -844,7 +848,7 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
   },
   {
     game_key: 'jiancai',
-    tier_badge: 'T1 高留存泛流 · 全民解压清场',
+    tier_badge: '全民向主力 · 轻度解压消除',
     genre_tag: '魔性菜场扫荡 · 轻度消除解压',
     one_liner: '魔性上头的菜场大扫荡！全年龄通吃的高留存轻度解压小游戏。',
     selling_points: [
@@ -921,7 +925,7 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
   },
   {
     game_key: 'hotpot',
-    tier_badge: 'T1 全司 WAU 第一 · 极速解压消除',
+    tier_badge: '人气常青 · 极速解压消除',
     genre_tag: 'Q 弹水果锅 · 三连捞取极速消除',
     one_liner: '五颜六色的 Q 弹水果满锅翻滚！眼疾手快三连捞出清锅，强迫症看了瞬间被治愈。',
     selling_points: [
@@ -999,7 +1003,7 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
   },
   {
     game_key: 'petTower',
-    tier_badge: 'T1 萌宠高单产 · 自由转珠爬塔',
+    tier_badge: '策略进阶 · 国风转珠爬塔',
     genre_tag: '国风灵宠 · 7×6 自由转珠消除爬塔',
     one_liner: '爱玩经典自由转珠的看过来！一笔拉珠走位搓出 ×28.4 倍连击炸屏，收集山海国风灵宠一路爬通天塔。',
     selling_points: [
@@ -1092,18 +1096,14 @@ const SEED_MAP = new Map<string, CreatorKitSeedEntry>(
   CREATOR_KIT_SEEDS.map((entry) => [entry.game_key, entry]),
 );
 
-function escapeHtml(input: string): string {
-  return String(input || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
 export function listPublicCreatorKitCatalog(): PublicCreatorKitIndexItem[] {
   return CREATOR_KIT_SEEDS.map((seed) => {
     const desc = getGameDescriptor(seed.game_key);
+    const horizontalCover = seed.images.find((img) => {
+      const m = img.aspect.match(/(\d+)\s*[×x]\s*(\d+)/i);
+      return m ? Number(m[1]) > Number(m[2]) : false;
+    });
+    const coverUrl = horizontalCover?.url || seed.images[0]?.url || '';
     return {
       game_key: seed.game_key,
       display_name: desc?.displayName || seed.game_key,
@@ -1111,8 +1111,11 @@ export function listPublicCreatorKitCatalog(): PublicCreatorKitIndexItem[] {
       tier_badge: seed.tier_badge,
       recommended_shortvideo_pct: seed.recommended_shortvideo_pct,
       video_count: seed.videos.length,
+      image_count: seed.images.length,
       script_count: seed.scripts.length,
       icon_path: `/game-icons/${seed.game_key}.png`,
+      cover_image_url: coverUrl,
+      one_liner: seed.one_liner,
     };
   });
 }
@@ -1180,832 +1183,14 @@ export function renderPublicCreatorKitHtml(
   basePrefix = '/game-analysis',
   partnerContact?: CreatorPartnerContact | null,
 ): string {
-  const prefix = basePrefix.endsWith('/') ? basePrefix.slice(0, -1) : basePrefix;
-  const personas = Array.from(
-    new Map(payload.scripts.map((s) => [s.persona_key, s.persona_label])).entries(),
-  );
-
-  const switcherHtml = catalog
-    .map((item) => {
-      const active = item.game_key === payload.game_key;
-      return `<a class="game-pill${active ? ' active' : ''}" href="${escapeHtml(prefix)}/creator-kit/${escapeHtml(item.game_key)}">
-        <img src="${escapeHtml(prefix + item.icon_path)}" alt="" onerror="this.style.display='none'" />
-        <span>${escapeHtml(item.display_name)}</span>
-      </a>`;
-    })
-    .join('');
-
-  const sellingPointsHtml = payload.selling_points
-    .map((pt) => `<li><span class="dot">✦</span><span>${escapeHtml(pt)}</span></li>`)
-    .join('');
-
-  const videosHtml = payload.videos.length
-    ? payload.videos
-        .map(
-          (v) => `
-      <div class="media-card">
-        <div class="media-head">
-          <span class="badge ${v.watermark_free ? 'badge-emerald' : 'badge-indigo'}">${escapeHtml(v.badge)}</span>
-          <span class="meta">${escapeHtml(v.resolution)} · ${escapeHtml(v.duration_hint)}</span>
-        </div>
-        <h4>${escapeHtml(v.label)}</h4>
-        <p class="tip">${escapeHtml(v.usage_tip)}</p>
-        <div class="video-wrap">
-          <video controls playsinline preload="metadata" src="${escapeHtml(v.url)}"></video>
-        </div>
-        <div class="btn-row">
-          <a class="btn btn-primary" href="${escapeHtml(v.url)}" download target="_blank" rel="noopener">⬇ 下载高清原片</a>
-          <button class="btn btn-ghost" type="button" data-copy="${escapeHtml(v.url)}">🔗 复制下载直链</button>
-        </div>
-      </div>`,
-        )
-        .join('')
-    : `<div class="empty-box">
-        <p>🎬 <strong>《${escapeHtml(payload.display_name)}》无水印 30fps 实机母带</strong> 正在由 AI 剪辑工坊批量压制上传中。</p>
-        <p class="tip">达人目前可直接微信搜「<strong>${escapeHtml(payload.wechat_search_name)}</strong>」手机录屏 15 秒实机画面，配合下方防查重脚本即可立刻发片拿高分佣！</p>
-      </div>`;
-
-  const imagesHtml = payload.images.length
-    ? `<div class="section">
-        <div class="section-head">
-          <h2>🖼️ 高清封面与实机视觉图</h2>
-          <span class="muted">适合小红书图文封面、视频封面与置顶展示</span>
-        </div>
-        <div class="img-grid">
-          ${payload.images
-            .map(
-              (img) => `
-            <div class="img-card">
-              <img src="${escapeHtml(img.url)}" alt="${escapeHtml(img.label)}" loading="lazy" />
-              <div class="img-foot">
-                <div>
-                  <div class="img-title">${escapeHtml(img.label)}</div>
-                  <div class="meta">${escapeHtml(img.aspect)}</div>
-                </div>
-                <a class="btn btn-mini" href="${escapeHtml(img.url)}" download target="_blank" rel="noopener">下载</a>
-              </div>
-            </div>`,
-            )
-            .join('')}
-        </div>
-      </div>`
-    : '';
-
-  const giftCodesHtml = payload.gift_codes.length
-    ? `<div class="section">
-        <div class="section-head">
-          <h2>🎁 玩家专属福利口令（显著拉高评论与搜一搜转化）</h2>
-          <span class="muted">口令已在线上版本生效，达人可放视频结尾或置顶首评</span>
-        </div>
-        <div class="code-grid">
-          ${payload.gift_codes
-            .map(
-              (gc) => `
-            <div class="code-card">
-              <div class="code-top">
-                <span class="code-val">${escapeHtml(gc.code)}</span>
-                <button class="btn btn-mini" type="button" data-copy="${escapeHtml(gc.code)}">复制口令</button>
-              </div>
-              <div class="code-channel">${escapeHtml(gc.channel_hint)}</div>
-              <div class="code-reward">礼包：${escapeHtml(gc.reward_desc)}</div>
-              <div class="meta">兑换：${escapeHtml(gc.redeem_path)}</div>
-            </div>`,
-            )
-            .join('')}
-        </div>
-      </div>`
-    : '';
-
-  const personaTabsHtml =
-    personas.length > 1
-      ? `<div class="filter-bar">
-          <button class="filter-btn active" type="button" data-persona="all">全部脚本 (${payload.scripts.length})</button>
-          ${personas
-            .map(
-              ([k, label]) =>
-                `<button class="filter-btn" type="button" data-persona="${escapeHtml(k)}">${escapeHtml(label)}</button>`,
-            )
-            .join('')}
-        </div>`
-      : '';
-
-  const scriptsHtml = payload.scripts
-    .map((s) => {
-      const fullCopy = [
-        `【标题参考】${s.title}`,
-        `【0–3 秒开场钩子】${s.hook_0_3s}`,
-        `【4–12 秒实机核心】${s.body_4_12s}`,
-        `【13–18 秒转化落版】${s.cta_13_18s}`,
-        s.recommended_code ? `【推荐置顶口令】${s.recommended_code}` : '',
-        `【推荐话题】${s.tags.map((t) => `#${t}`).join(' ')}`,
-      ]
-        .filter(Boolean)
-        .join('\n');
-
-      return `
-      <article class="script-card" data-persona="${escapeHtml(s.persona_key)}">
-        <div class="script-top">
-          <div class="script-badges">
-            <span class="badge badge-amber">${escapeHtml(s.id)}</span>
-            <span class="badge badge-slate">${escapeHtml(s.persona_label)}</span>
-            ${s.recommended_code ? `<span class="badge badge-emerald">口令 ${escapeHtml(s.recommended_code)}</span>` : ''}
-          </div>
-          <button class="btn btn-mini btn-primary" type="button" data-copy="${escapeHtml(fullCopy)}">📋 一键复制脚本</button>
-        </div>
-        <h3>${escapeHtml(s.title)}</h3>
-        <div class="beat"><strong>0–3s 黄金钩子：</strong>${escapeHtml(s.hook_0_3s)}</div>
-        <div class="beat"><strong>4–12s 实机核心：</strong>${escapeHtml(s.body_4_12s)}</div>
-        <div class="beat"><strong>13–18s 转化落版：</strong>${escapeHtml(s.cta_13_18s)}</div>
-        <div class="tags">${s.tags.map((t) => `<span>#${escapeHtml(t)}</span>`).join('')}</div>
-      </article>`;
-    })
-    .join('');
-
-  const liveSvLabel =
-    payload.commission.live_shortvideo_open && (payload.commission.live_shortvideo_reg_pct || 0) > 0
-      ? `线上短视频 CPS：${payload.commission.live_shortvideo_reg_pct}%`
-      : `推荐阶梯政策：${payload.commission.recommended_shortvideo_pct}`;
-
-  const complianceHtml = payload.compliance_rules.map((r) => `<li>${escapeHtml(r)}</li>`).join('');
-
-  const contact = partnerContact || null;
-  const contactChannels: string[] = [];
-  if (contact?.wechat_id) {
-    contactChannels.push(
-      `<button class="btn btn-primary" type="button" data-copy="${escapeHtml(contact.wechat_id)}">💬 复制商务微信：${escapeHtml(contact.wechat_id)}</button>`,
-    );
-  }
-  if (contact?.contact_phone) {
-    contactChannels.push(
-      `<button class="btn btn-ghost" type="button" data-copy="${escapeHtml(contact.contact_phone)}">📞 商务电话：${escapeHtml(contact.contact_phone)}</button>`,
-    );
-  }
-  if (contact?.contact_email) {
-    contactChannels.push(
-      `<button class="btn btn-ghost" type="button" data-copy="${escapeHtml(contact.contact_email)}">✉️ 商务邮箱：${escapeHtml(contact.contact_email)}</button>`,
-    );
-  }
-  const bdCardHtml = `
-    <section class="section">
-      <div class="bd-grid">
-        <div class="bd-card">
-          <div class="badge badge-emerald" style="margin-bottom:8px;">3 步零押金开赚流程（无需提前签约）</div>
-          <h2 style="margin:0 0 10px;font-size:17px;">🎬 达人怎么挂载 & 怎么收钱？</h2>
-          <ol class="step-list">
-            <li><strong>领料二创（5 分钟）</strong>：下载上方 <code>30fps 无水印纯实机母带</code>，套用下方防查重脚本配自己口播/字幕。</li>
-            <li><strong>官方任务广场一键挂载</strong>：在微信「视频号助手 → 创作者变现 → 小游戏推广计划」或抖音「游戏发行人计划」搜<strong>《${escapeHtml(payload.display_name)}》</strong>挂载小游戏组件即可发布。</li>
-            <li><strong>官方次日自动结算</strong>：收益由微信/抖音官方按玩家有效活跃自动结算至本人零钱（0 押金、0 账期扯皮）；爆款冲量 / MCN 批量包游联系右侧商务开 <strong>50%–60% 高佣白名单</strong>。</li>
-          </ol>
-        </div>
-        <div class="bd-card bd-card-accent">
-          <div class="badge badge-amber" style="margin-bottom:8px;">🤝 官方直联 · 达人找到谁？</div>
-          <h2 style="margin:0 0 6px;font-size:17px;">${escapeHtml(contact?.studio_name || '幸运呱科技 · 官方发行商务')}</h2>
-          <div class="meta" style="margin-bottom:8px;">对接人：<strong>${escapeHtml(contact?.contact_name || '幸运呱官方达人对接')}</strong> · ${escapeHtml(contact?.response_sla || '工作日 2 小时内对接高佣白名单')}</div>
-          <p class="tip" style="color:#d1fae5;margin-bottom:12px;">${escapeHtml(contact?.cooperate_note || '单条破 10 万播、高产垂类达人或 MCN 机构打包推多款，可直联商务申请 50%–60% 高佣白名单、定制实机片段与新游优先抢跑权。')}</p>
-          ${
-            contactChannels.length > 0
-              ? `<div class="btn-row">${contactChannels.join('')}</div>`
-              : `<div class="tip" style="padding:8px 10px;border-radius:8px;background:rgba(16,185,129,0.12);border:1px solid rgba(46,204,122,0.3);color:#a7f3d0;">👇 在下方 10 秒登记您的微信号/主页 ID，提交即直达幸运呱发行部 CRM，商务 2 小时内主动加您对接高佣白名单！</div>`
-          }
-        </div>
-      </div>
-    </section>`;
-
-  return `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${escapeHtml(payload.display_name)} · 官方达人自助领料站 | 幸运呱科技</title>
-  <link rel="icon" href="${escapeHtml(prefix)}/brand/favicon.svg" type="image/svg+xml" />
-  <style>
-    :root {
-      --bg: #081210;
-      --card: #10201c;
-      --card-2: #152924;
-      --border: rgba(46, 204, 122, 0.22);
-      --text: #ecfdf5;
-      --muted: #94b8ac;
-      --emerald: #2ecc7a;
-      --amber: #f59e0b;
-      --indigo: #818cf8;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", Arial, sans-serif;
-      background: radial-gradient(circle at top right, rgba(46, 204, 122, 0.14), transparent 42%), var(--bg);
-      color: var(--text);
-      line-height: 1.6;
-    }
-    a { color: inherit; text-decoration: none; }
-    .container { max-width: 1080px; margin: 0 auto; padding: 20px 16px 64px; }
-    .topbar {
-      display: flex; align-items: center; justify-content: space-between; gap: 12px;
-      padding: 12px 16px; border-radius: 14px; background: rgba(16, 32, 28, 0.88);
-      border: 1px solid var(--border); margin-bottom: 16px; flex-wrap: wrap;
-    }
-    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
-    .brand img { width: 28px; height: 28px; border-radius: 7px; }
-    .brand small { color: var(--emerald); font-weight: 500; font-size: 12px; display: block; }
-    .game-switcher { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 18px; }
-    .game-pill {
-      display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border-radius: 999px;
-      background: var(--card); border: 1px solid rgba(255,255,255,0.08); font-size: 13px; white-space: nowrap;
-      transition: all .15s ease;
-    }
-    .game-pill img { width: 20px; height: 20px; border-radius: 5px; object-fit: cover; }
-    .game-pill.active { background: rgba(46, 204, 122, 0.18); border-color: var(--emerald); color: #fff; font-weight: 600; }
-    .hero {
-      background: linear-gradient(135deg, rgba(16, 39, 33, 0.96), rgba(14, 24, 34, 0.94));
-      border: 1px solid var(--border); border-radius: 18px; padding: 22px; margin-bottom: 22px;
-    }
-    .hero-top { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
-    .hero-icon { width: 72px; height: 72px; border-radius: 16px; object-fit: cover; border: 2px solid rgba(46,204,122,0.45); flex-shrink: 0; }
-    .hero-main { flex: 1; min-width: 240px; }
-    .hero h1 { margin: 4px 0 6px; font-size: 24px; line-height: 1.25; }
-    .hero-sub { color: var(--muted); font-size: 14px; margin: 0 0 12px; }
-    .badges { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
-    .badge { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; }
-    .badge-emerald { background: rgba(46, 204, 122, 0.18); color: #6ee7b7; border: 1px solid rgba(46, 204, 122, 0.35); }
-    .badge-amber { background: rgba(245, 158, 11, 0.18); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.35); }
-    .badge-indigo { background: rgba(129, 140, 248, 0.18); color: #c7d2fe; border: 1px solid rgba(129, 140, 248, 0.35); }
-    .badge-slate { background: rgba(148, 184, 172, 0.14); color: #cbd5e1; border: 1px solid rgba(148, 184, 172, 0.22); }
-    .points { list-style: none; padding: 0; margin: 14px 0 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 8px; }
-    .points li { display: flex; gap: 8px; font-size: 13px; color: #d1fae5; background: rgba(255,255,255,0.03); padding: 9px 11px; border-radius: 10px; }
-    .points .dot { color: var(--emerald); flex-shrink: 0; }
-    .policy-bar {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px;
-      margin-top: 16px; padding-top: 16px; border-top: 1px solid rgba(255,255,255,0.08);
-    }
-    .policy-item { background: rgba(0,0,0,0.22); border-radius: 10px; padding: 10px 12px; }
-    .policy-item .k { font-size: 11px; color: var(--muted); }
-    .policy-item .v { font-size: 14px; font-weight: 700; color: #fff; margin-top: 2px; }
-    .section { margin-top: 24px; }
-    .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
-    .section-head h2 { margin: 0; font-size: 18px; }
-    .muted, .meta { color: var(--muted); font-size: 12px; }
-    .media-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
-    .media-card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
-    .media-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .media-card h4 { margin: 0; font-size: 15px; }
-    .tip { margin: 0; font-size: 12px; color: var(--muted); }
-    .video-wrap { background: #000; border-radius: 10px; overflow: hidden; display: flex; justify-content: center; }
-    .video-wrap video { width: 100%; max-height: 360px; display: block; }
-    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: auto; }
-    .btn {
-      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-      padding: 8px 13px; border-radius: 9px; font-size: 13px; font-weight: 600; cursor: pointer;
-      border: 1px solid transparent; transition: opacity .15s;
-    }
-    .btn:hover { opacity: 0.9; }
-    .btn-primary { background: var(--emerald); color: #052014; }
-    .btn-ghost { background: rgba(255,255,255,0.06); color: var(--text); border-color: rgba(255,255,255,0.14); }
-    .btn-mini { padding: 5px 10px; font-size: 12px; background: rgba(46,204,122,0.16); color: #a7f3d0; border: 1px solid rgba(46,204,122,0.3); }
-    .btn-mini.btn-primary { background: var(--emerald); color: #052014; border-color: transparent; }
-    .img-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
-    .img-card { background: var(--card); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; overflow: hidden; }
-    .img-card img { width: 100%; height: 220px; object-fit: cover; display: block; background: #040908; }
-    .img-foot { padding: 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .img-title { font-size: 13px; font-weight: 600; }
-    .code-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
-    .code-card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
-    .code-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-    .code-val { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 18px; font-weight: 800; color: var(--emerald); letter-spacing: 0.5px; }
-    .code-channel { font-size: 12px; color: #fcd34d; margin-top: 4px; }
-    .code-reward { font-size: 13px; margin-top: 4px; }
-    .filter-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
-    .filter-btn {
-      padding: 6px 12px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.12);
-      background: var(--card); color: var(--muted); font-size: 12px; cursor: pointer;
-    }
-    .filter-btn.active { background: rgba(46,204,122,0.18); border-color: var(--emerald); color: #fff; font-weight: 600; }
-    .script-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 12px; }
-    .script-card { background: var(--card); border: 1px solid rgba(255,255,255,0.09); border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
-    .script-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .script-badges { display: flex; gap: 6px; flex-wrap: wrap; }
-    .script-card h3 { margin: 2px 0; font-size: 15px; line-height: 1.4; }
-    .beat { font-size: 13px; color: #d1fae5; background: rgba(0,0,0,0.2); padding: 8px 10px; border-radius: 8px; }
-    .beat strong { color: #6ee7b7; }
-    .tags { display: flex; gap: 6px; flex-wrap: wrap; font-size: 12px; color: #93c5fd; }
-    .empty-box { background: var(--card); border: 1px dashed var(--border); border-radius: 14px; padding: 18px; }
-    .rules-box { background: var(--card-2); border: 1px solid rgba(245,158,11,0.3); border-radius: 14px; padding: 16px 18px; }
-    .rules-box ol { margin: 8px 0 0; padding-left: 18px; font-size: 13px; color: #e2e8f0; }
-    .rules-box li { margin-bottom: 6px; }
-    .bd-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
-    .bd-card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px; }
-    .bd-card-accent { background: linear-gradient(135deg, rgba(16, 42, 34, 0.96), rgba(15, 23, 42, 0.92)); border-color: rgba(245, 158, 11, 0.42); }
-    .step-list { margin: 0; padding-left: 18px; font-size: 13px; color: #d1fae5; }
-    .step-list li { margin-bottom: 7px; }
-    .step-list code { background: rgba(46,204,122,0.16); color: #a7f3d0; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
-    .toast {
-      position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
-      background: #059669; color: #fff; padding: 10px 18px; border-radius: 999px;
-      font-size: 13px; font-weight: 600; box-shadow: 0 10px 30px rgba(0,0,0,0.45);
-      opacity: 0; pointer-events: none; transition: opacity .2s ease; z-index: 99;
-    }
-    .toast.show { opacity: 1; }
-  </style>
-</head>
-<body>
-  <div class="container">
-    <header class="topbar">
-      <a class="brand" href="${escapeHtml(prefix)}/creator-kit">
-        <img src="${escapeHtml(prefix)}/brand/favicon.svg" alt="" onerror="this.style.display='none'" />
-        <div>
-          幸运呱科技 · 官方小游戏达人自助领料站
-          <small>0 押金纯 CPS 高分成 · 无水印 30fps 实机母带 + 防查重爆款脚本（点此返回全部 8 款总站）</small>
-        </div>
-      </a>
-      <span class="badge badge-emerald">微信游戏发行人计划 / 抖音发行人 通用</span>
-    </header>
-
-    <nav class="game-switcher" aria-label="选择推广游戏">${switcherHtml}</nav>
-
-    <section class="hero">
-      <div class="hero-top">
-        <img class="hero-icon" src="${escapeHtml(prefix + payload.icon_path)}" alt="${escapeHtml(payload.display_name)}" onerror="this.style.display='none'" />
-        <div class="hero-main">
-          <div class="badges">
-            <span class="badge badge-amber">${escapeHtml(payload.tier_badge)}</span>
-            <span class="badge badge-indigo">${escapeHtml(payload.genre_tag)}</span>
-            <span class="badge badge-emerald">${escapeHtml(liveSvLabel)}</span>
-          </div>
-          <h1>《${escapeHtml(payload.display_name)}》达人爆款合作包</h1>
-          <p class="hero-sub">${escapeHtml(payload.one_liner)}</p>
-          <div class="btn-row">
-            <button class="btn btn-primary" type="button" data-copy="${escapeHtml(payload.wechat_search_name)}">📋 复制小游戏名称</button>
-            ${payload.wechat_app_id ? `<button class="btn btn-ghost" type="button" data-copy="${escapeHtml(payload.wechat_app_id)}">复制 AppID：${escapeHtml(payload.wechat_app_id)}</button>` : ''}
-          </div>
-        </div>
-      </div>
-
-      <ul class="points">${sellingPointsHtml}</ul>
-
-      <div class="policy-bar">
-        <div class="policy-item">
-          <div class="k">结算模式</div>
-          <div class="v">0 押金纯 CPS 分成</div>
-        </div>
-        <div class="policy-item">
-          <div class="k">短视频达人目标分佣</div>
-          <div class="v">${escapeHtml(payload.commission.recommended_shortvideo_pct)}</div>
-        </div>
-        <div class="policy-item">
-          <div class="k">目标受众画像</div>
-          <div class="v" style="font-size:13px;font-weight:500;">${escapeHtml(payload.target_audience)}</div>
-        </div>
-      </div>
-    </section>
-
-    <section class="section">
-      <div class="section-head">
-        <h2>🎬 无水印高清实机素材 & 参考样片</h2>
-        <span class="muted">直接下载无水印纯实机母带配音二创，5 分钟出一条 100% 原创高转化视频</span>
-      </div>
-      <div class="media-grid">${videosHtml}</div>
-    </section>
-
-    ${imagesHtml}
-    ${giftCodesHtml}
-
-    <section class="section">
-      <div class="section-head">
-        <h2>📝 防查重多垂类达人脚本库（${payload.scripts.length} 套 · 一键复制）</h2>
-        <span class="muted">不同开场钩子、人设与情绪反转，天然规避平台查重</span>
-      </div>
-      ${personaTabsHtml}
-      <div class="script-grid" id="scriptGrid">${scriptsHtml}</div>
-    </section>
-
-    ${bdCardHtml}
-
-    <section class="section">
-      <div class="rules-box" style="border-color:rgba(16,185,129,0.4);background:linear-gradient(135deg,rgba(6,78,59,0.28),rgba(15,23,42,0.85));">
-        <div class="section-head" style="margin-bottom:10px;">
-          <h2 style="margin:0;font-size:17px;">🤝 10 秒自助领单 · 登记高佣白名单（0 押金纯 CPS）</h2>
-          <span class="muted">留个账号昵称与微信/主页号，提交即登记到幸运呱官方合作库，高产达人直通 45%–50% 阶梯分佣</span>
-        </div>
-        <form id="creatorClaimForm" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;align-items:end;">
-          <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#cbd5e1;">
-            <span>主发平台</span>
-            <select name="platform" style="height:36px;border-radius:8px;border:1px solid rgba(148,163,184,0.3);background:#0f172a;color:#f8fafc;padding:0 10px;">
-              <option value="wx_channels">微信视频号（CPS 直挂）</option>
-              <option value="douyin">抖音（发行人计划）</option>
-              <option value="kuaishou">快手创作者</option>
-              <option value="xiaohongshu">小红书创作号</option>
-              <option value="bilibili">B 站 UP 主</option>
-            </select>
-          </label>
-          <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#cbd5e1;">
-            <span>您的账号昵称 *</span>
-            <input name="creator_name" required maxlength="48" placeholder="例如：阿明爱玩小游戏" style="height:36px;border-radius:8px;border:1px solid rgba(148,163,184,0.3);background:#0f172a;color:#f8fafc;padding:0 10px;" />
-          </label>
-          <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#cbd5e1;">
-            <span>微信号 / 达人主页 ID *</span>
-            <input name="contact_handle" required maxlength="80" placeholder="方便对接高佣任务与新游优先体验" style="height:36px;border-radius:8px;border:1px solid rgba(148,163,184,0.3);background:#0f172a;color:#f8fafc;padding:0 10px;" />
-          </label>
-          <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#cbd5e1;">
-            <span>当前粉量区间</span>
-            <select name="follower_tier" style="height:36px;border-radius:8px;border:1px solid rgba(148,163,184,0.3);background:#0f172a;color:#f8fafc;padding:0 10px;">
-              <option value="0-1千（新号冷启）">0-1千（新号冷启）</option>
-              <option value="1千-1万（潜力腰尾）" selected>1千-1万（潜力腰尾）</option>
-              <option value="1万-10万（垂直中腰）">1万-10万（垂直中腰）</option>
-              <option value="10万+（头部/机构MCN）">10万+（头部/机构MCN）</option>
-            </select>
-          </label>
-          <button id="claimSubmitBtn" class="btn btn-primary" type="submit" style="height:36px;justify-content:center;">🚀 一键报名领单</button>
-        </form>
-        <div id="claimFeedback" style="margin-top:8px;font-size:13px;color:#6ee7b7;min-height:18px;"></div>
-      </div>
-    </section>
-
-    <section class="section">
-      <div class="rules-box">
-        <h2 style="margin:0;font-size:16px;">🛡️ 平台挂载与防限流底线</h2>
-        <ol>${complianceHtml}</ol>
-      </div>
-    </section>
-  </div>
-
-  <div class="toast" id="toast">已复制到剪贴板</div>
-
-  <script>
-    (function () {
-      var toast = document.getElementById('toast');
-      var timer = null;
-      function showToast(msg) {
-        toast.textContent = msg || '已复制到剪贴板';
-        toast.classList.add('show');
-        clearTimeout(timer);
-        timer = setTimeout(function () { toast.classList.remove('show'); }, 1800);
-      }
-      function copyText(text) {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(function () { showToast('✅ 已复制，可直接粘贴使用'); }).catch(function () { fallbackCopy(text); });
-        } else {
-          fallbackCopy(text);
-        }
-      }
-      function fallbackCopy(text) {
-        var ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        try { document.execCommand('copy'); showToast('✅ 已复制，可直接粘贴使用'); } catch (e) { showToast('请长按手动复制'); }
-        document.body.removeChild(ta);
-      }
-      document.addEventListener('click', function (e) {
-        var btn = e.target.closest('[data-copy]');
-        if (btn) {
-          copyText(btn.getAttribute('data-copy') || '');
-          return;
-        }
-        var fbtn = e.target.closest('[data-persona]');
-        if (fbtn && fbtn.classList.contains('filter-btn')) {
-          var key = fbtn.getAttribute('data-persona');
-          document.querySelectorAll('.filter-btn').forEach(function (b) { b.classList.toggle('active', b === fbtn); });
-          document.querySelectorAll('#scriptGrid .script-card').forEach(function (card) {
-            card.style.display = (key === 'all' || card.getAttribute('data-persona') === key) ? '' : 'none';
-          });
-        }
-      });
-
-      var claimForm = document.getElementById('creatorClaimForm');
-      if (claimForm) {
-        claimForm.addEventListener('submit', function (e) {
-          e.preventDefault();
-          var btn = document.getElementById('claimSubmitBtn');
-          var fb = document.getElementById('claimFeedback');
-          var fd = new FormData(claimForm);
-          var body = {
-            game_key: ${JSON.stringify(payload.game_key)},
-            platform: String(fd.get('platform') || 'wx_channels'),
-            creator_name: String(fd.get('creator_name') || '').trim(),
-            contact_handle: String(fd.get('contact_handle') || '').trim(),
-            follower_tier: String(fd.get('follower_tier') || '1千-1万（潜力腰尾）'),
-          };
-          if (!body.creator_name || !body.contact_handle) {
-            fb.style.color = '#fda4af';
-            fb.textContent = '请填写您的账号昵称与微信号/主页 ID';
-            return;
-          }
-          btn.disabled = true;
-          btn.textContent = '提交中…';
-          fetch(${JSON.stringify(`${prefix}/api/public/creator-kit/claim`)}, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body),
-          })
-            .then(function (r) { return r.json(); })
-            .then(function (j) {
-              if (j && j.ok) {
-                fb.style.color = '#6ee7b7';
-                var bdExtra = ${JSON.stringify(contact?.wechat_id ? ` 也可直接加官方发行商务微信：${contact.wechat_id}（备注“达人领单”秒通过）` : '')};
-                fb.textContent = '✅ ' + (j.message || '报名已登记！') + bdExtra;
-                showToast('✅ 报名成功！可直接下载上方 30fps 母带开剪');
-                claimForm.reset();
-              } else {
-                fb.style.color = '#fda4af';
-                fb.textContent = '❌ ' + ((j && j.error) || '提交失败，请重试');
-              }
-            })
-            .catch(function () {
-              fb.style.color = '#fda4af';
-              fb.textContent = '❌ 网络异常，请稍后再试';
-            })
-            .finally(function () {
-              btn.disabled = false;
-              btn.textContent = '🚀 一键报名领单';
-            });
-        });
-      }
-    })();
-  </script>
-</body>
-</html>`;
+  return renderSingleGameCreatorKitHtml(payload, catalog, basePrefix, partnerContact);
 }
 
-/**
- * 公开达人合作总站（/creator-kit 根页）：
- * 面向达人 & MCN 机构的一站式 8 游选品大厅 + 3 步零押金挂载说明 + 商务直联卡 + 10 秒报名单。
- */
 export function renderPublicCreatorKitIndexHtml(
   catalog: PublicCreatorKitIndexItem[],
   scenesMap: Map<string, Partial<WxCpsGameScenesStatus>>,
   partnerContact?: CreatorPartnerContact | null,
   basePrefix = '/game-analysis',
 ): string {
-  const prefix = basePrefix.endsWith('/') ? basePrefix.slice(0, -1) : basePrefix;
-  const contact = partnerContact || null;
-
-  const cardsHtml = catalog
-    .map((item) => {
-      const scenes = scenesMap.get(item.game_key);
-      const livePct = scenes?.shortvideo?.open ? Number(scenes.shortvideo.reg_pct || 0) : 0;
-      const commBadge =
-        livePct >= 40
-          ? `<span class="badge badge-emerald">线上短视频 CPS ${livePct}%</span>`
-          : `<span class="badge badge-amber">目标高佣 ${escapeHtml(item.recommended_shortvideo_pct)}</span>`;
-      return `
-      <a class="game-card" href="${escapeHtml(prefix)}/creator-kit/${escapeHtml(item.game_key)}">
-        <div class="game-card-top">
-          <img src="${escapeHtml(prefix + item.icon_path)}" alt="${escapeHtml(item.display_name)}" onerror="this.style.display='none'" />
-          <div style="flex:1;min-width:0;">
-            <div class="badges" style="margin-bottom:4px;">
-              ${commBadge}
-              <span class="badge badge-slate">${item.video_count} 支视频 · ${item.script_count} 套脚本</span>
-            </div>
-            <h3>《${escapeHtml(item.display_name)}》</h3>
-            <div class="meta">${escapeHtml(item.genre_tag)}</div>
-          </div>
-        </div>
-        <div class="game-card-foot">
-          <span class="tier">${escapeHtml(item.tier_badge)}</span>
-          <span class="go">进入领料站 →</span>
-        </div>
-      </a>`;
-    })
-    .join('');
-
-  const gameOptionsHtml = catalog
-    .map((item) => `<option value="${escapeHtml(item.game_key)}">《${escapeHtml(item.display_name)}》· ${escapeHtml(item.genre_tag)}</option>`)
-    .join('');
-
-  const contactBtns: string[] = [];
-  if (contact?.wechat_id) {
-    contactBtns.push(
-      `<button class="btn btn-primary" type="button" data-copy="${escapeHtml(contact.wechat_id)}">💬 复制商务微信：${escapeHtml(contact.wechat_id)}</button>`,
-    );
-  }
-  if (contact?.contact_phone) {
-    contactBtns.push(
-      `<button class="btn btn-ghost" type="button" data-copy="${escapeHtml(contact.contact_phone)}">📞 电话：${escapeHtml(contact.contact_phone)}</button>`,
-    );
-  }
-  if (contact?.contact_email) {
-    contactBtns.push(
-      `<button class="btn btn-ghost" type="button" data-copy="${escapeHtml(contact.contact_email)}">✉️ 邮箱：${escapeHtml(contact.contact_email)}</button>`,
-    );
-  }
-
-  return `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>幸运呱科技 · 官方小游戏达人合作总站（0 押金纯 CPS 高分成）</title>
-  <link rel="icon" href="${escapeHtml(prefix)}/brand/favicon.svg" type="image/svg+xml" />
-  <style>
-    :root {
-      --bg: #071018;
-      --card: #0f1d2a;
-      --border: rgba(46, 204, 122, 0.24);
-      --text: #ecfdf5;
-      --muted: #94a3b8;
-      --emerald: #2ecc7a;
-      --amber: #f59e0b;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", Arial, sans-serif;
-      background: radial-gradient(circle at top right, rgba(46, 204, 122, 0.14), transparent 45%), var(--bg);
-      color: var(--text);
-      line-height: 1.6;
-    }
-    a { color: inherit; text-decoration: none; }
-    .container { max-width: 1120px; margin: 0 auto; padding: 24px 16px 64px; }
-    .hero {
-      background: linear-gradient(135deg, rgba(14, 39, 34, 0.96), rgba(15, 23, 42, 0.96));
-      border: 1px solid var(--border);
-      border-radius: 20px;
-      padding: 26px 24px;
-      margin-bottom: 22px;
-    }
-    .hero h1 { margin: 8px 0 8px; font-size: 26px; line-height: 1.25; }
-    .hero p { margin: 0; color: #cbd5e1; font-size: 14px; }
-    .badges { display: flex; gap: 8px; flex-wrap: wrap; }
-    .badge { display: inline-flex; align-items: center; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
-    .badge-emerald { background: rgba(46, 204, 122, 0.18); color: #6ee7b7; border: 1px solid rgba(46, 204, 122, 0.35); }
-    .badge-amber { background: rgba(245, 158, 11, 0.18); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.35); }
-    .badge-slate { background: rgba(148, 163, 184, 0.15); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.25); }
-    .steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 18px; }
-    .step { background: rgba(0,0,0,0.26); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; padding: 12px 14px; font-size: 13px; color: #d1fae5; }
-    .step strong { display: block; color: #6ee7b7; margin-bottom: 4px; font-size: 14px; }
-    .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 22px 0 12px; }
-    .section-head h2 { margin: 0; font-size: 19px; }
-    .meta { color: var(--muted); font-size: 12px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 14px; }
-    .game-card {
-      background: var(--card);
-      border: 1px solid rgba(148, 163, 184, 0.2);
-      border-radius: 16px;
-      padding: 16px;
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-      transition: transform .15s ease, border-color .15s ease;
-    }
-    .game-card:hover { transform: translateY(-2px); border-color: var(--emerald); }
-    .game-card-top { display: flex; gap: 12px; align-items: flex-start; }
-    .game-card-top img { width: 58px; height: 58px; border-radius: 14px; object-fit: cover; border: 1px solid rgba(46,204,122,0.4); flex-shrink: 0; }
-    .game-card h3 { margin: 0 0 2px; font-size: 16px; color: #f8fafc; }
-    .game-card-foot { display: flex; justify-content: space-between; align-items: center; padding-top: 10px; border-top: 1px solid rgba(255,255,255,0.07); font-size: 12px; }
-    .game-card-foot .tier { color: #fcd34d; }
-    .game-card-foot .go { color: #6ee7b7; font-weight: 700; }
-    .bd-panel {
-      margin-top: 24px;
-      background: linear-gradient(135deg, rgba(16, 42, 34, 0.94), rgba(15, 23, 42, 0.94));
-      border: 1px solid rgba(245, 158, 11, 0.38);
-      border-radius: 18px;
-      padding: 20px;
-    }
-    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
-    .btn {
-      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-      padding: 8px 14px; border-radius: 9px; font-size: 13px; font-weight: 600; cursor: pointer;
-      border: 1px solid transparent;
-    }
-    .btn-primary { background: var(--emerald); color: #052014; }
-    .btn-ghost { background: rgba(255,255,255,0.06); color: var(--text); border-color: rgba(255,255,255,0.16); }
-    .toast {
-      position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
-      background: #059669; color: #fff; padding: 10px 18px; border-radius: 999px;
-      font-size: 13px; font-weight: 600; opacity: 0; pointer-events: none; transition: opacity .2s ease;
-    }
-    .toast.show { opacity: 1; }
-  </style>
-</head>
-<body>
-  <div class="container">
-    <section class="hero">
-      <div class="badges">
-        <span class="badge badge-emerald">幸运呱科技 · 官方小游戏达人合作总站</span>
-        <span class="badge badge-amber">${escapeHtml(contact?.commission_headline || '0 押金纯 CPS · 现金牛主推 45%–55%（新游冲榜最高 60%）')}</span>
-      </div>
-      <h1>选一款高单产小游戏，5 分钟二创挂载拿高分成</h1>
-      <p>全矩阵 8 款已验变现自研小游戏，全部备齐 <strong>30fps 无水印纯实机母带 + 实测高播防查重脚本 + 小红书 3:4 精排图</strong>，微信视频号 CPS / 抖音游戏发行人计划通用。</p>
-      <div class="steps">
-        <div class="step"><strong>① 挑游戏 · 领母带</strong>点下方任意卡片，免费下载 30fps 无水印纯实机原片与脚本，免自己录屏。</div>
-        <div class="step"><strong>② 官方任务广场挂载</strong>在微信视频号小游戏推广计划 / 抖音发行人计划搜游戏名一键挂组件，0 押金无需提前签约。</div>
-        <div class="step"><strong>③ 自动结算 · 高佣加码</strong>官方按有效活跃次日自动结算；高产达人 / MCN 机构打包推多款，直联商务开 50%–60% 白名单。</div>
-      </div>
-    </section>
-
-    <div class="section-head">
-      <h2>🔥 全矩阵 ${catalog.length} 款高单产小游戏选品大厅</h2>
-      <span class="meta">点击任意游戏进入专属领料站，直接下载无水印原片与脚本</span>
-    </div>
-    <div class="grid">${cardsHtml}</div>
-
-    <section class="bd-panel">
-      <div class="badges" style="margin-bottom:8px;">
-        <span class="badge badge-amber">🤝 达人/MCN 商务直联</span>
-        <span class="badge badge-emerald">${escapeHtml(contact?.response_sla || '工作日 2 小时内响应')}</span>
-      </div>
-      <h2 style="margin:0 0 6px;font-size:19px;">${escapeHtml(contact?.studio_name || '幸运呱科技 · 官方发行商务')}（${escapeHtml(contact?.contact_name || '幸运呱官方达人对接')}）</h2>
-      <p style="margin:0;font-size:13px;color:#d1fae5;">${escapeHtml(contact?.cooperate_note || '单条破 10 万播、高产垂类达人或 MCN 机构批量合作，请直接加商务或留联系方式申请 50%–60% 高佣白名单与爆款保底加码。')}</p>
-      ${contactBtns.length ? `<div class="btn-row">${contactBtns.join('')}</div>` : ''}
-
-      <form id="indexClaimForm" style="margin-top:14px;display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:10px;align-items:end;">
-        <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#cbd5e1;">
-          <span>意向合作游戏</span>
-          <select name="game_key" style="height:36px;border-radius:8px;border:1px solid rgba(148,163,184,0.3);background:#0b1322;color:#f8fafc;padding:0 10px;">
-            ${gameOptionsHtml}
-          </select>
-        </label>
-        <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#cbd5e1;">
-          <span>主发平台</span>
-          <select name="platform" style="height:36px;border-radius:8px;border:1px solid rgba(148,163,184,0.3);background:#0b1322;color:#f8fafc;padding:0 10px;">
-            <option value="wx_channels">微信视频号（CPS 直挂）</option>
-            <option value="douyin">抖音（发行人计划）</option>
-            <option value="kuaishou">快手创作者</option>
-            <option value="xiaohongshu">小红书创作号</option>
-            <option value="bilibili">B 站 UP 主</option>
-          </select>
-        </label>
-        <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#cbd5e1;">
-          <span>您的账号昵称 / 机构名 *</span>
-          <input name="creator_name" required maxlength="48" placeholder="例如：阿明爱玩小游戏" style="height:36px;border-radius:8px;border:1px solid rgba(148,163,184,0.3);background:#0b1322;color:#f8fafc;padding:0 10px;" />
-        </label>
-        <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#cbd5e1;">
-          <span>微信号 / 联系方式 *</span>
-          <input name="contact_handle" required maxlength="80" placeholder="方便商务 2 小时内对接高佣白名单" style="height:36px;border-radius:8px;border:1px solid rgba(148,163,184,0.3);background:#0b1322;color:#f8fafc;padding:0 10px;" />
-        </label>
-        <button id="indexSubmitBtn" class="btn btn-primary" type="submit" style="height:36px;">🚀 10 秒登记领高佣</button>
-      </form>
-      <div id="indexFeedback" style="margin-top:8px;font-size:13px;color:#6ee7b7;min-height:18px;"></div>
-    </section>
-  </div>
-
-  <div class="toast" id="toast">已复制到剪贴板</div>
-  <script>
-    (function () {
-      var toast = document.getElementById('toast');
-      var timer = null;
-      function showToast(msg) {
-        toast.textContent = msg || '已复制到剪贴板';
-        toast.classList.add('show');
-        clearTimeout(timer);
-        timer = setTimeout(function () { toast.classList.remove('show'); }, 1800);
-      }
-      document.addEventListener('click', function (e) {
-        var btn = e.target.closest('[data-copy]');
-        if (!btn) return;
-        var text = btn.getAttribute('data-copy') || '';
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(function () { showToast('✅ 已复制：' + text); });
-        }
-      });
-      var form = document.getElementById('indexClaimForm');
-      if (form) {
-        form.addEventListener('submit', function (e) {
-          e.preventDefault();
-          var btn = document.getElementById('indexSubmitBtn');
-          var fb = document.getElementById('indexFeedback');
-          var fd = new FormData(form);
-          var body = {
-            game_key: String(fd.get('game_key') || 'biehuang'),
-            platform: String(fd.get('platform') || 'wx_channels'),
-            creator_name: String(fd.get('creator_name') || '').trim(),
-            contact_handle: String(fd.get('contact_handle') || '').trim(),
-            follower_tier: '领料总站自助报名',
-          };
-          if (!body.creator_name || !body.contact_handle) return;
-          btn.disabled = true;
-          btn.textContent = '提交中…';
-          fetch(${JSON.stringify(`${prefix}/api/public/creator-kit/claim`)}, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body),
-          })
-            .then(function (r) { return r.json(); })
-            .then(function (j) {
-              if (j && j.ok) {
-                fb.style.color = '#6ee7b7';
-                fb.textContent = '✅ ' + (j.message || '报名已登记！');
-                showToast('✅ 已直达幸运呱发行部 CRM！');
-                form.reset();
-              } else {
-                fb.style.color = '#fda4af';
-                fb.textContent = '❌ ' + ((j && j.error) || '提交失败');
-              }
-            })
-            .catch(function () {
-              fb.style.color = '#fda4af';
-              fb.textContent = '❌ 网络异常，请稍后重试';
-            })
-            .finally(function () {
-              btn.disabled = false;
-              btn.textContent = '🚀 10 秒登记领高佣';
-            });
-        });
-      }
-    })();
-  </script>
-</body>
-</html>`;
+  return renderStudioCreatorKitIndexHtml(catalog, scenesMap, partnerContact, basePrefix);
 }

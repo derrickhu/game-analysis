@@ -992,7 +992,7 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
         claim_id: saved.id,
         game_key: canonicalGame,
         kit_url: `https://www.luckygua.cn/game-analysis/creator-kit/${canonicalGame}`,
-        message: '报名已登记！您可直接下载本页 30fps 无水印母带开剪，我们会在 24 小时内通过您留下的方式对接高佣白名单。',
+        message: '合作意向已收到。您可直接下载本页实机素材开始创作，商务团队将在 1 个工作日内与您联系对接。',
       };
     } catch (error) {
       return reply.code(400).send({
