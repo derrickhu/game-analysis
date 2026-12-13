@@ -139,7 +139,7 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
       '新游冲榜期给足达人让利空间，视频号/抖音/小红书/B 站多垂类均易起量',
     ],
     target_audience: '20–45 岁通勤摸鱼打工人、休闲割草塔防爱好者、国风水浒/轻喜剧受众',
-    recommended_shortvideo_pct: '50%–60%（新游冷启高返阶梯）',
+    recommended_shortvideo_pct: '微信官方顶格 45%（+30天回流分成）',
     recommended_fuwu_pct: '30%–40%',
     incentive_note: '微信官方纯 CPS 结算，无前置门槛；出片破 10 万播放的优质合作达人可申请定向保底加码。',
     videos: [
@@ -435,7 +435,7 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
       '2.5D 宋画水墨青石立体战场 + 忠义酒馆大漆金边 108 将十连聚义，评论区天然高互动',
     ],
     target_audience: '22–50 岁策略益智玩家、国风文化爱好者、汉字解谜/水浒塔防泛用户',
-    recommended_shortvideo_pct: '45%–55%',
+    recommended_shortvideo_pct: '微信官方顶格 45%（+30天回流分成）',
     recommended_fuwu_pct: '30%–40%',
     incentive_note: '已验证高留存与高单人产值，服务商渠道已持续出量，短视频达人蓝海红利期。',
     videos: [
@@ -560,7 +560,7 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
       '快节奏汉字组词释放雷电/剑阵大招，爽感直击策略与肉鸽受众',
     ],
     target_audience: '18–45 岁男性为主策略/肉鸽/汉字脑洞玩家',
-    recommended_shortvideo_pct: '45%–55%',
+    recommended_shortvideo_pct: '微信官方顶格 45%（+30天回流分成）',
     recommended_fuwu_pct: '30%–40%',
     incentive_note: '全工作室 CPS 实证单人变现最强产品之一，达人挂链出单效率最高。',
     videos: [
@@ -672,7 +672,7 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
         tags: ['策略塔防', '硬核小游戏', '墨字防线'],
       },
     ],
-    mp_task_title: '【45%-55%已验爆单】暗黑水墨汉字塔防《墨字防线》高单产高转化，0前置纯CPS长线稳赚！',
+    mp_task_title: '【微信顶格45%已验爆单】暗黑水墨汉字塔防《墨字防线》高单产高转化，0前置纯CPS长线稳赚！',
   },
   {
     game_key: 'dresssort',
@@ -685,7 +685,7 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
       '已验证高单产变现模型，挂链转化顺滑',
     ],
     target_audience: '18–45 岁女性休闲用户、收纳整理/换装/强迫症解压受众',
-    recommended_shortvideo_pct: '45%–55%',
+    recommended_shortvideo_pct: '微信官方顶格 45%（+30天回流分成）',
     recommended_fuwu_pct: '30%–40%',
     incentive_note: '女性向治愈消除赛道常青树（全司百新变现 #2 ¥22+），小红书图文 + 视频号/抖音双端吃香。',
     videos: [
@@ -767,7 +767,7 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
         tags: ['治愈系游戏', '换装小游戏', '一裙又一裙'],
       },
     ],
-    mp_task_title: '【45%-55%女性向爆款】治愈衣帽间整理消除《一裙又一裙》强迫症必停滑，纯CPS零风险！',
+    mp_task_title: '【微信顶格45%女性向爆款】治愈衣帽间整理消除《一裙又一裙》强迫症必停滑，纯CPS零风险！',
   },
   {
     game_key: 'huahua',
@@ -779,7 +779,7 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
       '清新鲜花美术视觉，极适合小红书、女性向视频号治愈类达人',
     ],
     target_audience: '20–45 岁女性休闲/治愈模拟经营玩家',
-    recommended_shortvideo_pct: '45%–55%',
+    recommended_shortvideo_pct: '微信官方顶格 45%（+30天回流分成）',
     recommended_fuwu_pct: '30%–40%',
     incentive_note: '高单产长线治愈赛道，用户留存稳健；微信+抖音双端均可挂 CPS。',
     videos: [
@@ -844,7 +844,7 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
         tags: ['治愈小游戏', '模拟经营', '花花妙屋'],
       },
     ],
-    mp_task_title: '【45%-55%高单产治愈】鲜花合成模拟经营《花花妙屋》画风温柔高留存，纯CPS长期分佣！',
+    mp_task_title: '【微信顶格45%高单产治愈】鲜花合成模拟经营《花花妙屋》画风温柔高留存，纯CPS长期分佣！',
   },
   {
     game_key: 'jiancai',
@@ -856,7 +856,7 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
       '生活化菜市场题材极接地气，搞笑/生活类账号极易切入',
     ],
     target_audience: '25–55 岁全年龄段休闲消除与生活解压用户',
-    recommended_shortvideo_pct: '40%–50%',
+    recommended_shortvideo_pct: '微信官方 40%–45%（+30天回流分成）',
     recommended_fuwu_pct: '30%–40%',
     incentive_note: '高次留泛流量池（全司次留第一 15.8%），适合生活/搞笑/摸鱼类达人批量起量。',
     videos: [
@@ -921,7 +921,7 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
         tags: ['魔性小游戏', '解压消除', '扫荡菜场'],
       },
     ],
-    mp_task_title: '【40%-50%高留存泛流】全年龄魔性解压《扫荡菜场》上手零门槛留存超高，纯CPS分成！',
+    mp_task_title: '【40%-45%高留存泛流】全年龄魔性解压《扫荡菜场》上手零门槛留存超高，纯CPS分成！',
   },
   {
     game_key: 'hotpot',
@@ -934,7 +934,7 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
       '自带每日限定与果切挑战，适合“测测你第几关会卡住”互动挑战型短视频',
     ],
     target_audience: '18–50 岁全年龄休闲消除与碎片解压人群',
-    recommended_shortvideo_pct: '45%–55%',
+    recommended_shortvideo_pct: '微信官方顶格 45%（+30天回流分成）',
     recommended_fuwu_pct: '30%–40%',
     incentive_note: '全司流量盘子最大的泛休闲游戏，微信官方纯 CPS 零门槛按活跃结算。',
     videos: [
@@ -1012,7 +1012,7 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
       '单用户变现扎实，免下载 3 分钟一局，小红书「经典转珠平替」实测播放放大 5–30 倍',
     ],
     target_audience: '18–40 岁转珠老玩家、国风萌宠收集与策略消除爬塔玩家',
-    recommended_shortvideo_pct: '45%–55%',
+    recommended_shortvideo_pct: '微信官方顶格 45%（+30天回流分成）',
     recommended_fuwu_pct: '30%–40%',
     incentive_note: '经典转珠平替 + 国风灵宠双钩子高转化（全司百新变现 #3 ¥19+），极适合小红书图文种草与策略/萌宠类短视频达人。',
     videos: [
@@ -1088,7 +1088,7 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
         tags: ['萌宠游戏', '消除爬塔', '灵宠消消塔'],
       },
     ],
-    mp_task_title: '【45%-55%高单产转珠萌宠】7×6 自由转珠爬塔《灵宠消消塔》老转珠党必停滑，纯CPS零风险！',
+    mp_task_title: '【微信顶格45%高单产转珠萌宠】7×6 自由转珠爬塔《灵宠消消塔》老转珠党必停滑，纯CPS零风险！',
   },
 ];
 
