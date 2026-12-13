@@ -187,7 +187,8 @@ async function ensureHeadlessBrowser() {
   headlessBrowserPromise = (async () => {
     const opts = {
       headless: true,
-      args: ['--headless=new', '--disable-blink-features=AutomationControlled', '--no-first-run', '--no-default-browser-check'],
+      // 国内微信/抖音/快手/小红书/B站创作者后台一律直连，避免走本机系统代理导致分片上传卡死与触发异地风控
+      args: ['--no-proxy-server', '--headless=new', '--disable-blink-features=AutomationControlled', '--no-first-run', '--no-default-browser-check'],
     };
     if (fs.existsSync(CHROME_PATH)) opts.executablePath = CHROME_PATH;
     const browser = await chromium.launch(opts);
@@ -206,7 +207,7 @@ async function ensureWxInteractiveBrowser() {
   if (wxInteractiveBrowser && wxInteractiveBrowser.isConnected()) return wxInteractiveBrowser;
   const opts = {
     headless: HEADLESS,
-    args: ['--disable-blink-features=AutomationControlled', '--no-first-run', '--no-default-browser-check'],
+    args: ['--no-proxy-server', '--disable-blink-features=AutomationControlled', '--no-first-run', '--no-default-browser-check'],
   };
   if (fs.existsSync(CHROME_PATH)) opts.executablePath = CHROME_PATH;
   wxInteractiveBrowser = await chromium.launch(opts);
@@ -353,6 +354,7 @@ async function ensureBrowserContext() {
     viewport: { width: 1360, height: 900 },
     locale: 'zh-CN',
     args: [
+      '--no-proxy-server',
       '--disable-blink-features=AutomationControlled',
       '--no-first-run',
       '--no-default-browser-check',

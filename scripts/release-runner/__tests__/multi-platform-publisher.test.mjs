@@ -653,6 +653,13 @@ test('快手创作者回归防线：禁止误贴重复鉴权块触发 url is not
   assert.match(src, /#react-joyride-portal/);
   // 快手按钮定位不得因内部纯 <span>发布</span> 误排主按钮，且必须先 scrollIntoView 滚入视口再测坐标点击
   assert.match(src, /best\.el\.scrollIntoView\(\{\s*block:\s*'center'/);
+  // 国内五平台浏览器一律直连（--no-proxy-server），严禁走本机海外代理导致 cp-upload.kuaishouzt.com 15MB 分片卡死在 60%
+  assert.match(src, /'--no-proxy-server'/);
+  const runnerSrc = fs.readFileSync(
+    path.join(path.dirname(fileURLToPath(import.meta.url)), '../runner.mjs'),
+    'utf8',
+  );
+  assert.match(runnerSrc, /'--no-proxy-server'/);
 });
 
 test('快手发布页上传完成门禁、DIV主发布键筛选与提交后验真（根治 Job #135 与未传完早退）', () => {

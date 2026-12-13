@@ -312,10 +312,33 @@ async function createSocialContext(
     try {
       const profileDir = path.join(SOCIAL_PROFILE_DIR, `${platform}__${cleanSocialAccountKey(platform, accountKey)}`);
       fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+      // 自愈清理已死 Chrome 进程遗留的 SingletonLock，避免 Runner 重启后被迫降级临时上下文
+      try {
+        const lockPath = path.join(profileDir, 'SingletonLock');
+        const linkTarget = fs.readlinkSync(lockPath);
+        const pidMatch = String(linkTarget || '').match(/-(\d+)$/);
+        if (pidMatch) {
+          const lockPid = Number(pidMatch[1]);
+          let alive = false;
+          try {
+            process.kill(lockPid, 0);
+            alive = true;
+          } catch {}
+          if (!alive) {
+            fs.unlinkSync(lockPath);
+          }
+        }
+      } catch {}
       const launchOpts = {
         ...opts,
         headless: true,
-        args: ['--disable-blink-features=AutomationControlled', '--no-first-run', '--no-default-browser-check'],
+        // 国内五大创作者平台（视频号/抖音/快手/小红书/B站）一律直连，禁走本机海外系统代理（避免 cp-upload.kuaishouzt.com 分片卡死在 60% 与触发异地风控）
+        args: [
+          '--no-proxy-server',
+          '--disable-blink-features=AutomationControlled',
+          '--no-first-run',
+          '--no-default-browser-check',
+        ],
       };
       if (fs.existsSync(MAC_CHROME_PATH)) launchOpts.executablePath = MAC_CHROME_PATH;
       const context = await browser.browserType().launchPersistentContext(profileDir, launchOpts);
@@ -3174,6 +3197,7 @@ export async function runSocialPublishJob(browser, job, helpers) {
       await helpers.reportProgress({ status: 'running', step_text: '正在向快手创作者平台上传 1080p 视频…' });
 
       let ksUploadFinishApiOk = false;
+      let ksFragmentsDone = 0;
       let ksApiOk = false;
       let ksApiError = '';
       let ksPhotoId = '';
@@ -3192,6 +3216,10 @@ export async function runSocialPublishJob(browser, job, helpers) {
           return;
         }
         if (res.request().method() !== 'POST') return;
+        if (res.status() === 200 && /\/api\/upload\/fragment/i.test(u)) {
+          ksFragmentsDone += 1;
+          return;
+        }
         if (
           res.status() === 200 &&
           /\/api\/upload\/complete|\/rest\/cp\/works\/.*\/upload\/(?:isolation\/)?finish/i.test(u)
@@ -3207,7 +3235,7 @@ export async function runSocialPublishJob(browser, job, helpers) {
           if (rc === 1 || rc === 0 || j?.success === true) {
             ksApiOk = true;
             const pid = String(
-              j?.data?.photoId || j?.data?.workId || j?.photoId || j?.data?.id || '',
+              j?.data?.photoId || j?.data?.photoIdStr || j?.data?.workId || j?.photoId || j?.data?.id || '',
             ).trim();
             if (pid) ksPhotoId = pid;
           } else {
@@ -3221,10 +3249,11 @@ export async function runSocialPublishJob(browser, job, helpers) {
       try {
         await found.input.setInputFiles(localFiles[0]);
 
-        // 1) 严格等待视频真实上传完成（<video> 预览就绪或 finish API 200，且页面不再显示「上传中」）
+        // 1) 严格等待视频真实上传完成（<video> 预览就绪或 finish API 200，且页面不再显示「上传中」），并实时汇报上传进度
         stage = 'upload_wait';
         const editorDeadline = Date.now() + 240_000;
         let ksEditorReady = false;
+        let lastProgressReported = '';
         while (Date.now() < editorDeadline) {
           if (await helpers.isCancelled()) throw new Error('任务已取消');
           const domState = await page
@@ -3242,9 +3271,10 @@ export async function runSocialPublishJob(browser, job, helpers) {
               const videoReady = Boolean(
                 video && (video.readyState >= 2 || (video.currentSrc && video.duration > 0)),
               );
-              return { hasDesc: vis(descEl), videoReady, bodyText: txt };
+              const pctMatch = txt.match(/(\d{1,3}%)\s*\n?\s*video_[^\n]*\s*\n?\s*上传中/);
+              return { hasDesc: vis(descEl), videoReady, bodyText: txt, uploadPct: pctMatch ? pctMatch[1] : '' };
             })
-            .catch(() => ({ hasDesc: false, videoReady: false, bodyText: '' }));
+            .catch(() => ({ hasDesc: false, videoReady: false, bodyText: '', uploadPct: '' }));
 
           const check = evaluateKuaishouEditorReadiness({
             ...domState,
@@ -3255,7 +3285,16 @@ export async function runSocialPublishJob(browser, job, helpers) {
             ksEditorReady = true;
             break;
           }
-          await sleep(2000);
+          const progHint = domState.uploadPct
+            ? `正在向快手创作者平台直连上传 1080p 视频（${domState.uploadPct}${ksFragmentsDone > 0 ? ` · 已完成 ${ksFragmentsDone} 分片` : ''}）…`
+            : ksFragmentsDone > 0
+              ? `正在向快手创作者平台直连上传 1080p 视频（已完成 ${ksFragmentsDone} 分片，等待转码就绪）…`
+              : '';
+          if (progHint && progHint !== lastProgressReported) {
+            lastProgressReported = progHint;
+            await helpers.reportProgress({ status: 'running', step_text: progHint }).catch(() => {});
+          }
+          await sleep(1500);
         }
         if (!ksEditorReady) throw new Error('等待快手视频上传转码超时（4 分钟）');
 
