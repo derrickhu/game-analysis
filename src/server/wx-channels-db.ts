@@ -756,6 +756,23 @@ export interface ReviewWxChannelsJobInput {
   note?: string;
   /** 仅当老板在单平台抽屉中显式二次确认「重新发一版 / 平台未查到强制重发」时传 true；默认 false 严格防重复发布 */
   force_republish?: boolean;
+  /** 仅内部智能错峰批量排期器传 true，允许 publish_now 保留未来错峰时间窗；其余人工「立即发布/重试」一律清空残留 scheduled_at */
+  allow_staggered_schedule?: boolean;
+}
+
+export function resolveEffectiveScheduledAt(
+  publishMode: WxChannelsPublishMode,
+  inputScheduledAt: string | undefined,
+  existingScheduledAt: string,
+  allowStaggeredSchedule = false,
+): string {
+  if (publishMode === 'schedule') {
+    return inputScheduledAt !== undefined ? cleanStr(inputScheduledAt, 32) : cleanStr(existingScheduledAt, 32);
+  }
+  if (allowStaggeredSchedule && publishMode === 'publish_now') {
+    return inputScheduledAt !== undefined ? cleanStr(inputScheduledAt, 32) : cleanStr(existingScheduledAt, 32);
+  }
+  return '';
 }
 
 export interface UpdateWxChannelsJobDraftInput {
@@ -789,8 +806,12 @@ export async function updateWxChannelsJobDraft(
   const publishMode: WxChannelsPublishMode = VALID_MODES.has(input.publish_mode as WxChannelsPublishMode)
     ? (input.publish_mode as WxChannelsPublishMode)
     : existing.publish_mode;
-  const scheduledAt =
-    input.scheduled_at !== undefined ? cleanStr(input.scheduled_at, 32) : existing.scheduled_at;
+  const scheduledAt = resolveEffectiveScheduledAt(
+    publishMode,
+    input.scheduled_at,
+    existing.scheduled_at,
+    false,
+  );
   const shortTitle =
     input.short_title !== undefined ? cleanStr(input.short_title, 64) : existing.short_title;
   const description =
@@ -916,8 +937,12 @@ export async function reviewAndDispatchWxChannelsJob(
   const publishMode: WxChannelsPublishMode = VALID_MODES.has(input.publish_mode as WxChannelsPublishMode)
     ? (input.publish_mode as WxChannelsPublishMode)
     : existing.publish_mode;
-  const scheduledAt =
-    input.scheduled_at !== undefined ? cleanStr(input.scheduled_at, 32) : existing.scheduled_at;
+  const scheduledAt = resolveEffectiveScheduledAt(
+    publishMode,
+    input.scheduled_at,
+    existing.scheduled_at,
+    Boolean(input.allow_staggered_schedule),
+  );
   if (publishMode === 'schedule' && !scheduledAt) {
     throw new Error('选择「定时发表」时必须填写定时发布时间（YYYY-MM-DD HH:mm）');
   }
@@ -1836,7 +1861,8 @@ export async function batchApproveWxChannelsJobs(input: {
         id: item.id,
         decision: existing.status === 'failed' ? 'retry' : 'approve',
         publish_mode: targetMode,
-        scheduled_at: staggerHours > 0 ? item.scheduledAt : undefined,
+        scheduled_at: staggerHours > 0 ? item.scheduledAt : '',
+        allow_staggered_schedule: staggerHours > 0,
         actor: input.actor || (staggerHours > 0 ? `负责人智能错峰批准(${staggerHours}h)` : '负责人批量批准'),
       });
       if (updated) {

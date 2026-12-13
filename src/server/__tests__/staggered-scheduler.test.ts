@@ -7,6 +7,7 @@ import {
   isQueuedJobReadyToClaim,
   parseCstDateTimeMs,
   planStaggeredBatchSchedule,
+  resolveEffectiveScheduledAt,
 } from '../wx-channels-db';
 
 test('M6.1 黄金时段排期器：跳过凌晨 [00:30, 08:30) CST 并精确解析/格式化上海时间', () => {
@@ -92,4 +93,15 @@ test('M6.1 认领门禁：未到错峰时间的任务保持 queued 等待，到�
     ),
     true,
   );
+});
+
+test('人工点击立即发布/重试时一律清空残留或抽屉默认预填的 scheduled_at，仅显式定时或错峰排期保留', () => {
+  // 复现 Job #141 故障：抽屉默认预填了 2 小时后时间，用户点「立即发布」绝不可把 17:00 写进库导致卡 queued 2 小时
+  assert.equal(resolveEffectiveScheduledAt('publish_now', '2026-12-13 17:00', '2026-12-13 17:00', false), '');
+  assert.equal(resolveEffectiveScheduledAt('publish_now', undefined, '2026-12-13 17:00', false), '');
+  assert.equal(resolveEffectiveScheduledAt('draft', '2026-12-13 17:00', '', false), '');
+  // 显式选择「定时发表」正常保留
+  assert.equal(resolveEffectiveScheduledAt('schedule', '2026-12-13 18:00', '', false), '2026-12-13 18:00');
+  // 智能错峰批量排期显式传 allowStaggeredSchedule=true 时保留错峰窗口
+  assert.equal(resolveEffectiveScheduledAt('publish_now', '2026-12-13 18:00', '', true), '2026-12-13 18:00');
 });

@@ -1069,7 +1069,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             publish_mode: edit.publish_mode,
-            scheduled_at: edit.scheduled_at,
+            scheduled_at: edit.publish_mode === 'schedule' ? edit.scheduled_at : '',
             short_title: edit.short_title,
             description: edit.description,
             tags: parsedTags,
@@ -1226,6 +1226,8 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
             .filter(Boolean)
         : job.tags;
       const plat = (job.platform || 'wx_channels') as PublisherPlatform;
+      const resolvedPublishMode: WxChannelsPublishMode =
+        (edit?.publish_mode || job.publish_mode) === 'schedule' ? 'schedule' : 'publish_now';
       const res = await fetchJson<{ ok: boolean; job?: WxChannelsPublishJobRecord; error?: string }>(
         `/api/publishing/channels/jobs/${job.id}/review`,
         {
@@ -1233,8 +1235,9 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             decision,
-            publish_mode: (edit?.publish_mode || job.publish_mode) === 'schedule' ? 'schedule' : 'publish_now',
-            scheduled_at: edit?.scheduled_at || job.scheduled_at,
+            publish_mode: resolvedPublishMode,
+            // 仅当明确选择「定时发表」时才提交定时时间；「立即发布/重试」一律清空历史/默认预填的 scheduled_at，避免被错峰调度器误锁到 2 小时后！
+            scheduled_at: resolvedPublishMode === 'schedule' ? (edit?.scheduled_at || job.scheduled_at) : '',
             short_title: edit?.short_title ?? job.short_title,
             description: edit?.description ?? job.description,
             tags: parsedTags,
