@@ -145,3 +145,37 @@ test('M7.1 排期预演汇总器：输出分平台窗口摘要、跨游戏穿插
   assert.equal(xhsSum.last_at, '2026-12-14 09:00');
   assert.deepEqual(xhsSum.game_keys, ['petTower', 'songjiang']);
 });
+
+test('跨批次防撞车：平台近期刚发片或已有未来错峰队列时，新批次自动顺接在最新槽位之后绝不紧贴连发', () => {
+  const nowMs = parseCstDateTimeMs('2026-12-13 16:25')!;
+  const existingLatest = new Map<string, number>([
+    // 例如《别捞水果》已在抖音排队至 20:20，在小红书排队至 00:20，而 B 站 6 小时前发过已冷却完毕
+    ['douyin', parseCstDateTimeMs('2026-12-13 20:20')!],
+    ['xiaohongshu', parseCstDateTimeMs('2026-12-14 00:20')!],
+    ['bilibili', parseCstDateTimeMs('2026-12-13 10:00')!],
+  ]);
+
+  const plan = planStaggeredBatchSchedule(
+    [
+      { id: 201, platform: 'douyin', game_key: 'biehuang', short_title: '抖音新批次第1条', publish_mode: 'publish_now' },
+      { id: 202, platform: 'douyin', game_key: 'blackrosa', short_title: '抖音新批次第2条', publish_mode: 'publish_now' },
+      { id: 203, platform: 'xiaohongshu', game_key: 'petTower', short_title: '小红书新批次第1条', publish_mode: 'publish_now' },
+      { id: 204, platform: 'bilibili', game_key: 'songjiang', short_title: 'B站已冷却立即发', publish_mode: 'publish_now' },
+    ],
+    {
+      nowMs,
+      staggerHours: 4,
+      existingPlatformLatestSlotMs: existingLatest,
+      skipDuplicateTitles: true,
+    },
+  );
+
+  const byId = new Map(plan.assignments.map((a) => [a.id, a.scheduledAt || 'NOW']));
+  // 抖音接在 20:20 后 -> 00:20，再 +4h 落入凌晨窗顺延至 09:00
+  assert.equal(byId.get(201), '2026-12-14 00:20');
+  assert.equal(byId.get(202), '2026-12-14 09:00');
+  // 小红书接在 00:20 后 -> +4h 落入凌晨窗自动顺延至次日 09:00
+  assert.equal(byId.get(203), '2026-12-14 09:00');
+  // B 站距离上次发表已超过 4h（10:00 -> 16:25）-> 第 1 条立即发射
+  assert.equal(byId.get(204), 'NOW');
+});

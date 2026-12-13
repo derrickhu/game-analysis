@@ -1060,8 +1060,11 @@ export async function claimNextWxChannelsJob(
   const [candidates] = await pool.query<mysql.RowDataPacket[]>(
     `SELECT id, platform, account_key, action, publish_mode, scheduled_at FROM wx_channels_publish_jobs
       WHERE status = 'queued'
-      ORDER BY FIELD(action, 'bind_login', 'sync_account', 'publish_video'), created_at ASC
-      LIMIT 100`,
+      ORDER BY FIELD(action, 'bind_login', 'sync_account', 'publish_video'),
+               CASE WHEN scheduled_at IS NULL OR scheduled_at = '' THEN 0 ELSE 1 END,
+               scheduled_at ASC,
+               created_at ASC
+      LIMIT 300`,
   );
 
   const nowMs = Date.now();
@@ -1635,6 +1638,8 @@ export function planStaggeredBatchSchedule(
     nowMs?: number;
     staggerHours: number;
     existingPlatformTitles?: Map<string, Set<string>>;
+    /** 各平台已有最新排期/刚发表的时间戳（epoch ms），用于跨批次连续错峰不撞车、不紧贴刚发作品二次连发 */
+    existingPlatformLatestSlotMs?: Map<string, number>;
     skipDuplicateTitles?: boolean;
   },
 ): StaggeredPlanResult {
@@ -1696,8 +1701,35 @@ export function planStaggeredBatchSchedule(
       }
     }
 
+    const existingLatestMs = opts.existingPlatformLatestSlotMs?.get(plat);
+    const nextAfterExistingMs =
+      staggerHours > 0 && typeof existingLatestMs === 'number' && Number.isFinite(existingLatestMs) && existingLatestMs > 0
+        ? computeGoldenHourSlotMs(existingLatestMs, 1, staggerHours)
+        : null;
+    const deferFirstSlot = nextAfterExistingMs !== null && nextAfterExistingMs > nowMs;
+
     interleaved.forEach((job, slotIdx) => {
-      if (staggerHours <= 0 || slotIdx === 0) {
+      if (staggerHours <= 0) {
+        assignments.push({
+          id: job.id,
+          platform: plat,
+          game_key: job.game_key,
+          slotIndex: slotIdx,
+          publishMode: 'publish_now',
+          scheduledAt: '',
+        });
+      } else if (deferFirstSlot && existingLatestMs) {
+        // 该平台近期刚发过片或已有未来错峰队列 -> 自动顺接在最新已有槽位之后，杜绝跨批次撞车与紧贴连发
+        const slotMs = computeGoldenHourSlotMs(existingLatestMs, slotIdx + 1, staggerHours);
+        assignments.push({
+          id: job.id,
+          platform: plat,
+          game_key: job.game_key,
+          slotIndex: slotIdx,
+          publishMode: 'publish_now',
+          scheduledAt: formatCstDateTime(slotMs),
+        });
+      } else if (slotIdx === 0) {
         assignments.push({
           id: job.id,
           platform: plat,
@@ -1884,7 +1916,7 @@ async function prepareStaggeredBatchPlan(input: {
   const cutoff = nowMs - 30 * 86_400_000;
   const [recentJobRows, allAccounts] = await Promise.all([
     pool.query<mysql.RowDataPacket[]>(
-      `SELECT id, game_key, platform, creative_id, video_url, short_title, status, publish_mode, published_feed_id, updated_at
+      `SELECT id, game_key, platform, creative_id, video_url, short_title, status, publish_mode, scheduled_at, published_feed_id, finished_at, updated_at
          FROM wx_channels_publish_jobs
         WHERE action = 'publish_video'
           AND (
@@ -1896,6 +1928,24 @@ async function prepareStaggeredBatchPlan(input: {
     ),
     listWxChannelsAccounts(),
   ]);
+  const existingPlatformLatestSlotMs = new Map<string, number>();
+  for (const r of recentJobRows[0] || []) {
+    const plat = cleanPlatform(String(r.platform || 'wx_channels'));
+    const status = String(r.status || '');
+    const pMode = String(r.publish_mode || 'publish_now');
+    let slotMs = 0;
+    if (status === 'running' || status === 'awaiting_scan') {
+      slotMs = nowMs;
+    } else if (status === 'queued') {
+      slotMs = parseCstDateTimeMs(String(r.scheduled_at || '')) ?? nowMs;
+    } else if (status === 'succeeded' && pMode !== 'draft') {
+      slotMs = Number(r.finished_at || r.updated_at || 0);
+    }
+    if (slotMs > 0) {
+      const prev = existingPlatformLatestSlotMs.get(plat) || 0;
+      if (slotMs > prev) existingPlatformLatestSlotMs.set(plat, slotMs);
+    }
+  }
   const platformJobsPool = (recentJobRows[0] || []).map((r) => ({
     id: Number(r.id),
     game_key: String(r.game_key || ''),
@@ -1970,6 +2020,7 @@ async function prepareStaggeredBatchPlan(input: {
     {
       nowMs,
       staggerHours,
+      existingPlatformLatestSlotMs,
       skipDuplicateTitles: false, // 已由上方更严格的 4 层防重器统一把关
     },
   );
