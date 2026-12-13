@@ -1290,7 +1290,7 @@ export interface PublishingPortfolioResponse {
   games: PublishingPortfolioGameRow[];
 }
 
-// ── M3.2 双平台 CPS + 20 位高匹配达人冷启私信建联台账 ──────────────────────────────
+// ── M3.2 双平台 CPS + 主动达人/MCN 建联作战台（全真数据 · 零假模板）──────────────────
 
 export type CreatorOutreachStatus =
   | 'queued'
@@ -1300,13 +1300,31 @@ export type CreatorOutreachStatus =
   | 'published'
   | 'declined';
 
+export type CreatorEntityType = 'creator' | 'mcn';
+export type CreatorDmJobStatus = '' | 'queued' | 'sending' | 'sent' | 'failed';
+
 export interface CreatorOutreachRecord {
   id: number;
+  entity_type: CreatorEntityType;
   creator_name: string;
   platform: PublisherPlatform;
   vertical: string;
   follower_tier: string;
+  follower_count: number;
+  recent_play_count: number;
+  profile_url: string;
+  platform_uid: string;
+  sample_video_url: string;
   contact_handle: string;
+  contact_wechat: string;
+  contact_email: string;
+  contact_phone: string;
+  bio_excerpt: string;
+  source: string;
+  can_direct_dm: boolean;
+  dm_job_status: CreatorDmJobStatus;
+  dm_last_error: string;
+  dm_sent_at: number | null;
   target_game_key: string;
   target_display_name: string;
   kit_url: string;
@@ -1364,6 +1382,11 @@ export interface CreatorOutreachOverviewResponse {
   total_creators: number;
   real_creators_count?: number;
   template_slots_count?: number;
+  mcn_count?: number;
+  direct_contact_count?: number;
+  dm_ready_count?: number;
+  dm_queued_count?: number;
+  dm_sent_count?: number;
   summary_by_status: Record<CreatorOutreachStatus, number>;
   creators: CreatorOutreachRecord[];
   partner_contact?: CreatorPartnerContact;

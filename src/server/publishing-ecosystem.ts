@@ -9,6 +9,8 @@ import { ALL_GAMES, getGameDescriptor, resolveCanonicalGameKey } from '../shared
 import {
   STUDIO_GALAXIES,
   resolveGameGalaxy,
+  type CreatorDmJobStatus,
+  type CreatorEntityType,
   type CreatorOutreachOverviewResponse,
   type CreatorOutreachRecord,
   type CreatorOutreachStatus,
@@ -303,11 +305,26 @@ export async function ensureEcosystemTables(): Promise<void> {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS cps_creator_outreach (
       id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      entity_type VARCHAR(16) NOT NULL DEFAULT 'creator',
       creator_name VARCHAR(128) NOT NULL,
       platform VARCHAR(32) NOT NULL DEFAULT 'wx_channels',
       vertical VARCHAR(64) NOT NULL DEFAULT '',
       follower_tier VARCHAR(32) NOT NULL DEFAULT '',
+      follower_count INT NOT NULL DEFAULT 0,
+      recent_play_count INT NOT NULL DEFAULT 0,
+      profile_url VARCHAR(512) NOT NULL DEFAULT '',
+      platform_uid VARCHAR(128) NOT NULL DEFAULT '',
+      sample_video_url VARCHAR(512) NOT NULL DEFAULT '',
       contact_handle VARCHAR(128) NOT NULL DEFAULT '',
+      contact_wechat VARCHAR(80) NOT NULL DEFAULT '',
+      contact_email VARCHAR(128) NOT NULL DEFAULT '',
+      contact_phone VARCHAR(48) NOT NULL DEFAULT '',
+      bio_excerpt VARCHAR(255) NOT NULL DEFAULT '',
+      source VARCHAR(48) NOT NULL DEFAULT 'manual',
+      can_direct_dm TINYINT(1) NOT NULL DEFAULT 0,
+      dm_job_status VARCHAR(24) NOT NULL DEFAULT '',
+      dm_last_error VARCHAR(255) NOT NULL DEFAULT '',
+      dm_sent_at BIGINT NULL,
       target_game_key VARCHAR(32) NOT NULL DEFAULT 'biehuang',
       kit_url VARCHAR(512) NOT NULL DEFAULT '',
       dm_template TEXT NOT NULL,
@@ -323,6 +340,35 @@ export async function ensureEcosystemTables(): Promise<void> {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
 
+  // Backward-compatible schema migration for existing deployments
+  const [colRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'cps_creator_outreach'`,
+  );
+  const existingCols = new Set(colRows.map((c) => String(c.COLUMN_NAME || '').toLowerCase()));
+  const alterSpecs: Array<[string, string]> = [
+    ['entity_type', `VARCHAR(16) NOT NULL DEFAULT 'creator'`],
+    ['follower_count', `INT NOT NULL DEFAULT 0`],
+    ['recent_play_count', `INT NOT NULL DEFAULT 0`],
+    ['profile_url', `VARCHAR(512) NOT NULL DEFAULT ''`],
+    ['platform_uid', `VARCHAR(128) NOT NULL DEFAULT ''`],
+    ['sample_video_url', `VARCHAR(512) NOT NULL DEFAULT ''`],
+    ['contact_wechat', `VARCHAR(80) NOT NULL DEFAULT ''`],
+    ['contact_email', `VARCHAR(128) NOT NULL DEFAULT ''`],
+    ['contact_phone', `VARCHAR(48) NOT NULL DEFAULT ''`],
+    ['bio_excerpt', `VARCHAR(255) NOT NULL DEFAULT ''`],
+    ['source', `VARCHAR(48) NOT NULL DEFAULT 'manual'`],
+    ['can_direct_dm', `TINYINT(1) NOT NULL DEFAULT 0`],
+    ['dm_job_status', `VARCHAR(24) NOT NULL DEFAULT ''`],
+    ['dm_last_error', `VARCHAR(255) NOT NULL DEFAULT ''`],
+    ['dm_sent_at', `BIGINT NULL`],
+  ];
+  for (const [col, def] of alterSpecs) {
+    if (!existingCols.has(col)) {
+      await pool.query(`ALTER TABLE cps_creator_outreach ADD COLUMN ${col} ${def}`);
+    }
+  }
+
   await pool.query(`
     CREATE TABLE IF NOT EXISTS publishing_partner_settings (
       setting_key VARCHAR(64) NOT NULL PRIMARY KEY,
@@ -337,15 +383,15 @@ export async function ensureEcosystemTables(): Promise<void> {
 const PARTNER_CONTACT_KEY = 'creator_partner_contact';
 
 export const DEFAULT_CREATOR_PARTNER_CONTACT: CreatorPartnerContact = {
-  studio_name: '幸运呱科技 · 官方发行商务',
-  contact_name: '幸运呱官方达人对接',
+  studio_name: '深圳幸运呱科技有限公司',
+  contact_name: '幸运呱发行商务',
   wechat_id: '',
   contact_phone: '',
   contact_email: '',
-  response_sla: '工作日 2 小时内响应 · 优先开通高佣合作与爆款激励',
-  commission_headline: '0 押金纯 CPS · 微信官方顶格 45%（+30天回流分成） / 抖音 50%–55%',
+  response_sla: '工作日 2 小时内回复',
+  commission_headline: '微信官方顶格 45%（另加 45% 30天回流）· 0 押金自动结算',
   cooperate_note:
-    '无需签约或垫资：在微信「视频号-个人中心-变现任务中心」或抖音「游戏发行人计划」直接搜索游戏名挂载即可由官方次日自动结算；单条破 10 万播或 MCN 机构打包推多款，联系商务申请爆款额外加码与定制实机母带。',
+    '个人达人可在微信视频号「变现任务中心」或抖音「游戏发行人计划」搜游戏名直接挂链结算；高产游戏号与 MCN 机构打包合作，欢迎直接加商务微信沟通额外激励和定制录屏素材。',
   updated_at: 0,
 };
 
@@ -405,19 +451,64 @@ export async function saveCreatorPartnerContact(
   return next;
 }
 
+const VALID_DM_JOB_STATUSES = new Set<CreatorDmJobStatus>(['', 'queued', 'sending', 'sent', 'failed']);
+
+export function buildHumanOutreachDm(opts: {
+  entityType?: CreatorEntityType;
+  creatorName?: string;
+  gameKey: string;
+  wechatId?: string;
+  kitUrl?: string;
+}): string {
+  const gameKey = resolveCanonicalGameKey(opts.gameKey || 'biehuang');
+  const displayName = getGameDescriptor(gameKey)?.displayName || gameKey;
+  const link = opts.kitUrl || kitUrl(gameKey);
+  const wx = String(opts.wechatId || 'pansy_xy').trim();
+  const rateDesc =
+    gameKey === 'jiancai'
+      ? '40% 注册 + 30% 回流'
+      : gameKey === 'hotpot'
+        ? '35% 注册 + 15% 回流'
+        : '官方顶格 45% 注册 + 45% 30天回流';
+
+  if (opts.entityType === 'mcn') {
+    return `你好，我们是深圳幸运呱游戏发行团队。旗下《${displayName}》等 6 款主力小游戏已把微信短视频 CPS 拉到 ${rateDesc}（0 押金官方自动结算），也支持机构多游打包与定制素材。产品与实机素材放这里：${link} ，方便加一下商务微信 ${wx} 沟通合作吗？`;
+  }
+  const greet = opts.creatorName ? `${opts.creatorName}你好` : '你好';
+  return `${greet}，刷到你发的游戏视频很对胃口。我们是深圳幸运呱自研团队，《${displayName}》刚把微信视频号 CPS 拉满到 ${rateDesc}（抖音也能挂，0 押金自动结算）。干净无字幕实机画面整理在这里：${link} ，有兴趣加我微信 ${wx} 细聊。`;
+}
+
 function mapOutreachRow(r: Record<string, unknown>): CreatorOutreachRecord {
   const platRaw = String(r.platform || 'wx_channels') as PublisherPlatform;
   const platform: PublisherPlatform = VALID_PLATFORMS.has(platRaw) ? platRaw : 'wx_channels';
   const statusRaw = String(r.status || 'queued') as CreatorOutreachStatus;
   const status: CreatorOutreachStatus = VALID_OUTREACH_STATUSES.has(statusRaw) ? statusRaw : 'queued';
+  const dmRaw = String(r.dm_job_status || '') as CreatorDmJobStatus;
+  const dmJobStatus: CreatorDmJobStatus = VALID_DM_JOB_STATUSES.has(dmRaw) ? dmRaw : '';
+  const entityType: CreatorEntityType = String(r.entity_type || '') === 'mcn' ? 'mcn' : 'creator';
   const gameKey = resolveCanonicalGameKey(String(r.target_game_key || 'biehuang'));
   return {
     id: Number(r.id),
+    entity_type: entityType,
     creator_name: String(r.creator_name || ''),
     platform,
     vertical: String(r.vertical || ''),
     follower_tier: String(r.follower_tier || ''),
+    follower_count: Number(r.follower_count || 0),
+    recent_play_count: Number(r.recent_play_count || 0),
+    profile_url: String(r.profile_url || ''),
+    platform_uid: String(r.platform_uid || ''),
+    sample_video_url: String(r.sample_video_url || ''),
     contact_handle: String(r.contact_handle || ''),
+    contact_wechat: String(r.contact_wechat || ''),
+    contact_email: String(r.contact_email || ''),
+    contact_phone: String(r.contact_phone || ''),
+    bio_excerpt: String(r.bio_excerpt || ''),
+    source: String(r.source || 'manual'),
+    can_direct_dm: Boolean(r.can_direct_dm),
+    dm_job_status: dmJobStatus,
+    dm_last_error: String(r.dm_last_error || ''),
+    dm_sent_at: r.dm_sent_at != null ? Number(r.dm_sent_at) : null,
     target_game_key: gameKey,
     target_display_name: getGameDescriptor(gameKey)?.displayName || gameKey,
     kit_url: String(r.kit_url || kitUrl(gameKey)),
@@ -431,44 +522,25 @@ function mapOutreachRow(r: Record<string, unknown>): CreatorOutreachRecord {
   };
 }
 
-async function seedOutreachIfEmpty(pool: mysql.Pool): Promise<void> {
-  const [cntRows] = await pool.query<mysql.RowDataPacket[]>(
-    `SELECT COUNT(1) AS cnt FROM cps_creator_outreach`,
-  );
-  if (Number(cntRows[0]?.cnt || 0) > 0) return;
-
-  const now = Date.now();
-  for (const s of COLD_START_CREATOR_SEEDS) {
-    const gk = resolveCanonicalGameKey(s.target_game_key);
-    await pool.query(
-      `INSERT IGNORE INTO cps_creator_outreach
-        (creator_name, platform, vertical, follower_tier, contact_handle, target_game_key,
-         kit_url, dm_template, status, published_url, notes, last_contacted_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', '', ?, NULL, ?, ?)`,
-      [
-        s.creator_name,
-        s.platform,
-        s.vertical,
-        s.follower_tier,
-        s.contact_handle,
-        gk,
-        kitUrl(gk),
-        s.dm_template,
-        s.notes,
-        now,
-        now,
-      ],
-    );
-  }
-}
-
 export interface UpsertCreatorOutreachInput {
   id?: number;
+  entity_type?: CreatorEntityType;
   creator_name?: string;
   platform?: PublisherPlatform;
   vertical?: string;
   follower_tier?: string;
+  follower_count?: number;
+  recent_play_count?: number;
+  profile_url?: string;
+  platform_uid?: string;
+  sample_video_url?: string;
   contact_handle?: string;
+  contact_wechat?: string;
+  contact_email?: string;
+  contact_phone?: string;
+  bio_excerpt?: string;
+  source?: string;
+  can_direct_dm?: boolean;
   target_game_key?: string;
   kit_url?: string;
   dm_template?: string;
@@ -498,6 +570,10 @@ export async function upsertCreatorOutreach(
       input.platform && VALID_PLATFORMS.has(input.platform) ? input.platform : existing.platform;
     const nextStatus =
       input.status && VALID_OUTREACH_STATUSES.has(input.status) ? input.status : existing.status;
+    const nextEntity: CreatorEntityType =
+      input.entity_type === 'mcn' || input.entity_type === 'creator'
+        ? input.entity_type
+        : existing.entity_type;
     const nextGameKey = input.target_game_key
       ? resolveCanonicalGameKey(cleanStr(input.target_game_key, 32))
       : existing.target_game_key;
@@ -510,11 +586,23 @@ export async function upsertCreatorOutreach(
 
     await pool.query(
       `UPDATE cps_creator_outreach
-          SET creator_name = ?,
+          SET entity_type = ?,
+              creator_name = ?,
               platform = ?,
               vertical = ?,
               follower_tier = ?,
+              follower_count = ?,
+              recent_play_count = ?,
+              profile_url = ?,
+              platform_uid = ?,
+              sample_video_url = ?,
               contact_handle = ?,
+              contact_wechat = ?,
+              contact_email = ?,
+              contact_phone = ?,
+              bio_excerpt = ?,
+              source = ?,
+              can_direct_dm = ?,
               target_game_key = ?,
               kit_url = ?,
               dm_template = ?,
@@ -525,11 +613,23 @@ export async function upsertCreatorOutreach(
               updated_at = ?
         WHERE id = ?`,
       [
+        nextEntity,
         input.creator_name !== undefined ? cleanStr(input.creator_name, 128) : existing.creator_name,
         nextPlatform,
         input.vertical !== undefined ? cleanStr(input.vertical, 64) : existing.vertical,
         input.follower_tier !== undefined ? cleanStr(input.follower_tier, 32) : existing.follower_tier,
+        input.follower_count !== undefined ? Math.max(0, Math.round(Number(input.follower_count) || 0)) : existing.follower_count,
+        input.recent_play_count !== undefined ? Math.max(0, Math.round(Number(input.recent_play_count) || 0)) : existing.recent_play_count,
+        input.profile_url !== undefined ? cleanStr(input.profile_url, 512) : existing.profile_url,
+        input.platform_uid !== undefined ? cleanStr(input.platform_uid, 128) : existing.platform_uid,
+        input.sample_video_url !== undefined ? cleanStr(input.sample_video_url, 512) : existing.sample_video_url,
         input.contact_handle !== undefined ? cleanStr(input.contact_handle, 128) : existing.contact_handle,
+        input.contact_wechat !== undefined ? cleanStr(input.contact_wechat, 80) : existing.contact_wechat,
+        input.contact_email !== undefined ? cleanStr(input.contact_email, 128) : existing.contact_email,
+        input.contact_phone !== undefined ? cleanStr(input.contact_phone, 48) : existing.contact_phone,
+        input.bio_excerpt !== undefined ? cleanStr(input.bio_excerpt, 255) : existing.bio_excerpt,
+        input.source !== undefined ? cleanStr(input.source, 48) : existing.source,
+        input.can_direct_dm !== undefined ? (input.can_direct_dm ? 1 : 0) : existing.can_direct_dm ? 1 : 0,
         nextGameKey,
         input.kit_url !== undefined ? cleanStr(input.kit_url, 512) : kitUrl(nextGameKey),
         input.dm_template !== undefined ? String(input.dm_template).trim() : existing.dm_template,
@@ -549,42 +649,100 @@ export async function upsertCreatorOutreach(
   }
 
   const creatorName = cleanStr(input.creator_name, 128);
-  if (!creatorName) throw new Error('达人昵称 creator_name 不能为空');
+  if (!creatorName) throw new Error('达人或机构名称 creator_name 不能为空');
+  const entityType: CreatorEntityType = input.entity_type === 'mcn' ? 'mcn' : 'creator';
   const platform: PublisherPlatform =
     input.platform && VALID_PLATFORMS.has(input.platform) ? input.platform : 'wx_channels';
   const status: CreatorOutreachStatus =
     input.status && VALID_OUTREACH_STATUSES.has(input.status) ? input.status : 'queued';
   const gameKey = resolveCanonicalGameKey(cleanStr(input.target_game_key || 'biehuang', 32));
   const resolvedKitUrl = cleanStr(input.kit_url, 512) || kitUrl(gameKey);
-  const displayName = getGameDescriptor(gameKey)?.displayName || gameKey;
+  const partnerContact = await getCreatorPartnerContact().catch(() => DEFAULT_CREATOR_PARTNER_CONTACT);
   const dmTemplate =
     String(input.dm_template || '').trim() ||
-    `你好，我们是小游戏团队「幸运呱」，自研游戏《${displayName}》已开官方纯 CPS 分成（零押金按活跃结算），高清无水印实机原片和脚本都整理在领料页：${resolvedKitUrl} ，方便的话看看合不合你账号风格。`;
+    buildHumanOutreachDm({
+      entityType,
+      creatorName,
+      gameKey,
+      wechatId: partnerContact.wechat_id || 'pansy_xy',
+      kitUrl: resolvedKitUrl,
+    });
   const lastContactedAt = status === 'queued' ? null : now;
+  const followerCount = Math.max(0, Math.round(Number(input.follower_count) || 0));
+  const recentPlayCount = Math.max(0, Math.round(Number(input.recent_play_count) || 0));
+  const contactWechat = cleanStr(input.contact_wechat || '', 80);
+  const contactEmail = cleanStr(input.contact_email || '', 128);
+  const contactPhone = cleanStr(input.contact_phone || '', 48);
+  const contactHandle =
+    cleanStr(input.contact_handle || '', 128) ||
+    contactWechat ||
+    contactEmail ||
+    contactPhone ||
+    cleanStr(input.platform_uid || '', 128);
+  const followerTier =
+    cleanStr(input.follower_tier || '', 32) ||
+    (followerCount >= 100000
+      ? `${(followerCount / 10000).toFixed(1)}万粉`
+      : followerCount >= 10000
+        ? `${(followerCount / 10000).toFixed(1)}万粉`
+        : followerCount > 0
+          ? `${followerCount}粉`
+          : entityType === 'mcn'
+            ? 'MCN机构'
+            : '待核实');
+  const canDirectDm =
+    input.can_direct_dm !== undefined
+      ? Boolean(input.can_direct_dm)
+      : Boolean(input.platform_uid && (platform === 'bilibili' || platform === 'douyin' || platform === 'xiaohongshu' || platform === 'kuaishou'));
 
   await pool.query(
     `INSERT INTO cps_creator_outreach
-      (creator_name, platform, vertical, follower_tier, contact_handle, target_game_key,
-       kit_url, dm_template, status, published_url, notes, last_contacted_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (entity_type, creator_name, platform, vertical, follower_tier, follower_count, recent_play_count,
+       profile_url, platform_uid, sample_video_url, contact_handle, contact_wechat, contact_email, contact_phone,
+       bio_excerpt, source, can_direct_dm, target_game_key, kit_url, dm_template, status, published_url, notes,
+       last_contacted_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON DUPLICATE KEY UPDATE
-       vertical = VALUES(vertical),
-       follower_tier = VALUES(follower_tier),
-       contact_handle = VALUES(contact_handle),
+       entity_type = VALUES(entity_type),
+       vertical = IF(VALUES(vertical) <> '', VALUES(vertical), vertical),
+       follower_tier = IF(VALUES(follower_tier) <> '', VALUES(follower_tier), follower_tier),
+       follower_count = GREATEST(follower_count, VALUES(follower_count)),
+       recent_play_count = GREATEST(recent_play_count, VALUES(recent_play_count)),
+       profile_url = IF(VALUES(profile_url) <> '', VALUES(profile_url), profile_url),
+       platform_uid = IF(VALUES(platform_uid) <> '', VALUES(platform_uid), platform_uid),
+       sample_video_url = IF(VALUES(sample_video_url) <> '', VALUES(sample_video_url), sample_video_url),
+       contact_handle = IF(VALUES(contact_handle) <> '', VALUES(contact_handle), contact_handle),
+       contact_wechat = IF(VALUES(contact_wechat) <> '', VALUES(contact_wechat), contact_wechat),
+       contact_email = IF(VALUES(contact_email) <> '', VALUES(contact_email), contact_email),
+       contact_phone = IF(VALUES(contact_phone) <> '', VALUES(contact_phone), contact_phone),
+       bio_excerpt = IF(VALUES(bio_excerpt) <> '', VALUES(bio_excerpt), bio_excerpt),
+       source = IF(VALUES(source) <> 'manual', VALUES(source), source),
+       can_direct_dm = GREATEST(can_direct_dm, VALUES(can_direct_dm)),
        target_game_key = VALUES(target_game_key),
        kit_url = VALUES(kit_url),
-       dm_template = VALUES(dm_template),
-       status = VALUES(status),
-       published_url = VALUES(published_url),
-       notes = VALUES(notes),
+       dm_template = IF(status = 'queued', VALUES(dm_template), dm_template),
+       published_url = IF(VALUES(published_url) <> '', VALUES(published_url), published_url),
+       notes = IF(VALUES(notes) <> '', VALUES(notes), notes),
        last_contacted_at = COALESCE(VALUES(last_contacted_at), last_contacted_at),
        updated_at = VALUES(updated_at)`,
     [
+      entityType,
       creatorName,
       platform,
-      cleanStr(input.vertical || '游戏推荐', 64),
-      cleanStr(input.follower_tier || '1万-5万', 32),
-      cleanStr(input.contact_handle || '', 128),
+      cleanStr(input.vertical || (entityType === 'mcn' ? '小游戏MCN/服务商' : '游戏推荐'), 64),
+      followerTier,
+      followerCount,
+      recentPlayCount,
+      cleanStr(input.profile_url || '', 512),
+      cleanStr(input.platform_uid || '', 128),
+      cleanStr(input.sample_video_url || '', 512),
+      contactHandle,
+      contactWechat,
+      contactEmail,
+      contactPhone,
+      cleanStr(input.bio_excerpt || '', 255),
+      cleanStr(input.source || 'manual', 48),
+      canDirectDm ? 1 : 0,
       gameKey,
       resolvedKitUrl,
       dmTemplate,
@@ -601,6 +759,173 @@ export async function upsertCreatorOutreach(
     [creatorName, platform],
   );
   return mapOutreachRow(rows[0] as Record<string, unknown>);
+}
+
+export async function batchUpsertCreatorOutreach(
+  items: UpsertCreatorOutreachInput[],
+): Promise<{ upserted: number; errors: string[] }> {
+  let upserted = 0;
+  const errors: string[] = [];
+  for (const item of items) {
+    try {
+      await upsertCreatorOutreach(item);
+      upserted += 1;
+    } catch (err) {
+      errors.push(`${item.creator_name || 'unknown'}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return { upserted, errors };
+}
+
+export async function purgeFakeTemplateCreators(): Promise<{ deleted: number }> {
+  await ensureEcosystemTables();
+  const pool = await getMysqlPool();
+  const [res] = await pool.query<mysql.ResultSetHeader>(
+    `DELETE FROM cps_creator_outreach
+      WHERE contact_handle = ''
+         OR contact_handle LIKE '待填%'
+         OR notes LIKE '%优先找%'`,
+  );
+  return { deleted: Number(res.affectedRows || 0) };
+}
+
+export async function queueCreatorDirectDm(
+  ids: number[],
+  customMessage?: string,
+): Promise<{ queued: number; skipped: number; reason?: string }> {
+  await ensureEcosystemTables();
+  const pool = await getMysqlPool();
+  const cleanIds = ids.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0);
+  if (!cleanIds.length) return { queued: 0, skipped: 0, reason: '未选择达人' };
+  const now = Date.now();
+  let queued = 0;
+  let skipped = 0;
+  for (const id of cleanIds) {
+    const [rows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT id, can_direct_dm, platform_uid, profile_url, dm_job_status FROM cps_creator_outreach WHERE id = ? LIMIT 1`,
+      [id],
+    );
+    if (!rows.length) {
+      skipped += 1;
+      continue;
+    }
+    const r = rows[0];
+    if (!r.can_direct_dm || (!r.platform_uid && !r.profile_url) || r.dm_job_status === 'sending') {
+      skipped += 1;
+      continue;
+    }
+    if (customMessage && customMessage.trim()) {
+      await pool.query(
+        `UPDATE cps_creator_outreach
+            SET dm_template = ?, dm_job_status = 'queued', dm_last_error = '', updated_at = ?
+          WHERE id = ?`,
+        [customMessage.trim(), now, id],
+      );
+    } else {
+      await pool.query(
+        `UPDATE cps_creator_outreach
+            SET dm_job_status = 'queued', dm_last_error = '', updated_at = ?
+          WHERE id = ?`,
+        [now, id],
+      );
+    }
+    queued += 1;
+  }
+  return { queued, skipped };
+}
+
+export async function claimNextCreatorDmJob(
+  platforms?: PublisherPlatform[],
+  dailyCapPerPlatform = 15,
+): Promise<CreatorOutreachRecord | null> {
+  await ensureEcosystemTables();
+  const pool = await getMysqlPool();
+  const now = Date.now();
+  const todayStart = new Date(`${toShanghaiDateKey(now)}T00:00:00+08:00`).getTime();
+
+  // Recover stale sending jobs > 5 minutes
+  await pool.query(
+    `UPDATE cps_creator_outreach
+        SET dm_job_status = 'failed', dm_last_error = '执行器超时未回执，可重新派发', updated_at = ?
+      WHERE dm_job_status = 'sending' AND updated_at < ?`,
+    [now, now - 5 * 60_000],
+  );
+
+  const allowed = (platforms && platforms.length ? platforms : ['bilibili', 'douyin', 'xiaohongshu', 'kuaishou']) as PublisherPlatform[];
+  const [sentCounts] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT platform, COUNT(1) AS cnt
+       FROM cps_creator_outreach
+      WHERE dm_sent_at >= ?
+      GROUP BY platform`,
+    [todayStart],
+  );
+  const countMap = new Map<string, number>();
+  for (const row of sentCounts) {
+    countMap.set(String(row.platform || ''), Number(row.cnt || 0));
+  }
+  const eligiblePlatforms = allowed.filter((p) => (countMap.get(p) || 0) < dailyCapPerPlatform);
+  if (!eligiblePlatforms.length) return null;
+
+  const placeholders = eligiblePlatforms.map(() => '?').join(', ');
+  const [candidates] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM cps_creator_outreach
+      WHERE dm_job_status = 'queued'
+        AND can_direct_dm = 1
+        AND platform IN (${placeholders})
+      ORDER BY updated_at ASC, id ASC
+      LIMIT 1`,
+    eligiblePlatforms,
+  );
+  if (!candidates.length) return null;
+  const targetId = Number(candidates[0].id);
+  const [upd] = await pool.query<mysql.ResultSetHeader>(
+    `UPDATE cps_creator_outreach
+        SET dm_job_status = 'sending', updated_at = ?
+      WHERE id = ? AND dm_job_status = 'queued'`,
+    [now, targetId],
+  );
+  if (!upd.affectedRows) return null;
+  const [fresh] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM cps_creator_outreach WHERE id = ? LIMIT 1`,
+    [targetId],
+  );
+  return fresh.length ? mapOutreachRow(fresh[0] as Record<string, unknown>) : null;
+}
+
+export async function completeCreatorDmJob(
+  id: number,
+  result: { ok: boolean; error?: string },
+): Promise<CreatorOutreachRecord | null> {
+  await ensureEcosystemTables();
+  const pool = await getMysqlPool();
+  const now = Date.now();
+  if (result.ok) {
+    await pool.query(
+      `UPDATE cps_creator_outreach
+          SET dm_job_status = 'sent',
+              dm_last_error = '',
+              dm_sent_at = ?,
+              status = IF(status = 'queued', 'contacted', status),
+              last_contacted_at = COALESCE(last_contacted_at, ?),
+              updated_at = ?
+        WHERE id = ?`,
+      [now, now, now, id],
+    );
+  } else {
+    await pool.query(
+      `UPDATE cps_creator_outreach
+          SET dm_job_status = 'failed',
+              dm_last_error = ?,
+              updated_at = ?
+        WHERE id = ?`,
+      [cleanStr(result.error || '发送失败', 255), now, id],
+    );
+  }
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM cps_creator_outreach WHERE id = ? LIMIT 1`,
+    [id],
+  );
+  return rows.length ? mapOutreachRow(rows[0] as Record<string, unknown>) : null;
 }
 
 export async function deleteCreatorOutreach(id: number): Promise<boolean> {
@@ -620,10 +945,15 @@ export async function getCreatorOutreachOverview(filters?: {
 }): Promise<CreatorOutreachOverviewResponse> {
   await ensureEcosystemTables();
   const pool = await getMysqlPool();
-  await seedOutreachIfEmpty(pool);
 
   const [allRows] = await pool.query<mysql.RowDataPacket[]>(
-    `SELECT * FROM cps_creator_outreach ORDER BY FIELD(status, 'published', 'kit_sent', 'replied', 'contacted', 'queued', 'declined'), id ASC`,
+    `SELECT * FROM cps_creator_outreach
+      ORDER BY
+        FIELD(status, 'published', 'replied', 'kit_sent', 'contacted', 'queued', 'declined'),
+        (contact_wechat <> '' OR contact_email <> '' OR contact_phone <> '') DESC,
+        (entity_type = 'mcn') DESC,
+        follower_count DESC,
+        id DESC`,
   );
   const allCreators = allRows.map((r) => mapOutreachRow(r as Record<string, unknown>));
 
@@ -754,14 +1084,28 @@ export async function getCreatorOutreachOverview(filters?: {
   const douyinRev7d = round2(douyinGames.reduce((s, x) => s + x.rev_7d_cny, 0));
   const douyinRev30d = round2(douyinGames.reduce((s, x) => s + x.rev_30d_cny, 0));
 
-  // 区分「真实外部达人/已录实名」vs「初始画像模板位」，绝不混淆
+  // 区分真实可联资产（MCN/个人、有直联微信邮箱、可派站内私信）vs 历史模板位
   let realCreatorsCount = 0;
   let templateSlotsCount = 0;
+  let mcnCount = 0;
+  let directContactCount = 0;
+  let dmReadyCount = 0;
+  let dmQueuedCount = 0;
+  let dmSentCount = 0;
   for (const c of allCreators) {
     const handle = String(c.contact_handle || '').trim();
-    const isTemplate = !handle || handle.startsWith('待填');
-    if (isTemplate) templateSlotsCount += 1;
-    else realCreatorsCount += 1;
+    const hasDirect = Boolean(c.contact_wechat || c.contact_email || c.contact_phone);
+    const isTemplate = !hasDirect && !c.profile_url && (!handle || handle.startsWith('待填'));
+    if (isTemplate) {
+      templateSlotsCount += 1;
+    } else {
+      realCreatorsCount += 1;
+      if (c.entity_type === 'mcn') mcnCount += 1;
+      if (hasDirect) directContactCount += 1;
+      if (c.can_direct_dm) dmReadyCount += 1;
+      if (c.dm_job_status === 'queued' || c.dm_job_status === 'sending') dmQueuedCount += 1;
+      if (c.dm_job_status === 'sent') dmSentCount += 1;
+    }
   }
 
   // Top 8 现金牛实测微信 CPS 分佣雷达（实时对照：线上当前挂几成 vs 目标高佣，防话术与后台错位）
@@ -877,6 +1221,11 @@ export async function getCreatorOutreachOverview(filters?: {
     total_creators: allCreators.length,
     real_creators_count: realCreatorsCount,
     template_slots_count: templateSlotsCount,
+    mcn_count: mcnCount,
+    direct_contact_count: directContactCount,
+    dm_ready_count: dmReadyCount,
+    dm_queued_count: dmQueuedCount,
+    dm_sent_count: dmSentCount,
     summary_by_status: summaryByStatus,
     creators: filtered,
     partner_contact: partnerContact,

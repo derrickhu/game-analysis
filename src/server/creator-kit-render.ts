@@ -61,9 +61,9 @@ function cleanVideoTitle(raw: string): string {
 }
 
 function cleanVideoTag(v: CreatorKitVideoAsset): { text: string; tone: 'primary' | 'neutral' } {
-  if (v.watermark_free) return { text: '无水印实机母带', tone: 'primary' };
-  if (isLandscapeSpec(v.resolution)) return { text: '横屏参考样片', tone: 'neutral' };
-  return { text: '竖屏参考样片', tone: 'neutral' };
+  if (v.watermark_free) return { text: '干净实机画面', tone: 'primary' };
+  if (isLandscapeSpec(v.resolution)) return { text: '横屏参考', tone: 'neutral' };
+  return { text: '成片参考', tone: 'neutral' };
 }
 
 function cleanImageTitle(raw: string): string {
@@ -98,8 +98,8 @@ function formatStudioDisplayName(raw?: string): string {
 
 function formatPartnerNote(raw?: string): string {
   const s = String(raw || '').trim();
-  if (!s || /垫资|扯皮|爆款加码/.test(s)) {
-    return '面向视频号、抖音、小红书、B 站及 MCN 机构长期开放内容与发行合作。支持微信/抖音官方 CPS 直接挂载结算；优质创作者与机构批量合作可直联商务申请定制素材、定向高分成及新游抢先测试权限。';
+  if (!s || /垫资|扯皮|爆款加码|30fps|母带/.test(s)) {
+    return '个人达人可直接在微信视频号「变现任务中心」或抖音「游戏发行人计划」搜游戏名挂载，由平台自动结算；如果你是高产游戏号、MCN 机构，或想谈多款打包/定向激励与定制录屏素材，直接加商务微信沟通最快。';
   }
   return s;
 }
@@ -1369,6 +1369,68 @@ const SHARED_CSS = `
   .footer-links { display: flex; gap: 20px; flex-wrap: wrap; }
   .footer-links a:hover { color: var(--ink); }
 
+  /* Top Quick Direct Contact Bar */
+  .direct-bar {
+    margin-top: 20px;
+    padding: 12px 16px;
+    border-radius: var(--radius-md);
+    background: var(--surface);
+    border: 1px solid var(--brand-line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    box-shadow: var(--shadow-sm);
+  }
+  .direct-bar-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 13.5px;
+    color: var(--ink-2);
+  }
+  .direct-bar-wechat {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 700;
+    color: var(--brand);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 14.5px;
+  }
+  .direct-bar-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .scripts-collapse {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    padding: 18px 22px;
+    box-shadow: var(--shadow-sm);
+  }
+  .scripts-collapse summary {
+    cursor: pointer;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 15px;
+    font-weight: 650;
+    color: var(--ink);
+  }
+  .scripts-collapse summary::-webkit-details-marker { display: none; }
+  .scripts-collapse[open] summary {
+    margin-bottom: 18px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--line);
+  }
+
   /* Toast */
   .toast {
     position: fixed;
@@ -1423,6 +1485,32 @@ const SHARED_CSS = `
     .beat-row { grid-template-columns: 1fr; gap: 3px; }
   }
 `;
+
+function renderTopDirectBarHtml(contact?: CreatorPartnerContact | null): string {
+  if (!contact?.wechat_id && !contact?.contact_phone && !contact?.contact_email) {
+    return '';
+  }
+  return `
+    <div class="direct-bar">
+      <div class="direct-bar-left">
+        <span>官方商务直联（${escapeHtml(formatStudioDisplayName(contact?.studio_name))}）</span>
+        ${
+          contact?.wechat_id
+            ? `<span class="direct-bar-wechat">${ICONS.wechat}<span>微信：${escapeHtml(contact.wechat_id)}</span></span>`
+            : ''
+        }
+        ${contact?.contact_phone ? `<span>电话：${escapeHtml(contact.contact_phone)}</span>` : ''}
+      </div>
+      <div class="direct-bar-actions">
+        ${
+          contact?.wechat_id
+            ? `<button class="btn btn-brand btn-sm" type="button" data-copy="${escapeHtml(contact.wechat_id)}">${ICONS.copy}<span>复制商务微信号</span></button>`
+            : ''
+        }
+        <a class="btn btn-outline btn-sm" href="#partner-desk">留联系方式让我找你</a>
+      </div>
+    </div>`;
+}
 
 function renderContactRowsHtml(contact?: CreatorPartnerContact | null): string {
   const rows: string[] = [];
@@ -1490,12 +1578,17 @@ export function renderSingleGameCreatorKitHtml(
   const hasLiveSv = Boolean(
     payload.commission.live_shortvideo_open && (payload.commission.live_shortvideo_reg_pct || 0) > 0,
   );
+  const liveBackflow = Number(payload.commission.live_shortvideo_backflow_pct || 0);
   const commSplit = splitCommissionDisplay(payload.commission.recommended_shortvideo_pct);
   const commissionMain = hasLiveSv
-    ? `${payload.commission.live_shortvideo_reg_pct}%`
+    ? liveBackflow > 0
+      ? `${payload.commission.live_shortvideo_reg_pct}% + ${liveBackflow}%`
+      : `${payload.commission.live_shortvideo_reg_pct}%`
     : commSplit.main;
   const commissionSub = hasLiveSv
-    ? `线上短视频 CPS ${payload.commission.live_shortvideo_reg_pct}% · 可申请更高阶梯`
+    ? liveBackflow > 0
+      ? `微信视频号线上实设：注册 ${payload.commission.live_shortvideo_reg_pct}% + 30天回流 ${liveBackflow}%`
+      : `微信视频号线上实设：注册分成 ${payload.commission.live_shortvideo_reg_pct}%`
     : commSplit.sub;
 
   const switcherHtml = catalog
@@ -1548,19 +1641,18 @@ export function renderSingleGameCreatorKitHtml(
         })
         .join('')
     : `<div class="empty-panel">
-        <strong style="display:block;color:var(--ink);margin-bottom:6px;">《${escapeHtml(payload.display_name)}》无水印 30fps 实机母带整理中</strong>
-        您可直接微信搜索「${escapeHtml(payload.wechat_search_name)}」体验录制实机画面，或联系下方商务对接人获取指定关卡定制素材。
+        <strong style="display:block;color:var(--ink);margin-bottom:6px;">《${escapeHtml(payload.display_name)}》高清实机画面整理中</strong>
+        可直接在微信搜「${escapeHtml(payload.wechat_search_name)}」体验试玩，或加商务微信要指定关卡的录屏素材。
       </div>`;
 
   const imagesHtml = payload.images.length
     ? `<section class="section" id="gallery">
         <div class="section-head">
           <div>
-            <div class="section-eyebrow">Visual Assets</div>
-            <h2>宣传图与实机视觉</h2>
-            <p class="section-desc">适用于图文封面、视频封面与专题配图，点击可查看原图并下载</p>
+            <h2>游戏截图与封面图</h2>
+            <p class="section-desc">可直接用于视频封面或图文配图，点图看高清原图</p>
           </div>
-          <span class="media-spec">共 ${payload.images.length} 张高清视觉图</span>
+          <span class="media-spec">共 ${payload.images.length} 张</span>
         </div>
         <div class="gallery-grid">
           ${payload.images
@@ -1634,12 +1726,10 @@ export function renderSingleGameCreatorKitHtml(
   const scriptsHtml = payload.scripts
     .map((s) => {
       const fullCopy = [
-        `【标题参考】${s.title}`,
-        `【0–3 秒开场】${s.hook_0_3s}`,
-        `【4–12 秒实机】${s.body_4_12s}`,
-        `【13–18 秒引导】${s.cta_13_18s}`,
-        s.recommended_code ? `【推荐口令】${s.recommended_code}` : '',
-        `【推荐话题】${s.tags.map((t) => `#${t}`).join(' ')}`,
+        `切入标题：${s.title}`,
+        `画面重点：${s.hook_0_3s} ${s.body_4_12s}`,
+        `结尾引导：${s.cta_13_18s}`,
+        s.recommended_code ? `可用口令：${s.recommended_code}` : '',
       ]
         .filter(Boolean)
         .join('\n');
@@ -1651,13 +1741,13 @@ export function renderSingleGameCreatorKitHtml(
             <span class="tag tag-neutral">${escapeHtml(s.persona_label)}</span>
             ${s.recommended_code ? `<span class="tag tag-primary">口令 ${escapeHtml(s.recommended_code)}</span>` : ''}
           </div>
-          <button class="btn btn-outline btn-xs" type="button" data-copy="${escapeHtml(fullCopy)}">${ICONS.copy}<span>复制脚本</span></button>
+          <button class="btn btn-outline btn-xs" type="button" data-copy="${escapeHtml(fullCopy)}">${ICONS.copy}<span>复制要点</span></button>
         </div>
         <h3>${escapeHtml(s.title)}</h3>
         <div class="beat-list">
-          <div class="beat-row"><div class="beat-label">0–3s 开场</div><div class="beat-text">${escapeHtml(s.hook_0_3s)}</div></div>
-          <div class="beat-row"><div class="beat-label">4–12s 实机</div><div class="beat-text">${escapeHtml(s.body_4_12s)}</div></div>
-          <div class="beat-row"><div class="beat-label">13–18s 引导</div><div class="beat-text">${escapeHtml(s.cta_13_18s)}</div></div>
+          <div class="beat-row"><div class="beat-label">开场切入</div><div class="beat-text">${escapeHtml(s.hook_0_3s)}</div></div>
+          <div class="beat-row"><div class="beat-label">实机展示</div><div class="beat-text">${escapeHtml(s.body_4_12s)}</div></div>
+          <div class="beat-row"><div class="beat-label">结尾引导</div><div class="beat-text">${escapeHtml(s.cta_13_18s)}</div></div>
         </div>
         <div class="script-hashtags">${s.tags.map((t) => `<span>#${escapeHtml(t)}</span>`).join('')}</div>
       </article>`;
@@ -1719,8 +1809,12 @@ export function renderSingleGameCreatorKitHtml(
           <ul class="highlights">${sellingPointsHtml}</ul>
 
           <div class="hero-cta-row">
-            <a class="btn btn-dark" href="#media">${ICONS.download}<span>获取实机素材</span></a>
-            <a class="btn btn-outline" href="#partner-desk">预约商务合作</a>
+            <a class="btn btn-dark" href="#media">${ICONS.download}<span>下载实机素材</span></a>
+            ${
+              contact?.wechat_id
+                ? `<button class="btn btn-brand" type="button" data-copy="${escapeHtml(contact.wechat_id)}">${ICONS.wechat}<span>复制商务微信：${escapeHtml(contact.wechat_id)}</span></button>`
+                : `<a class="btn btn-outline" href="#partner-desk">联系商务合作</a>`
+            }
           </div>
 
           <div class="hero-meta-copy">
@@ -1778,9 +1872,8 @@ export function renderSingleGameCreatorKitHtml(
     <section class="section" id="media">
       <div class="section-head">
         <div>
-          <div class="section-eyebrow">Footage &amp; Showreel</div>
-          <h2>实机视频与样片</h2>
-          <p class="section-desc">提供 30fps 无水印纯实机母带与参考成片，便于直接剪辑、配音与二次创作</p>
+          <h2>实机视频素材</h2>
+          <p class="section-desc">提供干净无字幕的实机录屏，直接下载按自己的风格剪辑配音即可</p>
         </div>
         ${videoFilterHtml}
       </div>
@@ -1791,23 +1884,21 @@ export function renderSingleGameCreatorKitHtml(
     ${giftCodesHtml}
 
     <section class="section" id="scripts">
-      <div class="section-head">
-        <div>
-          <div class="section-eyebrow">Editorial Angles</div>
-          <h2>内容创作参考</h2>
-          <p class="section-desc">按不同受众视角整理的分镜结构与切入点，可自由改写或一键复制使用</p>
-        </div>
-        ${personaTabsHtml}
-      </div>
-      <div class="script-grid" id="scriptGrid">${scriptsHtml}</div>
+      <details class="scripts-collapse">
+        <summary>
+          <span>可选参考：${payload.scripts.length} 个实拍与解说切入方向（点开查看）</span>
+          ${ICONS.chevron}
+        </summary>
+        ${personaTabsHtml ? `<div style="margin-bottom:16px;">${personaTabsHtml}</div>` : ''}
+        <div class="script-grid" id="scriptGrid">${scriptsHtml}</div>
+      </details>
     </section>
 
     <section class="section" id="partner-desk">
       <div class="section-head">
         <div>
-          <div class="section-eyebrow">Business &amp; Cooperation</div>
           <h2>合作流程与商务对接</h2>
-          <p class="section-desc">个人创作者可在官方任务广场直接挂载合作；高产作者与 MCN 机构欢迎联系商务获取定向分成与定制素材支持</p>
+          <p class="section-desc">个人创作者在微信或抖音官方任务平台直接挂链结算；高产达人与 MCN 机构欢迎直接加微信聊多款打包合作</p>
         </div>
       </div>
 
@@ -1816,9 +1907,9 @@ export function renderSingleGameCreatorKitHtml(
           <span class="tag tag-primary"><span class="status-dot"></span>${escapeHtml(partnerSla)}</span>
           <h3 class="desk-title">${escapeHtml(studioName)}</h3>
           <div class="desk-meta">
-            <span>商务对接人：<strong>${escapeHtml(contact?.contact_name || '官方发行商务')}</strong></span>
+            <span>商务对接：<strong>${escapeHtml(contact?.contact_name || '发行商务')}</strong></span>
             <span>·</span>
-            <span>游戏发行与达人合作部</span>
+            <span>深圳幸运呱自研团队</span>
           </div>
           <p class="desk-note">${escapeHtml(partnerNote)}</p>
 
@@ -1828,29 +1919,29 @@ export function renderSingleGameCreatorKitHtml(
             <li class="process-item">
               <span class="process-num">01</span>
               <div>
-                <strong>获取素材与切入方向</strong>
-                <p>下载上方无水印 30fps 实机母带与高清封面图，结合个人风格配音剪辑，天然通过平台原创校验。</p>
+                <strong>下载干净实机画面</strong>
+                <p>上方提供无水印、无字幕的游戏录屏和高清封面图，按你的账号风格配音或加开场剪辑。</p>
               </div>
             </li>
             <li class="process-item">
               <span class="process-num">02</span>
               <div>
-                <strong>官方任务广场挂载发布</strong>
-                <p>在微信「视频号小游戏推广计划」或抖音「游戏发行人计划」搜索「${escapeHtml(payload.display_name)}」挂载官方组件即可发布。</p>
+                <strong>官方任务平台挂小游戏组件</strong>
+                <p>在微信「视频号-个人中心-变现任务中心」或抖音「游戏发行人计划」搜「${escapeHtml(payload.display_name)}」直接挂载发布。</p>
               </div>
             </li>
             <li class="process-item">
               <span class="process-num">03</span>
               <div>
-                <strong>平台自动结算与定向激励</strong>
-                <p>收益由官方平台按玩家有效活跃自动结算；优质创作者及机构打包合作，可联系商务开通定向高比例分成白名单。</p>
+                <strong>官方自动结算 · 高量可谈额外激励</strong>
+                <p>收益由平台按玩家有效活跃自动打款；稳定出片或 MCN 机构打包推多款，直接加微信沟通定制支持。</p>
               </div>
             </li>
           </ol>
 
           <details class="compliance-details">
             <summary>
-              <span>查看平台挂载与内容规范</span>
+              <span>查看平台挂载说明</span>
               ${ICONS.chevron}
             </summary>
             <ol>${complianceHtml}</ol>
@@ -1858,9 +1949,8 @@ export function renderSingleGameCreatorKitHtml(
         </div>
 
         <div class="desk-card">
-          <div class="section-eyebrow">Partner Inquiry</div>
-          <h3 class="desk-title" style="margin-top:4px;">提交合作意向</h3>
-          <p class="desk-note" style="margin-bottom:20px;">留下您的主发平台与联系方式，商务团队将在${escapeHtml(formatPartnerSlaWindow(contact?.response_sla))}主动与您联系，协助开通定向分成及定制素材支持。</p>
+          <h3 class="desk-title" style="margin-top:0;">提交合作意向</h3>
+          <p class="desk-note" style="margin-bottom:20px;">如果不方便加微信，也可以留一下你的平台和联系方式，我们在${escapeHtml(formatPartnerSlaWindow(contact?.response_sla))}主动联系你。</p>
 
           <form id="creatorClaimForm" class="form-grid">
             <div class="form-row-2">
@@ -2085,9 +2175,14 @@ export function renderStudioCreatorKitIndexHtml(
     .map((item) => {
       const scenes = scenesMap.get(item.game_key);
       const livePct = scenes?.shortvideo?.open ? Number(scenes.shortvideo.reg_pct || 0) : 0;
+      const liveBf = scenes?.shortvideo?.open ? Number(scenes.shortvideo.backflow_pct || 0) : 0;
       const commSplit = splitCommissionDisplay(item.recommended_shortvideo_pct);
       const rateChipText =
-        livePct >= 40 ? `线上短视频 CPS ${livePct}%` : `目标分成 ${commSplit.main}`;
+        livePct >= 35
+          ? liveBf > 0
+            ? `线上短视频 CPS ${livePct}% + ${liveBf}%回流`
+            : `线上短视频 CPS ${livePct}%`
+          : `分成 ${commSplit.main}`;
       const coverSrc = item.cover_image_url || `${prefix}${item.icon_path}`;
       const imgCount = item.image_count || 0;
       return `
@@ -2096,7 +2191,7 @@ export function renderStudioCreatorKitIndexHtml(
           <img class="portfolio-cover-img" src="${escapeHtml(coverSrc)}" alt="${escapeHtml(item.display_name)}" loading="lazy" />
           <div class="portfolio-cover-scrim"></div>
           <img class="portfolio-icon-badge" src="${escapeHtml(prefix + item.icon_path)}" alt="" onerror="this.style.display='none'" />
-          <span class="portfolio-rate-chip${livePct >= 40 ? ' live' : ''}">${escapeHtml(rateChipText)}</span>
+          <span class="portfolio-rate-chip${livePct >= 35 ? ' live' : ''}">${escapeHtml(rateChipText)}</span>
         </div>
         <div class="portfolio-body">
           <div class="portfolio-head">
@@ -2106,8 +2201,8 @@ export function renderStudioCreatorKitIndexHtml(
           <div class="portfolio-genre">${escapeHtml(item.genre_tag)}</div>
           ${item.one_liner ? `<p class="portfolio-desc">${escapeHtml(item.one_liner)}</p>` : ''}
           <div class="portfolio-foot">
-            <span>${item.video_count} 支视频${imgCount ? ` · ${imgCount} 张视觉图` : ''} · ${item.script_count} 套参考</span>
-            <span class="portfolio-go"><span>查看资料</span>${ICONS.arrowRight}</span>
+            <span>${item.video_count} 支实机视频${imgCount ? ` · ${imgCount} 张高清图` : ''}</span>
+            <span class="portfolio-go"><span>看素材与分成</span>${ICONS.arrowRight}</span>
           </div>
         </div>
       </a>`;
@@ -2151,21 +2246,21 @@ export function renderStudioCreatorKitIndexHtml(
 
   <main class="page-wrap">
     <section class="hub-hero">
-      <div class="section-eyebrow">LuckyGua Studio · Official Partner Portal</div>
-      <h1>原创自研小游戏矩阵，开放达人与机构官方合作</h1>
-      <p>我们专注休闲解压与轻度策略竖屏小游戏研发与发行。本中心面向视频号、抖音、小红书、B 站创作者与 MCN 机构，提供全系产品无水印 30fps 实机母带、高清视觉素材、创作参考及官方商务直联通道。</p>
+      <h1>幸运呱自研小游戏 · 达人与 MCN 官方合作中心</h1>
+      <p>我们是深圳幸运呱自研小游戏团队，主做休闲解压和国风策略竖屏小游戏。旗下 6 款主力游戏已把微信视频号 CPS 拉满官方顶格（45% 注册 + 45% 30天回流），下方可直接下载无水印实机录屏，欢迎达人和 MCN 机构直联合作。</p>
+      ${renderTopDirectBarHtml(contact)}
       <div class="hub-stats">
         <div>
-          <div class="hub-stat-num">${catalog.length} 款自研产品</div>
-          <div class="hub-stat-label">覆盖水浒塔防、治愈合成、国风消除与换装整理等热门品类</div>
+          <div class="hub-stat-num">${catalog.length} 款上线产品</div>
+          <div class="hub-stat-label">覆盖水浒塔防、汉字策略、治愈花房、换装整理与休闲消除</div>
         </div>
         <div>
-          <div class="hub-stat-num">45%–60% 官方分成</div>
-          <div class="hub-stat-label">微信 / 抖音官方任务广场纯 CPS 结算，优质机构可申请定向白名单</div>
+          <div class="hub-stat-num">最高 45% + 45% 回流</div>
+          <div class="hub-stat-label">微信官方顶格纯 CPS 自动结算，0 押金直挂，同步开放抖音发行人计划</div>
         </div>
         <div>
-          <div class="hub-stat-num">${totalVideos}+ 支实机素材</div>
-          <div class="hub-stat-label">30fps 无水印纯实机原片与高清宣传图免费直下</div>
+          <div class="hub-stat-num">${totalVideos} 支实机素材</div>
+          <div class="hub-stat-label">干净无字幕实机录屏与高清封面免费下载，不强制签约</div>
         </div>
       </div>
     </section>
@@ -2173,9 +2268,8 @@ export function renderStudioCreatorKitIndexHtml(
     <section class="section" id="portfolio" style="margin-top:36px;">
       <div class="section-head">
         <div>
-          <div class="section-eyebrow">Game Portfolio</div>
           <h2>开放合作产品</h2>
-          <p class="section-desc">选择任意产品进入专属素材与合作政策页，查看无水印原片、高清视觉图与福利口令</p>
+          <p class="section-desc">点开任意游戏即可看当前真实分成比例、下载无水印实机画面和截图</p>
         </div>
       </div>
       <div class="portfolio-grid">${cardsHtml}</div>
@@ -2184,9 +2278,8 @@ export function renderStudioCreatorKitIndexHtml(
     <section class="section" id="partner-desk">
       <div class="section-head">
         <div>
-          <div class="section-eyebrow">Business &amp; Cooperation</div>
           <h2>商务对接与合作申请</h2>
-          <p class="section-desc">欢迎内容创作者、MCN 机构与发行渠道直接沟通产品排期、定向分成与定制素材支持</p>
+          <p class="section-desc">个人创作者可直接挂载官方组件；高产作者与 MCN 机构直接加微信聊多款打包合作或定制素材</p>
         </div>
       </div>
 
@@ -2195,9 +2288,9 @@ export function renderStudioCreatorKitIndexHtml(
           <span class="tag tag-primary"><span class="status-dot"></span>${escapeHtml(partnerSla)}</span>
           <h3 class="desk-title">${escapeHtml(studioName)}</h3>
           <div class="desk-meta">
-            <span>商务对接人：<strong>${escapeHtml(contact?.contact_name || '官方发行商务')}</strong></span>
+            <span>商务对接：<strong>${escapeHtml(contact?.contact_name || '发行商务')}</strong></span>
             <span>·</span>
-            <span>游戏发行与达人合作部</span>
+            <span>深圳幸运呱自研团队</span>
           </div>
           <p class="desk-note">${escapeHtml(partnerNote)}</p>
 
@@ -2207,31 +2300,30 @@ export function renderStudioCreatorKitIndexHtml(
             <li class="process-item">
               <span class="process-num">01</span>
               <div>
-                <strong>选定产品并下载实机母带</strong>
-                <p>在上方产品目录中挑选契合账号风格的品类，直接下载 30fps 无水印实机视频与视觉封面。</p>
+                <strong>选一款合适账号风格的游戏</strong>
+                <p>点进上方产品页下载干净无字幕实机画面和封面图，按你的口播节奏自由剪辑。</p>
               </div>
             </li>
             <li class="process-item">
               <span class="process-num">02</span>
               <div>
-                <strong>官方任务平台一键挂载</strong>
-                <p>在微信视频号小游戏推广计划或抖音游戏发行人计划搜索对应游戏名，挂载官方组件即可发布。</p>
+                <strong>官方平台直接挂组件发布</strong>
+                <p>在微信「视频号-个人中心-变现任务中心」或抖音「游戏发行人计划」搜游戏名挂载，无需垫资。</p>
               </div>
             </li>
             <li class="process-item">
               <span class="process-num">03</span>
               <div>
-                <strong>长期合作与多游打包激励</strong>
-                <p>面向稳定输出创作者及 MCN 机构开放多款产品打包合作、定向分成白名单及新游优先体验资格。</p>
+                <strong>高量达人与 MCN 打包合作</strong>
+                <p>稳定出片达人或 MCN 机构直接加商务微信，沟通多款联动、定制录屏和额外激励。</p>
               </div>
             </li>
           </ol>
         </div>
 
         <div class="desk-card">
-          <div class="section-eyebrow">Partner Inquiry</div>
-          <h3 class="desk-title" style="margin-top:4px;">提交合作意向</h3>
-          <p class="desk-note" style="margin-bottom:20px;">填写意向产品与联系方式，商务对接人将在${escapeHtml(formatPartnerSlaWindow(contact?.response_sla))}与您取得联系。</p>
+          <h3 class="desk-title" style="margin-top:0;">留联系方式，我们主动找你</h3>
+          <p class="desk-note" style="margin-bottom:20px;">填一下你的主发平台和微信号，商务将在${escapeHtml(formatPartnerSlaWindow(contact?.response_sla))}主动联系你。</p>
 
           <form id="indexClaimForm" class="form-grid">
             <div class="field">

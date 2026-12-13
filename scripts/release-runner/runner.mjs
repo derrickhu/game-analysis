@@ -74,6 +74,7 @@ import {
   runSocialPublishJob,
 } from './multi-platform-publisher.mjs';
 import { collectAllGamesWxCps } from './wx-cps-collector.mjs';
+import { dispatchCreatorDirectDm } from './creator-dm-sender.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER_VERSION = '2.0.0';
@@ -2330,6 +2331,35 @@ async function pollWxChannelsBackground({ verbose = false } = {}) {
   }
 }
 
+let creatorDmPolling = false;
+async function pollCreatorDmQueue() {
+  if (creatorDmPolling) return;
+  creatorDmPolling = true;
+  try {
+    const claimed = await apiReq('POST', '/api/publishing/cps/outreach/runner/claim-dm', {
+      platforms: ['bilibili', 'douyin', 'xiaohongshu', 'kuaishou'],
+      daily_cap: 15,
+    }).catch(() => null);
+    const job = claimed?.ok ? claimed.job : null;
+    if (!job) return;
+    console.log(`[creator-dm] 📨 开始发送站内破冰私信 #${job.id} -> [${job.platform}] ${job.creator_name}`);
+    const res = await dispatchCreatorDirectDm(job);
+    await apiReq('POST', `/api/publishing/cps/outreach/runner/${job.id}/dm-result`, {
+      ok: Boolean(res.ok),
+      error: res.error || '',
+    }).catch(() => {});
+    if (res.ok) {
+      console.log(`[creator-dm] ✅ 私信已送达 #${job.id} (${job.creator_name})`);
+    } else {
+      console.warn(`[creator-dm] ⚠️ 私信失败 #${job.id} (${job.creator_name}): ${res.error}`);
+    }
+  } catch (err) {
+    console.warn(`[creator-dm] poll warn: ${err.message}`);
+  } finally {
+    creatorDmPolling = false;
+  }
+}
+
 async function syncWxCpsForAllGames({ days = 30, verbose = false } = {}) {
   if (wxCpsPolling) return null;
   wxCpsPolling = true;
@@ -2765,6 +2795,10 @@ async function main() {
   setInterval(() => {
     void syncWxCpsForAllGames().catch(() => {});
   }, WX_CPS_POLL_INTERVAL_MS);
+  // 受控低频站内达人私信队列（每 45 秒最多发 1 条、仅执行负责人明确在 GameOS 勾选派发的任务）
+  setInterval(() => {
+    void pollCreatorDmQueue().catch(() => {});
+  }, 45_000);
   // 休眠唤醒立即抢救保活：若 macOS 休眠导致时钟跳变 > 90 秒，醒来第一时间立刻刷新所有微信 MP / 视频号会话
   setInterval(() => {
     const now = Date.now();

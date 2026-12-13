@@ -73,11 +73,16 @@ import {
   renderPublicCreatorKitIndexHtml,
 } from '../creator-kit';
 import {
+  batchUpsertCreatorOutreach,
+  claimNextCreatorDmJob,
+  completeCreatorDmJob,
   deleteCreatorOutreach,
   getCreatorOutreachOverview,
   getCreatorPartnerContact,
   getPublishingExposureFunnel,
   getStudioEcosystemAudit,
+  purgeFakeTemplateCreators,
+  queueCreatorDirectDm,
   saveCreatorPartnerContact,
   upsertCreatorOutreach,
   type UpsertCreatorOutreachInput,
@@ -975,15 +980,23 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
     const followerTier = String(body.follower_tier || '1千-5万').trim().slice(0, 32);
     const vertical = String(body.vertical || '小游戏测评/实机解说').trim().slice(0, 48);
     try {
+      const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactHandle);
+      const isPhone = /^1[3-9]\d{9}$/.test(contactHandle);
+      const isUrl = /^https?:\/\//i.test(contactHandle);
       const saved = await upsertCreatorOutreach({
         platform,
         creator_name: creatorName,
         contact_handle: contactHandle,
+        contact_email: isEmail ? contactHandle : '',
+        contact_phone: isPhone ? contactHandle : '',
+        contact_wechat: !isEmail && !isPhone && !isUrl ? contactHandle : '',
+        profile_url: isUrl ? contactHandle : '',
         follower_tier: followerTier,
         vertical,
+        source: 'inbound_kit',
         target_game_key: canonicalGame,
         status: 'replied',
-        notes: '🌟 达人从公开领料站自主领单报名（高意向优先跟进）',
+        notes: '官网合作页自助提交意向（高意向优先跟进）',
       });
       recent.push(now);
       publicClaimRateMap.set(ip, recent);
@@ -1107,6 +1120,85 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
     try {
       const body = (request.body || {}) as UpsertCreatorOutreachInput;
       const creator = await upsertCreatorOutreach({ ...body, id });
+      return { ok: true, creator };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/cps/outreach/batch', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as { items?: UpsertCreatorOutreachInput[] };
+      const items = Array.isArray(body.items) ? body.items : [];
+      if (!items.length) {
+        return reply.code(400).send({ ok: false, error: 'items 数组不能为空' });
+      }
+      const res = await batchUpsertCreatorOutreach(items.slice(0, 300));
+      return { ok: true, ...res };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/cps/outreach/purge-templates', async (_request, reply) => {
+    try {
+      const res = await purgeFakeTemplateCreators();
+      return { ok: true, ...res };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/cps/outreach/queue-dm', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as { ids?: number[]; custom_message?: string };
+      const ids = Array.isArray(body.ids) ? body.ids : [];
+      const res = await queueCreatorDirectDm(ids, body.custom_message);
+      return { ok: true, ...res };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/cps/outreach/runner/claim-dm', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as { platforms?: string[]; daily_cap?: number };
+      const platforms = Array.isArray(body.platforms)
+        ? (body.platforms.filter((p) =>
+            ['bilibili', 'douyin', 'xiaohongshu', 'kuaishou'].includes(p),
+          ) as ('bilibili' | 'douyin' | 'xiaohongshu' | 'kuaishou')[])
+        : undefined;
+      const cap = Math.max(1, Math.min(30, Number(body.daily_cap) || 15));
+      const job = await claimNextCreatorDmJob(platforms, cap);
+      return { ok: true, job };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/cps/outreach/runner/:id/dm-result', async (request, reply) => {
+    const id = Number((request.params as { id: string }).id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return reply.code(400).send({ ok: false, error: '无效的达人记录 ID' });
+    }
+    try {
+      const body = (request.body || {}) as { ok?: boolean; error?: string };
+      const creator = await completeCreatorDmJob(id, { ok: Boolean(body.ok), error: body.error });
       return { ok: true, creator };
     } catch (error) {
       return reply.code(400).send({
