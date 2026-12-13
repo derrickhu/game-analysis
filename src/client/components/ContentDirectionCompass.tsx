@@ -466,7 +466,7 @@ export function ContentDirectionCompass({
                     }}
                   >
                     <RiseOutlined style={{ color: '#a855f7' }} />
-                    五平台单条表现与题材偏好
+                    各传播渠道单条表现与题材偏好
                   </div>
                   <Row gutter={[8, 8]}>
                     {platformAffinities.map((pa) => {

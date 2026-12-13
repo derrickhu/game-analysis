@@ -41,6 +41,7 @@ import { ALL_GAMES } from '../../shared/games';
 import {
   CHANNEL_GROUP_META,
   CHANNEL_GROUP_ORDER,
+  PUBLISHER_PLATFORM_META,
   type ChannelCostRecord,
   type ChannelGroup,
   type GiftCodeAttributionRecord,
@@ -51,10 +52,14 @@ import {
   type PublishingCreativeRankRow,
   type PublishingDigestResponse,
   type PublishingPortfolioResponse,
+  type PublishingRecentPostRow,
+  type StudioAutopilotBriefResponse,
   type WxChannelsOverviewResponse,
   type WxCpsOverviewResponse,
 } from '../../shared/publishing';
+import type { PublishingPillarKey } from '../../shared/publishing-executive-summary';
 import { GameIcon } from '../components/GameIcon';
+import { PublishingAcquisitionPanel, type AcquisitionSubTab } from '../components/PublishingAcquisitionPanel';
 import { PublishingChannelsAutoPanel } from '../components/PublishingChannelsAutoPanel';
 import { PublishingCpsPanel } from '../components/PublishingCpsPanel';
 import { PublishingCreativeReviewPanel } from '../components/PublishingCreativeReviewPanel';
@@ -113,23 +118,23 @@ function fmtCny(v: number | null | undefined): string {
 type DatePresetKey = 'today' | 'yesterday' | '48h' | '7d' | '14d' | '30d';
 
 export function PublishingPage() {
-  const [viewMode, setViewMode] = useState<'portfolio' | 'autopilot' | 'auto_publish' | 'single'>('portfolio');
+  const [pillar, setPillar] = useState<PublishingPillarKey>('overview');
+  const [acquisitionSubTab, setAcquisitionSubTab] = useState<AcquisitionSubTab>('ua_readiness');
+  const [contentSubTab, setContentSubTab] = useState<'dispatch' | 'assets' | 'posts'>('dispatch');
+  const [singleTab, setSingleTab] = useState<'overview_ledger' | 'content_pipe' | 'cps_matrix'>('overview_ledger');
   const [gameKey, setGameKey] = useState<string>(() => {
     const preferred = ALL_GAMES.find((g) => g.gameKey === 'biehuang') || ALL_GAMES[0];
     return preferred?.gameKey || 'biehuang';
   });
-  const [datePreset, setDatePreset] = useState<DatePresetKey>('48h');
+  // 默认看「近 7 天」清晰日趋势（今天实时与 48h 脉冲随时 1 键切换）
+  const [datePreset, setDatePreset] = useState<DatePresetKey>('7d');
   const [customRange, setCustomRange] = useState<[Dayjs, Dayjs] | null>(null);
   const [loading, setLoading] = useState(false);
   const [portfolioLoading, setPortfolioLoading] = useState(false);
   const [backfilling, setBackfilling] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<string>('cps_hub');
-  const [officialSubTab, setOfficialSubTab] = useState<'auto' | 'review'>('auto');
-  const [trafficSubTab, setTrafficSubTab] = useState<'channels' | 'codes' | 'costs'>('channels');
-  const [matrixSubTab, setMatrixSubTab] = useState<'matrix' | 'creatives' | 'cards'>('matrix');
-
   const [portfolio, setPortfolio] = useState<PublishingPortfolioResponse | null>(null);
+  const [autopilotBrief, setAutopilotBrief] = useState<StudioAutopilotBriefResponse | null>(null);
   const [digest, setDigest] = useState<PublishingDigestResponse | null>(null);
   const [cpsOverview, setCpsOverview] = useState<WxCpsOverviewResponse | null>(null);
   const [channelsOverview, setChannelsOverview] = useState<WxChannelsOverviewResponse | null>(null);
@@ -183,10 +188,14 @@ export function PublishingPage() {
   const loadPortfolio = useCallback(async () => {
     setPortfolioLoading(true);
     try {
-      const res = await fetchJson<PublishingPortfolioResponse>(
-        `/api/publishing/portfolio?from=${dateQuery.from}&to=${dateQuery.to}`,
-      );
+      const [res, briefRes] = await Promise.all([
+        fetchJson<PublishingPortfolioResponse>(
+          `/api/publishing/portfolio?from=${dateQuery.from}&to=${dateQuery.to}`,
+        ),
+        fetchJson<StudioAutopilotBriefResponse>('/api/publishing/autopilot/latest').catch(() => null),
+      ]);
       setPortfolio(res);
+      if (briefRes?.ok) setAutopilotBrief(briefRes);
     } catch (err) {
       message.error(err instanceof Error ? err.message : '加载全公司发行总览失败');
     } finally {
@@ -226,21 +235,50 @@ export function PublishingPage() {
   }, [gameKey, dateQuery.from, dateQuery.to]);
 
   useEffect(() => {
-    if (viewMode === 'portfolio') {
+    if (pillar === 'overview' || pillar === 'acquisition' || (pillar === 'content' && contentSubTab === 'posts')) {
       void loadPortfolio();
-    } else if (viewMode === 'single') {
+    }
+  }, [pillar, contentSubTab, loadPortfolio]);
+
+  useEffect(() => {
+    if (
+      pillar === 'single' ||
+      pillar === 'acquisition' ||
+      (pillar === 'content' && contentSubTab === 'assets')
+    ) {
       void loadAll();
     }
-  }, [viewMode, loadPortfolio, loadAll]);
+  }, [pillar, contentSubTab, loadAll]);
+
+  const handleNavigatePillar = useCallback(
+    (target: PublishingPillarKey, opts?: { subTab?: string; gameKey?: string }) => {
+      if (opts?.gameKey) setGameKey(opts.gameKey);
+      if (target === 'acquisition' && opts?.subTab) {
+        setAcquisitionSubTab(opts.subTab as AcquisitionSubTab);
+      }
+      if (target === 'content' && opts?.subTab) {
+        setContentSubTab(opts.subTab as 'dispatch' | 'assets' | 'posts');
+      }
+      setPillar(target);
+    },
+    [],
+  );
 
   const handleDrillGame = useCallback((targetGameKey: string, targetTab?: string) => {
     setGameKey(targetGameKey);
     if (targetTab === 'official_studio') {
-      setViewMode('auto_publish');
+      setContentSubTab('dispatch');
+      setPillar('content');
       return;
     }
-    if (targetTab) setActiveTab(targetTab);
-    setViewMode('single');
+    if (targetTab === 'cps_hub' || targetTab === 'matrix_evolution') {
+      setSingleTab('cps_matrix');
+    } else if (targetTab === 'content_pipe') {
+      setSingleTab('content_pipe');
+    } else {
+      setSingleTab('overview_ledger');
+    }
+    setPillar('single');
   }, []);
 
   const handleRunBackfill = async (recomputeAttr: boolean) => {
@@ -723,36 +761,104 @@ export function PublishingPage() {
     },
   ];
 
-  const summary = digest?.summary;
   const ocpx = digest?.ocpx_gate;
+  const windowDays = Math.max(1, dayjs(dateQuery.to).diff(dayjs(dateQuery.from), 'day') + 1);
+  const currentGameDisplayName = ALL_GAMES.find((g) => g.gameKey === gameKey)?.displayName || gameKey;
+
+  const recentPostCols: ColumnsType<PublishingRecentPostRow> = [
+    {
+      title: '渠道与账号',
+      key: 'plat',
+      width: 155,
+      render: (_, r) => {
+        const meta = PUBLISHER_PLATFORM_META[r.platform];
+        return (
+          <Space size={6}>
+            <Tag color={meta?.tagColor || 'blue'} style={{ margin: 0 }}>
+              {meta?.shortLabel || r.platform}
+            </Tag>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              {r.account_nickname}
+            </Text>
+          </Space>
+        );
+      },
+    },
+    {
+      title: '已发作品',
+      dataIndex: 'title',
+      ellipsis: true,
+      render: (t: string, r) => (
+        <div>
+          <Text strong style={{ fontSize: 12 }}>
+            {t || r.feed_id}
+          </Text>
+          <div>
+            <Text type="secondary" style={{ fontSize: 11 }}>
+              {r.create_time > 0 ? dayjs(r.create_time).format('MM-DD HH:mm') : '—'} · {r.status_label}
+            </Text>
+          </div>
+        </div>
+      ),
+    },
+    {
+      title: '播放 / 赞 / 评',
+      key: 'stats',
+      width: 135,
+      align: 'right',
+      render: (_, r) => (
+        <Text style={{ fontSize: 12 }}>
+          <b>{r.play_count.toLocaleString()}</b> / {r.like_count} / {r.comment_count}
+        </Text>
+      ),
+    },
+    {
+      title: '关联游戏',
+      dataIndex: 'inferred_game_name',
+      width: 125,
+      render: (name: string, r) =>
+        r.inferred_game_key ? (
+          <Button
+            type="link"
+            size="small"
+            style={{ padding: 0 }}
+            onClick={() => handleDrillGame(r.inferred_game_key)}
+          >
+            {name}
+          </Button>
+        ) : (
+          <Text type="secondary">待识别</Text>
+        ),
+    },
+    {
+      title: '该游 48h 搜一搜 / 总新增',
+      key: 'conv',
+      width: 170,
+      align: 'right',
+      render: (_, r) =>
+        r.inferred_game_key ? (
+          <Text style={{ fontSize: 12 }}>
+            搜一搜 <b style={{ color: '#10b981' }}>{r.game_wx_search_48h}</b> / 总 <b>{r.game_new_48h}</b> 人
+          </Text>
+        ) : (
+          <Text type="secondary">—</Text>
+        ),
+    },
+  ];
+
+  const showDateFilter = pillar === 'overview' || pillar === 'acquisition' || pillar === 'single';
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      {/* 顶部控制栏 */}
+      {/* 顶部清爽 4 栏发行导航（总览 → 渠道与买量 → 内容管线 → 决策与体检） */}
       <Card size="small">
         <Row justify="space-between" align="middle" gutter={[12, 12]}>
           <Col>
             <Space size={12} wrap>
-              <Title level={4} style={{ margin: 0 }}>
-                全渠道发行中心
-              </Title>
-              <Segmented
-                value={viewMode}
-                onChange={(val) => setViewMode(val as 'portfolio' | 'autopilot' | 'auto_publish' | 'single')}
-                options={[
-                  { label: '🌐 全盘 15 游总览', value: 'portfolio' },
-                  { label: '🧠 AI 晨报 & 生态体检', value: 'autopilot' },
-                  { label: '🚀 五平台 AI 自动发片', value: 'auto_publish' },
-                  { label: '🎮 单款游戏深挖', value: 'single' },
-                ]}
-              />
-              {viewMode !== 'portfolio' && viewMode !== 'autopilot' && (
+              {pillar === 'single' ? (
                 <>
-                  <Button
-                    icon={<ArrowLeftOutlined />}
-                    onClick={() => setViewMode('portfolio')}
-                  >
-                    返回全盘总览
+                  <Button icon={<ArrowLeftOutlined />} onClick={() => setPillar('overview')}>
+                    返回发行总览
                   </Button>
                   <Select
                     value={gameKey}
@@ -779,8 +885,25 @@ export function PublishingPage() {
                     }}
                   />
                 </>
+              ) : (
+                <>
+                  <Title level={4} style={{ margin: 0 }}>
+                    发行中心
+                  </Title>
+                  <Segmented
+                    value={pillar}
+                    onChange={(val) => setPillar(val as PublishingPillarKey)}
+                    options={[
+                      { label: '📊 发行总览', value: 'overview' },
+                      { label: '💰 渠道与买量', value: 'acquisition' },
+                      { label: '🎬 内容管线', value: 'content' },
+                      { label: '🧭 决策与体检', value: 'strategy' },
+                    ]}
+                  />
+                </>
               )}
-              {viewMode !== 'auto_publish' && viewMode !== 'autopilot' && (
+
+              {showDateFilter && (
                 <>
                   <Segmented
                     value={customRange ? 'custom' : datePreset}
@@ -791,8 +914,7 @@ export function PublishingPage() {
                       }
                     }}
                     options={[
-                      { label: '今天(实时)', value: 'today' },
-                      { label: '昨天', value: 'yesterday' },
+                      { label: '今天', value: 'today' },
                       { label: '近 48h', value: '48h' },
                       { label: '近 7 天', value: '7d' },
                       { label: '近 14 天', value: '14d' },
@@ -800,6 +922,7 @@ export function PublishingPage() {
                     ]}
                   />
                   <RangePicker
+                    size="small"
                     value={customRange}
                     onChange={(vals) => {
                       if (vals && vals[0] && vals[1]) setCustomRange([vals[0], vals[1]]);
@@ -813,11 +936,12 @@ export function PublishingPage() {
           </Col>
           <Col>
             <Space wrap>
-              {viewMode === 'single' && (
+              {pillar === 'single' && (
                 <>
                   <Button
                     type="primary"
                     ghost
+                    size="small"
                     icon={<ExportOutlined />}
                     href={`https://726f-rosa-env-d7grf78r5dbd37323-1414200063.tcb.qcloud.la/publishing/review/${encodeURIComponent(gameKey)}/index.html`}
                     target="_blank"
@@ -826,20 +950,25 @@ export function PublishingPage() {
                   </Button>
                   <Tooltip title="基于最新埋点重新执行四轨归因与 7 天口令码防串账反向染色">
                     <Button
+                      size="small"
                       icon={<SyncOutlined spin={backfilling} />}
                       loading={backfilling}
                       onClick={() => void handleRunBackfill(true)}
                     >
-                      重算归因 & 口令码染色
+                      重算归因 & 染色
                     </Button>
                   </Tooltip>
                 </>
               )}
-              {viewMode !== 'auto_publish' && viewMode !== 'autopilot' && (
+              {showDateFilter && (
                 <Button
+                  size="small"
                   icon={<ReloadOutlined />}
-                  loading={viewMode === 'portfolio' ? portfolioLoading : loading}
-                  onClick={() => void (viewMode === 'portfolio' ? loadPortfolio() : loadAll())}
+                  loading={pillar === 'overview' ? portfolioLoading : loading}
+                  onClick={() => {
+                    void loadPortfolio();
+                    if (pillar !== 'overview') void loadAll();
+                  }}
                 >
                   刷新
                 </Button>
@@ -849,27 +978,207 @@ export function PublishingPage() {
         </Row>
       </Card>
 
-      {viewMode === 'portfolio' ? (
+      {/* 支柱 1：发行总览（5 秒看懂全局、来源、买量 OK 与否及下一步） */}
+      {pillar === 'overview' && (
         <PublishingPortfolioPanel
           portfolio={portfolio}
+          brief={autopilotBrief}
           loading={portfolioLoading}
           onDrillGame={handleDrillGame}
+          onNavigatePillar={handleNavigatePillar}
         />
-      ) : viewMode === 'autopilot' ? (
-        <PublishingAutopilotAndAuditPanel onDrillGame={handleDrillGame} />
-      ) : viewMode === 'auto_publish' ? (
-        <PublishingChannelsAutoPanel gameKey={gameKey} onSelectGame={setGameKey} />
-      ) : (
+      )}
+
+      {/* 支柱 2：渠道与买量（买量门禁与回本 / 各渠道来源与实时转化 / 达人 CPS / 跨游矩阵） */}
+      {pillar === 'acquisition' && (
+        <PublishingAcquisitionPanel
+          activeSubTab={acquisitionSubTab}
+          onChangeSubTab={setAcquisitionSubTab}
+          gameKey={gameKey}
+          onSelectGame={setGameKey}
+          windowDays={windowDays}
+          portfolio={portfolio}
+          brief={autopilotBrief}
+          digest={digest}
+          cpsOverview={cpsOverview}
+          costs={costs}
+          giftCodes={giftCodes}
+          loading={loading || portfolioLoading}
+          backfilling={backfilling}
+          onRunBackfill={(recompute) => void handleRunBackfill(recompute)}
+          onOpenCostModal={() => {
+            costForm.setFieldsValue({
+              date: dayjs(),
+              channel_group: 'creator_content',
+              cost_type: 'kol_fee',
+              cost_cny: 0,
+            });
+            setCostModalOpen(true);
+          }}
+          onDeleteCost={(id) => void handleDeleteCost(id)}
+          onOpenCodeModal={() => {
+            codeForm.setFieldsValue({
+              channel_group: 'creator_content',
+              provider: 'xiaohongshu',
+              channel: 'xhs_koc',
+              cost_cny: 0,
+            });
+            setCodeModalOpen(true);
+          }}
+          onOpenCodeImport={() => setCodeImportOpen(true)}
+          onDeleteGiftCode={(code) => void handleDeleteGiftCode(code)}
+          onDrillGame={handleDrillGame}
+          onNavigatePillar={handleNavigatePillar}
+        />
+      )}
+
+      {/* 支柱 3：内容管线（统一的内容资产 → 多渠道传播 → 数据复盘 → 买量与达人复用） */}
+      {pillar === 'content' && (
+        <Space direction="vertical" size={14} style={{ width: '100%' }}>
+          <Card size="small">
+            <Row justify="space-between" align="middle" gutter={[12, 8]}>
+              <Col>
+                <Segmented
+                  value={contentSubTab}
+                  onChange={(v) => setContentSubTab(v as 'dispatch' | 'assets' | 'posts')}
+                  options={[
+                    { label: '🎬 内容传播工作台', value: 'dispatch' },
+                    { label: `🧬 素材审阅与创意基因 (${creatives.length})`, value: 'assets' },
+                    {
+                      label: `📺 作品播放 ↔ 搜一搜对照 (${portfolio?.realtime_pulse?.recent_posts_48h?.length ?? 0})`,
+                      value: 'posts',
+                    },
+                  ]}
+                />
+              </Col>
+              <Col>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  一份内容母片统一驱动：社媒自然传播 · 达人素材库 · 赢家转付费买量
+                </Text>
+              </Col>
+            </Row>
+          </Card>
+
+          {contentSubTab === 'dispatch' && (
+            <PublishingChannelsAutoPanel gameKey={gameKey} onSelectGame={setGameKey} onContentChanged={loadAll} />
+          )}
+
+          {contentSubTab === 'assets' && (
+            <Space direction="vertical" size={16} style={{ width: '100%' }}>
+              <Card
+                size="small"
+                title={`🎬 ${currentGameDisplayName} · 高清素材审阅台 (${previewableCreativeCount} 条可预览)`}
+                extra={
+                  <Space wrap>
+                    <Select
+                      size="small"
+                      value={gameKey}
+                      onChange={setGameKey}
+                      style={{ width: 168 }}
+                      showSearch
+                      optionFilterProp="label"
+                      options={ALL_GAMES.map((g) => ({ value: g.gameKey, label: g.displayName }))}
+                    />
+                    <Button
+                      size="small"
+                      icon={<ExportOutlined />}
+                      href={`https://726f-rosa-env-d7grf78r5dbd37323-1414200063.tcb.qcloud.la/publishing/review/${encodeURIComponent(gameKey)}/index.html`}
+                      target="_blank"
+                    >
+                      审阅大厅
+                    </Button>
+                  </Space>
+                }
+              >
+                <PublishingCreativeReviewPanel gameKey={gameKey} creatives={creatives} onUpdated={loadAll} />
+              </Card>
+
+              <Card
+                size="small"
+                title={`🧬 ${currentGameDisplayName} · 创意基因与买量表现库 (${creatives.length})`}
+                extra={
+                  <Space wrap>
+                    <Button size="small" icon={<CloudUploadOutlined />} onClick={() => setCreativeImportOpen(true)}>
+                      批量导入 JSON
+                    </Button>
+                    <Button
+                      size="small"
+                      type="primary"
+                      icon={<PlusOutlined />}
+                      onClick={() => {
+                        creativeForm.setFieldsValue({
+                          channel_group: 'paid_ua',
+                          format: 'video_9x16',
+                          status: 'fresh',
+                        });
+                        setCreativeModalOpen(true);
+                      }}
+                    >
+                      登记创意基因
+                    </Button>
+                  </Space>
+                }
+              >
+                <Text type="secondary" style={{ display: 'block', marginBottom: 10, fontSize: 12 }}>
+                  同一支素材的 <code>creative_id</code> 同时对齐自然传播与付费买量（<code>utm_content</code>），跑赢的基因可直接标记为「赢家基因」用于买量放量。
+                </Text>
+                <Table
+                  rowKey="creative_id"
+                  columns={creativeCols}
+                  dataSource={digest?.creative_rankings || []}
+                  loading={loading}
+                  pagination={{ pageSize: 12, hideOnSinglePage: true }}
+                  size="small"
+                  scroll={{ x: 1020 }}
+                />
+              </Card>
+            </Space>
+          )}
+
+          {contentSubTab === 'posts' && (
+            <Card
+              size="small"
+              title="近期各渠道已发作品播放 ↔ 同期微信主动搜一搜新增对照"
+              extra={
+                <Button size="small" icon={<ReloadOutlined />} loading={portfolioLoading} onClick={() => void loadPortfolio()}>
+                  刷新回流
+                </Button>
+              }
+            >
+              <Table
+                rowKey={(r) => `${r.platform}_${r.feed_id || r.title}`}
+                size="small"
+                columns={recentPostCols}
+                dataSource={portfolio?.realtime_pulse?.recent_posts_48h || []}
+                loading={portfolioLoading}
+                pagination={{ pageSize: 12, hideOnSinglePage: true }}
+                scroll={{ x: 840 }}
+              />
+            </Card>
+          )}
+        </Space>
+      )}
+
+      {/* 支柱 4：决策与体检（每日 09:00 AI 晨报拍板 + 15 游发行就绪度体检；oCPX 买量评估已移至「渠道与买量」） */}
+      {pillar === 'strategy' && (
+        <PublishingAutopilotAndAuditPanel onDrillGame={handleDrillGame} hideOcpxSection />
+      )}
+
+      {/* 上下文单游深挖视图（点击任意游戏行进入，仅 3 个清晰标签，零嵌套套娃） */}
+      {pillar === 'single' && (
         <>
-          {/* 5 秒看懂发行驾驶舱（AI 体检 + 白话北极星 KPI + 双栏交互图表） */}
           <PublishingExecutiveHero
-            gameName={ALL_GAMES.find((g) => g.gameKey === gameKey)?.displayName || gameKey}
+            gameName={currentGameDisplayName}
             digest={digest}
             cps={cpsOverview}
             channels={channelsOverview}
             loading={loading}
             dateRangeLabel={`${dateQuery.from} ~ ${dateQuery.to}`}
-            onJumpTab={(tabKey) => setActiveTab(tabKey)}
+            onJumpTab={(tabKey) => {
+              if (tabKey === 'official_studio') setSingleTab('content_pipe');
+              else if (tabKey === 'cps_hub' || tabKey === 'matrix_evolution') setSingleTab('cps_matrix');
+              else setSingleTab('overview_ledger');
+            }}
           />
 
           {digest?.meta.data_source === 'analytics_fallback' && (
@@ -877,149 +1186,40 @@ export function PublishingPage() {
               type="info"
               showIcon
               message="当前游戏暂无 user_attribution 历史归因记录，已自动按 analytics_user_daily 展示新增大盘"
-              description="点击右上角「重算归因 & 口令码染色」即可按四轨协议（gdt_vid / UTM / 微信 scene 语义字典 / 口令码）完成归因拆解。"
+              description="点击右上角「重算归因 & 染色」即可按四轨协议完成渠道归因拆解。"
             />
           )}
 
-          {/* 四大闭环主工作台 */}
           <Card>
-        <Tabs
-          activeKey={activeTab}
-          onChange={setActiveTab}
-          items={[
-            {
-              key: 'cps_hub',
-              label: `🤝 CPS 达人 & 全游表现 (${cpsOverview?.studio_totals?.total_reg_new ?? 0}人)`,
-              children: (
-                <PublishingCpsPanel
-                  cps={cpsOverview}
-                  loading={loading}
-                  selectedGameKey={gameKey}
-                  onSelectGame={(gk) => setGameKey(gk)}
-                />
-              ),
-            },
-            {
-              key: 'official_studio',
-              label: `🚀 五平台自动发片 & 审片 (${previewableCreativeCount})`,
-              children: (
-                <Space direction="vertical" size={14} style={{ width: '100%' }}>
-                  <Segmented
-                    value={officialSubTab}
-                    onChange={(v) => setOfficialSubTab(v as 'auto' | 'review')}
-                    options={[
-                      { label: '🚀 五平台 AI 全自动发片中心（视频号/抖音/快手/小红书/B站）', value: 'auto' },
-                      { label: `🎬 高清素材审阅台 (${previewableCreativeCount})`, value: 'review' },
-                    ]}
-                  />
-                  {officialSubTab === 'auto' ? (
-                    <PublishingChannelsAutoPanel gameKey={gameKey} onSelectGame={setGameKey} onContentChanged={loadAll} />
-                  ) : (
-                    <PublishingCreativeReviewPanel
-                      gameKey={gameKey}
-                      creatives={creatives}
-                      onUpdated={loadAll}
-                    />
-                  )}
-                </Space>
-              ),
-            },
-            {
-              key: 'traffic_ledger',
-              label: '🎯 流量来源与回本总账',
-              children: (
-                <Space direction="vertical" size={14} style={{ width: '100%' }}>
-                  <Segmented
-                    value={trafficSubTab}
-                    onChange={(v) => setTrafficSubTab(v as 'channels' | 'codes' | 'costs')}
-                    options={[
-                      { label: '📊 七大渠道组总账', value: 'channels' },
-                      { label: `🎁 口令码跨平台染色 (${giftCodes.length})`, value: 'codes' },
-                      { label: `💰 成本台账 (${costs.length}) & oCPX 门禁`, value: 'costs' },
-                    ]}
-                  />
-
-                  {trafficSubTab === 'channels' && (
-                    <Space direction="vertical" size={12} style={{ width: '100%' }}>
-                      <Text type="secondary">
-                        大白话汇总全部七大流量来源（付费买量 / 微信官池搜一搜 / 视频号达人 / CPS 联运 / 矩阵互推 / 社交裂变 / 自然复访）的新增、次留与估算回本。
-                      </Text>
-                      <Table
-                        rowKey="channel_group"
-                        columns={channelCols}
-                        dataSource={digest?.channel_groups || []}
-                        loading={loading}
-                        pagination={false}
-                        size="middle"
-                        scroll={{ x: 1020 }}
-                      />
-                    </Space>
-                  )}
-
-                  {trafficSubTab === 'codes' && (
-                    <Space direction="vertical" size={12} style={{ width: '100%' }}>
-                      <Row justify="space-between" align="middle">
-                        <Col>
-                          <Text type="secondary">
-                            针对小红书、B站、抖音/直播口播等无参数搜一搜场景：玩家兑换口令码上报{' '}
-                            <code>redeem_attribution</code> 后，对注册 7 天内非付费点击用户自动反向染色（绝不覆盖付费买量用户）。
-                          </Text>
-                        </Col>
-                        <Col>
-                          <Space>
-                            <Button
-                              icon={<SyncOutlined spin={backfilling} />}
-                              loading={backfilling}
-                              onClick={() => void handleRunBackfill(false)}
-                            >
-                              立即扫描染色
-                            </Button>
-                            <Button icon={<CloudUploadOutlined />} onClick={() => setCodeImportOpen(true)}>
-                              批量导入 JSON
-                            </Button>
-                            <Button
-                              type="primary"
-                              icon={<PlusOutlined />}
-                              onClick={() => {
-                                codeForm.setFieldsValue({
-                                  channel_group: 'creator_content',
-                                  provider: 'xiaohongshu',
-                                  channel: 'xhs_koc',
-                                  cost_cny: 0,
-                                });
-                                setCodeModalOpen(true);
-                              }}
-                            >
-                              登记口令码
-                            </Button>
-                          </Space>
-                        </Col>
-                      </Row>
-                      <Table
-                        rowKey="gift_code"
-                        columns={backfillCols}
-                        dataSource={digest?.code_backfills || []}
-                        loading={loading}
-                        pagination={{ pageSize: 15 }}
-                        size="middle"
-                        scroll={{ x: 1000 }}
-                      />
-                    </Space>
-                  )}
-
-                  {trafficSubTab === 'costs' && (
+            <Tabs
+              activeKey={singleTab}
+              onChange={(k) => setSingleTab(k as typeof singleTab)}
+              items={[
+                {
+                  key: 'overview_ledger',
+                  label: '🎯 渠道来源与买量回本账',
+                  children: (
                     <Space direction="vertical" size={16} style={{ width: '100%' }}>
+                      <Card size="small" title="七大渠道来源与回本质量">
+                        <Table
+                          rowKey="channel_group"
+                          columns={channelCols}
+                          dataSource={digest?.channel_groups || []}
+                          loading={loading}
+                          pagination={false}
+                          size="small"
+                          scroll={{ x: 1000 }}
+                        />
+                      </Card>
+
                       <Card
                         size="small"
                         title={
-                          <Space>
+                          <Space wrap>
                             <SafetyCertificateOutlined />
-                            <span>广点通 oCPX 转化回传生产切换门禁（近 {ocpx?.window_days ?? 7} 天）</span>
-                            <Tag color={ocpx?.mode === 'live' ? 'green' : 'gold'}>
-                              当前模式：{ocpx?.mode === 'live' ? 'LIVE 生产回传' : 'DRY_RUN 演练模式'}
-                            </Tag>
+                            <span>广点通 oCPX 转化回传门禁（近 {ocpx?.window_days ?? 7} 天）</span>
                             <Tag color={ocpx?.ready_for_live ? 'success' : 'error'}>
-                              {ocpx?.ready_for_live ? '三项门禁全绿 · 具备切换条件' : '未达标 · 禁止开启生产回传'}
+                              {ocpx?.ready_for_live ? '三绿达标 · 可小额测投' : '未达标 · 锁定零买量'}
                             </Tag>
                           </Space>
                         }
@@ -1031,7 +1231,7 @@ export function PublishingPage() {
                                 size="small"
                                 style={{
                                   borderColor: ck.passed ? 'rgba(52, 211, 153, 0.45)' : 'rgba(248, 113, 113, 0.45)',
-                                  background: ck.passed ? 'rgba(16, 185, 129, 0.12)' : 'rgba(239, 68, 68, 0.12)',
+                                  background: ck.passed ? 'rgba(16, 185, 129, 0.10)' : 'rgba(239, 68, 68, 0.10)',
                                 }}
                               >
                                 <Space direction="vertical" size={4} style={{ width: '100%' }}>
@@ -1061,117 +1261,120 @@ export function PublishingPage() {
                         </Row>
                       </Card>
 
-                      <Row justify="space-between" align="middle">
-                        <Col>
-                          <Text strong>非广告平台渠道成本台账</Text>
-                          <Text type="secondary" style={{ marginLeft: 8, fontSize: 12 }}>
-                            （腾讯广告消耗已自动从大盘汇总，此处补充视频号加热金、达人费、KOC、CPS 应付分成）
-                          </Text>
-                        </Col>
-                        <Col>
-                          <Button
-                            type="primary"
-                            icon={<PlusOutlined />}
-                            onClick={() => {
-                              costForm.setFieldsValue({
-                                date: dayjs(),
-                                channel_group: 'creator_content',
-                                cost_type: 'kol_fee',
-                                cost_cny: 0,
-                              });
-                              setCostModalOpen(true);
-                            }}
+                      <Row gutter={[12, 12]}>
+                        <Col xs={24} xl={12}>
+                          <Card
+                            size="small"
+                            title={`🎁 口令码染色 (${giftCodes.length})`}
+                            extra={
+                              <Space size={6}>
+                                <Button
+                                  size="small"
+                                  icon={<SyncOutlined spin={backfilling} />}
+                                  loading={backfilling}
+                                  onClick={() => void handleRunBackfill(false)}
+                                >
+                                  扫描染色
+                                </Button>
+                                <Button
+                                  size="small"
+                                  type="primary"
+                                  icon={<PlusOutlined />}
+                                  onClick={() => {
+                                    codeForm.setFieldsValue({
+                                      channel_group: 'creator_content',
+                                      provider: 'xiaohongshu',
+                                      channel: 'xhs_koc',
+                                      cost_cny: 0,
+                                    });
+                                    setCodeModalOpen(true);
+                                  }}
+                                >
+                                  登记
+                                </Button>
+                              </Space>
+                            }
                           >
-                            记一笔渠道成本
-                          </Button>
+                            <Table
+                              rowKey="gift_code"
+                              columns={backfillCols}
+                              dataSource={digest?.code_backfills || []}
+                              loading={loading}
+                              pagination={{ pageSize: 8, hideOnSinglePage: true }}
+                              size="small"
+                              scroll={{ x: 760 }}
+                            />
+                          </Card>
+                        </Col>
+                        <Col xs={24} xl={12}>
+                          <Card
+                            size="small"
+                            title={`💰 渠道成本台账 (${costs.length})`}
+                            extra={
+                              <Button
+                                size="small"
+                                type="primary"
+                                icon={<PlusOutlined />}
+                                onClick={() => {
+                                  costForm.setFieldsValue({
+                                    date: dayjs(),
+                                    channel_group: 'creator_content',
+                                    cost_type: 'kol_fee',
+                                    cost_cny: 0,
+                                  });
+                                  setCostModalOpen(true);
+                                }}
+                              >
+                                记一笔
+                              </Button>
+                            }
+                          >
+                            <Table
+                              rowKey="id"
+                              columns={costCols}
+                              dataSource={costs}
+                              loading={loading}
+                              pagination={{ pageSize: 8, hideOnSinglePage: true }}
+                              size="small"
+                              scroll={{ x: 760 }}
+                            />
+                          </Card>
                         </Col>
                       </Row>
-                      <Table
-                        rowKey="id"
-                        columns={costCols}
-                        dataSource={costs}
-                        loading={loading}
-                        pagination={{ pageSize: 15 }}
-                        size="middle"
-                        scroll={{ x: 960 }}
-                      />
                     </Space>
-                  )}
-                </Space>
-              ),
-            },
-            {
-              key: 'matrix_evolution',
-              label: '🌐 15 游矩阵 & 创意进化',
-              children: (
-                <Space direction="vertical" size={14} style={{ width: '100%' }}>
-                  <Segmented
-                    value={matrixSubTab}
-                    onChange={(v) => setMatrixSubTab(v as 'matrix' | 'creatives' | 'cards')}
-                    options={[
-                      { label: '🌐 15 游矩阵中控台', value: 'matrix' },
-                      { label: `🧬 创意基因库 (${creatives.length})`, value: 'creatives' },
-                      { label: '🧠 AI 48h 作战决策卡', value: 'cards' },
-                    ]}
-                  />
-
-                  {matrixSubTab === 'matrix' && (
-                    <StudioMatrixConsolePanel
-                      targetGameKey={gameKey}
-                      days={Math.max(1, dayjs(dateQuery.to).diff(dayjs(dateQuery.from), 'day') + 1)}
-                    />
-                  )}
-
-                  {matrixSubTab === 'creatives' && (
-                    <Space direction="vertical" size={12} style={{ width: '100%' }}>
-                      <Row justify="space-between" align="middle">
-                        <Col>
-                          <Text type="secondary">
-                            统一登记短视频、可玩广告、图文与达人脚本基因（<code>creative_id</code> 对齐{' '}
-                            <code>utm_content</code>），实时关联进游 D1 与估算 LTV。
-                          </Text>
-                        </Col>
-                        <Col>
-                          <Space>
-                            <Button icon={<CloudUploadOutlined />} onClick={() => setCreativeImportOpen(true)}>
-                              批量导入 creative_registry.json
-                            </Button>
-                            <Button
-                              type="primary"
-                              icon={<PlusOutlined />}
-                              onClick={() => {
-                                creativeForm.setFieldsValue({
-                                  channel_group: 'paid_ua',
-                                  format: 'video_9x16',
-                                  status: 'fresh',
-                                });
-                                setCreativeModalOpen(true);
-                              }}
-                            >
-                              登记创意基因
-                            </Button>
-                          </Space>
-                        </Col>
-                      </Row>
-                      <Table
-                        rowKey="creative_id"
-                        columns={creativeCols}
-                        dataSource={digest?.creative_rankings || []}
-                        loading={loading}
-                        pagination={{ pageSize: 15 }}
-                        size="middle"
-                        scroll={{ x: 1050 }}
-                      />
+                  ),
+                },
+                {
+                  key: 'content_pipe',
+                  label: `🎬 内容管线与素材 (${previewableCreativeCount})`,
+                  children: (
+                    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+                      <PublishingChannelsAutoPanel gameKey={gameKey} onSelectGame={setGameKey} onContentChanged={loadAll} />
+                      <Card size="small" title={`高清素材审阅 (${previewableCreativeCount})`}>
+                        <PublishingCreativeReviewPanel gameKey={gameKey} creatives={creatives} onUpdated={loadAll} />
+                      </Card>
                     </Space>
-                  )}
-
-                  {matrixSubTab === 'cards' && <PublishingDecisionCardsPanel gameKey={gameKey} />}
-                </Space>
-              ),
-            },
-          ]}
-        />
-      </Card>
+                  ),
+                },
+                {
+                  key: 'cps_matrix',
+                  label: `🤝 达人 CPS · 矩阵 · 决策卡`,
+                  children: (
+                    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+                      <PublishingCpsPanel
+                        cps={cpsOverview}
+                        loading={loading}
+                        selectedGameKey={gameKey}
+                        onSelectGame={(gk) => setGameKey(gk)}
+                      />
+                      <StudioMatrixConsolePanel targetGameKey={gameKey} days={windowDays} />
+                      <PublishingDecisionCardsPanel gameKey={gameKey} />
+                    </Space>
+                  ),
+                },
+              ]}
+            />
+          </Card>
         </>
       )}
 

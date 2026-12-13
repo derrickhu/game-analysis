@@ -70,8 +70,10 @@ function fmtCny(v: number | null | undefined): string {
 
 export function PublishingAutopilotAndAuditPanel({
   onDrillGame,
+  hideOcpxSection = false,
 }: {
   onDrillGame: (gameKey: string, targetTab?: string) => void;
+  hideOcpxSection?: boolean;
 }) {
   const [loading, setLoading] = useState(false);
   const [running, setRunning] = useState(false);
@@ -82,11 +84,11 @@ export function PublishingAutopilotAndAuditPanel({
     setLoading(true);
     try {
       const [briefRes, auditRes] = await Promise.all([
-        fetchJson<StudioAutopilotBriefResponse>('/api/publishing/autopilot/latest'),
-        fetchJson<StudioEcosystemAuditResponse>('/api/publishing/ecosystem-audit'),
+        fetchJson<StudioAutopilotBriefResponse>('/api/publishing/autopilot/latest').catch(() => null),
+        fetchJson<StudioEcosystemAuditResponse>('/api/publishing/ecosystem-audit').catch(() => null),
       ]);
-      setBrief(briefRes);
-      setAudit(auditRes);
+      if (briefRes?.ok) setBrief(briefRes);
+      if (auditRes?.ok && auditRes?.grade_counts) setAudit(auditRes);
     } catch (err) {
       message.error(err instanceof Error ? err.message : '加载 AI 发行晨报与生态体检失败');
     } finally {
@@ -513,7 +515,8 @@ export function PublishingAutopilotAndAuditPanel({
         )}
       </Card>
 
-      {/* M4.2 oCPX 三绿门禁追踪 & ¥300/天 Draft-Only 回本测算器 */}
+      {/* M4.2 oCPX 三绿门禁追踪 & ¥300/天 Draft-Only 回本测算器（默认在「渠道与买量」展示，此处按需隐藏避免重复） */}
+      {!hideOcpxSection && (
       <Card
         size="small"
         title={
@@ -531,7 +534,7 @@ export function PublishingAutopilotAndAuditPanel({
           showIcon
           style={{ marginBottom: 12 }}
           message="财务红线守护：必须同时满足「click_id 覆盖率 ≥90%」「首关通关率 ≥75%」「广告曝光率 ≥85%」三绿门禁，才允许产出 ¥300/天 × 2天演练草稿"
-          description="测算已同步计入微信 180 天新游激励（×1.35）与 48h 止损规则；未满三绿的游戏继续锁定零现金免费放量（五平台发片 + 20 达人纯 CPS + 15 游矩阵互推）。"
+          description="测算已同步计入微信 180 天新游激励（×1.35）与 48h 止损规则；未满三绿的游戏继续锁定零现金免费放量（内容管线传播 + 达人纯 CPS + 15 游矩阵互推）。"
         />
         <Table
           rowKey="game_key"
@@ -543,6 +546,7 @@ export function PublishingAutopilotAndAuditPanel({
           scroll={{ x: 1020 }}
         />
       </Card>
+      )}
 
       {/* M3.3 全工作室 15 游官方生态与 ASO 就绪度体检中心 */}
       <Card
@@ -553,13 +557,13 @@ export function PublishingAutopilotAndAuditPanel({
             <Title level={5} style={{ margin: 0 }}>
               全工作室 15 游官方生态 & ASO 就绪度体检中心（6 维度实数打分）
             </Title>
-            {audit && (
+            {audit?.grade_counts && (
               <>
                 <Tag color="blue">全司均分 {audit.avg_score}/100</Tag>
-                <Tag color="success">S级 {audit.grade_counts.S}</Tag>
-                <Tag color="processing">A级 {audit.grade_counts.A}</Tag>
-                <Tag color="warning">B级 {audit.grade_counts.B}</Tag>
-                <Tag color="error">C级 {audit.grade_counts.C}</Tag>
+                <Tag color="success">S级 {audit.grade_counts.S ?? 0}</Tag>
+                <Tag color="processing">A级 {audit.grade_counts.A ?? 0}</Tag>
+                <Tag color="warning">B级 {audit.grade_counts.B ?? 0}</Tag>
+                <Tag color="error">C级 {audit.grade_counts.C ?? 0}</Tag>
               </>
             )}
           </Space>
@@ -585,7 +589,7 @@ export function PublishingAutopilotAndAuditPanel({
             <Card size="small">
               <Statistic
                 title="待补齐短板（B 级）"
-                value={audit?.grade_counts.B ?? 0}
+                value={audit?.grade_counts?.B ?? 0}
                 suffix="款"
                 valueStyle={{ color: '#f59e0b' }}
               />
@@ -595,7 +599,7 @@ export function PublishingAutopilotAndAuditPanel({
             <Card size="small">
               <Statistic
                 title="冷启未武装（C 级）"
-                value={audit?.grade_counts.C ?? 0}
+                value={audit?.grade_counts?.C ?? 0}
                 suffix="款"
                 valueStyle={{ color: '#ef4444' }}
               />

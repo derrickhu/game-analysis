@@ -58,6 +58,7 @@ import {
   type CopyAngle,
   type CopyLintResult,
 } from '../../shared/publishing-copy-lint';
+import { evaluateContentUaSuitability } from '../../shared/publishing-executive-summary';
 import {
   PUBLISHER_PLATFORM_META,
   PUBLISHER_PLATFORM_ORDER,
@@ -307,6 +308,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
   const [pieceFilter, setPieceFilter] = useState<'all' | 'pending' | 'missing' | 'published' | 'warning'>('all');
   const [pieceSort, setPieceSort] = useState<'default' | 'plays' | 'engagement'>('default');
   const [directionFilter, setDirectionFilter] = useState<string | null>(null);
+  const [accountsExpanded, setAccountsExpanded] = useState(false);
   const [batchSubmitting, setBatchSubmitting] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
@@ -515,7 +517,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
       });
     } catch (err) {
       if (!silent) {
-        message.error(err instanceof Error ? err.message : '加载五平台自动发行台失败');
+        message.error(err instanceof Error ? err.message : '加载内容传播管线失败');
       }
     } finally {
       if (!silent) setLoading(false);
@@ -1482,7 +1484,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
             <Col xs={24} lg={17}>
               <Space wrap size={10}>
                 <Tag color="geekblue" icon={<RocketOutlined />} style={{ fontSize: 12, padding: '2px 10px' }}>
-                  AI 内容发行工作台 · {gameDisplayName}
+                  内容管线 · {gameDisplayName}
                 </Tag>
                 {onSelectGame && (
                   <Space size={4} wrap>
@@ -1524,21 +1526,27 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
                   <Badge
                     status="success"
                     text={
-                      <Text strong style={{ color: '#34d399', fontSize: 13 }}>
-                        本机 AI 执行器在线（{overview.online_runners[0]?.hostname || 'Mac'}）
+                      <Text strong style={{ color: '#34d399', fontSize: 12 }}>
+                        执行器在线
                       </Text>
                     }
                   />
                 ) : (
                   <Badge
                     status="error"
-                    text={<Text type="danger">本机执行器离线（请启动 cn.luckygua.release-runner）</Text>}
+                    text={<Text type="danger">执行器离线</Text>}
                   />
                 )}
               </Space>
             </Col>
             <Col xs={24} lg={7} style={{ textAlign: 'right' }}>
               <Space wrap>
+                <Button
+                  size="small"
+                  onClick={() => setAccountsExpanded((v) => !v)}
+                >
+                  {accountsExpanded ? '收起账号卡片' : '管理传播账号'}
+                </Button>
                 <Button
                   size="small"
                   icon={<PlusOutlined />}
@@ -1560,137 +1568,209 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
             </Col>
           </Row>
 
-          {/* 四平台官方账号紧凑横排卡 */}
-          <Row gutter={[10, 10]}>
-            {PUBLISHER_PLATFORM_ORDER.map((plat) => {
-              const meta = PUBLISHER_PLATFORM_META[plat];
-              const acc = accountByPlatform.get(plat);
-              const alive = Boolean(acc?.session_alive);
-              const accent = PLATFORM_ACCENT[plat];
-              const posts = acc?.recent_posts || [];
-              const totalPlays = posts.reduce((s, p) => s + (p.play_count || 0), 0);
-              const totalEng = posts.reduce(
-                (s, p) => s + (p.like_count || 0) + (p.comment_count || 0) + (p.fav_count || 0) + (p.forward_count || 0),
-                0,
-              );
-              const warnCnt = posts.filter((p) =>
-                /仅自己可见|私密|未通过|不通过|违规|下架|限流/.test(String(p.status_label || '')),
-              ).length;
-              return (
-                <Col xs={24} sm={12} lg={6} key={plat}>
+          {/* 传播渠道账号：默认清爽单行胶囊条，减少视觉干扰；点「管理传播账号」展开详情卡片 */}
+          {!accountsExpanded ? (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+              <Text type="secondary" style={{ fontSize: 12, marginRight: 2 }}>
+                分发渠道连接：
+              </Text>
+              {PUBLISHER_PLATFORM_ORDER.map((plat) => {
+                const meta = PUBLISHER_PLATFORM_META[plat];
+                const acc = accountByPlatform.get(plat);
+                const alive = Boolean(acc?.session_alive);
+                const accent = PLATFORM_ACCENT[plat];
+                const posts = acc?.recent_posts || [];
+                const totalPlays = posts.reduce((s, p) => s + (p.play_count || 0), 0);
+                return (
                   <div
+                    key={plat}
                     style={{
-                      height: '100%',
-                      padding: '12px 14px',
-                      borderRadius: 12,
-                      background: 'linear-gradient(155deg, rgba(20, 30, 52, 0.96), rgba(12, 18, 34, 0.98))',
-                      borderTop: `3px solid ${accent}`,
-                      borderRight: `1px solid ${alive ? 'rgba(52, 211, 153, 0.45)' : 'rgba(148, 163, 184, 0.22)'}`,
-                      borderBottom: `1px solid ${alive ? 'rgba(52, 211, 153, 0.45)' : 'rgba(148, 163, 184, 0.22)'}`,
-                      borderLeft: `1px solid ${alive ? 'rgba(52, 211, 153, 0.45)' : 'rgba(148, 163, 184, 0.22)'}`,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      justifyContent: 'space-between',
-                      gap: 8,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 7,
+                      padding: '4px 10px',
+                      borderRadius: 999,
+                      background: 'rgba(12, 18, 34, 0.85)',
+                      border: `1px solid ${alive ? 'rgba(52, 211, 153, 0.35)' : 'rgba(251, 191, 36, 0.35)'}`,
+                      fontSize: 12,
                     }}
                   >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span style={{ fontSize: 13, fontWeight: 700, color: accent }}>{meta.label}</span>
-                      <Tooltip
-                        title={
-                          alive
-                            ? `服务端真鉴权在线${acc?.cookie_ttl_summary ? ` · ${acc.cookie_ttl_summary}` : ''}`
-                            : acc?.last_error
-                              ? `${acc.last_error}（也可直接发片，系统将就地弹出扫码续期后自动继续上传）`
-                              : '未绑定或会话已失效（可点扫码绑定，或直接发片时自动弹码续期）'
-                        }
-                      >
-                        <span
-                          style={{
-                            fontSize: 11,
-                            fontWeight: 600,
-                            padding: '1px 8px',
-                            borderRadius: 999,
-                            background: alive ? 'rgba(16, 185, 129, 0.18)' : 'rgba(251, 191, 36, 0.16)',
-                            color: alive ? '#34d399' : '#fbbf24',
-                            border: `1px solid ${alive ? 'rgba(52, 211, 153, 0.4)' : 'rgba(251, 191, 36, 0.35)'}`,
-                          }}
-                        >
-                          {alive ? '● 在线保活' : acc ? '● 需续期' : '○ 未绑定'}
-                        </span>
-                      </Tooltip>
-                    </div>
-
-                    <div>
-                      <div
-                        style={{
-                          fontSize: 14,
-                          fontWeight: 700,
-                          color: '#f8fafc',
-                          whiteSpace: 'nowrap',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                        }}
-                      >
-                        {acc?.nickname || `待绑定（${meta.scanAppName}扫码）`}
-                      </div>
-                      <div style={{ marginTop: 3, fontSize: 12, color: '#94a3b8', fontVariantNumeric: 'tabular-nums' }}>
-                        粉丝 <strong style={{ color: '#e2e8f0' }}>{acc?.fans_count ?? 0}</strong> · 作品{' '}
-                        <strong style={{ color: '#e2e8f0' }}>{acc?.feeds_count ?? 0}</strong> · 播放{' '}
-                        <strong style={{ color: '#f8fafc' }}>{fmtMetricCount(totalPlays)}</strong> · 互动{' '}
-                        <strong style={{ color: '#38bdf8' }}>{fmtMetricCount(totalEng)}</strong>
-                        {warnCnt > 0 && (
-                          <Tooltip title={`检测到 ${warnCnt} 条作品处于仅自己可见/受限状态`}>
-                            <span style={{ marginLeft: 6, color: '#fcd34d', fontWeight: 700 }}>⚠️{warnCnt}</span>
-                          </Tooltip>
-                        )}
-                      </div>
-                    </div>
-
-                    <div style={{ display: 'flex', gap: 6 }}>
+                    <span
+                      style={{
+                        width: 7,
+                        height: 7,
+                        borderRadius: '50%',
+                        background: alive ? '#34d399' : '#fbbf24',
+                        display: 'inline-block',
+                      }}
+                    />
+                    <span style={{ fontWeight: 700, color: accent }}>{meta.shortLabel}</span>
+                    <span style={{ color: '#cbd5e1', maxWidth: 88, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {acc?.nickname || '未绑定'}
+                    </span>
+                    {totalPlays > 0 && (
+                      <span style={{ color: '#94a3b8', fontSize: 11, fontVariantNumeric: 'tabular-nums' }}>
+                        {fmtMetricCount(totalPlays)}播
+                      </span>
+                    )}
+                    <Tooltip title={alive ? `重绑 ${meta.label}` : `扫码绑定 ${meta.label}`}>
                       <Button
+                        type="text"
                         size="small"
-                        type={alive ? 'default' : 'primary'}
                         icon={<QrcodeOutlined />}
                         disabled={!overview?.runner_online}
                         onClick={() => void handleTriggerAccountAction(plat, 'bind_login')}
-                        style={{
-                          flex: 1,
-                          fontWeight: 600,
-                          ...(!overview?.runner_online
-                            ? {
-                                background: 'rgba(148, 163, 184, 0.14)',
-                                borderColor: 'rgba(148, 163, 184, 0.28)',
-                                color: '#94a3b8',
-                              }
-                            : {}),
-                        }}
-                      >
-                        {alive ? '重绑' : '扫码绑定'}
-                      </Button>
-                      <Button
-                        size="small"
-                        icon={<SyncOutlined />}
-                        disabled={!overview?.runner_online || !alive}
-                        onClick={() => void handleTriggerAccountAction(plat, 'sync_account')}
-                        style={
-                          !overview?.runner_online || !alive
-                            ? {
-                                background: 'rgba(148, 163, 184, 0.12)',
-                                borderColor: 'rgba(148, 163, 184, 0.25)',
-                                color: '#94a3b8',
-                              }
-                            : undefined
-                        }
-                      >
-                        同步
-                      </Button>
-                    </div>
+                        style={{ padding: '0 3px', height: 20, color: alive ? '#94a3b8' : '#38bdf8' }}
+                      />
+                    </Tooltip>
+                    {alive && (
+                      <Tooltip title={`同步 ${meta.label} 最新播放数据`}>
+                        <Button
+                          type="text"
+                          size="small"
+                          icon={<SyncOutlined />}
+                          disabled={!overview?.runner_online}
+                          onClick={() => void handleTriggerAccountAction(plat, 'sync_account')}
+                          style={{ padding: '0 3px', height: 20, color: '#94a3b8' }}
+                        />
+                      </Tooltip>
+                    )}
                   </div>
-                </Col>
-              );
-            })}
-          </Row>
+                );
+              })}
+            </div>
+          ) : (
+            <Row gutter={[10, 10]}>
+              {PUBLISHER_PLATFORM_ORDER.map((plat) => {
+                const meta = PUBLISHER_PLATFORM_META[plat];
+                const acc = accountByPlatform.get(plat);
+                const alive = Boolean(acc?.session_alive);
+                const accent = PLATFORM_ACCENT[plat];
+                const posts = acc?.recent_posts || [];
+                const totalPlays = posts.reduce((s, p) => s + (p.play_count || 0), 0);
+                const totalEng = posts.reduce(
+                  (s, p) => s + (p.like_count || 0) + (p.comment_count || 0) + (p.fav_count || 0) + (p.forward_count || 0),
+                  0,
+                );
+                const warnCnt = posts.filter((p) =>
+                  /仅自己可见|私密|未通过|不通过|违规|下架|限流/.test(String(p.status_label || '')),
+                ).length;
+                return (
+                  <Col xs={24} sm={12} lg={6} key={plat}>
+                    <div
+                      style={{
+                        height: '100%',
+                        padding: '12px 14px',
+                        borderRadius: 12,
+                        background: 'linear-gradient(155deg, rgba(20, 30, 52, 0.96), rgba(12, 18, 34, 0.98))',
+                        borderTop: `3px solid ${accent}`,
+                        borderRight: `1px solid ${alive ? 'rgba(52, 211, 153, 0.45)' : 'rgba(148, 163, 184, 0.22)'}`,
+                        borderBottom: `1px solid ${alive ? 'rgba(52, 211, 153, 0.45)' : 'rgba(148, 163, 184, 0.22)'}`,
+                        borderLeft: `1px solid ${alive ? 'rgba(52, 211, 153, 0.45)' : 'rgba(148, 163, 184, 0.22)'}`,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span style={{ fontSize: 13, fontWeight: 700, color: accent }}>{meta.label}</span>
+                        <Tooltip
+                          title={
+                            alive
+                              ? `服务端真鉴权在线${acc?.cookie_ttl_summary ? ` · ${acc.cookie_ttl_summary}` : ''}`
+                              : acc?.last_error
+                                ? `${acc.last_error}（也可直接发片，系统将就地弹出扫码续期后自动继续上传）`
+                                : '未绑定或会话已失效（可点扫码绑定，或直接发片时自动弹码续期）'
+                          }
+                        >
+                          <span
+                            style={{
+                              fontSize: 11,
+                              fontWeight: 600,
+                              padding: '1px 8px',
+                              borderRadius: 999,
+                              background: alive ? 'rgba(16, 185, 129, 0.18)' : 'rgba(251, 191, 36, 0.16)',
+                              color: alive ? '#34d399' : '#fbbf24',
+                              border: `1px solid ${alive ? 'rgba(52, 211, 153, 0.4)' : 'rgba(251, 191, 36, 0.35)'}`,
+                            }}
+                          >
+                            {alive ? '● 在线保活' : acc ? '● 需续期' : '○ 未绑定'}
+                          </span>
+                        </Tooltip>
+                      </div>
+
+                      <div>
+                        <div
+                          style={{
+                            fontSize: 14,
+                            fontWeight: 700,
+                            color: '#f8fafc',
+                            whiteSpace: 'nowrap',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                          }}
+                        >
+                          {acc?.nickname || `待绑定（${meta.scanAppName}扫码）`}
+                        </div>
+                        <div style={{ marginTop: 3, fontSize: 12, color: '#94a3b8', fontVariantNumeric: 'tabular-nums' }}>
+                          粉丝 <strong style={{ color: '#e2e8f0' }}>{acc?.fans_count ?? 0}</strong> · 作品{' '}
+                          <strong style={{ color: '#e2e8f0' }}>{acc?.feeds_count ?? 0}</strong> · 播放{' '}
+                          <strong style={{ color: '#f8fafc' }}>{fmtMetricCount(totalPlays)}</strong> · 互动{' '}
+                          <strong style={{ color: '#38bdf8' }}>{fmtMetricCount(totalEng)}</strong>
+                          {warnCnt > 0 && (
+                            <Tooltip title={`检测到 ${warnCnt} 条作品处于仅自己可见/受限状态`}>
+                              <span style={{ marginLeft: 6, color: '#fcd34d', fontWeight: 700 }}>⚠️{warnCnt}</span>
+                            </Tooltip>
+                          )}
+                        </div>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <Button
+                          size="small"
+                          type={alive ? 'default' : 'primary'}
+                          icon={<QrcodeOutlined />}
+                          disabled={!overview?.runner_online}
+                          onClick={() => void handleTriggerAccountAction(plat, 'bind_login')}
+                          style={{
+                            flex: 1,
+                            fontWeight: 600,
+                            ...(!overview?.runner_online
+                              ? {
+                                  background: 'rgba(148, 163, 184, 0.14)',
+                                  borderColor: 'rgba(148, 163, 184, 0.28)',
+                                  color: '#94a3b8',
+                                }
+                              : {}),
+                          }}
+                        >
+                          {alive ? '重绑' : '扫码绑定'}
+                        </Button>
+                        <Button
+                          size="small"
+                          icon={<SyncOutlined />}
+                          disabled={!overview?.runner_online || !alive}
+                          onClick={() => void handleTriggerAccountAction(plat, 'sync_account')}
+                          style={
+                            !overview?.runner_online || !alive
+                              ? {
+                                  background: 'rgba(148, 163, 184, 0.12)',
+                                  borderColor: 'rgba(148, 163, 184, 0.25)',
+                                  color: '#94a3b8',
+                                }
+                              : undefined
+                          }
+                        >
+                          同步
+                        </Button>
+                      </div>
+                    </div>
+                  </Col>
+                );
+              })}
+            </Row>
+          )}
         </Space>
       </Card>
 
@@ -1729,7 +1809,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
         title={
           <Space wrap size={10}>
             <span style={{ fontSize: 15, fontWeight: 700, color: '#f8fafc' }}>
-              🎬 内容母片 × 五平台分发与数据总览（按片子管理）
+              🎬 内容母片管线 × 传播表现与买量复用
             </span>
             <Tag color="blue" style={{ margin: 0 }}>共 {matrixStats.totalPieces} 支母片</Tag>
             <Tag color="green" style={{ margin: 0 }}>🟢 已完成 {matrixStats.publishedSlots}</Tag>
@@ -1847,6 +1927,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
                 const bestPlatMeta = perf?.best_platform ? PUBLISHER_PLATFORM_META[perf.best_platform] : null;
                 const bestPlatAccent = perf?.best_platform ? PLATFORM_ACCENT[perf.best_platform] : '#94a3b8';
                 const hasWarn = (perf?.warnings.length || 0) > 0;
+                const uaReuse = evaluateContentUaSuitability(perf, piece.creative_status);
 
                 return (
                   <div
@@ -1974,8 +2055,22 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
                               color={doneCnt === totalApp ? 'success' : doneCnt > 0 ? 'processing' : 'default'}
                               style={{ margin: 0, fontSize: 11 }}
                             >
-                              已发 {doneCnt}/{totalApp}
+                              已分发 {doneCnt}/{totalApp}
                             </Tag>
+                            <Tooltip title={uaReuse.tooltip}>
+                              <Tag
+                                color={
+                                  uaReuse.level === 'ua_ready'
+                                    ? 'purple'
+                                    : uaReuse.level === 'creator_ready'
+                                      ? 'cyan'
+                                      : 'default'
+                                }
+                                style={{ margin: 0, fontSize: 11, cursor: 'help' }}
+                              >
+                                {uaReuse.label}
+                              </Tag>
+                            </Tooltip>
                             {bestPlatMeta && (
                               <span
                                 style={{
@@ -2566,7 +2661,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
         items={[
           {
             key: 'recent_posts',
-            label: `📈 五平台已发作品实时数据回流（共 ${allRecentPosts.length} 条 · 每 10 分钟自动更新）`,
+            label: `📈 各传播渠道已发作品实时回流（共 ${allRecentPosts.length} 条 · 每 10 分钟自动更新）`,
             children:
               allRecentPosts.length > 0 ? (
                 <Table

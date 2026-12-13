@@ -889,7 +889,7 @@ export function computeContentPipelineAnalytics(params: {
       kind: 'gap',
       priority: 'P1',
       title: `高潜母片尚有未铺满平台（${missingNames}）`,
-      detail: `「${winningGapPiece.title.slice(0, 22)}」尚未在 ${missingNames} 完成发布，建议直接点该行「补齐平台」一鱼四吃，横向对比平台起量效率。`,
+      detail: `「${winningGapPiece.title.slice(0, 22)}」尚未在 ${missingNames} 完成分发，建议直接点该行「补齐渠道」跨渠道复用，横向对比各渠道起量效率。`,
     });
   }
 
@@ -908,7 +908,7 @@ export function computeContentPipelineAnalytics(params: {
         id: 'cold_start_launch',
         kind: 'cold_start',
         priority: 'P1',
-        title: '建议先用 2 种差异题材（反转整活 + 满屏解压）四平台同发测水',
+        title: '建议先用 2 种差异题材（反转整活 + 满屏解压）多渠道同步测水',
         detail: '同一母片同步铺满视频号、抖音、小红书、B站后，最快 24 小时即可看出哪个平台最吃哪类钩子，从而锁定下周批量产片方向。',
       });
     }

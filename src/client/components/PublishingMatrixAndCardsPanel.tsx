@@ -299,7 +299,7 @@ export function StudioMatrixConsolePanel({
         };
         const m = badgeMap[r.cannibalization_status] || badgeMap.no_data;
         const deltaText =
-          r.source_d1_delta_pp !== null
+          typeof r.source_d1_delta_pp === 'number' && Number.isFinite(r.source_d1_delta_pp)
             ? `${r.source_d1_delta_pp >= 0 ? '+' : ''}${r.source_d1_delta_pp.toFixed(1)}pp`
             : '—';
         return (

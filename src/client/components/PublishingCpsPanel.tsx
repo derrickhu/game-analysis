@@ -582,7 +582,7 @@ export function PublishingCpsPanel({ cps, loading, selectedGameKey, onSelectGame
                 <Tag color="error">🔴 短视频 CPS 未开 (0%)：</Tag>
                 {cpsGaps.svDisabledT1.map((g) => (
                   <Tag
-                    key={g.game_key}
+                    key={`sv_disabled_${g.game_key}`}
                     color="red"
                     style={{ cursor: 'pointer' }}
                     onClick={() => onSelectGame(g.game_key)}
@@ -597,7 +597,7 @@ export function PublishingCpsPanel({ cps, loading, selectedGameKey, onSelectGame
                 <Tag color="warning">🟡 T1 主力停在 30% 保底：</Tag>
                 {cpsGaps.svFloorT1.slice(0, 5).map((g) => (
                   <Tag
-                    key={g.game_key}
+                    key={`sv_floor_${g.game_key}`}
                     color="gold"
                     style={{ cursor: 'pointer' }}
                     onClick={() => onSelectGame(g.game_key)}
@@ -612,7 +612,7 @@ export function PublishingCpsPanel({ cps, loading, selectedGameKey, onSelectGame
                 <Tag color="default">⚪ 未开 CPS ({cpsGaps.closedGames.length}款)：</Tag>
                 {cpsGaps.closedGames.map((g) => (
                   <Tag
-                    key={g.game_key}
+                    key={`cps_closed_${g.game_key}`}
                     style={{ cursor: 'pointer' }}
                     onClick={() => onSelectGame(g.game_key)}
                   >
