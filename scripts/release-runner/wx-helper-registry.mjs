@@ -348,6 +348,7 @@ export async function withWxHelperSession(gameKeyOrAppId, fn, { keepRunning = fa
   if (!resolved) {
     return {
       available: false,
+      failureCode: 'not_found',
       reason: `未在 16 款工作室小游戏清单中找到 ${gameKeyOrAppId}`,
     };
   }
@@ -363,6 +364,7 @@ export async function withWxHelperSession(gameKeyOrAppId, fn, { keepRunning = fa
     } catch (err) {
       return {
         available: false,
+        failureCode: 'service_unavailable',
         reason: err?.message || '启动腾讯官方小游戏助手服务失败',
       };
     }
@@ -371,11 +373,15 @@ export async function withWxHelperSession(gameKeyOrAppId, fn, { keepRunning = fa
   try {
     const st = await getWxHelperStatus(resolved.gameKey);
     if (!st.running || !st.loggedIn || !st.matchedAppId) {
+      const failureCode = !st.running ? 'service_unavailable' : (!st.loggedIn ? 'login_expired' : 'mismatch');
       return {
         available: false,
-        reason: st.loggedIn
-          ? `账号 AppID 不匹配：期望 ${resolved.displayName}(${resolved.appId})，实得 ${st.boundName}(${st.boundAppId})`
-          : `本机腾讯官方助手全局登录态未激活或已过期（请在 Mac 执行 node scripts/release-runner/bind-wx-games.mjs login 扫一次码即可恢复全部 16 款游戏）`,
+        failureCode,
+        reason: !st.running
+          ? `本机腾讯官方助手服务未运行（${resolved.displayName}）`
+          : st.loggedIn
+            ? `账号 AppID 不匹配：期望 ${resolved.displayName}(${resolved.appId})，实得 ${st.boundName}(${st.boundAppId})`
+            : `本机腾讯官方助手全局登录态未激活或已过期（请在 Mac 执行 node scripts/release-runner/bind-wx-games.mjs login 扫一次码即可恢复全部 16 款游戏）`,
       };
     }
     return await fn({ resolved, ws: resolved.workspaceDir, status: st });
@@ -407,15 +413,32 @@ export function wxJobTarget(job) {
 const HELPER_SOURCE = { sync_source: 'wx_helper', session_alive: false };
 const SYNC_ERRORS = {
   unavailable: '微信官方助手不可用，未获取开发版本',
+  login_expired: '微信官方助手登录态已过期（约24小时需续期），请在 Mac 浏览器打开 http://localhost.weixin.qq.com:18081/onboarding 扫一次码恢复',
+  service_unavailable: 'Mac 微信官方助手服务未启动或启动失败，请检查本机发版执行器',
+  not_found: '未在工作室微信游戏清单中找到目标游戏，未获取开发版本',
   mismatch: '微信官方助手应用与目标不一致',
   rejected: '微信官方助手未确认开发版本查询成功',
   empty: '微信官方助手未返回有效开发版本列表',
 };
+const AUDIT_ERRORS = {
+  unavailable: '微信官方助手不可用，未提审',
+  login_expired: '微信官方助手登录态已过期（约24小时需续期），请在 Mac 打开 http://localhost.weixin.qq.com:18081/onboarding 扫一次码后重试，未提审',
+  service_unavailable: 'Mac 微信官方助手服务未启动或启动失败，请检查本机发版执行器后重试，未提审',
+  not_found: '未在工作室微信游戏配置中找到目标游戏，未提审',
+  mismatch: '微信官方助手绑定的应用与目标游戏不一致，已拦截未提审',
+};
 
-// 不透传 CLI 的 stdout/stderr、命令参数或异常文本。
+// 不透传 CLI 的 stdout/stderr、命令参数或异常文本；仅返回白名单化且可行动的明确中文原因。
 export function wxHelperFailureSnapshot(result) {
   const error = Object.hasOwn(SYNC_ERRORS, result?.failureCode) ? SYNC_ERRORS[result.failureCode] : SYNC_ERRORS.unavailable;
   return { ...HELPER_SOURCE, error };
+}
+
+export function wxHelperAuditFailureMessage(result) {
+  if (typeof result?.error === 'string' && result.error.trim()) {
+    return result.error.trim();
+  }
+  return Object.hasOwn(AUDIT_ERRORS, result?.failureCode) ? AUDIT_ERRORS[result.failureCode] : AUDIT_ERRORS.unavailable;
 }
 
 function readDevVersions(res) {

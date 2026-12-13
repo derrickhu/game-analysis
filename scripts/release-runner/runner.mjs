@@ -23,6 +23,7 @@ import {
   submitWechatAuditViaHelper,
   syncAllStudioGamesViaHelper,
   syncWechatStatusViaHelper,
+  wxHelperAuditFailureMessage,
   wxHelperFailureSnapshot,
   wxJobTarget,
   wxWriteProgress,
@@ -1332,7 +1333,7 @@ async function executeWechatJob(job) {
     });
     const result = await submitWechatAuditViaHelper(job).catch(() => null);
     if ((result?.available === false || result?.ok === false) && !result.needs_review) {
-      throw new Error(result.error || '微信官方助手不可用，未提审');
+      throw new Error(wxHelperAuditFailureMessage(result));
     }
     return reportProgress(job.id, wxWriteProgress(job, null, result?.live_snapshot, result));
   }

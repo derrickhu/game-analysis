@@ -5,6 +5,7 @@ import {
   selectWxAuditDraft,
   syncAllStudioGamesViaHelper,
   wxAuditReceipt,
+  wxHelperAuditFailureMessage,
   wxHelperFailureSnapshot,
   wxHelperVersionResult,
   wxWriteProgress,
@@ -153,6 +154,23 @@ test('提审回执必须有平台返回的 actual_user_version，不能回填任
   const ok = wxAuditReceipt(response({ actual_user_version: `v${target}` }), target);
   assert.deepEqual(ok.live_snapshot, { ...src, exp_version: target, audit_version: target });
   assert.equal(wxWriteProgress(job, null, ok.live_snapshot, ok).status, 'succeeded');
+});
+
+test('结构化失败原因精确提示登录过期/服务异常/应用不匹配，绝不透传原始 CLI stderr', () => {
+  const loginExpired = { available: false, failureCode: 'login_expired', reason: 'raw stderr secret' };
+  const syncSnap = wxHelperFailureSnapshot(loginExpired);
+  assert.match(syncSnap.error, /登录态已过期.*18081\/onboarding/);
+  assert.doesNotMatch(syncSnap.error, /secret/);
+
+  const auditMsg = wxHelperAuditFailureMessage(loginExpired);
+  assert.match(auditMsg, /登录态已过期.*18081\/onboarding.*未提审/);
+  assert.doesNotMatch(auditMsg, /secret/);
+
+  assert.match(wxHelperAuditFailureMessage({ available: false, failureCode: 'service_unavailable' }), /服务未启动或启动失败.*未提审/);
+  assert.match(wxHelperAuditFailureMessage({ available: false, failureCode: 'mismatch' }), /应用与目标游戏不一致.*未提审/);
+  assert.match(wxHelperAuditFailureMessage({ available: false, failureCode: 'not_found' }), /未在工作室微信游戏配置中找到.*未提审/);
+  assert.equal(wxHelperAuditFailureMessage({ available: true, ok: false, error: '微信开发版 v2.40.6 不存在或匹配多条记录' }), '微信开发版 v2.40.6 不存在或匹配多条记录');
+  assert.equal(wxHelperAuditFailureMessage({ available: false, reason: 'private cli trace' }), '微信官方助手不可用，未提审');
 });
 
 test('全量发布只能用目标线上版本验真，审核消失、旧版、冲突状态或超时均待核实', () => {
