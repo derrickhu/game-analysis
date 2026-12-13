@@ -1490,6 +1490,9 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
                       { key: 'biehuang', label: '宋江别慌张' },
                       { key: 'songjiang', label: '营救宋江' },
                       { key: 'blackrosa', label: '墨字防线' },
+                      { key: 'jiancai', label: '扫荡菜场' },
+                      { key: 'huahua', label: '花花妙屋' },
+                      { key: 'hotpot', label: '别捞水果' },
                     ].map((g) => (
                       <Button
                         key={g.key}

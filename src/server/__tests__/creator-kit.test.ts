@@ -7,12 +7,16 @@ import {
   renderPublicCreatorKitHtml,
 } from '../creator-kit';
 
-test('M1.1 Public Creator Kit catalog lists all 7 T1 flagship games with valid metadata', () => {
+test('M1.1/M5.2 Public Creator Kit catalog lists all 8 T1 flagship games with valid metadata', () => {
   const catalog = listPublicCreatorKitCatalog();
-  assert.equal(catalog.length, 7);
+  assert.equal(catalog.length, 8);
   const keys = catalog.map((c) => c.game_key);
-  for (const expected of ['biehuang', 'songjiang', 'blackrosa', 'dresssort', 'huahua', 'jiancai', 'petTower']) {
+  for (const expected of ['biehuang', 'songjiang', 'blackrosa', 'dresssort', 'huahua', 'jiancai', 'hotpot', 'petTower']) {
     assert.ok(keys.includes(expected), `missing expected T1 game: ${expected}`);
+  }
+  for (const gk of ['biehuang', 'songjiang', 'blackrosa', 'huahua', 'jiancai', 'hotpot']) {
+    const p = buildPublicCreatorKitPayload(gk);
+    assert.ok(p.videos.some((v) => v.watermark_free), `${gk} must include watermark-free pure gameplay master`);
   }
   for (const item of catalog) {
     assert.ok(item.display_name.length > 0);

@@ -102,6 +102,12 @@ test('M2.3 多游戏 10 支 S 级 v4 母片（biehuang 4 + songjiang 3 + blackro
     { game_key: 'blackrosa', creative_id: 'blackrosa_sgrade_h3_v4', expectGiftCode: false },
     { game_key: 'songjiang', creative_id: 'songjiang_sgrade_h1_v6', expectGiftCode: false },
     { game_key: 'blackrosa', creative_id: 'blackrosa_sgrade_h1_v6', expectGiftCode: false },
+    { game_key: 'biehuang', creative_id: 'biehuang_sgrade_h1_v6', expectGiftCode: true },
+    { game_key: 'biehuang', creative_id: 'biehuang_sgrade_h2_v6', expectGiftCode: true },
+    { game_key: 'biehuang', creative_id: 'biehuang_sgrade_h3_v6', expectGiftCode: true },
+    { game_key: 'jiancai', creative_id: 'jiancai_sgrade_h1_v6', expectGiftCode: false },
+    { game_key: 'huahua', creative_id: 'huahua_sgrade_h1_v6', expectGiftCode: false },
+    { game_key: 'hotpot', creative_id: 'hotpot_sgrade_h1_v6', expectGiftCode: false },
   ];
 
   for (const c of cases) {
