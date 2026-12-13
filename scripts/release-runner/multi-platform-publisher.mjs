@@ -3268,58 +3268,62 @@ export async function runSocialPublishJob(browser, job, helpers) {
           throw new Error('快手作品描述写入失败（回读为空）');
         }
 
-        // 2) 精准定位底部主「发布」DIV（快手实测为 `<div class="_button_3a3lq_1 _button-primary_3a3lq_60">发布</div>`，并非 `<button>`）
-        await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight)).catch(() => {});
-        await sleep(400);
+        // 2) 精准定位并把底部主「发布」DIV（实测为 `<div class="_button_3a3lq_1 _button-primary_3a3lq_60"><span>发布</span></div>`）滚入视口再点击！
+        // 注意：快手内容区在独立滚动容器内，window.scrollTo 滚不动，必须直接对命中的按钮元素调 scrollIntoView({ block: 'center' }) 后再重测坐标点击！
         await dismissKuaishouOverlays(page);
 
-        const actionCandidates = await page
-          .evaluate(() => {
-            const out = [];
+        const pickedBtn = await page
+          .evaluate((draftMode) => {
+            const targetRe = draftMode
+              ? /^(存草稿|保存草稿|暂存草稿|暂存离开)$/
+              : /^(发布|立即发布)$/;
             const all = document.querySelectorAll(
-              'button, [role="button"], div[class*="button"], div[class*="btn"], span[class*="button"]',
+              'button, [role="button"], div[class*="button"], div[class*="btn"]',
             );
+            const candidates = [];
             for (const el of all) {
               const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-              if (!t || t.length > 16) continue;
+              if (!targetRe.test(t)) continue;
               const style = window.getComputedStyle(el);
               if (style.display === 'none' || style.visibility === 'hidden') continue;
               const r = el.getBoundingClientRect();
               if (r.width < 30 || r.height < 20) continue;
-              let hasMatchingChild = false;
-              for (const ch of el.querySelectorAll('button, [role="button"], div, span')) {
-                const ct = (ch.innerText || ch.textContent || '').replace(/\s+/g, ' ').trim();
-                if (/^(发布|立即发布|存草稿|保存草稿|暂存草稿|暂存离开)$/.test(ct)) {
-                  const cr = ch.getBoundingClientRect();
-                  if (cr.width >= 20 && cr.height >= 16) {
-                    hasMatchingChild = true;
-                    break;
-                  }
-                }
-              }
+              // 仅排除外层多按钮容器（如含子 button/div[class*="button"]），绝不误排内部纯文本 <span>发布</span>！
+              const hasNestedBtn = Boolean(
+                el.querySelector('button, [role="button"], div[class*="button"], div[class*="btn"]'),
+              );
+              if (hasNestedBtn) continue;
               const cls = String(el.className || '');
               const disabled =
                 Boolean(el.disabled) ||
                 el.getAttribute('aria-disabled') === 'true' ||
                 /\bdisabled\b|is-disabled/i.test(cls);
-              out.push({
-                text: t,
-                cls,
-                disabled,
-                hasMatchingChild,
-                x: r.left,
-                y: r.top,
-                width: r.width,
-                height: r.height,
-                cx: r.left + r.width / 2,
-                cy: r.top + r.height / 2,
-              });
+              if (disabled) continue;
+              candidates.push({ el, text: t, cls, y: r.top });
             }
-            return out;
-          })
-          .catch(() => []);
+            if (!candidates.length) return null;
+            candidates.sort((a, b) => {
+              const aPri = /primary/i.test(a.cls) ? 1 : 0;
+              const bPri = /primary/i.test(b.cls) ? 1 : 0;
+              if (bPri !== aPri) return bPri - aPri;
+              return b.y - a.y;
+            });
+            const best = candidates[0];
+            best.el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+            const nr = best.el.getBoundingClientRect();
+            return {
+              text: best.text,
+              cls: best.cls,
+              x: nr.left,
+              y: nr.top,
+              width: nr.width,
+              height: nr.height,
+              cx: nr.left + nr.width / 2,
+              cy: nr.top + nr.height / 2,
+            };
+          }, isDraft)
+          .catch(() => null);
 
-        const pickedBtn = pickKuaishouActionButtonCandidate(actionCandidates, { isDraft });
         if (!pickedBtn) {
           throw new Error(
             isDraft
@@ -3327,6 +3331,8 @@ export async function runSocialPublishJob(browser, job, helpers) {
               : '未找到快手底部可点击的「发布」按钮（已排除左侧导航「发布作品」）',
           );
         }
+        await sleep(300);
+        await dismissKuaishouOverlays(page);
 
         stage = 'submit_click';
         await helpers.reportProgress({

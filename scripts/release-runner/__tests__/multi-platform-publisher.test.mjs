@@ -651,6 +651,8 @@ test('快手创作者回归防线：禁止误贴重复鉴权块触发 url is not
   assert.match(src, /plat === 'kuaishou' && !\/qr\|scan\/i\.test/);
   // 快手首传必须清理 react-joyride-portal 新手引导蒙层，防止拦截文案框点击
   assert.match(src, /#react-joyride-portal/);
+  // 快手按钮定位不得因内部纯 <span>发布</span> 误排主按钮，且必须先 scrollIntoView 滚入视口再测坐标点击
+  assert.match(src, /best\.el\.scrollIntoView\(\{\s*block:\s*'center'/);
 });
 
 test('快手发布页上传完成门禁、DIV主发布键筛选与提交后验真（根治 Job #135 与未传完早退）', () => {
