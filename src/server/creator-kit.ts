@@ -968,6 +968,16 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
         url: `${CDN_BASE}/publishing/review/petTower/v8/pettower_pure_30fps.mp4`,
       },
       {
+        id: 'pt_pad_v9',
+        label: '参考成片 · 智龙迷城老转珠主题（真人开场 + 整排化火 6 连无双）',
+        badge: '参考成片',
+        resolution: '1080×1920',
+        duration_hint: '22.3s · 18.0 MB',
+        watermark_free: false,
+        usage_tip: '智龙迷城老玩家共鸣钩子 + 实机整排化火与 6 连无双爆发节奏参考，请勿直接搬运原片。',
+        url: `${CDN_BASE}/publishing/review/petTower/v9/pettower_pad_v9.mp4`,
+      },
+      {
         id: 'pt_sgrade_h1_v8',
         label: '参考成片 · 一笔自由拉珠清屏与灵宠大招',
         badge: '参考成片',
