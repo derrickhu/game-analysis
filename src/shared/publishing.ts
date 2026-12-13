@@ -90,6 +90,7 @@ export const WECHAT_SCENE_MAP: Record<string, WechatSceneSemantic> = {
   '1011': { channel_group: 'organic_other', channel: 'wx_qrcode', label: '扫描二维码' },
   '1012': { channel_group: 'organic_other', channel: 'wx_qrcode', label: '长按图片识别二维码' },
   '1013': { channel_group: 'organic_other', channel: 'wx_qrcode', label: '相册选取二维码' },
+  '1020': { channel_group: 'creator_content', channel: 'wx_official_account', label: '公众号资料页相关小程序' },
   '1023': { channel_group: 'organic_other', channel: 'wx_desktop_revisit', label: '安卓桌面图标复访' },
   '1027': { channel_group: 'official_pool', channel: 'wx_search_recent', label: '顶部搜索使用过的小程序' },
   '1030': { channel_group: 'organic_other', channel: 'wx_test_entry', label: '自动化测试/体验入口' },
@@ -149,9 +150,15 @@ export const WECHAT_SCENE_MAP: Record<string, WechatSceneSemantic> = {
   '1281': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '微信小游戏推广池/官方发现页' },
   '1295': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '微信小游戏推广位入口' },
   '1297': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '微信小游戏官方推荐位' },
+  '1400': { channel_group: 'official_pool', channel: 'wx_game_center', label: 'PC微信游戏中心' },
   '1428': { channel_group: 'official_pool', channel: 'wx_game_pool', label: '微信小游戏官方推荐卡片' },
+  '021020': { channel_group: 'organic_other', channel: 'dy_desktop_revisit', label: '抖音桌面快捷方式复访' },
+  '021036': { channel_group: 'organic_other', channel: 'dy_sidebar_revisit', label: '抖音首页侧边栏复访' },
   '021043': { channel_group: 'official_pool', channel: 'dy_search', label: '抖音搜索入口' },
   '022001': { channel_group: 'organic_other', channel: 'dy_sidebar_revisit', label: '抖音首页侧边栏复访' },
+  '141043': { channel_group: 'official_pool', channel: 'dy_game_center', label: '番茄畅听小游戏中心' },
+  '261012': { channel_group: 'official_pool', channel: 'dy_game_center', label: '红果短剧游戏中心' },
+  '263042': { channel_group: 'official_pool', channel: 'dy_game_center', label: '红果短剧生态推荐' },
 };
 
 const VALID_CHANNEL_GROUPS = new Set<string>(CHANNEL_GROUP_ORDER);
@@ -343,7 +350,7 @@ export const GRANULAR_SOURCE_META: Record<
 
 const SEARCH_SCENES = new Set(['1005', '1006', '1027', '1042', '1053', '1106', '021043']);
 const QRCODE_SCENES = new Set(['1011', '1012', '1013', '1047', '1048', '1049']);
-const REVISIT_SCENES = new Set(['1001', '1023', '1030', '1089', '1103', '1104', '1131', '022001']);
+const REVISIT_SCENES = new Set(['1001', '1023', '1030', '1089', '1103', '1104', '1131', '021020', '021036', '022001']);
 
 /**
  * 将归因新客细拆为 10 类高可读来源：
@@ -382,7 +389,8 @@ export function classifyGranularTrafficSource(input: {
     ch === 'wx_desktop_revisit' ||
     ch === 'wx_revisit_float' ||
     ch === 'wx_test_entry' ||
-    ch === 'dy_sidebar_revisit'
+    ch === 'dy_sidebar_revisit' ||
+    ch === 'dy_desktop_revisit'
   ) {
     return 'revisit_bar';
   }

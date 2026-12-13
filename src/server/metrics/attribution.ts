@@ -221,6 +221,22 @@ function ageDay(firstSeenDate: string, dateKey: string): number {
   return Math.floor((dateStartTs(dateKey) - dateStartTs(firstSeenDate)) / 86_400_000);
 }
 
+const SYSTEM_QUERY_NOISE = new Set([
+  'my_miniprogram',
+  'recent',
+  'sidebar',
+  'homepage',
+  'desktop',
+  'miniprogram',
+  'wx_miniprogram',
+  'default',
+]);
+
+function isSystemQueryNoise(value: string): boolean {
+  if (!value) return false;
+  return SYSTEM_QUERY_NOISE.has(value.trim().toLowerCase());
+}
+
 function isGenericPlaceholder(value: string): boolean {
   if (!value) return true;
   const lower = value.toLowerCase();
@@ -228,6 +244,7 @@ function isGenericPlaceholder(value: string): boolean {
     lower === 'unknown' ||
     lower === 'none' ||
     lower === 'organic' ||
+    SYSTEM_QUERY_NOISE.has(lower) ||
     /^scene_\d+$/i.test(lower)
   );
 }
@@ -290,7 +307,7 @@ function confidenceFor(match: string, type: string): number {
   return 0.2;
 }
 
-function touchpointFromEvent(row: RawEventRow): AttributionTouchpointRow | null {
+export function touchpointFromEvent(row: RawEventRow): AttributionTouchpointRow | null {
   const params = parseParams(row.params_json);
   const isTouchEvent = row.event_name === 'attribution_touchpoint';
   const provider = str(params.provider || params.attr_provider || params.attribution_first_provider);
@@ -299,7 +316,14 @@ function touchpointFromEvent(row: RawEventRow): AttributionTouchpointRow | null 
   const creativeId = str(params.creative_id || params.attr_creative_id || params.utm_content);
   const clickId = str(params.click_id || params.attr_click_id);
   const gdtVid = str(params.gdt_vid || params.attr_gdt_vid);
-  const launchScene = str(params.launch_scene || params.attr_launch_scene || params.attribution_first_launch_scene);
+  const rawLaunchScene = str(
+    params.launch_scene ||
+    params.attr_launch_scene ||
+    params.attribution_first_launch_scene ||
+    params.launchScene ||
+    params.wx_scene,
+  );
+  const launchScene = rawLaunchScene === '0' ? '' : rawLaunchScene;
   const fromGame = str(params.from_game);
   const cpsId = str(params.cps_id);
   const creatorId = str(params.creator_id || params.kol_id);
@@ -325,10 +349,13 @@ function touchpointFromEvent(row: RawEventRow): AttributionTouchpointRow | null 
   const rawChannel = str(params.channel || params.attr_channel || params.utm_source);
   const isOfficialPoolSystemReferrer =
     provider === 'referrer_app' && sceneSemantic?.channel_group === 'official_pool';
+  const isPollutedSystemNoise =
+    isSystemQueryNoise(provider) || isSystemQueryNoise(rawChannel);
+  const ignorePollutedClientGroup = isOfficialPoolSystemReferrer || isPollutedSystemNoise;
   const normalizedChannel =
     !isGenericPlaceholder(rawChannel) && !isOfficialPoolSystemReferrer
       ? rawChannel
-      : sceneSemantic?.channel || (clickId || gdtVid ? 'tencent_ads' : rawChannel || 'unknown');
+      : sceneSemantic?.channel || (clickId || gdtVid ? 'tencent_ads' : (!isPollutedSystemNoise ? rawChannel : '') || 'organic');
   const normalizedProvider =
     !isGenericPlaceholder(provider) && !isOfficialPoolSystemReferrer
       ? provider
@@ -344,9 +371,9 @@ function touchpointFromEvent(row: RawEventRow): AttributionTouchpointRow | null 
                 ? 'share'
                 : sceneSemantic
                   ? providerFromSceneGroup(sceneSemantic.channel_group)
-                  : provider || 'unknown';
+                  : (!isPollutedSystemNoise ? provider : '') || 'organic';
   const channelGroup = classifyChannelGroup({
-    channelGroup: str(params.channel_group || params.attr_channel_group),
+    channelGroup: ignorePollutedClientGroup ? '' : str(params.channel_group || params.attr_channel_group),
     provider: normalizedProvider,
     channel: normalizedChannel,
     launchScene,
@@ -359,7 +386,10 @@ function touchpointFromEvent(row: RawEventRow): AttributionTouchpointRow | null 
   });
   const rawMatchSource = str(params.match_source || params.attr_match_source);
   const resolvedMatchSource =
-    rawMatchSource && rawMatchSource !== 'none' && !(rawMatchSource === 'organic' && sceneSemantic)
+    !ignorePollutedClientGroup &&
+    rawMatchSource &&
+    rawMatchSource !== 'none' &&
+    !(rawMatchSource === 'organic' && sceneSemantic)
       ? rawMatchSource
       : sceneSemantic
         ? 'wechat_scene'
@@ -555,22 +585,25 @@ export async function resolveUserAttribution(gameKey: string): Promise<number> {
     const rawChannel = str(touch?.channel);
     const isOfficialPoolSystemReferrer =
       rawProvider === 'referrer_app' && sceneSem?.channel_group === 'official_pool';
+    const isPollutedSystemNoise =
+      isSystemQueryNoise(rawProvider) || isSystemQueryNoise(rawChannel);
+    const ignorePollutedGroup = isOfficialPoolSystemReferrer || isPollutedSystemNoise;
     const provider =
       touch
         ? !isGenericPlaceholder(rawProvider) && !isOfficialPoolSystemReferrer
           ? rawProvider
           : sceneSem
             ? providerFromSceneGroup(sceneSem.channel_group)
-            : rawProvider || 'organic'
+            : (!isPollutedSystemNoise ? rawProvider : '') || 'organic'
         : 'organic';
     const channel =
       touch
         ? !isGenericPlaceholder(rawChannel) && !isOfficialPoolSystemReferrer
           ? rawChannel
-          : sceneSem?.channel || rawChannel || provider
+          : sceneSem?.channel || (!isPollutedSystemNoise ? rawChannel : '') || provider
         : 'organic';
     const channelGroup = classifyChannelGroup({
-      channelGroup: str(touch?.channel_group || raw.channel_group),
+      channelGroup: ignorePollutedGroup ? '' : str(touch?.channel_group || raw.channel_group),
       provider,
       channel,
       launchScene: touch?.launch_scene || '',
