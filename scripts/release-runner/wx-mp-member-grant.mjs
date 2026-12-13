@@ -445,59 +445,78 @@ export async function grantWechatMpFunctionPermissions(page, job, deps) {
 
   if (await isCancelled()) throw new Error('__CANCELLED__');
 
-  // Step 1: 从 mp.weixin.qq.com 换取 gamemp plugin_redirect 票据
-  const redirectInner = encodeURIComponent(
-    `/wxopen/frame?action=plugin_redirect&plugin_uin=1039&f=json&token=${token}&lang=zh_CN`,
-  );
-  const r1 = await req.get(
-    `https://mp.weixin.qq.com/wxamp/cgi/route?path=${redirectInner}&token=${encodeURIComponent(token)}&lang=zh_CN`,
-    { headers: mpHeaders, timeout: 20_000 },
-  );
-  const j1 = await r1.json().catch(() => null);
-  const thirdUrlStr = j1?.plugin_login_info?.third_url;
-  if (!thirdUrlStr) {
-    throw new Error(`「${displayName}」获取功能权限管理登录票据失败（ret=${j1?.ret ?? r1.status()}）`);
-  }
-  const thirdUrl = new URL(thirdUrlStr);
-  const appid = thirdUrl.searchParams.get('appid') || job.app_id || '';
-  const loginOpenid = thirdUrl.searchParams.get('openid') || '';
-  const pluginToken = thirdUrl.searchParams.get('plugin_token') || '';
-  if (!appid || !pluginToken) {
-    throw new Error(`「${displayName}」功能权限管理登录票据缺少 appid 或 plugin_token`);
-  }
+  // Step 1~3 封装为可自愈重签会话函数：当并发任务（如游戏圈采集）刷新了 gamemp 会话触发 -10184001 / 40042 时自动重签一次
+  let openmpToken = '';
+  const isTokenExpiredErr = (resp) =>
+    Boolean(resp && (resp.errcode === -10184001 || resp.errcode === 40042 || /无效token|invalid plugin session/i.test(String(resp.errmsg || ''))));
 
-  // Step 2: gamemp mpadminlogin 建立 gamemp 会话 Cookie
-  const r2 = await req.post('https://gamemp.weixin.qq.com/cgi-bin/gamewxagdatawap/mpadminlogin', {
-    headers: gamempJsonHeaders,
-    data: { appid, openid: loginOpenid, plugin_token: pluginToken },
-    timeout: 20_000,
-  });
-  const j2 = await r2.json().catch(() => null);
-  if (!j2 || j2.errcode !== 0) {
-    throw new Error(`「${displayName}」登录 gamemp 功能权限服务失败（errcode=${j2?.errcode ?? r2.status()}: ${j2?.errmsg || ''}）`);
-  }
-
-  // Step 3: binduseridentity 换取 openmp_token
-  const r3 = await req.post('https://gamemp.weixin.qq.com/cgi-bin/gameopenmpwap/binduseridentity?auth_type=4', {
-    headers: gamempJsonHeaders,
-    data: { biz_type: 1, identity: { mini_game_identity: { appid } }, scene: 1 },
-    timeout: 20_000,
-  });
-  const j3 = await r3.json().catch(() => null);
-  const openmpToken = String(j3?.data?.token || '').trim();
-  if (!j3 || j3.errcode !== 0 || !openmpToken) {
-    throw new Error(`「${displayName}」初始化功能权限管理 token 失败（errcode=${j3?.errcode ?? r3.status()}: ${j3?.errmsg || ''}）`);
-  }
-
-  const fetchOpenRoleUser = async (wechatQuery = '') => {
-    const payload = wechatQuery ? { need_wx_account: false, wechat: wechatQuery } : { need_wx_account: false };
-    const data = encodeURIComponent(JSON.stringify(payload));
-    const r = await req.get(
-      `https://gamemp.weixin.qq.com/cgi-bin/gameopenmpwap/getopenroleuser?auth_type=4&token=${encodeURIComponent(openmpToken)}&data=${data}`,
-      { headers: gamempHeaders, timeout: 20_000 },
+  const initGamempSession = async () => {
+    const redirectInner = encodeURIComponent(
+      `/wxopen/frame?action=plugin_redirect&plugin_uin=1039&f=json&token=${token}&lang=zh_CN`,
     );
-    return r.json().catch(() => null);
+    const r1 = await req.get(
+      `https://mp.weixin.qq.com/wxamp/cgi/route?path=${redirectInner}&token=${encodeURIComponent(token)}&lang=zh_CN`,
+      { headers: mpHeaders, timeout: 20_000 },
+    );
+    const j1 = await r1.json().catch(() => null);
+    const thirdUrlStr = j1?.plugin_login_info?.third_url;
+    if (!thirdUrlStr) {
+      throw new Error(`「${displayName}」获取功能权限管理登录票据失败（ret=${j1?.ret ?? r1.status()}）`);
+    }
+    const thirdUrl = new URL(thirdUrlStr);
+    const appid = thirdUrl.searchParams.get('appid') || job.app_id || '';
+    const loginOpenid = thirdUrl.searchParams.get('openid') || '';
+    const pluginToken = thirdUrl.searchParams.get('plugin_token') || '';
+    if (!appid || !pluginToken) {
+      throw new Error(`「${displayName}」功能权限管理登录票据缺少 appid 或 plugin_token`);
+    }
+
+    const r2 = await req.post('https://gamemp.weixin.qq.com/cgi-bin/gamewxagdatawap/mpadminlogin', {
+      headers: gamempJsonHeaders,
+      data: { appid, openid: loginOpenid, plugin_token: pluginToken },
+      timeout: 20_000,
+    });
+    const j2 = await r2.json().catch(() => null);
+    if (!j2 || j2.errcode !== 0) {
+      throw new Error(`「${displayName}」登录 gamemp 功能权限服务失败（errcode=${j2?.errcode ?? r2.status()}: ${j2?.errmsg || ''}）`);
+    }
+
+    const r3 = await req.post('https://gamemp.weixin.qq.com/cgi-bin/gameopenmpwap/binduseridentity?auth_type=4', {
+      headers: gamempJsonHeaders,
+      data: { biz_type: 1, identity: { mini_game_identity: { appid } }, scene: 1 },
+      timeout: 20_000,
+    });
+    const j3 = await r3.json().catch(() => null);
+    const nextToken = String(j3?.data?.token || '').trim();
+    if (!j3 || j3.errcode !== 0 || !nextToken) {
+      throw new Error(`「${displayName}」初始化功能权限管理 token 失败（errcode=${j3?.errcode ?? r3.status()}: ${j3?.errmsg || ''}）`);
+    }
+    openmpToken = nextToken;
+    return openmpToken;
   };
+
+  await initGamempSession();
+
+  const withAutoRebind = async (fn) => {
+    let resp = await fn(openmpToken);
+    if (isTokenExpiredErr(resp)) {
+      console.warn(`[wx-mp-member] gamemp token invalidated on ${displayName} (${resp.errcode}: ${resp.errmsg}), rebinding once...`);
+      await initGamempSession();
+      resp = await fn(openmpToken);
+    }
+    return resp;
+  };
+
+  const fetchOpenRoleUser = async (wechatQuery = '') =>
+    withAutoRebind(async (tk) => {
+      const payload = wechatQuery ? { need_wx_account: false, wechat: wechatQuery } : { need_wx_account: false };
+      const data = encodeURIComponent(JSON.stringify(payload));
+      const r = await req.get(
+        `https://gamemp.weixin.qq.com/cgi-bin/gameopenmpwap/getopenroleuser?auth_type=4&token=${encodeURIComponent(tk)}&data=${data}`,
+        { headers: gamempHeaders, timeout: 20_000 },
+      );
+      return r.json().catch(() => null);
+    });
 
   // Step 4: 拉取全量列表 + 按微信号精确查询目标成员（刚绑定的新成员最多重试 3 次等待同步）
   let fullData = null;
@@ -596,8 +615,15 @@ export async function grantWechatMpFunctionPermissions(page, job, deps) {
       : funcRoleKeysToMask(curRoleKeys);
 
   const fullInnerList = Array.isArray(fullData?.inner_admin_user_list) ? fullData.inner_admin_user_list : [];
+  const fullOtherList = Array.isArray(fullData?.other_user_list) ? fullData.other_user_list : [];
   const curIsSuperAdmin = Boolean(fullData?.admin_user?.is_cur_login_user);
   const curIsInnerAdmin = fullInnerList.some((u) => Boolean(u?.is_cur_login_user));
+  const curLoginNick =
+    (curIsSuperAdmin && fullData?.admin_user?.nick_name) ||
+    fullInnerList.find((u) => u?.is_cur_login_user)?.nick_name ||
+    fullOtherList.find((u) => u?.is_cur_login_user)?.nick_name ||
+    '';
+  const superAdminNick = fullData?.admin_user?.nick_name || '';
 
   const plan = decideFuncPermissionPlan({
     targetMask,
@@ -614,36 +640,42 @@ export async function grantWechatMpFunctionPermissions(page, job, deps) {
   );
 
   if (plan.action === 'error') {
-    throw new Error(plan.error);
+    const whoDetail =
+      curLoginNick || superAdminNick
+        ? `（当前保活会话登录的是「${curLoginNick || '普通成员'}」，请使用超级管理员${superAdminNick ? `「${superAdminNick}」` : ''}重新扫码登录「${displayName}」后再重试）`
+        : '';
+    throw new Error(`${plan.error}${whoDetail}`);
   }
 
   let finalNote = plan.note;
   let finalAction = plan.action;
   let finalRoleKeys = plan.roleKeys;
 
-  const callUpdateSingleRole = async (openid, roleKeys) => {
-    const r = await req.post(
-      `https://gamemp.weixin.qq.com/cgi-bin/gameopenmpwap/updateopenroleuser?auth_type=4&token=${encodeURIComponent(openmpToken)}`,
-      {
-        headers: gamempJsonHeaders,
-        data: { role_primary_key_list: roleKeys, openid },
-        timeout: 20_000,
-      },
-    );
-    return r.json().catch(() => null);
-  };
+  const callUpdateSingleRole = async (openid, roleKeys) =>
+    withAutoRebind(async (tk) => {
+      const r = await req.post(
+        `https://gamemp.weixin.qq.com/cgi-bin/gameopenmpwap/updateopenroleuser?auth_type=4&token=${encodeURIComponent(tk)}`,
+        {
+          headers: gamempJsonHeaders,
+          data: { role_primary_key_list: roleKeys, openid },
+          timeout: 20_000,
+        },
+      );
+      return r.json().catch(() => null);
+    });
 
-  const callBatchUpdateRoles = async (openid, roleKeys) => {
-    const r = await req.post(
-      `https://gamemp.weixin.qq.com/cgi-bin/gameopenmpwap/batchupdateopenroleuser?auth_type=4&token=${encodeURIComponent(openmpToken)}`,
-      {
-        headers: gamempJsonHeaders,
-        data: { update_req_list: [{ role_primary_key_list: roleKeys, openid }] },
-        timeout: 20_000,
-      },
-    );
-    return r.json().catch(() => null);
-  };
+  const callBatchUpdateRoles = async (openid, roleKeys) =>
+    withAutoRebind(async (tk) => {
+      const r = await req.post(
+        `https://gamemp.weixin.qq.com/cgi-bin/gameopenmpwap/batchupdateopenroleuser?auth_type=4&token=${encodeURIComponent(tk)}`,
+        {
+          headers: gamempJsonHeaders,
+          data: { update_req_list: [{ role_primary_key_list: roleKeys, openid }] },
+          timeout: 20_000,
+        },
+      );
+      return r.json().catch(() => null);
+    });
 
   if (finalAction === 'grant_inner_admin') {
     await reportProgress({
