@@ -27,7 +27,6 @@ import {
   notification,
 } from 'antd';
 import {
-  AppstoreAddOutlined,
   CheckCircleOutlined,
   ClockCircleOutlined,
   CopyOutlined,
@@ -895,33 +894,85 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
     }
   };
 
-  /** 一键补齐某支母片所有尚未排期的平台（每个平台完全独立原生文案，绝不跨平台串台） */
-  const handleFillMissingPlatformsForPiece = async (piece: ContentPieceRow) => {
-    const missingPlats = piece.applicable_platforms.filter((p) => !piece.jobs_by_platform[p]);
-    if (!missingPlats.length) return;
-    setBusyKey(`fill_${piece.piece_key}`);
-    try {
-      let created = 0;
-      for (const plat of missingPlats) {
-        const payload = await buildTier0PlatformDraft(
-          piece,
-          plat,
-          gameDisplayName,
-          gameKey,
-          currentGame?.wechatAppId || '',
-          { preferFast: true },
-        );
-        const res = await fetchJson<{ ok: boolean; error?: string }>('/api/publishing/channels/jobs', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        if (res.ok) created += 1;
+  /** 统一计算一条母片在全平台的发片计划：区分「已正式发布（防重受保护）」「执行/排队中」「本次一键可派发（含未排期+待批准+失败+已存草稿）」 */
+  const computePiecePublishPlan = (piece: ContentPieceRow) => {
+    const publishedPlats: PublisherPlatform[] = [];
+    const activePlats: PublisherPlatform[] = [];
+    const publishablePlats: PublisherPlatform[] = [];
+    const missingPlats: PublisherPlatform[] = [];
+    const failedPlats: PublisherPlatform[] = [];
+
+    for (const plat of piece.applicable_platforms) {
+      const job = piece.jobs_by_platform[plat];
+      if (!job) {
+        missingPlats.push(plat);
+        publishablePlats.push(plat);
+      } else if (job.status === 'succeeded' && job.publish_mode !== 'draft') {
+        publishedPlats.push(plat);
+      } else if (['queued', 'running', 'awaiting_scan'].includes(job.status)) {
+        activePlats.push(plat);
+      } else {
+        if (job.status === 'failed') failedPlats.push(plat);
+        publishablePlats.push(plat);
       }
-      message.success(`已为本片生成 ${created} 个缺失平台的差异化顶级原生文案单！`);
-      await loadOverview();
+    }
+
+    return {
+      publishedPlats,
+      activePlats,
+      publishablePlats,
+      missingPlats,
+      failedPlats,
+      totalApp: piece.applicable_platforms.length,
+    };
+  };
+
+  /** 一键全平台发（单次原子调用）：后端 4 层防重闸门自动跳过已发/官方库已存在/执行中平台，自动为缺失平台生成 S 级原生文案并并行派发剩余全部平台 */
+  const handlePublishAllForPiece = async (
+    piece: ContentPieceRow,
+    opts?: { closePreviewModal?: boolean },
+  ) => {
+    setBusyKey(`publish_all_${piece.piece_key}`);
+    try {
+      const res = await fetchJson<{
+        ok: boolean;
+        launched_count?: number;
+        skipped_published_count?: number;
+        skipped_active_count?: number;
+        launched?: Array<{ platform: PublisherPlatform; platform_label: string; job_id: number; created_new: boolean }>;
+        skipped_published?: Array<{ platform: PublisherPlatform; platform_label: string; reason: string }>;
+        skipped_active?: Array<{ platform: PublisherPlatform; platform_label: string; reason: string }>;
+        failed_platforms?: Array<{ platform: PublisherPlatform; platform_label: string; error: string }>;
+        summary_text?: string;
+        error?: string;
+      }>('/api/publishing/channels/pieces/publish-all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          game_key: gameKey,
+          creative_id: piece.raw_creative_id || piece.creative_id,
+          media_type: piece.media_type,
+          video_url: piece.video_url,
+          cover_url: piece.cover_url,
+          image_urls: piece.image_urls,
+          title: piece.title,
+          summary: piece.summary,
+        }),
+      });
+      if (!res.ok) throw new Error(res.error || '一键全平台发失败');
+      if ((res.launched_count || 0) > 0) {
+        recentDispatchUntilRef.current = Date.now() + 25_000;
+        setPollingKick((n) => n + 1);
+        message.success(res.summary_text || `🚀 已一键派发 ${res.launched_count} 个未发平台进入并行队列`);
+        if (opts?.closePreviewModal) {
+          setPreviewPiece(null);
+        }
+      } else {
+        message.info(res.summary_text || '🛡️ 所有平台均已发布或正在执行，防重保护已自动拦截');
+      }
+      await loadOverview({ silent: true });
     } catch (err) {
-      message.error(err instanceof Error ? err.message : '批量补齐失败');
+      message.error(err instanceof Error ? err.message : '一键全平台发失败');
     } finally {
       setBusyKey(null);
     }
@@ -1136,7 +1187,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
           job_ids: jobIds,
           publish_mode: 'publish_now',
           stagger_hours: staggerHours > 0 ? staggerHours : undefined,
-          skip_duplicate_titles: opts?.skipDuplicateTitles ?? staggerHours > 0,
+          skip_duplicate_titles: opts?.skipDuplicateTitles ?? true,
         }),
       });
       if (!res.ok) throw new Error(res.error || '批量批准失败');
@@ -1145,11 +1196,11 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
       const dupCount = res.skipped_duplicates?.length || 0;
       if (staggerHours > 0) {
         message.success(
-          `🧠 ${label}智能错峰排期已激活：入队 ${res.approved ?? 0} 条（跨游戏穿插 · 单平台间隔 ${staggerHours}h · 自动避开凌晨）${dupCount > 0 ? `，已拦截 ${dupCount} 条同平台重复标题` : ''}`,
+          `🧠 ${label}智能错峰排期已激活：入队 ${res.approved ?? 0} 条（跨游戏穿插 · 单平台间隔 ${staggerHours}h · 自动避开凌晨）${dupCount > 0 ? `，🛡️ 防重跳过 ${dupCount} 条` : ''}`,
         );
       } else {
         message.success(
-          `🚀 ${label}已提交 ${res.approved ?? jobIds.length} 个平台进入后台并行队列（跨平台同时发片），可继续操作其他内容，完成或需确认时自动提醒`,
+          `🚀 ${label}已提交 ${res.approved ?? 0} 个平台进入后台并行队列（跨平台同时发片）${dupCount > 0 ? `，🛡️ 防重保护自动跳过 ${dupCount} 条已发/重复单` : ''}`,
         );
       }
       await loadOverview({ silent: true });
@@ -1163,6 +1214,7 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
   const handleReviewJob = async (
     job: WxChannelsPublishJobRecord,
     decision: 'approve' | 'reject' | 'cancel' | 'retry',
+    opts?: { forceRepublish?: boolean; reviewNote?: string },
   ) => {
     const edit = editsById[job.id];
     setBusyKey(`review_${job.id}`);
@@ -1194,6 +1246,8 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
               accountByPlatform.get(plat)?.account_key ||
               job.account_key ||
               PUBLISHER_PLATFORM_META[plat].defaultAccountKey,
+            force_republish: Boolean(opts?.forceRepublish),
+            review_note: opts?.reviewNote,
           }),
         },
       );
@@ -1331,6 +1385,8 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
           body: JSON.stringify({
             decision: 'approve',
             publish_mode: 'publish_now',
+            force_republish: true,
+            review_note: '[FORCE_REPUBLISH] 平台作品库未查到，人工确认补发',
           }),
         },
       );
@@ -1949,15 +2005,9 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
           ) : (
             <Space direction="vertical" size={12} style={{ width: '100%' }}>
               {visiblePieces.map((piece) => {
-                const doneCnt = piece.applicable_platforms.filter(
-                  (p) => piece.jobs_by_platform[p]?.status === 'succeeded',
-                ).length;
-                const pendingIdsForPiece = piece.applicable_platforms
-                  .map((p) => piece.jobs_by_platform[p])
-                  .filter((j): j is WxChannelsPublishJobRecord => j?.status === 'pending_review')
-                  .map((j) => j.id);
-                const missingPlats = piece.applicable_platforms.filter((p) => !piece.jobs_by_platform[p]);
-                const totalApp = piece.applicable_platforms.length;
+                const plan = computePiecePublishPlan(piece);
+                const doneCnt = plan.publishedPlats.length;
+                const totalApp = plan.totalApp;
                 const perf = pipelineAnalytics.piecePerfByKey[piece.piece_key];
                 const tierMeta =
                   perf && perf.tracked_count > 0 && (perf.tier === 'S' || perf.tier === 'A' || perf.tier === 'B')
@@ -2613,46 +2663,90 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
                         </Row>
                       </Col>
 
-                      {/* 4. 远右侧：整支母片的一键快捷操作 */}
+                      {/* 4. 远右侧：整支母片的一键全平台发（内置 4 层防重保护） */}
                       <Col xs={24} lg={3} style={{ textAlign: 'right' }}>
                         <Space direction="vertical" size={8} style={{ width: '100%' }}>
-                          {missingPlats.length > 0 && (
-                            <Button
-                              size="small"
-                              block
-                              icon={<AppstoreAddOutlined />}
-                              loading={busyKey === `fill_${piece.piece_key}`}
-                              onClick={() => void handleFillMissingPlatformsForPiece(piece)}
+                          {plan.publishablePlats.length > 0 ? (() => {
+                            const toSendNames = plan.publishablePlats
+                              .map((p) => PUBLISHER_PLATFORM_META[p].shortLabel)
+                              .join('、');
+                            const skippedPubNames = plan.publishedPlats
+                              .map((p) => PUBLISHER_PLATFORM_META[p].shortLabel)
+                              .join('、');
+                            const skippedActNames = plan.activePlats
+                              .map((p) => PUBLISHER_PLATFORM_META[p].shortLabel)
+                              .join('、');
+                            const tooltipLines = [
+                              !overview?.runner_online
+                                ? '⚠️ 本机 Runner 未在线，请先启动执行器'
+                                : `🚀 本次将一键并行派发 ${plan.publishablePlats.length} 平台：${toSendNames}`,
+                              ...(plan.missingPlats.length > 0
+                                ? [`✨ 其中 ${plan.missingPlats.length} 个未排期平台自动生成 S 级原生文案并直发`]
+                                : []),
+                              ...(plan.failedPlats.length > 0
+                                ? [`🔁 自动重试 ${plan.failedPlats.length} 个失败平台`]
+                                : []),
+                              ...(plan.publishedPlats.length > 0
+                                ? [`🛡️ 防重保护：自动跳过已发平台（${skippedPubNames}），绝不重复发布`]
+                                : ['🛡️ 服务端 4 层防重保护（含官方作品库实查），绝不重复发布']),
+                              ...(plan.activePlats.length > 0
+                                ? [`⏳ 自动跳过进行中平台（${skippedActNames}）`]
+                                : []),
+                            ].join('\n');
+                            const isFullyFresh = plan.publishedPlats.length === 0 && plan.activePlats.length === 0;
+                            return (
+                              <Tooltip title={<span style={{ whiteSpace: 'pre-line', fontSize: 12 }}>{tooltipLines}</span>}>
+                                <Button
+                                  size="small"
+                                  type="primary"
+                                  block
+                                  icon={<RocketOutlined />}
+                                  loading={busyKey === `publish_all_${piece.piece_key}`}
+                                  disabled={!overview?.runner_online}
+                                  onClick={() => void handlePublishAllForPiece(piece)}
+                                  style={
+                                    !overview?.runner_online
+                                      ? {
+                                          background: 'rgba(148, 163, 184, 0.16)',
+                                          borderColor: 'rgba(148, 163, 184, 0.3)',
+                                          color: '#94a3b8',
+                                        }
+                                      : {
+                                          background: 'linear-gradient(135deg, #2563eb 0%, #4f46e5 100%)',
+                                          borderColor: '#60a5fa',
+                                          fontWeight: 700,
+                                        }
+                                  }
+                                >
+                                  {isFullyFresh
+                                    ? `一键全平台发 (${plan.publishablePlats.length})`
+                                    : `一键补发余 ${plan.publishablePlats.length} 平台`}
+                                </Button>
+                              </Tooltip>
+                            );
+                          })() : plan.activePlats.length > 0 ? (
+                            <Tooltip
+                              title={`正在自动分发：${plan.activePlats.map((p) => PUBLISHER_PLATFORM_META[p].shortLabel).join('、')}${
+                                plan.publishedPlats.length > 0
+                                  ? `；已发 ${plan.publishedPlats.length} 平台已受防重保护`
+                                  : ''
+                              }`}
                             >
-                              补齐 {missingPlats.length} 平台
-                            </Button>
+                              <Tag color="processing" style={{ margin: 0, textAlign: 'center', padding: '4px 8px', width: '100%' }}>
+                                ⏳ 分发中 ({plan.activePlats.length}平台)
+                              </Tag>
+                            </Tooltip>
+                          ) : (
+                            <Tooltip title="全适用平台均已正式发表，防重保护已锁定，不会重复发布">
+                              <Tag color="success" style={{ margin: 0, textAlign: 'center', padding: '4px 8px', width: '100%' }}>
+                                🛡️ 全平台已发 ({doneCnt}/{totalApp})
+                              </Tag>
+                            </Tooltip>
                           )}
-                          {pendingIdsForPiece.length > 0 && (
-                            <Button
-                              size="small"
-                              type="primary"
-                              block
-                              icon={<RocketOutlined />}
-                              loading={batchSubmitting}
-                              disabled={!overview?.runner_online}
-                              onClick={() => void handleBatchApprove(pendingIdsForPiece, `本片 (${pendingIdsForPiece.length}平台)`)}
-                              style={
-                                !overview?.runner_online
-                                  ? {
-                                      background: 'rgba(148, 163, 184, 0.16)',
-                                      borderColor: 'rgba(148, 163, 184, 0.3)',
-                                      color: '#94a3b8',
-                                    }
-                                  : undefined
-                              }
-                            >
-                              发本片 ({pendingIdsForPiece.length})
-                            </Button>
-                          )}
-                          {missingPlats.length === 0 && pendingIdsForPiece.length === 0 && doneCnt === totalApp && (
-                            <Tag color="success" style={{ margin: 0, textAlign: 'center', padding: '4px 8px' }}>
-                              ✅ 全平台已覆盖
-                            </Tag>
+                          {plan.publishedPlats.length > 0 && plan.publishablePlats.length > 0 && (
+                            <div style={{ fontSize: 10, color: '#34d399', textAlign: 'center', lineHeight: 1.3 }}>
+                              🛡️ 已发 {plan.publishedPlats.length} 平台自动跳过
+                            </div>
                           )}
                           {piece.active_job_ids.length > 0 ? (
                             <Tooltip title="该内容有正在执行或等待扫码的平台任务，请先中止后再删除">
@@ -3301,12 +3395,23 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
                   <Button type="primary" icon={<EyeOutlined />} onClick={() => setActiveModalJobId(drawerJob.id)}>
                     查看后台回执截图
                   </Button>
-                  <Button
-                    disabled={!overview?.runner_online}
-                    onClick={() => void handleReviewJob(drawerJob, 'retry')}
+                  <Popconfirm
+                    title={`确认强行在【${PUBLISHER_PLATFORM_META[plat].shortLabel}】重新发一版？`}
+                    description="本片在该平台已有「已发表」记录，系统防重保护默认禁止重复发布。仅在官方后台被删稿/下架或明确想二次发布时确认。"
+                    okText="确认强制重发"
+                    cancelText="取消"
+                    okButtonProps={{ danger: true }}
+                    onConfirm={() =>
+                      void handleReviewJob(drawerJob, 'retry', {
+                        forceRepublish: true,
+                        reviewNote: '[FORCE_REPUBLISH] 抽屉人工二次确认重新发一版',
+                      })
+                    }
                   >
-                    重新发一版
-                  </Button>
+                    <Button disabled={!overview?.runner_online} loading={busyKey === `review_${drawerJob.id}`}>
+                      重新发一版
+                    </Button>
+                  </Popconfirm>
                   <Popconfirm
                     title={`删除发片单 #${drawerJob.id} 记录？`}
                     description="仅删除经分系统中的这条发片记录，不会撤回平台后台已发布作品。"
@@ -3354,77 +3459,171 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
         })()}
       </Drawer>
 
-      {/* 母片全屏快速看片 / 看4图预览弹窗 */}
+      {/* 母片全屏快速看片 / 看4图预览弹窗（看完直接一键全平台发，已发平台自动防重跳过） */}
       <Modal
         open={activePreviewPiece !== null}
         title={activePreviewPiece ? `${activePreviewPiece.title}` : ''}
         footer={
           activePreviewPiece ? (() => {
-            const doneCnt = activePreviewPiece.applicable_platforms.filter(
-              (p) => activePreviewPiece.jobs_by_platform[p]?.status === 'succeeded',
-            ).length;
+            const plan = computePiecePublishPlan(activePreviewPiece);
+            const doneCnt = plan.publishedPlats.length;
+            const toSendNames = plan.publishablePlats
+              .map((p) => PUBLISHER_PLATFORM_META[p].shortLabel)
+              .join('、');
+            const skippedPubNames = plan.publishedPlats
+              .map((p) => PUBLISHER_PLATFORM_META[p].shortLabel)
+              .join('、');
             return (
-              <Space wrap>
-                {activePreviewPiece.active_job_ids.length > 0 ? (
-                  <Tooltip title="该内容有正在执行或等待扫码的平台任务，请先中止后再删除">
-                    <Button danger disabled icon={<DeleteOutlined />}>
-                      删除本片
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                <Space wrap size={8}>
+                  {activePreviewPiece.active_job_ids.length > 0 ? (
+                    <Tooltip title="该内容有正在执行或等待扫码的平台任务，请先中止后再删除">
+                      <Button danger disabled icon={<DeleteOutlined />}>
+                        删除本片
+                      </Button>
+                    </Tooltip>
+                  ) : (
+                    <Popconfirm
+                      title="审核不通过，确认彻底删除本片？"
+                      description={
+                        doneCnt > 0
+                          ? `将同步移除素材库登记与关联的 ${activePreviewPiece.all_job_ids.length} 条平台任务。注意：其中 ${doneCnt} 个平台已发布，删除仅清理经分管线记录，不会撤回平台已发作品。`
+                          : `将同步移除素材库登记与关联的 ${activePreviewPiece.all_job_ids.length} 条平台任务。`
+                      }
+                      okText="确认删除"
+                      cancelText="取消"
+                      okButtonProps={{ danger: true }}
+                      onConfirm={() => void handleDeletePiece(activePreviewPiece)}
+                    >
+                      <Button
+                        danger
+                        icon={<DeleteOutlined />}
+                        loading={busyKey === `delete_piece_${activePreviewPiece.piece_key}`}
+                      >
+                        删除本片
+                      </Button>
+                    </Popconfirm>
+                  )}
+                  {activePreviewPiece.video_url && (
+                    <Button icon={<ExportOutlined />} href={activePreviewPiece.video_url} target="_blank">
+                      新窗口看原片
                     </Button>
-                  </Tooltip>
-                ) : (
-                  <Popconfirm
-                    title="审核不通过，确认彻底删除本片？"
-                    description={
-                      doneCnt > 0
-                        ? `将同步移除素材库登记与关联的 ${activePreviewPiece.all_job_ids.length} 条平台任务。注意：其中 ${doneCnt} 个平台已发布，删除仅清理经分管线记录，不会撤回平台已发作品。`
-                        : `将同步移除素材库登记与关联的 ${activePreviewPiece.all_job_ids.length} 条平台任务。`
+                  )}
+                </Space>
+
+                {plan.publishablePlats.length > 0 ? (
+                  <Tooltip
+                    title={
+                      !overview?.runner_online
+                        ? '本机 Runner 未在线，请先启动执行器'
+                        : `将一键并行发往：${toSendNames}${
+                            plan.publishedPlats.length > 0 ? `（🛡️ 自动跳过已发：${skippedPubNames}）` : '（🛡️ 服务端 4 层防重保护）'
+                          }`
                     }
-                    okText="确认删除"
-                    cancelText="取消"
-                    okButtonProps={{ danger: true }}
-                    onConfirm={() => void handleDeletePiece(activePreviewPiece)}
                   >
                     <Button
-                      danger
-                      icon={<DeleteOutlined />}
-                      loading={busyKey === `delete_piece_${activePreviewPiece.piece_key}`}
+                      type="primary"
+                      size="middle"
+                      icon={<RocketOutlined />}
+                      loading={busyKey === `publish_all_${activePreviewPiece.piece_key}`}
+                      disabled={!overview?.runner_online}
+                      onClick={() => void handlePublishAllForPiece(activePreviewPiece, { closePreviewModal: true })}
+                      style={
+                        overview?.runner_online
+                          ? {
+                              background: 'linear-gradient(135deg, #2563eb 0%, #4f46e5 100%)',
+                              borderColor: '#60a5fa',
+                              fontWeight: 700,
+                            }
+                          : undefined
+                      }
                     >
-                      删除本片
+                      {plan.publishedPlats.length === 0 && plan.activePlats.length === 0
+                        ? `看完没问题 · 一键全平台发 (${plan.publishablePlats.length}平台)`
+                        : `看完没问题 · 补发剩余 ${plan.publishablePlats.length} 平台`}
                     </Button>
-                  </Popconfirm>
+                  </Tooltip>
+                ) : plan.activePlats.length > 0 ? (
+                  <Tag color="processing" style={{ margin: 0, padding: '5px 12px', fontSize: 13 }}>
+                    ⏳ 正在自动分发 ({plan.activePlats.length}平台)
+                  </Tag>
+                ) : (
+                  <Tag color="success" style={{ margin: 0, padding: '5px 12px', fontSize: 13 }}>
+                    🛡️ 全平台均已发表 ({doneCnt}/{plan.totalApp}) · 已开启防重锁定
+                  </Tag>
                 )}
-                {activePreviewPiece.video_url && (
-                  <Button type="primary" icon={<ExportOutlined />} href={activePreviewPiece.video_url} target="_blank">
-                    新窗口打开 1080p 原片
-                  </Button>
-                )}
-              </Space>
+              </div>
             );
           })() : null
         }
         onCancel={() => setPreviewPiece(null)}
-        width={620}
+        width={660}
       >
-        {activePreviewPiece && (
-          activePreviewPiece.media_type === 'images' ? (
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 10 }}>
-              {activePreviewPiece.image_urls.map((u, i) => (
-                <img key={i} src={u} alt={`图${i + 1}`} style={{ width: '100%', borderRadius: 8 }} />
-              ))}
-            </div>
-          ) : (
-            <div style={{ background: '#050814', borderRadius: 10, overflow: 'hidden', textAlign: 'center' }}>
-              <video
-                controls
-                autoPlay
-                playsInline
-                src={activePreviewPiece.video_url}
-                poster={activePreviewPiece.cover_url || undefined}
-                style={{ maxHeight: 520, maxWidth: '100%' }}
-              />
-            </div>
-          )
-        )}
+        {activePreviewPiece && (() => {
+          const plan = computePiecePublishPlan(activePreviewPiece);
+          return (
+            <Space direction="vertical" size={12} style={{ width: '100%' }}>
+              {activePreviewPiece.media_type === 'images' ? (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 10 }}>
+                  {activePreviewPiece.image_urls.map((u, i) => (
+                    <img key={i} src={u} alt={`图${i + 1}`} style={{ width: '100%', borderRadius: 8 }} />
+                  ))}
+                </div>
+              ) : (
+                <div style={{ background: '#050814', borderRadius: 10, overflow: 'hidden', textAlign: 'center' }}>
+                  <video
+                    controls
+                    autoPlay
+                    playsInline
+                    src={activePreviewPiece.video_url}
+                    poster={activePreviewPiece.cover_url || undefined}
+                    style={{ maxHeight: 480, maxWidth: '100%' }}
+                  />
+                </div>
+              )}
+
+              {/* 五平台实时分发状态一览（明确标注哪些已发受防重保护、哪些点一键会立即发出） */}
+              <div
+                style={{
+                  padding: '8px 12px',
+                  borderRadius: 10,
+                  background: 'rgba(15, 23, 42, 0.78)',
+                  border: '1px solid rgba(148, 163, 184, 0.2)',
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                }}
+              >
+                <Space wrap size={6}>
+                  {activePreviewPiece.applicable_platforms.map((plat) => {
+                    const meta = PUBLISHER_PLATFORM_META[plat];
+                    const j = activePreviewPiece.jobs_by_platform[plat];
+                    const isPub = j?.status === 'succeeded' && j.publish_mode !== 'draft';
+                    const isAct = Boolean(j && ['queued', 'running', 'awaiting_scan'].includes(j.status));
+                    const isFail = j?.status === 'failed';
+                    return (
+                      <Tag
+                        key={plat}
+                        color={isPub ? 'success' : isAct ? 'processing' : isFail ? 'error' : 'default'}
+                        style={{ margin: 0, fontSize: 11 }}
+                      >
+                        {meta.shortLabel} ·{' '}
+                        {isPub ? '🛡️ 已发跳过' : isAct ? '⏳ 进行中' : isFail ? '失败·将重试' : j ? '待发' : '将自动建单发'}
+                      </Tag>
+                    );
+                  })}
+                </Space>
+                <span style={{ fontSize: 11, color: '#94a3b8' }}>
+                  {plan.publishablePlats.length > 0
+                    ? `一键将发 ${plan.publishablePlats.length} 平台${plan.publishedPlats.length > 0 ? `，自动跳过 ${plan.publishedPlats.length} 个已发` : ''}`
+                    : '全平台均已覆盖'}
+                </span>
+              </div>
+            </Space>
+          );
+        })()}
       </Modal>
 
       {/* 实时执行进度 + 原生高清 PNG 二维码扫码 + 回执截图弹窗 */}

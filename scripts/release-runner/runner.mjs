@@ -130,11 +130,11 @@ const WX_HELPER_SYNC_INTERVAL_MS = Math.max(5 * 60_000, Number(process.env.WX_HE
 const WX_FEEDBACK_POLL_INTERVAL_MS = Math.max(5 * 60_000, Number(process.env.WX_FEEDBACK_POLL_INTERVAL_MS || 30 * 60_000));
 const WX_CHANNELS_POLL_INTERVAL_MS = Math.max(3 * 60_000, Number(process.env.WX_CHANNELS_POLL_INTERVAL_MS || 10 * 60_000));
 const WX_CPS_POLL_INTERVAL_MS = Math.max(15 * 60_000, Number(process.env.WX_CPS_POLL_INTERVAL_MS || 60 * 60_000));
-const MAX_CONCURRENT_SOCIAL_JOBS = Math.max(1, Math.min(4, Number(process.env.SOCIAL_PUBLISH_CONCURRENCY || 4)));
+const MAX_CONCURRENT_SOCIAL_JOBS = Math.max(1, Math.min(5, Number(process.env.SOCIAL_PUBLISH_CONCURRENCY || 5)));
 let wxCpsPolling = false;
 let busyJobId = null;
 let busyMpMemberJobId = null;
-/** 四平台内容发行并发车道表：key=`${platform}::${account_key}`，跨平台最多 4 车道并行，同平台同账号严格串行 */
+/** 五平台内容发行并发车道表：key=`${platform}::${account_key}`，跨平台最多 5 车道并行（视频号/抖音/快手/小红书/B站），同平台同账号严格串行 */
 const activeSocialLanes = new Map();
 let wxMpPolling = false;
 let wxHelperSyncing = false;
@@ -2782,7 +2782,7 @@ async function main() {
 
   while (true) {
     try {
-      // 轨道 A：小游戏提审/发外网任务（单通道串行，与微信 MP 成员授权互斥防争抢，不阻塞四平台内容发片）
+      // 轨道 A：小游戏提审/发外网任务（单通道串行，与微信 MP 成员授权互斥防争抢，不阻塞五平台内容发片）
       if (!busyJobId && !busyMpMemberJobId) {
         const res = await apiReq('POST', '/api/manage/releases/runner/claim', {
           runner_id: RUNNER_ID,
@@ -2805,7 +2805,7 @@ async function main() {
         }
       }
 
-      // 轨道 B：四平台内容发行并发车道（视频号/抖音/小红书/B站跨平台并行，同平台同账号严格串行）
+      // 轨道 B：五平台内容发行并发车道（视频号/抖音/快手/小红书/B站跨平台并行，同平台同账号严格串行）
       let claimedAnySocial = false;
       while (activeSocialLanes.size < MAX_CONCURRENT_SOCIAL_JOBS) {
         const chRes = await apiReq('POST', '/api/publishing/channels/runner/claim', {

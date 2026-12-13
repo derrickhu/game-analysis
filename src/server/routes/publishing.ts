@@ -41,6 +41,7 @@ import {
   deleteWxChannelsJob,
   getWxChannelsJob,
   getWxChannelsOverview,
+  publishPieceAcrossAllPlatforms,
   reviewAndDispatchWxChannelsJob,
   submitWxChannelsVerifyCommand,
   updateWxChannelsJobDraft,
@@ -48,6 +49,7 @@ import {
   upsertWxChannelsAccountSync,
   WxChannelsError,
   type CreateWxChannelsJobInput,
+  type PublishPieceAllPlatformsInput,
   type ReviewWxChannelsJobInput,
   type UpdateWxChannelsJobDraftInput,
   type UpdateWxChannelsJobProgressInput,
@@ -673,6 +675,32 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
     }
   });
 
+  // 单条母片「一键全平台发」原子入口：未排单自动补全 S 级文案入队，待审/失败直接入队，已发/执行中自动 4 层防重跳过
+  app.post('/api/publishing/channels/pieces/publish-all', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as Partial<PublishPieceAllPlatformsInput>;
+      const res = await publishPieceAcrossAllPlatforms({
+        game_key: pickGameKey(body),
+        creative_id: body.creative_id,
+        media_type: body.media_type,
+        video_url: body.video_url,
+        cover_url: body.cover_url,
+        image_urls: body.image_urls,
+        title: body.title,
+        summary: body.summary,
+        platforms: body.platforms,
+        actor: body.actor,
+      });
+      return res;
+    } catch (error) {
+      const status = error instanceof WxChannelsError ? error.statusCode : 400;
+      return reply.code(status).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
   app.post('/api/publishing/channels/jobs/:id/review', async (request, reply) => {
     const id = Number((request.params as { id: string }).id);
     if (!Number.isInteger(id) || id <= 0) {
@@ -684,7 +712,8 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
       if (!job) return reply.code(404).send({ ok: false, error: '视频号发布任务不存在' });
       return { ok: true, job };
     } catch (error) {
-      return reply.code(400).send({
+      const status = error instanceof WxChannelsError ? error.statusCode : 400;
+      return reply.code(status).send({
         ok: false,
         error: error instanceof Error ? error.message : String(error),
       });
