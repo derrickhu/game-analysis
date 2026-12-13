@@ -181,8 +181,15 @@ export async function pullDouyinInboxThreads({ knownNames = [] } = {}) {
               .replace(/^(?:刚刚|\d+\s*分钟前|\d+\s*小时前|昨天\s*\d{1,2}:\d{2}|\d{1,2}:\d{2})\s*\n+/g, '')
               .trim();
             if (!raw || raw.length < 2 || raw.length > 420 || raw === targetName) continue;
-            // Skip timestamp-only or UI divider strings
-            if (/^(?:刚刚|\d+\s*分钟前|\d+\s*小时前|\d{1,2}:\d{2}|昨天|已读|未读|发送)$/.test(raw)) continue;
+            // Skip timestamp-only, UI divider, and platform system policy notices
+            if (
+              /^(?:刚刚|\d+\s*分钟前|\d+\s*小时前|\d{1,2}:\d{2}|昨天|已读|未读|发送)$/.test(raw) ||
+              /对方回复或关注你之前|抖音自律公约|请礼貌发言|自觉遵守《|谨防诈骗|防诈骗|未关注对方前|消息已发出，但被对方拒收/.test(
+                raw,
+              )
+            ) {
+              continue;
+            }
             if (seenTexts.has(raw)) continue;
             seenTexts.add(raw);
 

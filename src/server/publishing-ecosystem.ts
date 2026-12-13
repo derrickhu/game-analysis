@@ -421,30 +421,29 @@ export async function ensureEcosystemTables(): Promise<void> {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
 
-  // 一次性幂等自愈：清理早期抖音 DOM 抓取误标为 inbound 的零宽字符与我方自发回声消息，还原真实未读数与状态
+  // 一次性幂等自愈：清理早期抖音 DOM 抓取误标为 inbound/outbound 的零宽字符、系统提示横幅与我方自发回声消息
   try {
-    const [badRows] = await pool.query<mysql.RowDataPacket[]>(
-      `SELECT DISTINCT creator_id
-         FROM creator_outreach_messages
-        WHERE platform = 'douyin'
-          AND direction = 'inbound'
+    const noiseWhereSql = `
+      platform = 'douyin'
+      AND (
+        content LIKE '%对方回复或关注你之前%'
+        OR content LIKE '%抖音自律公约%'
+        OR content LIKE '%请礼貌发言%'
+        OR (
+          direction = 'inbound'
           AND (
             CHAR_LENGTH(TRIM(REPLACE(REPLACE(REPLACE(content, CHAR(0xE2808B USING utf8mb4), ''), CHAR(0xEFBBBF USING utf8mb4), ''), '\n', ''))) < 2
             OR content LIKE '%luckygua.cn/game-analysis/creator-kit%'
             OR content LIKE '%深圳幸运呱%'
-          )`,
+          )
+        )
+      )
+    `;
+    const [badRows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT DISTINCT creator_id FROM creator_outreach_messages WHERE ${noiseWhereSql}`,
     );
     if (badRows.length > 0) {
-      await pool.query(
-        `DELETE FROM creator_outreach_messages
-          WHERE platform = 'douyin'
-            AND direction = 'inbound'
-            AND (
-              CHAR_LENGTH(TRIM(REPLACE(REPLACE(REPLACE(content, CHAR(0xE2808B USING utf8mb4), ''), CHAR(0xEFBBBF USING utf8mb4), ''), '\n', ''))) < 2
-              OR content LIKE '%luckygua.cn/game-analysis/creator-kit%'
-              OR content LIKE '%深圳幸运呱%'
-            )`,
-      );
+      await pool.query(`DELETE FROM creator_outreach_messages WHERE ${noiseWhereSql}`);
       for (const r of badRows) {
         const cid = Number(r.creator_id);
         const [latest] = await pool.query<mysql.RowDataPacket[]>(
@@ -1781,6 +1780,14 @@ export async function syncCreatorInboxBatch(
         .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '')
         .trim();
       if (!content || content.length < 1) continue;
+      // 过滤抖音/B站聊天框内置系统提醒横幅，严禁进入收件箱产生假未读
+      if (
+        /对方回复或关注你之前|抖音自律公约|请礼貌发言|自觉遵守《|谨防诈骗|防诈骗提示|未关注对方前/.test(
+          content,
+        )
+      ) {
+        continue;
+      }
       // 防御兜底：我方含合作页链接或工作室自报家门的文本绝不允许被误标为对方回复
       const looksLikeOurSelfEcho =
         content.includes('luckygua.cn/game-analysis/creator-kit') ||
