@@ -916,6 +916,7 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
       wechat_id?: string;
       label?: string;
       authority_mask?: number | number[];
+      func_permission_mask?: number | number[];
       scope_mode?: string;
       game_keys?: string[];
       force_resync?: boolean;
@@ -925,6 +926,7 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
         wechat_id: String(b.wechat_id || ''),
         label: b.label,
         authority_mask: b.authority_mask,
+        func_permission_mask: b.func_permission_mask,
         scope_mode: b.scope_mode,
         game_keys: Array.isArray(b.game_keys) ? b.game_keys : undefined,
         force_resync: Boolean(b.force_resync),
@@ -943,11 +945,18 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
     if (!Number.isInteger(memberId) || memberId <= 0) {
       return reply.code(400).send({ ok: false, error: '无效的成员 ID' });
     }
-    const b = (request.body || {}) as { game_keys?: string[]; force_resync?: boolean };
+    const b = (request.body || {}) as {
+      game_keys?: string[];
+      force_resync?: boolean;
+      authority_mask?: number | number[];
+      func_permission_mask?: number | number[];
+    };
     try {
       return await retryWxMpMemberGrants(memberId, {
         game_keys: Array.isArray(b.game_keys) ? b.game_keys : undefined,
         force_resync: Boolean(b.force_resync),
+        authority_mask: b.authority_mask,
+        func_permission_mask: b.func_permission_mask,
       });
     } catch (error) {
       return reply.code(400).send({
@@ -1025,6 +1034,8 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
       qr_image_data_url?: string | null;
       result_screenshot_data_url?: string | null;
       granted_authority?: number;
+      granted_func_permission?: number;
+      func_permission_note?: string;
       member_nickname?: string;
       member_openid?: string;
       already_bound_role?: '' | 'admin' | 'member';

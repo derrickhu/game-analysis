@@ -14,8 +14,11 @@ import type { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { ALL_GAMES, getGameDescriptor, resolveCanonicalGameKey } from '../shared/games';
 import {
   WX_MP_FULL_AUTHORITY_MASK,
+  WX_MP_FUNC_FULL_MASK,
   isActiveMpMemberJobStatus,
+  isMemberJobFullySatisfied,
   normalizeAuthorityMask,
+  normalizeFuncPermissionMask,
   normalizeMemberWechatId,
   summarizeMemberJobs,
   type WxMpMemberJobRecord,
@@ -33,6 +36,18 @@ const JOB_STALE_TIMEOUT_MS = 12 * 60_000;
 let tablesReady = false;
 let tablesPromise: Promise<void> | null = null;
 
+async function ensureColumn(
+  pool: Awaited<ReturnType<typeof getMysqlPool>>,
+  table: string,
+  column: string,
+  definition: string,
+): Promise<void> {
+  const [rows] = await pool.query<RowDataPacket[]>(`SHOW COLUMNS FROM ${table} LIKE ?`, [column]);
+  if (rows.length === 0) {
+    await pool.query(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+
 export async function ensureWxMpMemberTables(): Promise<void> {
   if (tablesReady) return;
   if (tablesPromise) return tablesPromise;
@@ -45,6 +60,7 @@ export async function ensureWxMpMemberTables(): Promise<void> {
         wechat_id_norm VARCHAR(128) NOT NULL,
         label VARCHAR(128) NOT NULL DEFAULT '',
         authority_mask INT NOT NULL DEFAULT 7,
+        func_permission_mask INT NOT NULL DEFAULT 31,
         scope_mode VARCHAR(16) NOT NULL DEFAULT 'all',
         target_games_json TEXT NULL,
         created_at BIGINT NOT NULL,
@@ -63,6 +79,9 @@ export async function ensureWxMpMemberTables(): Promise<void> {
         app_id VARCHAR(64) NOT NULL DEFAULT '',
         target_authority INT NOT NULL DEFAULT 7,
         granted_authority INT NOT NULL DEFAULT 0,
+        target_func_permission INT NOT NULL DEFAULT 31,
+        granted_func_permission INT NOT NULL DEFAULT 0,
+        func_permission_note VARCHAR(256) NOT NULL DEFAULT '',
         status VARCHAR(24) NOT NULL DEFAULT 'pending',
         scan_phase VARCHAR(24) NOT NULL DEFAULT '',
         runner_id VARCHAR(96) NOT NULL DEFAULT '',
@@ -81,6 +100,11 @@ export async function ensureWxMpMemberTables(): Promise<void> {
         KEY idx_wmj_member_game (member_id, game_key, id)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
+    // 存量表向后兼容自动补列（线上升级零停机）
+    await ensureColumn(pool, 'wx_mp_project_members', 'func_permission_mask', 'INT NOT NULL DEFAULT 31 AFTER authority_mask');
+    await ensureColumn(pool, 'wx_mp_member_jobs', 'target_func_permission', 'INT NOT NULL DEFAULT 31 AFTER granted_authority');
+    await ensureColumn(pool, 'wx_mp_member_jobs', 'granted_func_permission', 'INT NOT NULL DEFAULT 0 AFTER target_func_permission');
+    await ensureColumn(pool, 'wx_mp_member_jobs', 'func_permission_note', "VARCHAR(256) NOT NULL DEFAULT '' AFTER granted_func_permission");
     tablesReady = true;
   })().finally(() => {
     tablesPromise = null;
@@ -140,6 +164,12 @@ function mapJobRow(row: RowDataPacket, opts?: { omitLargeImages?: boolean }): Wx
     app_id: String(row.app_id || ''),
     target_authority: Number(row.target_authority || WX_MP_FULL_AUTHORITY_MASK),
     granted_authority: Number(row.granted_authority || 0),
+    target_func_permission:
+      row.target_func_permission !== undefined && row.target_func_permission !== null
+        ? Number(row.target_func_permission)
+        : WX_MP_FUNC_FULL_MASK,
+    granted_func_permission: Number(row.granted_func_permission || 0),
+    func_permission_note: String(row.func_permission_note || ''),
     status,
     scan_phase: scanPhase,
     runner_id: String(row.runner_id || ''),
@@ -216,7 +246,16 @@ function hydrateMember(
     }
   }
 
-  const summary = summarizeMemberJobs(targetGames, allJobs);
+  const authorityMask = Number(row.authority_mask || WX_MP_FULL_AUTHORITY_MASK);
+  const funcPermissionMask =
+    row.func_permission_mask !== undefined && row.func_permission_mask !== null
+      ? Number(row.func_permission_mask)
+      : WX_MP_FUNC_FULL_MASK;
+
+  const summary = summarizeMemberJobs(targetGames, allJobs, {
+    targetAuthority: authorityMask,
+    targetFuncPermission: funcPermissionMask,
+  });
   const latestPerGame: WxMpMemberJobRecord[] = targetGames.map((gk) => {
     const existing = summary.latestByGame.get(gk);
     if (existing) return existing;
@@ -229,8 +268,11 @@ function hydrateMember(
       game_key: gk,
       display_name: desc?.displayName || gk,
       app_id: desc?.wechatAppId || '',
-      target_authority: Number(row.authority_mask || WX_MP_FULL_AUTHORITY_MASK),
+      target_authority: authorityMask,
       granted_authority: 0,
+      target_func_permission: funcPermissionMask,
+      granted_func_permission: 0,
+      func_permission_note: '',
       status: 'pending',
       scan_phase: '',
       runner_id: '',
@@ -252,13 +294,15 @@ function hydrateMember(
     id: Number(row.id),
     wechat_id: String(row.wechat_id),
     label: String(row.label || ''),
-    authority_mask: Number(row.authority_mask || WX_MP_FULL_AUTHORITY_MASK),
+    authority_mask: authorityMask,
+    func_permission_mask: funcPermissionMask,
     scope_mode: scopeMode,
     target_games: targetGames,
     created_at: Number(row.created_at || 0),
     updated_at: Number(row.updated_at || 0),
     jobs: latestPerGame,
     succeeded_count: summary.succeeded_count,
+    func_pending_count: summary.func_pending_count,
     active_count: summary.active_count,
     awaiting_scan_count: summary.awaiting_scan_count,
     failed_count: summary.failed_count,
@@ -327,6 +371,7 @@ async function enqueueGamesForMember(
   wechatId: string,
   label: string,
   authorityMask: number,
+  funcPermissionMask: number,
   targetGames: string[],
   opts?: { forceResync?: boolean },
 ): Promise<{ queued: WxMpMemberJobRecord[]; skippedCount: number }> {
@@ -355,8 +400,7 @@ async function enqueueGamesForMember(
     if (
       !opts?.forceResync &&
       prev &&
-      prev.status === 'succeeded' &&
-      (prev.already_bound_role === 'admin' || (prev.granted_authority & authorityMask) === authorityMask)
+      isMemberJobFullySatisfied(prev, authorityMask, funcPermissionMask)
     ) {
       skippedCount += 1;
       continue;
@@ -366,16 +410,32 @@ async function enqueueGamesForMember(
     const displayName = desc?.displayName || gk;
     const appId = desc?.wechatAppId || '';
     const hasAliveSession = aliveSet.has(gk);
-    const initialStep = hasAliveSession
-      ? `已排队（命中「${displayName}」保活会话，轮到后直达扫码确认）`
-      : `已排队（轮到后先扫码登录「${displayName}」再一键授权）`;
+    const basicDoneOnly =
+      prev?.status === 'succeeded' && (prev.granted_authority & authorityMask) === authorityMask;
+    const initialStep = basicDoneOnly && hasAliveSession
+      ? `已排队（基础角色已绑，将免扫码直达「${displayName}」功能权限管理补授全权限）`
+      : hasAliveSession
+        ? `已排队（命中「${displayName}」保活会话，轮到后自动授权基础角色+功能权限）`
+        : `已排队（轮到后先扫码登录「${displayName}」再一键授满全部权限）`;
 
     const [ins] = await pool.query<ResultSetHeader>(
       `INSERT INTO wx_mp_member_jobs (
          member_id, wechat_id, label, game_key, display_name, app_id,
-         target_authority, status, step_text, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
-      [memberId, wechatId, label, gk, displayName, appId, authorityMask, initialStep, now, now],
+         target_authority, target_func_permission, status, step_text, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+      [
+        memberId,
+        wechatId,
+        label,
+        gk,
+        displayName,
+        appId,
+        authorityMask,
+        funcPermissionMask,
+        initialStep,
+        now,
+        now,
+      ],
     );
     const insertedId = Number(ins.insertId);
     const created = await getWxMpMemberJobById(insertedId);
@@ -389,6 +449,7 @@ export async function createOrGrantWxMpMember(input: {
   wechat_id: string;
   label?: string;
   authority_mask?: number | number[];
+  func_permission_mask?: number | number[];
   scope_mode?: string;
   game_keys?: string[];
   force_resync?: boolean;
@@ -405,6 +466,7 @@ export async function createOrGrantWxMpMember(input: {
   const wechatIdNorm = wechatId.toLowerCase();
   const label = String(input.label || '').trim().slice(0, 128);
   const authorityMask = normalizeAuthorityMask(input.authority_mask);
+  const funcPermissionMask = normalizeFuncPermissionMask(input.func_permission_mask);
   const { scope_mode, target_games } = normalizeScope(input.scope_mode, input.game_keys);
 
   const runnerSummary = await getRunnerStatusSummary();
@@ -416,16 +478,17 @@ export async function createOrGrantWxMpMember(input: {
   const now = Date.now();
   await pool.query(
     `INSERT INTO wx_mp_project_members (
-       wechat_id, wechat_id_norm, label, authority_mask, scope_mode, target_games_json, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       wechat_id, wechat_id_norm, label, authority_mask, func_permission_mask, scope_mode, target_games_json, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON DUPLICATE KEY UPDATE
        wechat_id = VALUES(wechat_id),
        label = IF(VALUES(label) <> '', VALUES(label), label),
        authority_mask = VALUES(authority_mask),
+       func_permission_mask = VALUES(func_permission_mask),
        scope_mode = VALUES(scope_mode),
        target_games_json = VALUES(target_games_json),
        updated_at = VALUES(updated_at)`,
-    [wechatId, wechatIdNorm, label, authorityMask, scope_mode, JSON.stringify(target_games), now, now],
+    [wechatId, wechatIdNorm, label, authorityMask, funcPermissionMask, scope_mode, JSON.stringify(target_games), now, now],
   );
 
   const [rows] = await pool.query<RowDataPacket[]>(
@@ -441,13 +504,14 @@ export async function createOrGrantWxMpMember(input: {
     wechatId,
     resolvedLabel,
     authorityMask,
+    funcPermissionMask,
     target_games,
     { forceResync: input.force_resync },
   );
 
   const msg =
     queued.length > 0
-      ? `已为「${resolvedLabel || wechatId}」入队 ${queued.length} 款游戏全权限授权任务${skippedCount > 0 ? `（跳过 ${skippedCount} 款已完成/进行中游戏）` : ''}，请在连续扫码台扫码放行`
+      ? `已为「${resolvedLabel || wechatId}」入队 ${queued.length} 款游戏全权限授权任务（含功能权限管理）${skippedCount > 0 ? `，跳过 ${skippedCount} 款已完成/进行中游戏` : ''}`
       : `「${resolvedLabel || wechatId}」选中的 ${target_games.length} 款游戏均已完成全权限授权或正在执行中`;
 
   return {
@@ -462,7 +526,12 @@ export async function createOrGrantWxMpMember(input: {
 
 export async function retryWxMpMemberGrants(
   memberId: number,
-  opts?: { game_keys?: string[]; force_resync?: boolean },
+  opts?: {
+    game_keys?: string[];
+    force_resync?: boolean;
+    authority_mask?: number | number[];
+    func_permission_mask?: number | number[];
+  },
 ): Promise<{
   ok: true;
   queued_count: number;
@@ -499,16 +568,31 @@ export async function retryWxMpMemberGrants(
     }
   }
 
+  const authorityMask =
+    opts?.authority_mask !== undefined
+      ? normalizeAuthorityMask(opts.authority_mask)
+      : Number(m.authority_mask || WX_MP_FULL_AUTHORITY_MASK);
+  const funcPermissionMask =
+    opts?.func_permission_mask !== undefined
+      ? normalizeFuncPermissionMask(opts.func_permission_mask)
+      : m.func_permission_mask !== undefined && m.func_permission_mask !== null
+        ? Number(m.func_permission_mask)
+        : WX_MP_FUNC_FULL_MASK;
+
   const { queued, skippedCount } = await enqueueGamesForMember(
     memberId,
     String(m.wechat_id),
     String(m.label || ''),
-    Number(m.authority_mask || WX_MP_FULL_AUTHORITY_MASK),
+    authorityMask,
+    funcPermissionMask,
     targetGames,
     { forceResync: opts?.force_resync },
   );
 
-  await pool.query(`UPDATE wx_mp_project_members SET updated_at = ? WHERE id = ?`, [Date.now(), memberId]);
+  await pool.query(
+    `UPDATE wx_mp_project_members SET authority_mask = ?, func_permission_mask = ?, updated_at = ? WHERE id = ?`,
+    [authorityMask, funcPermissionMask, Date.now(), memberId],
+  );
 
   return {
     ok: true,
@@ -517,8 +601,8 @@ export async function retryWxMpMemberGrants(
     jobs: queued,
     message:
       queued.length > 0
-        ? `已重新入队 ${queued.length} 款待授权游戏`
-        : '目标游戏均已生效或正在执行中，无需重复入队',
+        ? `已重新入队 ${queued.length} 款待授权/补授功能权限的游戏`
+        : '目标游戏均已生效全权限（含功能权限管理）或正在执行中，无需重复入队',
   };
 }
 
@@ -628,6 +712,8 @@ export async function updateWxMpMemberJobProgress(
     qr_image_data_url?: string | null;
     result_screenshot_data_url?: string | null;
     granted_authority?: number;
+    granted_func_permission?: number;
+    func_permission_note?: string;
     member_nickname?: string;
     member_openid?: string;
     already_bound_role?: '' | 'admin' | 'member';
@@ -676,6 +762,14 @@ export async function updateWxMpMemberJobProgress(
   if (patch.granted_authority !== undefined) {
     sets.push('granted_authority = ?');
     params.push(Number(patch.granted_authority || 0));
+  }
+  if (patch.granted_func_permission !== undefined) {
+    sets.push('granted_func_permission = ?');
+    params.push(Number(patch.granted_func_permission || 0));
+  }
+  if (patch.func_permission_note !== undefined) {
+    sets.push('func_permission_note = ?');
+    params.push(String(patch.func_permission_note || '').slice(0, 256));
   }
   if (patch.member_nickname !== undefined) {
     sets.push('member_nickname = ?');

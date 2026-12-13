@@ -2597,6 +2597,8 @@ async function processWxMpMemberJob(job) {
       scan_hint: '',
       qr_image_data_url: null,
       granted_authority: result.granted_authority,
+      granted_func_permission: result.granted_func_permission ?? 0,
+      func_permission_note: result.func_permission_note || '',
       already_bound_role: result.already_bound_role || '',
       member_nickname: result.member_nickname || '',
       member_openid: result.member_openid || '',

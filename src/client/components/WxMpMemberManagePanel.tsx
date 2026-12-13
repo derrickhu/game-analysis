@@ -41,12 +41,22 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ALL_GAMES } from '../../shared/games';
 import {
   WX_MP_FULL_AUTHORITY_MASK,
+  WX_MP_FUNC_ALL_PAGES_MASK,
+  WX_MP_FUNC_BIT_BASE,
+  WX_MP_FUNC_BIT_COMMERCIAL,
+  WX_MP_FUNC_BIT_FUND,
+  WX_MP_FUNC_BIT_ILLEGAL,
+  WX_MP_FUNC_BIT_INNER_ADMIN,
+  WX_MP_FUNC_FULL_MASK,
+  WX_MP_FUNC_PERMISSION_OPTIONS,
   WX_MP_MEMBER_ROLE_OPTIONS,
   WX_MP_ROLE_DATA_ANALYST,
   WX_MP_ROLE_DEVELOPER,
   WX_MP_ROLE_OPERATOR,
   formatAuthorityLabels,
+  formatFuncPermissionLabels,
   isActiveMpMemberJobStatus,
+  isMemberJobFullySatisfied,
   type WxMpMemberJobRecord,
   type WxMpMemberOverviewResponse,
   type WxMpMemberScopeMode,
@@ -58,10 +68,14 @@ const { Text } = Typography;
 
 const WECHAT_GAMES = ALL_GAMES.filter((g) => Boolean(g.wechatAppId));
 
+type FuncPermPreset = 'inner_admin' | 'all_pages' | 'custom';
+
 interface GrantFormValues {
   wechat_id: string;
   label?: string;
   authority_bits: number[];
+  func_preset: FuncPermPreset;
+  func_page_bits?: number[];
   scope_mode: WxMpMemberScopeMode;
   game_keys?: string[];
 }
@@ -78,6 +92,7 @@ export function WxMpMemberManagePanel() {
   const [proofLoading, setProofLoading] = useState(false);
   const [form] = Form.useForm<GrantFormValues>();
   const scopeMode = Form.useWatch('scope_mode', form) || 'all';
+  const funcPreset = Form.useWatch('func_preset', form) || 'inner_admin';
   const prevJobStatusRef = useRef<Map<number, string>>(new Map());
 
   const loadOverview = useCallback(async (silent = false) => {
@@ -158,6 +173,13 @@ export function WxMpMemberManagePanel() {
       wechat_id: '',
       label: '',
       authority_bits: [WX_MP_ROLE_OPERATOR, WX_MP_ROLE_DEVELOPER, WX_MP_ROLE_DATA_ANALYST],
+      func_preset: 'inner_admin',
+      func_page_bits: [
+        WX_MP_FUNC_BIT_BASE,
+        WX_MP_FUNC_BIT_COMMERCIAL,
+        WX_MP_FUNC_BIT_ILLEGAL,
+        WX_MP_FUNC_BIT_FUND,
+      ],
       scope_mode: 'all',
       game_keys: WECHAT_GAMES.map((g) => g.gameKey),
     });
@@ -168,6 +190,12 @@ export function WxMpMemberManagePanel() {
     const values = await form.validateFields();
     setSubmitting(true);
     try {
+      const funcMask =
+        values.func_preset === 'inner_admin'
+          ? WX_MP_FUNC_FULL_MASK
+          : values.func_preset === 'all_pages'
+            ? WX_MP_FUNC_ALL_PAGES_MASK
+            : values.func_page_bits || [WX_MP_FUNC_BIT_BASE];
       const res = await fetchJson<{
         ok: boolean;
         member_id?: number;
@@ -181,6 +209,7 @@ export function WxMpMemberManagePanel() {
           wechat_id: values.wechat_id,
           label: values.label,
           authority_mask: values.authority_bits,
+          func_permission_mask: funcMask,
           scope_mode: values.scope_mode,
           game_keys: values.scope_mode === 'selected' ? values.game_keys : undefined,
         }),
@@ -199,7 +228,11 @@ export function WxMpMemberManagePanel() {
     }
   };
 
-  const handleRetryMember = async (memberId: number, gameKeys?: string[]) => {
+  const handleRetryMember = async (
+    memberId: number,
+    gameKeys?: string[],
+    extra?: { func_permission_mask?: number; force_resync?: boolean },
+  ) => {
     setBusyMemberId(memberId);
     try {
       const res = await fetchJson<{ ok: boolean; queued_count?: number; message?: string; error?: string }>(
@@ -207,7 +240,11 @@ export function WxMpMemberManagePanel() {
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ game_keys: gameKeys }),
+          body: JSON.stringify({
+            game_keys: gameKeys,
+            func_permission_mask: extra?.func_permission_mask,
+            force_resync: extra?.force_resync,
+          }),
         },
       );
       if (!res.ok) throw new Error(res.error || '重试失败');
@@ -291,16 +328,18 @@ export function WxMpMemberManagePanel() {
     {
       title: '授权成员 / 微信号',
       key: 'member',
-      width: 260,
+      width: 320,
       render: (_, r) => {
         const roleLabels = formatAuthorityLabels(r.authority_mask);
+        const funcMask = r.func_permission_mask ?? WX_MP_FUNC_FULL_MASK;
+        const funcLabels = formatFuncPermissionLabels(funcMask);
         return (
-          <Space direction="vertical" size={3}>
+          <Space direction="vertical" size={4}>
             <Space size={6} wrap>
               <Text strong>{r.label || r.wechat_id}</Text>
               {r.authority_mask === WX_MP_FULL_AUTHORITY_MASK ? (
-                <Tag color="gold" icon={<CrownOutlined />} style={{ margin: 0 }}>
-                  全权限项目成员
+                <Tag color="blue" style={{ margin: 0 }}>
+                  基础全角色
                 </Tag>
               ) : (
                 roleLabels.map((lbl) => (
@@ -309,6 +348,15 @@ export function WxMpMemberManagePanel() {
                   </Tag>
                 ))
               )}
+              {(funcMask & WX_MP_FUNC_BIT_INNER_ADMIN) !== 0 ? (
+                <Tag color="gold" icon={<CrownOutlined />} style={{ margin: 0 }}>
+                  功能权限管理员
+                </Tag>
+              ) : funcLabels.length > 0 ? (
+                <Tag color="cyan" style={{ margin: 0 }}>
+                  {funcLabels.join('+')}
+                </Tag>
+              ) : null}
             </Space>
             <Text code copyable style={{ fontSize: 12 }}>
               {r.wechat_id}
@@ -318,11 +366,12 @@ export function WxMpMemberManagePanel() {
       },
     },
     {
-      title: '全游授权进度',
+      title: '全游授权进度（含功能权限）',
       key: 'progress',
       width: 300,
       render: (_, r) => {
         const pct = r.target_count > 0 ? Math.round((r.succeeded_count / r.target_count) * 100) : 0;
+        const funcPending = Number(r.func_pending_count || 0);
         return (
           <Space direction="vertical" size={4} style={{ width: '100%' }}>
             <Progress
@@ -340,6 +389,11 @@ export function WxMpMemberManagePanel() {
               format={() => `${r.succeeded_count}/${r.target_count}`}
             />
             <Space size={6} wrap>
+              {funcPending > 0 && (
+                <Tag color="orange" icon={<ExclamationCircleOutlined />} style={{ margin: 0 }}>
+                  待补功能权限 {funcPending}
+                </Tag>
+              )}
               {r.awaiting_scan_count > 0 && (
                 <Tag color="warning" icon={<QrcodeOutlined />} style={{ margin: 0 }}>
                   待扫码 {r.awaiting_scan_count}
@@ -355,9 +409,9 @@ export function WxMpMemberManagePanel() {
                   失败 {r.failed_count}
                 </Tag>
               )}
-              {r.succeeded_count === r.target_count && r.target_count > 0 && (
+              {r.succeeded_count === r.target_count && r.target_count > 0 && funcPending === 0 && (
                 <Tag color="success" icon={<CheckCircleOutlined />} style={{ margin: 0 }}>
-                  全游已生效
+                  全游双层全权已生效
                 </Tag>
               )}
             </Space>
@@ -374,53 +428,70 @@ export function WxMpMemberManagePanel() {
     {
       title: '操作',
       key: 'actions',
-      width: 280,
-      render: (_, r) => (
-        <Space size={6} wrap>
-          {r.active_count > 0 ? (
-            <>
+      width: 300,
+      render: (_, r) => {
+        const funcPending = Number(r.func_pending_count || 0);
+        return (
+          <Space size={6} wrap>
+            {r.active_count > 0 ? (
+              <>
+                <Button
+                  size="small"
+                  type="primary"
+                  icon={<QrcodeOutlined />}
+                  onClick={() => setScanModalMemberId(r.id)}
+                >
+                  {r.awaiting_scan_count > 0 ? '去扫码确认' : '查看扫码台'}
+                </Button>
+                <Button
+                  size="small"
+                  icon={<StopOutlined />}
+                  loading={busyMemberId === r.id}
+                  onClick={() => void handleCancelMember(r.id)}
+                >
+                  停止剩余
+                </Button>
+              </>
+            ) : funcPending > 0 ? (
               <Button
                 size="small"
                 type="primary"
-                icon={<QrcodeOutlined />}
-                onClick={() => setScanModalMemberId(r.id)}
-              >
-                {r.awaiting_scan_count > 0 ? '去扫码确认' : '查看扫码台'}
-              </Button>
-              <Button
-                size="small"
-                icon={<StopOutlined />}
+                icon={<CrownOutlined />}
                 loading={busyMemberId === r.id}
-                onClick={() => void handleCancelMember(r.id)}
+                onClick={() =>
+                  void handleRetryMember(r.id, undefined, {
+                    func_permission_mask: WX_MP_FUNC_FULL_MASK,
+                  })
+                }
               >
-                停止剩余
+                一键全游补授功能权限
               </Button>
-            </>
-          ) : (
-            r.succeeded_count < r.target_count && (
-              <Button
-                size="small"
-                type="primary"
-                ghost
-                icon={<ReloadOutlined />}
-                loading={busyMemberId === r.id}
-                onClick={() => void handleRetryMember(r.id)}
-              >
-                继续授权未完成
-              </Button>
-            )
-          )}
-          <Popconfirm
-            title={`从经分台账删除「${r.label || r.wechat_id}」记录？`}
-            description="仅清理经分台账与未执行队列，不会把已生效成员从微信公众平台移除。"
-            okText="确认删除"
-            okButtonProps={{ danger: true }}
-            onConfirm={() => void handleDeleteMember(r.id)}
-          >
-            <Button size="small" danger icon={<DeleteOutlined />} loading={busyMemberId === r.id} />
-          </Popconfirm>
-        </Space>
-      ),
+            ) : (
+              r.succeeded_count < r.target_count && (
+                <Button
+                  size="small"
+                  type="primary"
+                  ghost
+                  icon={<ReloadOutlined />}
+                  loading={busyMemberId === r.id}
+                  onClick={() => void handleRetryMember(r.id)}
+                >
+                  继续授权未完成
+                </Button>
+              )
+            )}
+            <Popconfirm
+              title={`从 GameOS 台账删除「${r.label || r.wechat_id}」记录？`}
+              description="仅清理 GameOS 台账与未执行队列，不会把已生效成员从微信公众平台移除。"
+              okText="确认删除"
+              okButtonProps={{ danger: true }}
+              onConfirm={() => void handleDeleteMember(r.id)}
+            >
+              <Button size="small" danger icon={<DeleteOutlined />} loading={busyMemberId === r.id} />
+            </Popconfirm>
+          </Space>
+        );
+      },
     },
   ];
 
@@ -438,7 +509,9 @@ export function WxMpMemberManagePanel() {
         }
         description={
           <span>
-            微信规则：每个小游戏仅允许 1 位超级管理员（且单微信号封顶 5 款），但 1 个微信号最多可绑 <b>50 款全权限项目成员（运营者 + 开发者 + 数据分析者）</b>。在此录入 1 次微信号即可全游自动填表、自动勾选全权限，你只需在「连续扫码台」用管理员微信扫码确认，无需手动逐个登录微信公众平台。
+            双层全权限闭环：每次授权自动开通 <b>① 基础全角色（运营者 + 开发者 + 数据分析者）</b> +{' '}
+            <b>② 功能权限管理（默认授「功能权限管理员」可访问 MP 全局页面与权限配置，每游满 4 人上限时自动兜底授满「基础页面 + 商业化 + 违规处理 + 资金操作」）</b>。
+            已绑基础角色的成员补授功能权限全程<b>免扫码</b>自动完成。
           </span>
         }
       />
@@ -505,9 +578,17 @@ export function WxMpMemberManagePanel() {
             expandedRowRender: (record) => (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, padding: '4px 0' }}>
                 {record.jobs.map((j) => {
+                  const fullySatisfied = isMemberJobFullySatisfied(
+                    j,
+                    record.authority_mask,
+                    record.func_permission_mask ?? WX_MP_FUNC_FULL_MASK,
+                  );
+                  const needsFuncUpgrade = j.status === 'succeeded' && !fullySatisfied;
                   const color =
                     j.status === 'succeeded'
-                      ? 'success'
+                      ? fullySatisfied
+                        ? 'success'
+                        : 'orange'
                       : j.status === 'awaiting_scan'
                         ? 'warning'
                         : j.status === 'running' || (j.status === 'pending' && j.id > 0)
@@ -517,9 +598,15 @@ export function WxMpMemberManagePanel() {
                             : 'default';
                   const statusLabel =
                     j.status === 'succeeded'
-                      ? j.already_bound_role === 'admin'
-                        ? '已是管理员'
-                        : '全权限已生效'
+                      ? needsFuncUpgrade
+                        ? '缺功能权限'
+                        : j.already_bound_role === 'admin'
+                          ? '已是超管'
+                          : (j.granted_func_permission & WX_MP_FUNC_BIT_INNER_ADMIN) !== 0
+                            ? '全权·功能管理员'
+                            : (j.granted_func_permission & WX_MP_FUNC_ALL_PAGES_MASK) === WX_MP_FUNC_ALL_PAGES_MASK
+                              ? '全权·4项功能页'
+                              : '已生效'
                       : j.status === 'awaiting_scan'
                         ? j.scan_phase === 'login'
                           ? '待扫码登录'
@@ -533,10 +620,12 @@ export function WxMpMemberManagePanel() {
                               : j.status === 'cancelled'
                                 ? '已跳过'
                                 : '未发起';
-                  const tip =
-                    j.error_message ||
-                    j.step_text ||
-                    (j.member_nickname ? `微信昵称：${j.member_nickname}` : statusLabel);
+                  const tip = needsFuncUpgrade
+                    ? `基础角色已绑，尚未授「功能权限管理」权限（点此立即免扫码补授）`
+                    : j.error_message ||
+                      j.func_permission_note ||
+                      j.step_text ||
+                      (j.member_nickname ? `微信昵称：${j.member_nickname}` : statusLabel);
 
                   return (
                     <Tooltip key={j.game_key} title={tip}>
@@ -546,7 +635,7 @@ export function WxMpMemberManagePanel() {
                         onClick={() => {
                           if (isActiveMpMemberJobStatus(j.status) && j.id > 0) {
                             setScanModalMemberId(record.id);
-                          } else if (j.status === 'failed' || j.status === 'cancelled' || j.id === 0) {
+                          } else if (needsFuncUpgrade || j.status === 'failed' || j.status === 'cancelled' || j.id === 0) {
                             void handleRetryMember(record.id, [j.game_key]);
                           } else if (j.id > 0) {
                             void handleViewProof(j.id);
@@ -556,8 +645,10 @@ export function WxMpMemberManagePanel() {
                         <span>
                           {j.display_name} · {statusLabel}
                         </span>
-                        {j.status === 'succeeded' && j.id > 0 && <EyeOutlined style={{ fontSize: 11 }} />}
-                        {(j.status === 'failed' || j.status === 'cancelled') && (
+                        {j.status === 'succeeded' && !needsFuncUpgrade && j.id > 0 && (
+                          <EyeOutlined style={{ fontSize: 11 }} />
+                        )}
+                        {(needsFuncUpgrade || j.status === 'failed' || j.status === 'cancelled') && (
                           <ReloadOutlined style={{ fontSize: 11 }} />
                         )}
                       </Tag>
@@ -601,8 +692,8 @@ export function WxMpMemberManagePanel() {
           </Form.Item>
           <Form.Item
             name="authority_bits"
-            label="微信 MP 开放权限（默认全部勾选，即小游戏项目成员满权限）"
-            rules={[{ required: true, message: '请至少勾选一项权限' }]}
+            label="① 第 1 层 · 项目成员基础角色（managev2，默认全选）"
+            rules={[{ required: true, message: '请至少勾选一项基础角色' }]}
           >
             <Checkbox.Group style={{ width: '100%' }}>
               <Space direction="vertical" size={6} style={{ width: '100%' }}>
@@ -617,6 +708,50 @@ export function WxMpMemberManagePanel() {
               </Space>
             </Checkbox.Group>
           </Form.Item>
+          <Form.Item
+            name="func_preset"
+            label="② 第 2 层 · 功能权限管理（functionPermission，自动紧随基础绑定后免扫码授予）"
+          >
+            <Radio.Group style={{ width: '100%' }}>
+              <Space direction="vertical" size={6} style={{ width: '100%' }}>
+                <Radio value="inner_admin">
+                  <Text strong>功能权限管理员（最高权限・推荐）</Text>
+                  <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
+                    可访问 MP 全局所有页面并配置成员权限（每游限 4 人，满员时自动降级授满全部 4 项功能页）
+                  </Text>
+                </Radio>
+                <Radio value="all_pages">
+                  <Text strong>全部 4 项功能页面权限</Text>
+                  <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
+                    基础页面 + 商业化 + 违规处理 + 资金操作（不占用每游 4 个管理员名额）
+                  </Text>
+                </Radio>
+                <Radio value="custom">
+                  <Text strong>自定义勾选功能页面</Text>
+                </Radio>
+              </Space>
+            </Radio.Group>
+          </Form.Item>
+          {funcPreset === 'custom' && (
+            <Form.Item
+              name="func_page_bits"
+              label="勾选具体功能页面权限"
+              rules={[{ required: true, message: '请至少勾选基础页面' }]}
+            >
+              <Checkbox.Group style={{ width: '100%' }}>
+                <Space direction="vertical" size={6} style={{ width: '100%' }}>
+                  {WX_MP_FUNC_PERMISSION_OPTIONS.filter((opt) => !opt.isAdminRole).map((opt) => (
+                    <Checkbox key={opt.bit} value={opt.bit} disabled={opt.required}>
+                      <Text strong>{opt.label}</Text>
+                      <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
+                        {opt.description}
+                      </Text>
+                    </Checkbox>
+                  ))}
+                </Space>
+              </Checkbox.Group>
+            </Form.Item>
+          )}
           <Form.Item name="scope_mode" label="授权游戏范围">
             <Radio.Group>
               <Radio value="all">全部 {WECHAT_GAMES.length} 款微信小游戏（推荐）</Radio>
@@ -713,11 +848,14 @@ export function WxMpMemberManagePanel() {
               }}
             >
               <Space style={{ width: '100%', justifyContent: 'space-between', marginBottom: 6 }} wrap>
-                <Space size={6}>
+                <Space size={6} wrap>
                   <Text strong>目标微信号：</Text>
                   <Text code>{scanModalMember.wechat_id}</Text>
-                  <Tag color="gold" style={{ margin: 0 }}>
+                  <Tag color="blue" style={{ margin: 0 }}>
                     {formatAuthorityLabels(scanModalMember.authority_mask).join(' + ')}
+                  </Tag>
+                  <Tag color="gold" style={{ margin: 0 }}>
+                    {formatFuncPermissionLabels(scanModalMember.func_permission_mask ?? WX_MP_FUNC_FULL_MASK).join(' + ') || '仅基础角色'}
                   </Tag>
                 </Space>
                 <Text type="secondary" style={{ fontSize: 12 }}>
@@ -817,14 +955,21 @@ export function WxMpMemberManagePanel() {
             {/* 全游状态迷你条 */}
             <div>
               <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>
-                全游进度一览（绿色=已生效 · 黄色=待扫码 · 蓝色=排队/执行 · 红色=失败）：
+                全游进度一览（绿色=双层全权已生效 · 橙色=缺功能权限 · 黄色=待扫码 · 蓝色=排队/执行 · 红色=失败）：
               </Text>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                 {scanModalMember.jobs.map((j) => {
                   const isCur = scanModalActiveJob && j.id === scanModalActiveJob.id;
+                  const fullyOk = isMemberJobFullySatisfied(
+                    j,
+                    scanModalMember.authority_mask,
+                    scanModalMember.func_permission_mask ?? WX_MP_FUNC_FULL_MASK,
+                  );
                   const color =
                     j.status === 'succeeded'
-                      ? 'success'
+                      ? fullyOk
+                        ? 'success'
+                        : 'orange'
                       : j.status === 'awaiting_scan'
                         ? 'warning'
                         : isCur || j.status === 'running'
@@ -833,11 +978,11 @@ export function WxMpMemberManagePanel() {
                             ? 'error'
                             : 'default';
                   return (
-                    <Tooltip key={j.game_key} title={j.error_message || j.step_text || j.display_name}>
+                    <Tooltip key={j.game_key} title={j.error_message || j.func_permission_note || j.step_text || j.display_name}>
                       <Tag
                         color={color}
                         icon={
-                          j.status === 'succeeded' ? (
+                          j.status === 'succeeded' && fullyOk ? (
                             <CheckCircleOutlined />
                           ) : j.status === 'awaiting_scan' ? (
                             <QrcodeOutlined />

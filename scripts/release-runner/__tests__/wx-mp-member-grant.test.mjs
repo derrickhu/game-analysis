@@ -3,9 +3,25 @@ import test from 'node:test';
 
 import {
   WX_MP_FULL_AUTHORITY_MASK,
+  WX_MP_FUNC_ALL_PAGES_MASK,
+  WX_MP_FUNC_BIT_BASE,
+  WX_MP_FUNC_BIT_COMMERCIAL,
+  WX_MP_FUNC_BIT_FUND,
+  WX_MP_FUNC_BIT_ILLEGAL,
+  WX_MP_FUNC_BIT_INNER_ADMIN,
+  WX_MP_FUNC_FULL_MASK,
+  WX_MP_FUNC_ROLE_BASE,
+  WX_MP_FUNC_ROLE_COMMERCIAL,
+  WX_MP_FUNC_ROLE_FUND,
+  WX_MP_FUNC_ROLE_ILLEGAL,
+  WX_MP_FUNC_ROLE_INNER_ADMIN,
+  buildWechatFunctionPermissionUrl,
   buildWechatMemberManageUrl,
   computeAuthorityBitIndexes,
+  decideFuncPermissionPlan,
   evaluateExistingMemberStatus,
+  funcMaskToPageRoleKeys,
+  funcRoleKeysToMask,
   parseAddMemberResp,
   parseAuthProfileSearchResp,
   parseExistingAuthList,
@@ -63,4 +79,75 @@ test('runner.mjs wires captureOfficialQr (never undefined captureQrCodeDataUrl) 
   assert.equal(runnerSrc.includes('captureQrCodeDataUrl'), false);
   assert.match(runnerSrc, /async function captureOfficialQr\(/);
   assert.match(runnerSrc, /fallbackCaptureQr:\s*captureOfficialQr/);
+  assert.match(runnerSrc, /granted_func_permission/);
+});
+
+test('Layer 2 功能权限管理 URL、角色映射与授权决策矩阵（含满 4 人自动降级）', () => {
+  assert.equal(
+    buildWechatFunctionPermissionUrl('142921184'),
+    'https://mp.weixin.qq.com/wxamp/subApp/game/minigame/functionPermission?token=142921184&lang=zh_CN',
+  );
+  assert.equal(funcRoleKeysToMask([WX_MP_FUNC_ROLE_INNER_ADMIN]), WX_MP_FUNC_FULL_MASK);
+  assert.equal(
+    funcRoleKeysToMask([WX_MP_FUNC_ROLE_BASE, WX_MP_FUNC_ROLE_COMMERCIAL, WX_MP_FUNC_ROLE_ILLEGAL, WX_MP_FUNC_ROLE_FUND]),
+    WX_MP_FUNC_ALL_PAGES_MASK,
+  );
+  assert.deepEqual(funcMaskToPageRoleKeys(WX_MP_FUNC_ALL_PAGES_MASK), [
+    WX_MP_FUNC_ROLE_BASE,
+    WX_MP_FUNC_ROLE_COMMERCIAL,
+    WX_MP_FUNC_ROLE_ILLEGAL,
+    WX_MP_FUNC_ROLE_FUND,
+  ]);
+
+  // 1. 超管登录且管理员名额未满 4 人 -> 直接授功能权限管理员
+  const grantAdmin = decideFuncPermissionPlan({
+    targetMask: WX_MP_FUNC_FULL_MASK,
+    currentMask: WX_MP_FUNC_BIT_BASE,
+    curIsSuperAdmin: true,
+    innerAdminCount: 1,
+  });
+  assert.equal(grantAdmin.action, 'grant_inner_admin');
+  assert.deepEqual(grantAdmin.roleKeys, [WX_MP_FUNC_ROLE_INNER_ADMIN]);
+  assert.equal(grantAdmin.expectedMask, WX_MP_FUNC_FULL_MASK);
+
+  // 2. 管理员名额已满 4 人 -> 自动降级授满 4 项功能页面权限
+  const fallbackPages = decideFuncPermissionPlan({
+    targetMask: WX_MP_FUNC_FULL_MASK,
+    currentMask: WX_MP_FUNC_BIT_BASE,
+    curIsSuperAdmin: true,
+    innerAdminCount: 4,
+  });
+  assert.equal(fallbackPages.action, 'grant_pages');
+  assert.equal(fallbackPages.expectedMask, WX_MP_FUNC_ALL_PAGES_MASK);
+  assert.equal(fallbackPages.roleKeys.length, 4);
+  assert.match(fallbackPages.note, /已满 4 人/);
+
+  // 3. 已经是功能权限管理员 -> 直接免写通过
+  const alreadyAdmin = decideFuncPermissionPlan({
+    targetMask: WX_MP_FUNC_FULL_MASK,
+    currentMask: WX_MP_FUNC_FULL_MASK,
+    curIsSuperAdmin: true,
+    innerAdminCount: 2,
+    isAlreadyInnerAdmin: true,
+  });
+  assert.equal(alreadyAdmin.action, 'already_satisfied');
+
+  // 4. 仅选部分页面权限时与已有权限取并集，不误撤权
+  const mergePages = decideFuncPermissionPlan({
+    targetMask: WX_MP_FUNC_BIT_BASE | WX_MP_FUNC_BIT_FUND,
+    currentMask: WX_MP_FUNC_BIT_BASE | WX_MP_FUNC_BIT_COMMERCIAL,
+    curIsInnerAdmin: true,
+    innerAdminCount: 2,
+  });
+  assert.equal(mergePages.action, 'grant_pages');
+  assert.equal(mergePages.expectedMask, WX_MP_FUNC_BIT_BASE | WX_MP_FUNC_BIT_COMMERCIAL | WX_MP_FUNC_BIT_FUND);
+
+  // 5. 当前登录号既非超管也非功能权限管理员 -> 报错拦截
+  const noPerm = decideFuncPermissionPlan({
+    targetMask: WX_MP_FUNC_FULL_MASK,
+    currentMask: WX_MP_FUNC_BIT_BASE,
+    curIsSuperAdmin: false,
+    curIsInnerAdmin: false,
+  });
+  assert.equal(noPerm.action, 'error');
 });
