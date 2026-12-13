@@ -102,6 +102,7 @@ import {
   getLatestStudioAutopilotBrief,
   runDailyStudioAutopilotBrief,
 } from '../publishing-autopilot';
+import { getMobilePublishingBrief } from '../publishing-mobile-brief';
 
 function pickGameKey(queryOrBody: { game_key?: string; game?: string } | undefined): string {
   const raw = queryOrBody?.game_key || queryOrBody?.game || '';
@@ -1387,6 +1388,19 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
   app.get('/api/publishing/ecosystem-audit', async (_request, reply) => {
     try {
       return await getStudioEcosystemAudit();
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // ── 移动管理端（幸运呱管理小程序）专用：发行曝光与游戏回流只读驾驶舱聚合接口 ────
+  app.get('/api/publishing/mobile-brief', async (request, reply) => {
+    const q = (request.query || {}) as { days?: string };
+    try {
+      return await getMobilePublishingBrief(q.days ? Number(q.days) : 14);
     } catch (error) {
       return reply.code(400).send({
         ok: false,
