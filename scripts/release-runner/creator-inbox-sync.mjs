@@ -163,17 +163,43 @@ export async function pullDouyinInboxThreads({ knownNames = [] } = {}) {
       const msgs = await page
         .evaluate((targetName) => {
           const out = [];
-          const bubbles = Array.from(document.querySelectorAll('[class*="message"], [class*="msg-item"], [class*="chat-item"]'));
+          const seenTexts = new Set();
+          const chatPane =
+            document.querySelector('[class*="chat-content"], [class*="message-list"], [class*="im-chat"]') ||
+            document.body;
+          const paneRect = chatPane.getBoundingClientRect();
+          const centerX = paneRect.left + paneRect.width * 0.52;
+
+          const bubbles = Array.from(
+            document.querySelectorAll('[class*="message"], [class*="msg-item"], [class*="chat-item"]'),
+          );
           for (const b of bubbles) {
-            const txt = (b.innerText || '').trim();
-            if (!txt || txt.length > 400 || txt === targetName) continue;
+            // Skip container wrappers that wrap another matched bubble (avoids duplicate nested text)
+            if (b.querySelector('[class*="message"], [class*="msg-item"], [class*="chat-item"]')) continue;
+            const raw = (b.innerText || '')
+              .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '')
+              .replace(/^(?:刚刚|\d+\s*分钟前|\d+\s*小时前|昨天\s*\d{1,2}:\d{2}|\d{1,2}:\d{2})\s*\n+/g, '')
+              .trim();
+            if (!raw || raw.length < 2 || raw.length > 420 || raw === targetName) continue;
+            // Skip timestamp-only or UI divider strings
+            if (/^(?:刚刚|\d+\s*分钟前|\d+\s*小时前|\d{1,2}:\d{2}|昨天|已读|未读|发送)$/.test(raw)) continue;
+            if (seenTexts.has(raw)) continue;
+            seenTexts.add(raw);
+
             const cls = String(b.className || '').toLowerCase();
-            const isOut = /self|mine|right|sender/.test(cls);
+            const rect = b.getBoundingClientRect();
+            const isRightSide = rect.width > 0 && rect.left + rect.width * 0.5 > centerX;
+            const isOurBrandText =
+              raw.includes('深圳幸运呱') ||
+              raw.includes('luckygua.cn/game-analysis/creator-kit') ||
+              raw.includes('pansy_xy');
+            const isOut = /self|mine|right|sender/.test(cls) || isRightSide || isOurBrandText;
+
             out.push({
-              external_msg_id: `dy_${targetName}_${txt.slice(0, 24)}`,
+              external_msg_id: `dy_${targetName}_${isOut ? 'out' : 'in'}_${raw.slice(0, 28)}`,
               direction: isOut ? 'outbound' : 'inbound',
               sender_name: isOut ? '我方' : targetName,
-              content: txt,
+              content: raw,
               sent_at: Date.now(),
             });
           }

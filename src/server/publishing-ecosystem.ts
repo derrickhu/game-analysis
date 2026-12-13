@@ -421,6 +421,72 @@ export async function ensureEcosystemTables(): Promise<void> {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
 
+  // 一次性幂等自愈：清理早期抖音 DOM 抓取误标为 inbound 的零宽字符与我方自发回声消息，还原真实未读数与状态
+  try {
+    const [badRows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT DISTINCT creator_id
+         FROM creator_outreach_messages
+        WHERE platform = 'douyin'
+          AND direction = 'inbound'
+          AND (
+            CHAR_LENGTH(TRIM(REPLACE(REPLACE(REPLACE(content, CHAR(0xE2808B USING utf8mb4), ''), CHAR(0xEFBBBF USING utf8mb4), ''), '\n', ''))) < 2
+            OR content LIKE '%luckygua.cn/game-analysis/creator-kit%'
+            OR content LIKE '%深圳幸运呱%'
+          )`,
+    );
+    if (badRows.length > 0) {
+      await pool.query(
+        `DELETE FROM creator_outreach_messages
+          WHERE platform = 'douyin'
+            AND direction = 'inbound'
+            AND (
+              CHAR_LENGTH(TRIM(REPLACE(REPLACE(REPLACE(content, CHAR(0xE2808B USING utf8mb4), ''), CHAR(0xEFBBBF USING utf8mb4), ''), '\n', ''))) < 2
+              OR content LIKE '%luckygua.cn/game-analysis/creator-kit%'
+              OR content LIKE '%深圳幸运呱%'
+            )`,
+      );
+      for (const r of badRows) {
+        const cid = Number(r.creator_id);
+        const [latest] = await pool.query<mysql.RowDataPacket[]>(
+          `SELECT direction, content, sent_at FROM creator_outreach_messages
+            WHERE creator_id = ? ORDER BY sent_at DESC, id DESC LIMIT 1`,
+          [cid],
+        );
+        const [inCnt] = await pool.query<mysql.RowDataPacket[]>(
+          `SELECT COUNT(1) AS cnt FROM creator_outreach_messages WHERE creator_id = ? AND direction = 'inbound'`,
+          [cid],
+        );
+        const hasRealInbound = Number(inCnt[0]?.cnt || 0) > 0;
+        const head = latest[0];
+        await pool.query(
+          `UPDATE cps_creator_outreach
+              SET unread_count = IF(?, unread_count, 0),
+                  status = IF(? OR status NOT IN ('replied'), status, 'contacted'),
+                  ai_intent = IF(?, ai_intent, ''),
+                  ai_intent_reason = IF(?, ai_intent_reason, ''),
+                  ai_draft_reply = IF(?, ai_draft_reply, ''),
+                  last_message_preview = ?,
+                  last_message_direction = ?,
+                  last_message_at = ?
+            WHERE id = ?`,
+          [
+            hasRealInbound ? 1 : 0,
+            hasRealInbound ? 1 : 0,
+            hasRealInbound ? 1 : 0,
+            hasRealInbound ? 1 : 0,
+            hasRealInbound ? 1 : 0,
+            head ? cleanStr(String(head.content || ''), 240) : '',
+            head ? String(head.direction || 'outbound') : 'outbound',
+            head ? Number(head.sent_at || Date.now()) : null,
+            cid,
+          ],
+        );
+      }
+    }
+  } catch {
+    // non-fatal self-heal
+  }
+
   ecosystemTablesReady = true;
 }
 
@@ -1711,10 +1777,17 @@ export async function syncCreatorInboxBatch(
 
     for (const m of msgs) {
       const extId = cleanStr(m.external_msg_id || '', 128);
-      const direction: CreatorMessageDirection = m.direction === 'inbound' ? 'inbound' : 'outbound';
-      const content = String(m.content || '').trim();
+      const content = String(m.content || '')
+        .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '')
+        .trim();
+      if (!content || content.length < 1) continue;
+      // 防御兜底：我方含合作页链接或工作室自报家门的文本绝不允许被误标为对方回复
+      const looksLikeOurSelfEcho =
+        content.includes('luckygua.cn/game-analysis/creator-kit') ||
+        (content.includes('深圳幸运呱') && content.includes('pansy_xy'));
+      const direction: CreatorMessageDirection =
+        m.direction === 'inbound' && !looksLikeOurSelfEcho ? 'inbound' : 'outbound';
       const sentAt = Number(m.sent_at || now);
-      if (!content) continue;
 
       // Dedupe by external_msg_id OR (creator_id, direction, content, ~120s window)
       if (extId) {
