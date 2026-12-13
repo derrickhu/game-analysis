@@ -35,6 +35,19 @@ export function isWxApproved(
   return live.online_version !== release.version;
 }
 
+export function isWxLiveApproved(
+  release: Pick<GameReleaseRecord, 'platform' | 'version' | 'stage' | 'qa_status'> & { wx_build_conflict?: boolean },
+  live?: Pick<WechatLiveVersionSnapshot, 'audit_status' | 'online_version'>,
+) {
+  if (release.platform !== 'wechat' || !release.version || !live) return false;
+  if (release.wx_build_conflict || release.stage === 'released' || release.stage === 'rejected' || release.qa_status === 'rejected') {
+    return false;
+  }
+  const audit = live.audit_status;
+  if (!audit || audit.status !== 0 || audit.audit_version !== release.version || audit.reason) return false;
+  return live.online_version !== release.version;
+}
+
 export function canPublishTarget(
   target: Pick<GameReleaseRecord, 'id' | 'version' | 'platform'>,
   latest: Pick<GameReleaseRecord, 'id' | 'version' | 'stage' | 'platform'> | null | undefined,

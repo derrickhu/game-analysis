@@ -62,7 +62,7 @@ import { ALL_GAMES } from '../../shared/games';
 import { fetchJson } from '../fetchJson';
 import { GameIcon } from './GameIcon';
 import {
-  activeWxJob, cancelJobBody, canCheckWx, canPublishTarget, canRequest, canSubmitTarget, isPolling, isWrite, isWxApproved, showJob,
+  activeWxJob, cancelJobBody, canCheckWx, canPublishTarget, canRequest, canSubmitTarget, isPolling, isWrite, isWxApproved, isWxLiveApproved, showJob,
   wxActionNames, wxActions, wxJobText, wxManualRegistration,
   type ReleaseJob, type WithWxCapabilities,
 } from './wechatRelease';
@@ -159,7 +159,7 @@ function getRowActionRank(row: GameReleaseOverviewRow, platform: ReleasePlatform
   const rel = getEffectiveRelease(row, platform);
   const liveAudit =
     platform === 'douyin' ? row.douyin_live?.audit_status : row.wechat_live?.audit_status;
-  if (platform === 'wechat' ? rel && isWxApproved(rel, row.wechat_live)
+  if (platform === 'wechat' ? rel && (isWxApproved(rel, row.wechat_live) || isWxLiveApproved(rel, row.wechat_live))
     : rel?.stage === 'audit_approved' || rel?.stage === 'gray_releasing' || liveAudit?.status === 0) {
     return 0;
   }
@@ -511,7 +511,7 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
         release_id: rel.id, release: rel, version: rel.version,
         updated_at: rel.updated_at, caps: row.wx_capabilities,
       };
-      if (activePlatform === 'wechat' ? isWxApproved(rel, row.wechat_live)
+      if (activePlatform === 'wechat' ? (isWxApproved(rel, row.wechat_live) || isWxLiveApproved(rel, row.wechat_live))
         : rel.stage === 'audit_approved' || rel.stage === 'gray_releasing' || liveAudit?.status === 0) {
         readyToPublish.push(item);
       } else if (rel.stage === 'audit_submitted' || (liveAudit?.status === 2 &&
@@ -675,7 +675,11 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
     const current = context && ('releases' in context
       ? context.releases.find(r => r.version === audited)
       : context.active_audit_release || context.latest_release);
-    return !wxWriteJob && canPublishTarget(rel, current, context?.wechat_live, context?.wx_capabilities?.publish);
+    if (wxWriteJob) return false;
+    return canPublishTarget(rel, current, context?.wechat_live, context?.wx_capabilities?.publish)
+      || (rel.platform === 'wechat' && current?.id === rel.id && current.version === rel.version
+        && isWxLiveApproved(current, context?.wechat_live)
+        && context?.wx_capabilities?.publish?.state === 'confirm');
   };
 
   const openPublishModal = (rel: GameReleaseRecord, initialMode: 'full' | 'gray' = 'full') => {
@@ -715,6 +719,9 @@ export function ReleaseManagePanel({ gameFilter }: ReleaseManagePanelProps) {
             gray_percent: publishMode === 'gray' ? publishGrayPct : 0,
             confirm_wx_released: publishTarget.platform === 'douyin' && douyinAlreadyPublished,
             confirm_publish: publishTarget.platform === 'wechat' ? wxPublishConfirmed : undefined,
+            auto_approve_qa: publishTarget.platform === 'wechat' && wxPublishConfirmed
+              && !isWxApproved(publishTarget, wxPublishContext(publishTarget)?.wechat_live)
+              ? true : undefined,
             sync_runtime_control: publishSyncControl,
             min_version: publishSyncControl ? publishMinVer : undefined,
             force_update: publishSyncControl ? publishForceUpdate : undefined,

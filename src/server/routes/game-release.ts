@@ -474,6 +474,7 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
       build_id?: string;
       mode?: 'full' | 'gray';
       confirm_publish?: boolean;
+      auto_approve_qa?: boolean;
       gray_percent?: number;
       confirm_wx_released?: boolean;
       sync_runtime_control?: boolean;
@@ -488,6 +489,7 @@ export async function registerGameReleaseRoutes(app: FastifyInstance): Promise<v
         build_id: b.build_id,
         mode: b.mode === 'gray' ? 'gray' : 'full',
         confirm_publish: b.confirm_publish === true,
+        auto_approve_qa: b.auto_approve_qa === true,
         gray_percent: b.gray_percent,
         confirm_wx_released: b.confirm_wx_released,
         sync_runtime_control: b.sync_runtime_control,

@@ -123,6 +123,21 @@ export function isWechatPublishable(rec: WechatBuild, session: WechatMpSessionSn
       && Number(session.last_alive_at) >= rec.created_at);
 }
 
+/**
+ * 微信外部提审过审目标：本地台账仍停留在待提审/审核中等前置阶段，
+ * 但新鲜 MP 会话明确回读该构建是当前唯一「过审待发外网」版本且无构建冲突。
+ * 仅允许在负责人明确二次确认验收与发布（confirm_publish=true && auto_approve_qa=true）时补录并排队发布。
+ */
+export function isWechatLiveApprovedTarget(rec: WechatBuild, session: WechatMpSessionSnapshot | null): boolean {
+  return rec.platform === 'wechat' && Boolean(rec.build_id) && !rec.wx_build_conflict
+    && rec.stage !== 'released' && rec.stage !== 'rejected' && rec.qa_status !== 'rejected'
+    && Boolean(session?.session_alive && !session.last_error && session.game_key === rec.game_key
+      && auditState(session.audit_status_label) === 'approved' && !session.audit_reject_reason
+      && normalizeWechatVersion(session.audit_version) === rec.version
+      && normalizeWechatVersion(session.online_version) !== rec.version
+      && Number(session.last_alive_at) >= rec.created_at);
+}
+
 export function assertWechatSubmission(
   rec: WechatBuild,
   versions: string[],

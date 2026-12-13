@@ -51,6 +51,7 @@ import {
   assertWechatSubmission,
   freshWechatSession,
   hasWechatQa,
+  isWechatLiveApprovedTarget,
   isWechatPublishable,
   isWechatReportRetry,
   normalizeWechatVersion,
@@ -745,7 +746,7 @@ async function queueWechatAction(input: {
   | { action: 'rollback'; target_version: string; reason: string }
   | { action: 'submit_audit'; rec: WechatBuild; description: string; auto_approve_qa?: boolean }
   | { action: 'undo_audit'; rec: WechatBuild }
-  | { action: 'publish_full' | 'publish_gray'; rec: WechatBuild; gray_percent: number }
+  | { action: 'publish_full' | 'publish_gray'; rec: WechatBuild; gray_percent: number; auto_approve_qa?: boolean }
 )): Promise<ReleaseActionResult> {
   const { gameKey, actor, action, source = 'web' } = input;
   const rec = action === 'rollback' ? undefined : input.rec;
@@ -763,6 +764,7 @@ async function queueWechatAction(input: {
     };
   }
   const session = rec ? freshWechatSession(await getWechatMpSessionSnapshot(gameKey), gameKey, Date.now()) : null;
+  let reconcilePublish = false;
   if (action === 'submit_audit') {
     const pool = await getMysqlPool();
     const [rows] = await pool.query(`SELECT version FROM game_releases WHERE game_key = ? AND platform = 'wechat'`, [gameKey]);
@@ -773,7 +775,11 @@ async function queueWechatAction(input: {
       throw new Error('无法确认微信当前在审版本与撤回目标一致，请刷新后复核');
     }
   } else if (action !== 'rollback' && !isWechatPublishable(input.rec, session)) {
-    throw new Error(`微信 v${version} 尚未明确验收或不是当前唯一过审目标，请刷新微信公众平台审核状态后复核`);
+    if (input.auto_approve_qa === true && isWechatLiveApprovedTarget(input.rec, session)) {
+      reconcilePublish = true;
+    } else {
+      throw new Error(`微信 v${version} 尚未明确验收或不是当前唯一过审目标，请刷新微信公众平台审核状态后复核`);
+    }
   }
   const approveQa = action === 'submit_audit' && input.auto_approve_qa === true && !hasWechatQa(input.rec);
   if (rec && approveQa) {
@@ -781,12 +787,50 @@ async function queueWechatAction(input: {
       decision: 'approved', reviewer: actor, source, build_id: rec.build_id, notes: '提审时明确确认体验验收通过',
     });
   }
+  if (rec && reconcilePublish) {
+    const pool = await getMysqlPool();
+    const now = Date.now();
+    const needsQa = !hasWechatQa(rec);
+    const [upd] = needsQa
+      ? await pool.query(
+          `UPDATE game_releases
+              SET stage = 'audit_approved', wx_audit_status = 'approved', wx_audit_reason = '',
+                  qa_status = 'approved', qa_reviewer = ?, qa_notes = ?, qa_checked_at = ?, updated_at = ?
+            WHERE id = ? AND platform = 'wechat' AND stage = ? AND updated_at = ? AND wx_build_conflict = 0`,
+          [actor, '发布前明确确认体验验收通过', now, now, rec.id, rec.stage, rec.updated_at],
+        )
+      : await pool.query(
+          `UPDATE game_releases
+              SET stage = 'audit_approved', wx_audit_status = 'approved', wx_audit_reason = '', updated_at = ?
+            WHERE id = ? AND platform = 'wechat' AND stage = ? AND updated_at = ? AND wx_build_conflict = 0`,
+          [now, rec.id, rec.stage, rec.updated_at],
+        );
+    if ((upd as mysql.ResultSetHeader).affectedRows !== 1) {
+      throw new Error('微信版本状态已变更，请刷新后重新操作');
+    }
+    await appendReleaseLog({
+      gameKey: rec.game_key,
+      releaseId: rec.id,
+      version: rec.version,
+      action: 'mp_reconcile_audit_approved',
+      actor,
+      source,
+      result: 'ok',
+      detail: needsQa
+        ? `发布前核实微信公众平台过审状态（v${rec.version}）并记录本人体验验收通过`
+        : `发布前核实微信公众平台过审状态（v${rec.version}）并补录待发台账`,
+    });
+  }
   const current = rec ? await getReleaseById(rec.id) : null;
   if (rec) {
     if (!current) throw new Error('微信版本已变更，请刷新后重新操作');
     assertWechatBuild(current, rec.build_id);
     if (current.version !== version || current.game_key !== gameKey
-      || (approveQa ? current.stage !== 'trial_verified' : current.stage !== rec.stage || current.updated_at !== rec.updated_at)
+      || (approveQa
+        ? current.stage !== 'trial_verified'
+        : reconcilePublish
+          ? !isWechatPublishable(current, session)
+          : current.stage !== rec.stage || current.updated_at !== rec.updated_at)
       || (action !== 'undo_audit' && !hasWechatQa(current))) {
       throw new Error('微信验收或审核状态已变更，请刷新后重新操作');
     }
@@ -1124,6 +1168,7 @@ export async function publishReleaseToExternal(
   input: {
     mode: 'full' | 'gray';
     confirm_publish?: boolean;
+    auto_approve_qa?: boolean;
     build_id?: string;
     gray_percent?: number;
     confirm_wx_released?: boolean;
@@ -1316,7 +1361,7 @@ export async function publishReleaseToExternal(
   }
   return queueWechatAction({
     gameKey: rec.game_key, action: mode === 'gray' ? 'publish_gray' : 'publish_full', actor, source: input.source, rec,
-    gray_percent: grayPercent,
+    gray_percent: grayPercent, auto_approve_qa: input.auto_approve_qa === true,
   });
 }
 
@@ -1581,11 +1626,21 @@ export async function getReleaseOverview(opts?: { refreshWechat?: boolean; refre
 
     const control = controlByGame.get(g.gameKey) || defaultControlRecord(g.gameKey);
     const pendingQaCount = wxList.filter((x) => x.stage === 'trial_uploaded').length;
-    const activeWxAudit = session ? wxList.find(x => x.version === wechatLive.audit_status?.audit_version
-      && ((wechatLive.audit_status.status === 2 && x.stage === 'audit_submitted')
-        || (wechatLive.audit_status.status === 0 && x.stage === 'audit_approved'))) || null
+    const liveAuditVer = wechatLive.audit_status?.audit_version || '';
+    const liveAuditSt = wechatLive.audit_status?.status;
+    const activeWxAudit = session
+      ? (wxList.find(x => x.version === liveAuditVer
+          && ((liveAuditSt === 2 && x.stage === 'audit_submitted')
+            || (liveAuditSt === 0 && x.stage === 'audit_approved')))
+        || (liveAuditSt === 0 && liveAuditVer
+          ? wxList.find(x => x.version === liveAuditVer && isWechatLiveApprovedTarget(x, session)) || null
+          : liveAuditSt === 2 && liveAuditVer
+            ? wxList.find(x => x.version === liveAuditVer && !x.wx_build_conflict && x.stage !== 'released' && x.stage !== 'rejected') || null
+            : null))
       : wxList.find(x => x.stage === 'audit_submitted' || x.stage === 'audit_approved') || null;
-    const readyToReleaseCount = activeWxAudit && isWechatPublishable(activeWxAudit, session) ? 1 : 0;
+    const readyToReleaseCount = activeWxAudit
+      && (isWechatPublishable(activeWxAudit, session) || isWechatLiveApprovedTarget(activeWxAudit, session))
+      ? 1 : 0;
     const dyPendingQaCount = dyList.filter((x) => x.stage === 'trial_uploaded').length;
     const dyReadyToReleaseCount = dyList.filter(
       (x) => x.stage === 'trial_verified' || x.stage === 'audit_approved' || x.stage === 'gray_releasing',

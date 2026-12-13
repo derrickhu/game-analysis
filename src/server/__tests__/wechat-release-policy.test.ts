@@ -51,6 +51,17 @@ function fixture(initial: Record<string, unknown> = approved, online = true, con
     if (q.startsWith('INSERT INTO game_release_logs')) logs.push(args);
     else if (q.startsWith('UPDATE game_releases SET stage = ?, qa_status = ?')) {
       [record.stage, record.qa_status, record.qa_reviewer, record.qa_notes, record.qa_checked_at, record.updated_at] = args;
+    } else if (q.startsWith("UPDATE game_releases SET stage = 'audit_approved', wx_audit_status = 'approved', wx_audit_reason = '', qa_status = 'approved'")) {
+      record.stage = 'audit_approved';
+      record.wx_audit_status = 'approved';
+      record.wx_audit_reason = '';
+      record.qa_status = 'approved';
+      [record.qa_reviewer, record.qa_notes, record.qa_checked_at, record.updated_at] = args;
+    } else if (q.startsWith("UPDATE game_releases SET stage = 'audit_approved', wx_audit_status = 'approved', wx_audit_reason = '', updated_at = ?")) {
+      record.stage = 'audit_approved';
+      record.wx_audit_status = 'approved';
+      record.wx_audit_reason = '';
+      [record.updated_at] = args;
     } else if (q.startsWith('UPDATE game_releases SET wx_build_conflict')) record.wx_build_conflict = 1;
     else if (!q.startsWith('INSERT INTO game_release_controls')) assert.fail(`意外 SQL：${q}`);
     writes.push(q);
@@ -212,4 +223,49 @@ test('离线操作给微信人工入口，无状态推进、QA、运行时或任
   }
   assert.equal(writes.length, logs.length);
   assert.equal(jobs.length, 0);
+});
+
+test('微信后台直接提审过审（本地仍为待验收）在概览可见，仅在本人明确确认验收+发布时补录并排队', async () => {
+  const { service, record, writes, jobs } = fixture(trial);
+  // 1) 概览只读识别外部过审目标，不写 DB
+  const overview = await service.getReleaseOverview({ refreshWechat: false });
+  assert.equal(overview.games[0].active_audit_release?.id, trial.id);
+  assert.equal(overview.games[0].active_audit_release?.version, trial.version);
+  assert.equal(overview.games[0].ready_to_release_count, 1);
+  assert.equal(writes.length, 0);
+
+  // 2) 未传 auto_approve_qa=true 时仍拒绝（守住既有验收闸门）
+  await assert.rejects(
+    service.publishReleaseToExternal(7, { mode: 'full', confirm_publish: true, build_id: trial.build_id }),
+    /复核/,
+  );
+  assert.equal(jobs.length, 0);
+
+  // 3) 传入 confirm_publish=true && auto_approve_qa=true 时补录验收+过审态并排队发布
+  const res = await service.publishReleaseToExternal(7, {
+    mode: 'full',
+    confirm_publish: true,
+    auto_approve_qa: true,
+    build_id: trial.build_id,
+  });
+  assert.equal(res.executed_via, 'runner_queued');
+  assert.equal(record.stage, 'audit_approved');
+  assert.equal(record.qa_status, 'approved');
+  assert.equal(record.wx_audit_status, 'approved');
+  assert.deepEqual(jobs.map(j => j.action), ['publish_full']);
+
+  // 4) QA 被明确打回、构建冲突或非当前过审版本即使传 auto_approve_qa=true 仍一律拦截
+  for (const bad of [{ qa_status: 'rejected' }, { wx_build_conflict: 1 }, { version: '1.3.1' }]) {
+    const f = fixture({ ...trial, ...bad });
+    await assert.rejects(
+      f.service.publishReleaseToExternal(7, {
+        mode: 'full',
+        confirm_publish: true,
+        auto_approve_qa: true,
+        build_id: trial.build_id,
+      }),
+      /复核|不唯一/,
+    );
+    assert.equal(f.jobs.length, 0);
+  }
 });
