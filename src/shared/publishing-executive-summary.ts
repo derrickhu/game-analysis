@@ -5,7 +5,13 @@ import type {
 } from './publishing';
 import type { PiecePerfSummary } from './publishing-content-analytics';
 
-export type PublishingPillarKey = 'overview' | 'acquisition' | 'content' | 'strategy' | 'single';
+export type PublishingPillarKey =
+  | 'overview'
+  | 'content'
+  | 'creators'
+  | 'acquisition'
+  | 'strategy'
+  | 'single';
 
 export type PaidUaHealthStatus =
   | 'scaling'
@@ -283,23 +289,23 @@ export function buildPublishingNextSteps(
     const mappedPillar: PublishingPillarKey =
       act.target_tab === 'official_studio'
         ? 'content'
-        : act.target_tab === 'cps_hub' || act.target_tab === 'traffic_ledger'
-          ? 'acquisition'
-          : act.target_game_key
-            ? 'single'
-            : 'strategy';
+        : act.target_tab === 'cps_hub'
+          ? 'creators'
+          : act.target_tab === 'traffic_ledger'
+            ? 'acquisition'
+            : act.target_game_key
+              ? 'single'
+              : 'strategy';
     // 避免与前两张完全撞车
     if (mappedPillar === 'content' && existingPillars.has('content') && steps.length < 3) {
       continue;
     }
     const mappedSubTab =
-      act.target_tab === 'cps_hub'
-        ? 'cps'
-        : act.target_tab === 'traffic_ledger'
-          ? 'sources'
-          : act.target_tab === 'matrix_evolution'
-            ? 'matrix'
-            : undefined;
+      act.target_tab === 'traffic_ledger'
+        ? 'sources'
+        : act.target_tab === 'matrix_evolution'
+          ? 'matrix'
+          : undefined;
     steps.push({
       id: `exec_${steps.length}_${act.tag}`,
       priority: act.level === 'warning' ? 'P0' : 'P1',

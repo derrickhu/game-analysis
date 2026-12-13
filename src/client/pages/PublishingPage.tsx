@@ -38,15 +38,18 @@ import type { ColumnsType } from 'antd/es/table';
 import dayjs, { type Dayjs } from 'dayjs';
 
 import { ALL_GAMES } from '../../shared/games';
+import { evaluateChannelSessionHealth } from '../../shared/channel-session-health';
 import {
   CHANNEL_GROUP_META,
   CHANNEL_GROUP_ORDER,
   PUBLISHER_PLATFORM_META,
+  PUBLISHER_PLATFORM_ORDER,
   type ChannelCostRecord,
   type ChannelGroup,
   type GiftCodeAttributionRecord,
   type OcpxGateCheckItem,
   type PromoCreativeRecord,
+  type PublisherPlatform,
   type PublishingChannelGroupRow,
   type PublishingCodeBackfillRow,
   type PublishingCreativeRankRow,
@@ -122,6 +125,7 @@ export function PublishingPage() {
   const [acquisitionSubTab, setAcquisitionSubTab] = useState<AcquisitionSubTab>('ua_readiness');
   const [contentSubTab, setContentSubTab] = useState<'dispatch' | 'assets' | 'posts'>('dispatch');
   const [singleTab, setSingleTab] = useState<'overview_ledger' | 'content_pipe' | 'cps_matrix'>('overview_ledger');
+  const [renewPlatform, setRenewPlatform] = useState<PublisherPlatform | null>(null);
   const [gameKey, setGameKey] = useState<string>(() => {
     const preferred = ALL_GAMES.find((g) => g.gameKey === 'biehuang') || ALL_GAMES[0];
     return preferred?.gameKey || 'biehuang';
@@ -234,6 +238,19 @@ export function PublishingPage() {
     }
   }, [gameKey, dateQuery.from, dateQuery.to]);
 
+  const loadGlobalChannelsStatus = useCallback(async () => {
+    try {
+      const chRes = await fetchJson<WxChannelsOverviewResponse>('/api/publishing/channels/overview');
+      if (chRes?.ok) setChannelsOverview(chRes);
+    } catch {
+      // ignore background status fetch failure
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadGlobalChannelsStatus();
+  }, [loadGlobalChannelsStatus]);
+
   useEffect(() => {
     if (pillar === 'overview' || pillar === 'acquisition' || (pillar === 'content' && contentSubTab === 'posts')) {
       void loadPortfolio();
@@ -244,6 +261,7 @@ export function PublishingPage() {
     if (
       pillar === 'single' ||
       pillar === 'acquisition' ||
+      pillar === 'creators' ||
       (pillar === 'content' && contentSubTab === 'assets')
     ) {
       void loadAll();
@@ -253,6 +271,10 @@ export function PublishingPage() {
   const handleNavigatePillar = useCallback(
     (target: PublishingPillarKey, opts?: { subTab?: string; gameKey?: string }) => {
       if (opts?.gameKey) setGameKey(opts.gameKey);
+      if (target === 'acquisition' && opts?.subTab === 'cps') {
+        setPillar('creators');
+        return;
+      }
       if (target === 'acquisition' && opts?.subTab) {
         setAcquisitionSubTab(opts.subTab as AcquisitionSubTab);
       }
@@ -263,6 +285,12 @@ export function PublishingPage() {
     },
     [],
   );
+
+  const handleQuickRenewPlatform = useCallback((plat: PublisherPlatform) => {
+    setContentSubTab('dispatch');
+    setRenewPlatform(plat);
+    setPillar('content');
+  }, []);
 
   const handleDrillGame = useCallback((targetGameKey: string, targetTab?: string) => {
     setGameKey(targetGameKey);
@@ -894,10 +922,11 @@ export function PublishingPage() {
                     value={pillar}
                     onChange={(val) => setPillar(val as PublishingPillarKey)}
                     options={[
-                      { label: '📊 发行总览', value: 'overview' },
-                      { label: '💰 渠道与买量', value: 'acquisition' },
-                      { label: '🎬 内容管线', value: 'content' },
-                      { label: '🧭 决策与体检', value: 'strategy' },
+                      { label: '📊 发行指挥舱', value: 'overview' },
+                      { label: '🎬 官号内容工厂', value: 'content' },
+                      { label: '🤝 达人与 CPS 放量', value: 'creators' },
+                      { label: '💰 渠道与买量门禁', value: 'acquisition' },
+                      { label: '🧭 AI 晨报与体检', value: 'strategy' },
                     ]}
                   />
                 </>
@@ -976,9 +1005,108 @@ export function PublishingPage() {
             </Space>
           </Col>
         </Row>
+
+        {/* 全局实时发行状态雷达条（跨 5 大板块常驻：一眼看执行器、5 平台剩余有效期与临期/失效一键续期） */}
+        {channelsOverview && (
+          <div
+            style={{
+              marginTop: 10,
+              paddingTop: 10,
+              borderTop: '1px solid rgba(148, 163, 184, 0.16)',
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+            }}
+          >
+            <Space wrap size={6}>
+              <Tag color={channelsOverview.runner_online ? 'success' : 'error'} style={{ margin: 0 }}>
+                {channelsOverview.runner_online ? '● 本机执行器在线' : '● 本机执行器离线'}
+              </Tag>
+              {PUBLISHER_PLATFORM_ORDER.map((plat) => {
+                const meta = PUBLISHER_PLATFORM_META[plat];
+                const acc = channelsOverview.accounts.find((a) => a.platform === plat);
+                const health =
+                  acc?.session_health ||
+                  evaluateChannelSessionHealth({
+                    platform: plat,
+                    session_alive: Boolean(acc?.session_alive),
+                    cookie_ttl_summary: acc?.cookie_ttl_summary,
+                    last_login_at: acc?.last_login_at,
+                    last_synced_at: acc?.last_synced_at,
+                    last_error: acc?.last_error,
+                    next_scheduled_job_at: acc?.next_scheduled_job_at,
+                    queued_jobs_count: acc?.queued_jobs_count,
+                  });
+                const tagColor =
+                  health.status === 'healthy'
+                    ? 'success'
+                    : health.status === 'expiring_soon'
+                      ? 'warning'
+                      : health.status === 'expired'
+                        ? 'error'
+                        : 'default';
+                const label =
+                  health.status === 'expired'
+                    ? `${meta.shortLabel} 已失效 · 点此续期`
+                    : health.status === 'expiring_soon'
+                      ? `${meta.shortLabel} ${health.countdown_text} · 提前续期`
+                      : `${meta.shortLabel} ${health.countdown_text}`;
+                return (
+                  <Tooltip
+                    key={plat}
+                    title={`${health.renew_advice}（点击直达扫码续期）`}
+                  >
+                    <Tag
+                      color={tagColor}
+                      style={{ margin: 0, cursor: 'pointer', fontSize: 11 }}
+                      onClick={() => handleQuickRenewPlatform(plat)}
+                    >
+                      {health.status === 'expired' ? '⚠️ ' : health.status === 'expiring_soon' ? '⏳ ' : ''}
+                      {label}
+                    </Tag>
+                  </Tooltip>
+                );
+              })}
+            </Space>
+            <Space wrap size={8}>
+              {(() => {
+                const pendingCnt = channelsOverview.jobs.filter(
+                  (j) => j.action === 'publish_video' && j.status === 'pending_review',
+                ).length;
+                const queuedCnt = channelsOverview.jobs.filter(
+                  (j) => j.action === 'publish_video' && (j.status === 'queued' || j.status === 'running'),
+                ).length;
+                return (
+                  <Tag
+                    color="processing"
+                    style={{ margin: 0, cursor: 'pointer', fontSize: 11 }}
+                    onClick={() => {
+                      setContentSubTab('dispatch');
+                      setPillar('content');
+                    }}
+                  >
+                    📦 待审 {pendingCnt} · 错峰排期中 {queuedCnt}
+                  </Tag>
+                );
+              })()}
+              <Button
+                size="small"
+                type="link"
+                icon={<ExportOutlined />}
+                href="https://www.luckygua.cn/game-analysis/creator-kit"
+                target="_blank"
+                style={{ padding: 0, height: 'auto', fontSize: 12 }}
+              >
+                公开达人总站
+              </Button>
+            </Space>
+          </div>
+        )}
       </Card>
 
-      {/* 支柱 1：发行总览（5 秒看懂全局、来源、买量 OK 与否及下一步） */}
+      {/* 支柱 1：发行指挥舱（5 秒看懂全局、曝光-归因脉冲、6 基因赛马、15 游变现-曝光优先级） */}
       {pillar === 'overview' && (
         <PublishingPortfolioPanel
           portfolio={portfolio}
@@ -986,6 +1114,16 @@ export function PublishingPage() {
           loading={portfolioLoading}
           onDrillGame={handleDrillGame}
           onNavigatePillar={handleNavigatePillar}
+        />
+      )}
+
+      {/* 支柱 3：达人与 CPS 放量（一级主航道：高佣调价雷达 + 商务直联配置 + 公开总站 + 双平台实结 + 实名建联 CRM） */}
+      {pillar === 'creators' && (
+        <PublishingCpsPanel
+          cps={cpsOverview}
+          loading={loading}
+          selectedGameKey={gameKey}
+          onSelectGame={setGameKey}
         />
       )}
 
@@ -1060,7 +1198,15 @@ export function PublishingPage() {
           </Card>
 
           {contentSubTab === 'dispatch' && (
-            <PublishingChannelsAutoPanel gameKey={gameKey} onSelectGame={setGameKey} onContentChanged={loadAll} />
+            <PublishingChannelsAutoPanel
+              gameKey={gameKey}
+              onSelectGame={setGameKey}
+              onContentChanged={async () => {
+                await Promise.all([loadAll(), loadGlobalChannelsStatus()]);
+              }}
+              initialRenewPlatform={renewPlatform}
+              onHandledRenewPlatform={() => setRenewPlatform(null)}
+            />
           )}
 
           {contentSubTab === 'assets' && (

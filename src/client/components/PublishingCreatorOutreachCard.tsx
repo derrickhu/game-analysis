@@ -70,6 +70,9 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
   const [editing, setEditing] = useState<CreatorOutreachRecord | null>(null);
   const [saving, setSaving] = useState(false);
   const [form] = Form.useForm();
+  const [bdModalOpen, setBdModalOpen] = useState(false);
+  const [savingBd, setSavingBd] = useState(false);
+  const [bdForm] = Form.useForm();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -181,6 +184,29 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
       message.error(err instanceof Error ? err.message : '保存失败');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveBdContact = async () => {
+    const vals = await bdForm.validateFields();
+    setSavingBd(true);
+    try {
+      const res = await fetchJson<{ ok: boolean; error?: string }>(
+        '/api/publishing/cps/partner-contact',
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(vals),
+        },
+      );
+      if (!res.ok) throw new Error(res.error || '保存商务联系方式失败');
+      message.success('✅ 官方达人商务联系方式已实时同步到全线 8 款公开领料站！');
+      setBdModalOpen(false);
+      await load();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '保存商务联系方式失败');
+    } finally {
+      setSavingBd(false);
     }
   };
 
@@ -348,9 +374,99 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
 
   const dual = data?.dual_platform_cps;
   const stats = data?.summary_by_status;
+  const partnerContact = data?.partner_contact;
+  const commissionRadar = data?.commission_radar || [];
+  const needsRaiseCount = commissionRadar.filter((r) => r.needs_raise).length;
+  const realCreatorsCount = data?.real_creators_count ?? 0;
+  const templateSlotsCount = data?.template_slots_count ?? 0;
+  const bdWechatReady = Boolean(partnerContact?.wechat_id);
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      {/* P9.1 业界顶级达人获客四步闭环架构 + 「达人找到谁」商务直联配置 */}
+      <Card
+        size="small"
+        style={{
+          background: 'linear-gradient(135deg, rgba(14, 34, 46, 0.94), rgba(15, 23, 42, 0.96))',
+          borderColor: 'rgba(56, 189, 248, 0.32)',
+        }}
+        title={
+          <Space wrap size={8}>
+            <span>🏗️ 业界顶级外部达人百倍放量架构（四步闭环 · 0 押金纯 CPS）</span>
+            <Tag color={realCreatorsCount > 0 ? 'success' : 'warning'} style={{ margin: 0 }}>
+              已入库真人达人 {realCreatorsCount} 位 · 画像模板位 {templateSlotsCount} 个
+            </Tag>
+            <Tag color={needsRaiseCount > 0 ? 'error' : 'success'} style={{ margin: 0 }}>
+              {needsRaiseCount > 0 ? `⚠️ ${needsRaiseCount} 款微信 CPS 仍停在低佣（待调高）` : '✅ 全线高佣已生效'}
+            </Tag>
+          </Space>
+        }
+        extra={
+          <Space wrap size={6}>
+            <Button
+              size="small"
+              type={bdWechatReady ? 'default' : 'primary'}
+              onClick={() => {
+                bdForm.setFieldsValue(partnerContact || {});
+                setBdModalOpen(true);
+              }}
+            >
+              {bdWechatReady ? '⚙️ 修改商务对接人' : '⚡ 10 秒填入商务微信（让达人找到你）'}
+            </Button>
+            <Button
+              size="small"
+              icon={<ExportOutlined />}
+              href="https://www.luckygua.cn/game-analysis/creator-kit"
+              target="_blank"
+            >
+              打开公开达人总站
+            </Button>
+          </Space>
+        }
+      >
+        <Row gutter={[10, 10]}>
+          {[
+            {
+              step: '① 怎么获取达人（3 条免费获客路）',
+              color: '#38bdf8',
+              body: 'A. 微信 CPS / 抖音发行人拉高至 50%–60% 挂广场让全网达人自动抢单（最高杠杆）；B. 垂类腰尾部 1k–10w 粉定向私信；C. 官号简介与高播首评放合作入口反哺。',
+            },
+            {
+              step: '② 达人怎么拿素材（免登录自助领料站）',
+              color: '#10b981',
+              body: '所有入口统一指向 /creator-kit 总站，8 款现金牛全部备齐 30fps 无水印纯实机母带 + 实测高播 H6 平替脚本，5 分钟出一条防查重原创片。',
+            },
+            {
+              step: '③ 达人找到谁 & 怎么分钱（零摩擦结算）',
+              color: '#f59e0b',
+              body: bdWechatReady
+                ? `普通达人免签约、官方 T+1 自动结算至本人零钱；高佣白名单/MCN 直联「${partnerContact?.contact_name}（微信：${partnerContact?.wechat_id}）」实时同步全线领料页。`
+                : '普通达人免签约、官方 T+1 自动结算至本人零钱；建议点右上角「填入商务微信」，让爆款达人与 MCN 机构在领料页一键加到你！',
+            },
+            {
+              step: '④ 数据回流 & 复投放大（GameOS 闭环）',
+              color: '#a78bfa',
+              body: '达人 10 秒报名直落下方「自助认领雷达」；微信 CPS 实结流水与 48h 搜一搜脉冲自动回流，跑赢的脚本反向扩发给 50+ 达人。',
+            },
+          ].map((col) => (
+            <Col xs={24} md={12} xl={6} key={col.step}>
+              <div
+                style={{
+                  height: '100%',
+                  padding: '10px 12px',
+                  borderRadius: 10,
+                  background: 'rgba(9, 15, 28, 0.72)',
+                  border: `1px solid ${col.color}40`,
+                }}
+              >
+                <div style={{ fontSize: 12, fontWeight: 700, color: col.color, marginBottom: 4 }}>{col.step}</div>
+                <div style={{ fontSize: 12, color: '#cbd5e1', lineHeight: 1.55 }}>{col.body}</div>
+              </div>
+            </Col>
+          ))}
+        </Row>
+      </Card>
+
       {/* M3.2 Part A: 微信 + 抖音双平台 CPS 联合作战态势 */}
       <Card
         size="small"
@@ -480,13 +596,13 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
         }
       />
 
-      {/* M8.2 Top 6 高单产现金牛官方 CPS 任务一键建单卡 + 自助认领雷达 */}
+      {/* P9.2 Top 8 高单产现金牛「线上实际分佣 vs 目标高佣」调价雷达 + 官方任务一键建单卡 */}
       <Card
         size="small"
         title={
           <Space wrap size={8}>
-            <span>🎯 Top 6 高单产现金牛官方 CPS / 发行人任务一键建单卡</span>
-            <Tag color="gold" style={{ margin: 0 }}>按 14d 百新产值排序 · 0 押金纯分成</Tag>
+            <span>🎯 Top {commissionRadar.length || 6} 高单产现金牛 CPS 调高分佣雷达 & 官方任务一键建单卡</span>
+            <Tag color="gold" style={{ margin: 0 }}>实时对照微信后台真分成 · 拒绝话术错位</Tag>
             {inboundClaims.length > 0 && (
               <Tag
                 color="cyan"
@@ -498,91 +614,99 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
             )}
           </Space>
         }
+        extra={
+          <Button
+            size="small"
+            type="primary"
+            ghost
+            icon={<ExportOutlined />}
+            href="https://mp.weixin.qq.com/"
+            target="_blank"
+          >
+            打开微信 MP 调高 CPS 分佣
+          </Button>
+        }
       >
+        {needsRaiseCount > 0 && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 10 }}
+            message={`发现 ${needsRaiseCount} 款高单产游戏微信短视频 CPS 线上仍停在低分成（多为默认 30%）`}
+            description="建议立即在微信公众平台（推广 → 小游戏推广计划 → 短视频达人分成）将下方标红游戏的分佣上调至 45%–55%，上调后 15 分钟内此处与公开领料站将自动变绿同步生效，直接进入全网达人高佣抢单榜！"
+          />
+        )}
         <Row gutter={[8, 8]}>
-          {[
-            {
-              key: 'songjiang',
-              name: '营救宋江',
-              revTag: '百新 ¥32+ (#1 印钞机)',
-              pct: '45%-55% 短视频 / 35% 服务商',
-              taskTitle: '【45%-55%高变现王牌】水墨汉字×麻将听牌塔防《营救宋江》附30fps无水印母带与B站60s参考',
-            },
-            {
-              key: 'dresssort',
-              name: '一裙又一裙',
-              revTag: '百新 ¥22+ (#2 女性高单产)',
-              pct: '45%-55% 纯CPS',
-              taskTitle: '【45%-55%强迫症治愈爆款】高定衣帽间整理换装《一裙又一裙》小红书/视频号女性向高转化',
-            },
-            {
-              key: 'petTower',
-              name: '灵宠消消塔',
-              revTag: '百新 ¥19+ (#3 转珠平替)',
-              pct: '45%-55% 微信+抖音双端',
-              taskTitle: '【45%-55%经典转珠平替】7×6自由转珠国风灵宠爬塔《灵宠消消塔》老转珠党高完播高留存',
-            },
-            {
-              key: 'huahua',
-              name: '花花妙屋',
-              revTag: '百新 ¥18+ (#4 治愈花房)',
-              pct: '45%-55% 微信+抖音双端',
-              taskTitle: '【45%-55%治愈模拟高单产】手绘阳光玻璃花房《花花妙屋》附30fps实机+小红书4图参考',
-            },
-            {
-              key: 'biehuang',
-              name: '宋江别慌张',
-              revTag: '百新 ¥15+ (全司最大盘)',
-              pct: '50%-60% 冲榜高佣',
-              taskTitle: '【50%-60%冲榜高佣】Q萌手办水浒二合清屏《宋江别慌张》附10套防查重脚本+真福利口令',
-            },
-            {
-              key: 'blackrosa',
-              name: '墨字防线',
-              revTag: '百新 ¥13+ (高eCPM割草)',
-              pct: '45%-55% 纯CPS',
-              taskTitle: '【45%-55%高eCPM割草】汉字当炮弹守城《墨字防线》附30fps清屏母带与60s机制拆解',
-            },
-          ].map((item) => (
-            <Col xs={24} md={12} xl={8} key={item.key}>
-              <div
-                style={{
-                  padding: '8px 10px',
-                  borderRadius: 8,
-                  background: 'rgba(15, 23, 42, 0.72)',
-                  border: '1px solid rgba(148, 163, 184, 0.22)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 4,
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                  <Space size={6}>
-                    <Text strong style={{ color: '#f8fafc' }}>《{item.name}》</Text>
-                    <Tag color="green" style={{ margin: 0, fontSize: 11 }}>{item.revTag}</Tag>
-                  </Space>
-                  <Button
-                    size="small"
-                    type="link"
-                    icon={<CopyOutlined />}
-                    style={{ padding: 0, height: 'auto' }}
-                    onClick={() => {
-                      const brief = [
-                        `【任务标题】${item.taskTitle}`,
-                        `【建议分成】${item.pct}（0 押金纯按有效活跃后付）`,
-                        `【免登录达人领料站（30fps无水印母带+防查重脚本）】https://www.luckygua.cn/game-analysis/creator-kit/${item.key}`,
-                      ].join('\n');
-                      navigator.clipboard?.writeText(brief);
-                      message.success(`已复制《${item.name}》官方 CPS 任务配置，可直接贴进微信/抖音任务后台！`);
-                    }}
-                  >
-                    复制任务包
-                  </Button>
+          {commissionRadar.map((item) => {
+            const revLabel =
+              item.rev_per_100_new_cny !== null ? `百新 ¥${item.rev_per_100_new_cny.toFixed(1)}` : '高潜力现金牛';
+            return (
+              <Col xs={24} md={12} xl={8} key={item.game_key}>
+                <div
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 10,
+                    background: 'rgba(15, 23, 42, 0.78)',
+                    border: `1px solid ${item.needs_raise ? 'rgba(251, 191, 36, 0.45)' : 'rgba(52, 211, 153, 0.45)'}`,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                    <Space size={6} wrap>
+                      <Text strong style={{ color: '#f8fafc' }}>《{item.display_name}》</Text>
+                      <Tag color="green" style={{ margin: 0, fontSize: 11 }}>{revLabel}</Tag>
+                    </Space>
+                    <Tag color={item.needs_raise ? 'error' : 'success'} style={{ margin: 0, fontSize: 11 }}>
+                      {item.needs_raise
+                        ? `线上 ${item.live_shortvideo_pct}% → 建议调至 ${item.target_shortvideo_pct}%`
+                        : `✅ 线上已达 ${item.live_shortvideo_pct}%`}
+                    </Tag>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11 }}>
+                    <Text type="secondary">
+                      目标：{item.target_label} · 30日短视频达人 <b>{item.sv_authors_30d}</b> 人
+                    </Text>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                    <a
+                      href={item.kit_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      style={{ fontSize: 11, color: '#7dd3fc' }}
+                    >
+                      <ExportOutlined /> 预览领料页
+                    </a>
+                    <Space size={8}>
+                      <Button
+                        size="small"
+                        type="link"
+                        icon={<CopyOutlined />}
+                        style={{ padding: 0, height: 'auto', fontSize: 12 }}
+                        onClick={() => {
+                          const brief = [
+                            `【任务标题】${item.task_title}`,
+                            `【推荐分成】${item.target_label}（0 押金纯按有效活跃后付，官方次日自动结算）`,
+                            `【免登录达人领料站（30fps无水印母带+防查重脚本）】${item.kit_url}`,
+                            partnerContact?.wechat_id
+                              ? `【爆款加码 / MCN 批量合作直联商务】微信 ${partnerContact.wechat_id}（${partnerContact.contact_name}）`
+                              : '',
+                          ]
+                            .filter(Boolean)
+                            .join('\n');
+                          navigator.clipboard?.writeText(brief);
+                          message.success(`已复制《${item.display_name}》高佣 CPS 任务配置，可直接贴进微信/抖音任务后台！`);
+                        }}
+                      >
+                        复制任务包
+                      </Button>
+                    </Space>
+                  </div>
                 </div>
-                <Text type="secondary" style={{ fontSize: 11 }}>{item.pct}</Text>
-              </div>
-            </Col>
-          ))}
+              </Col>
+            );
+          })}
         </Row>
       </Card>
 
@@ -754,6 +878,65 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
               </Form.Item>
             </Col>
           </Row>
+        </Form>
+      </Modal>
+      <Modal
+        open={bdModalOpen}
+        title="🤝 配置官方达人商务对接人（保存后实时同步全部公开领料站）"
+        onCancel={() => setBdModalOpen(false)}
+        onOk={() => void handleSaveBdContact()}
+        confirmLoading={savingBd}
+        width={580}
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="填好商务微信号或邮箱后，外部达人和 MCN 机构打开 /creator-kit 领料总站就能一键复制加你，彻底打通「达人找到谁」最后一公里。"
+        />
+        <Form form={bdForm} layout="vertical">
+          <Row gutter={12}>
+            <Col span={12}>
+              <Form.Item name="studio_name" label="对外发行团队名" rules={[{ required: true }]}>
+                <Input placeholder="幸运呱科技 · 官方发行商务" />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="contact_name" label="对接人称呼" rules={[{ required: true }]}>
+                <Input placeholder="例如：胡总 / 幸运呱发行商务" />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Row gutter={12}>
+            <Col span={12}>
+              <Form.Item name="wechat_id" label="商务微信号（强烈建议填写，领料页一键复制）">
+                <Input placeholder="填入微信号，外部达人可一键复制添加" />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="contact_email" label="商务合作邮箱（可选）">
+                <Input placeholder="例如：bd@luckygua.cn" />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Row gutter={12}>
+            <Col span={12}>
+              <Form.Item name="contact_phone" label="商务联系电话（可选）">
+                <Input placeholder="可选，留空则对外不展示" />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="response_sla" label="对外响应承诺">
+                <Input placeholder="工作日 2 小时内对接高佣白名单" />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Form.Item name="commission_headline" label="领料总站顶部分佣卖点标题">
+            <Input placeholder="0 押金纯 CPS · 现金牛主推 45%–55%（新游冲榜最高 60%）" />
+          </Form.Item>
+          <Form.Item name="cooperate_note" label="合作与结算说明">
+            <Input.TextArea rows={3} />
+          </Form.Item>
         </Form>
       </Modal>
     </Space>

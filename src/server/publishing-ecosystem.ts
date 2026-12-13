@@ -12,9 +12,11 @@ import {
   type CreatorOutreachOverviewResponse,
   type CreatorOutreachRecord,
   type CreatorOutreachStatus,
+  type CreatorPartnerContact,
   type DouyinCpsReadinessRow,
   type EcosystemAuditDimension,
   type EcosystemAuditGameRow,
+  type LiveCommissionGapRow,
   type PublisherPlatform,
   type StudioEcosystemAuditResponse,
 } from '../shared/publishing';
@@ -321,7 +323,86 @@ export async function ensureEcosystemTables(): Promise<void> {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
 
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS publishing_partner_settings (
+      setting_key VARCHAR(64) NOT NULL PRIMARY KEY,
+      payload_json TEXT NOT NULL,
+      updated_at BIGINT NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+
   ecosystemTablesReady = true;
+}
+
+const PARTNER_CONTACT_KEY = 'creator_partner_contact';
+
+export const DEFAULT_CREATOR_PARTNER_CONTACT: CreatorPartnerContact = {
+  studio_name: '幸运呱科技 · 官方发行商务',
+  contact_name: '幸运呱官方达人对接',
+  wechat_id: '',
+  contact_phone: '',
+  contact_email: '',
+  response_sla: '工作日 2 小时内响应 · 优先开通 45%–60% 高佣白名单',
+  commission_headline: '0 押金纯 CPS · 现金牛主推 45%–55%（新游冲榜最高 60%）',
+  cooperate_note:
+    '无需签约或垫资：在微信「视频号助手/小游戏推广任务中心」或抖音「游戏发行人计划」直接搜索游戏名挂载即可由官方自动结算；单条破 10 万播或 MCN 机构打包推多款，联系商务直通 55%–60% 高佣白名单与爆款加码。',
+  updated_at: 0,
+};
+
+export async function getCreatorPartnerContact(): Promise<CreatorPartnerContact> {
+  if (!isMysqlMode()) return { ...DEFAULT_CREATOR_PARTNER_CONTACT };
+  await ensureEcosystemTables();
+  const pool = await getMysqlPool();
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT payload_json, updated_at FROM publishing_partner_settings WHERE setting_key = ? LIMIT 1`,
+    [PARTNER_CONTACT_KEY],
+  );
+  if (!rows.length) return { ...DEFAULT_CREATOR_PARTNER_CONTACT };
+  try {
+    const parsed = JSON.parse(String(rows[0].payload_json || '{}')) as Partial<CreatorPartnerContact>;
+    return {
+      studio_name: String(parsed.studio_name || DEFAULT_CREATOR_PARTNER_CONTACT.studio_name).trim(),
+      contact_name: String(parsed.contact_name || DEFAULT_CREATOR_PARTNER_CONTACT.contact_name).trim(),
+      wechat_id: String(parsed.wechat_id || '').trim(),
+      contact_phone: String(parsed.contact_phone || '').trim(),
+      contact_email: String(parsed.contact_email || '').trim(),
+      response_sla: String(parsed.response_sla || DEFAULT_CREATOR_PARTNER_CONTACT.response_sla).trim(),
+      commission_headline: String(
+        parsed.commission_headline || DEFAULT_CREATOR_PARTNER_CONTACT.commission_headline,
+      ).trim(),
+      cooperate_note: String(parsed.cooperate_note || DEFAULT_CREATOR_PARTNER_CONTACT.cooperate_note).trim(),
+      updated_at: Number(rows[0].updated_at || 0),
+    };
+  } catch {
+    return { ...DEFAULT_CREATOR_PARTNER_CONTACT };
+  }
+}
+
+export async function saveCreatorPartnerContact(
+  input: Partial<CreatorPartnerContact>,
+): Promise<CreatorPartnerContact> {
+  await ensureEcosystemTables();
+  const prev = await getCreatorPartnerContact();
+  const now = Date.now();
+  const next: CreatorPartnerContact = {
+    studio_name: String(input.studio_name ?? prev.studio_name).trim().slice(0, 64) || DEFAULT_CREATOR_PARTNER_CONTACT.studio_name,
+    contact_name: String(input.contact_name ?? prev.contact_name).trim().slice(0, 48) || DEFAULT_CREATOR_PARTNER_CONTACT.contact_name,
+    wechat_id: String(input.wechat_id ?? prev.wechat_id).trim().slice(0, 64),
+    contact_phone: String(input.contact_phone ?? prev.contact_phone).trim().slice(0, 32),
+    contact_email: String(input.contact_email ?? prev.contact_email).trim().slice(0, 80),
+    response_sla: String(input.response_sla ?? prev.response_sla).trim().slice(0, 96) || DEFAULT_CREATOR_PARTNER_CONTACT.response_sla,
+    commission_headline: String(input.commission_headline ?? prev.commission_headline).trim().slice(0, 120) || DEFAULT_CREATOR_PARTNER_CONTACT.commission_headline,
+    cooperate_note: String(input.cooperate_note ?? prev.cooperate_note).trim().slice(0, 360) || DEFAULT_CREATOR_PARTNER_CONTACT.cooperate_note,
+    updated_at: now,
+  };
+  const pool = await getMysqlPool();
+  await pool.query(
+    `INSERT INTO publishing_partner_settings (setting_key, payload_json, updated_at)
+     VALUES (?, ?, ?)
+     ON DUPLICATE KEY UPDATE payload_json = VALUES(payload_json), updated_at = VALUES(updated_at)`,
+    [PARTNER_CONTACT_KEY, JSON.stringify(next), now],
+  );
+  return next;
 }
 
 function mapOutreachRow(r: Record<string, unknown>): CreatorOutreachRecord {
@@ -673,11 +754,133 @@ export async function getCreatorOutreachOverview(filters?: {
   const douyinRev7d = round2(douyinGames.reduce((s, x) => s + x.rev_7d_cny, 0));
   const douyinRev30d = round2(douyinGames.reduce((s, x) => s + x.rev_30d_cny, 0));
 
+  // 区分「真实外部达人/已录实名」vs「初始画像模板位」，绝不混淆
+  let realCreatorsCount = 0;
+  let templateSlotsCount = 0;
+  for (const c of allCreators) {
+    const handle = String(c.contact_handle || '').trim();
+    const isTemplate = !handle || handle.startsWith('待填');
+    if (isTemplate) templateSlotsCount += 1;
+    else realCreatorsCount += 1;
+  }
+
+  // Top 8 现金牛实测微信 CPS 分佣雷达（实时对照：线上当前挂几成 vs 目标高佣，防话术与后台错位）
+  const svAuthorsMap = new Map<string, number>();
+  try {
+    const [svRows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT game_key, MAX(video_authors) AS max_authors
+         FROM wx_cps_daily_metrics
+        WHERE date_key BETWEEN ? AND ? AND scene = 'shortvideo'
+        GROUP BY game_key`,
+      [d30Start, today],
+    );
+    for (const r of svRows) {
+      svAuthorsMap.set(resolveCanonicalGameKey(String(r.game_key || '')), Number(r.max_authors || 0));
+    }
+  } catch {
+    // ignore
+  }
+
+  const rev100Map = new Map<string, number | null>();
+  try {
+    const portfolio14 = await getPublishingPortfolioOverview({ days: 14 });
+    for (const g of portfolio14.games || []) {
+      rev100Map.set(g.game_key, g.rev_per_100_new_cny ?? null);
+    }
+  } catch {
+    // ignore
+  }
+
+  const targetCommissionSeeds: Array<{
+    game_key: string;
+    target_pct: number;
+    target_label: string;
+    task_title: string;
+  }> = [
+    {
+      game_key: 'songjiang',
+      target_pct: 50,
+      target_label: '50%–55% 短视频高佣',
+      task_title: '【50%-55%全司高变现王牌】水墨汉字×麻将听牌塔防《营救宋江》附30fps无水印母带与B站60s参考',
+    },
+    {
+      game_key: 'dresssort',
+      target_pct: 50,
+      target_label: '50%–55% 女性向高佣',
+      task_title: '【50%-55%强迫症治愈爆款】高定衣帽间整理换装《一裙又一裙》小红书/视频号女性向高转化',
+    },
+    {
+      game_key: 'petTower',
+      target_pct: 50,
+      target_label: '50%–55% 微信+抖音双端',
+      task_title: '【50%-55%经典转珠平替】7×6自由转珠国风灵宠爬塔《灵宠消消塔》老转珠党高完播高留存',
+    },
+    {
+      game_key: 'huahua',
+      target_pct: 50,
+      target_label: '50%–55% 微信+抖音双端',
+      task_title: '【50%-55%治愈模拟高单产】手绘阳光玻璃花房《花花妙屋》附30fps实机+小红书4图参考',
+    },
+    {
+      game_key: 'biehuang',
+      target_pct: 55,
+      target_label: '55%–60% 冲榜特惠高佣',
+      task_title: '【55%-60%冲榜高佣】Q萌手办水浒二合清屏《宋江别慌张》附10套防查重脚本+真福利口令',
+    },
+    {
+      game_key: 'blackrosa',
+      target_pct: 50,
+      target_label: '50%–55% 高eCPM割草',
+      task_title: '【50%-55%高eCPM割草】汉字当炮弹守城《墨字防线》附30fps清屏母带与60s机制拆解',
+    },
+    {
+      game_key: 'jiancai',
+      target_pct: 45,
+      target_label: '45%–50% 高留存泛流',
+      task_title: '【45%-50%高次留泛流】河沿早市狂扫解压《扫荡菜场》全年龄零门槛高留存，纯CPS稳赚',
+    },
+    {
+      game_key: 'hotpot',
+      target_pct: 45,
+      target_label: '45%–50% 全司泛流头牌',
+      task_title: '【45%-50%泛流解压爆款】Q弹水果锅×果茶店《别捞水果》上手1秒即懂高转化，纯CPS零风险',
+    },
+  ];
+
+  const commissionRadar: LiveCommissionGapRow[] = targetCommissionSeeds.map((item) => {
+    const desc = getGameDescriptor(item.game_key);
+    const scenes = wxScenesMap.get(item.game_key);
+    const liveSvOpen = Boolean(scenes?.shortvideo?.open);
+    const liveSvPct = Number(scenes?.shortvideo?.reg_pct || 0);
+    const liveFuwuPct = Number(scenes?.fuwu?.reg_pct || 0);
+    return {
+      game_key: item.game_key,
+      display_name: desc?.displayName || item.game_key,
+      wechat_app_id: desc?.wechatAppId || '',
+      rev_per_100_new_cny: rev100Map.get(item.game_key) ?? null,
+      live_shortvideo_open: liveSvOpen,
+      live_shortvideo_pct: liveSvPct,
+      live_fuwu_pct: liveFuwuPct,
+      target_shortvideo_pct: item.target_pct,
+      target_label: item.target_label,
+      needs_raise: !liveSvOpen || liveSvPct < item.target_pct,
+      sv_authors_30d: svAuthorsMap.get(item.game_key) || 0,
+      kit_url: kitUrl(item.game_key),
+      task_title: item.task_title,
+    };
+  });
+
+  const partnerContact = await getCreatorPartnerContact().catch(() => ({ ...DEFAULT_CREATOR_PARTNER_CONTACT }));
+
   return {
     ok: true,
     total_creators: allCreators.length,
+    real_creators_count: realCreatorsCount,
+    template_slots_count: templateSlotsCount,
     summary_by_status: summaryByStatus,
     creators: filtered,
+    partner_contact: partnerContact,
+    commission_radar: commissionRadar,
     dual_platform_cps: {
       wechat_enabled_games: wechatEnabledGames,
       wechat_active_games: wechatActiveGames,

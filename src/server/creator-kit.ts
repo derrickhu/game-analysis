@@ -9,7 +9,7 @@
  */
 
 import { getGameDescriptor, resolveCanonicalGameKey } from '../shared/games';
-import type { WxCpsGameScenesStatus } from '../shared/publishing';
+import type { CreatorPartnerContact, WxCpsGameScenesStatus } from '../shared/publishing';
 
 export interface CreatorKitVideoAsset {
   id: string;
@@ -1178,6 +1178,7 @@ export function renderPublicCreatorKitHtml(
   payload: PublicCreatorKitPayload,
   catalog: PublicCreatorKitIndexItem[],
   basePrefix = '/game-analysis',
+  partnerContact?: CreatorPartnerContact | null,
 ): string {
   const prefix = basePrefix.endsWith('/') ? basePrefix.slice(0, -1) : basePrefix;
   const personas = Array.from(
@@ -1327,6 +1328,49 @@ export function renderPublicCreatorKitHtml(
 
   const complianceHtml = payload.compliance_rules.map((r) => `<li>${escapeHtml(r)}</li>`).join('');
 
+  const contact = partnerContact || null;
+  const contactChannels: string[] = [];
+  if (contact?.wechat_id) {
+    contactChannels.push(
+      `<button class="btn btn-primary" type="button" data-copy="${escapeHtml(contact.wechat_id)}">💬 复制商务微信：${escapeHtml(contact.wechat_id)}</button>`,
+    );
+  }
+  if (contact?.contact_phone) {
+    contactChannels.push(
+      `<button class="btn btn-ghost" type="button" data-copy="${escapeHtml(contact.contact_phone)}">📞 商务电话：${escapeHtml(contact.contact_phone)}</button>`,
+    );
+  }
+  if (contact?.contact_email) {
+    contactChannels.push(
+      `<button class="btn btn-ghost" type="button" data-copy="${escapeHtml(contact.contact_email)}">✉️ 商务邮箱：${escapeHtml(contact.contact_email)}</button>`,
+    );
+  }
+  const bdCardHtml = `
+    <section class="section">
+      <div class="bd-grid">
+        <div class="bd-card">
+          <div class="badge badge-emerald" style="margin-bottom:8px;">3 步零押金开赚流程（无需提前签约）</div>
+          <h2 style="margin:0 0 10px;font-size:17px;">🎬 达人怎么挂载 & 怎么收钱？</h2>
+          <ol class="step-list">
+            <li><strong>领料二创（5 分钟）</strong>：下载上方 <code>30fps 无水印纯实机母带</code>，套用下方防查重脚本配自己口播/字幕。</li>
+            <li><strong>官方任务广场一键挂载</strong>：在微信「视频号助手 → 创作者变现 → 小游戏推广计划」或抖音「游戏发行人计划」搜<strong>《${escapeHtml(payload.display_name)}》</strong>挂载小游戏组件即可发布。</li>
+            <li><strong>官方次日自动结算</strong>：收益由微信/抖音官方按玩家有效活跃自动结算至本人零钱（0 押金、0 账期扯皮）；爆款冲量 / MCN 批量包游联系右侧商务开 <strong>50%–60% 高佣白名单</strong>。</li>
+          </ol>
+        </div>
+        <div class="bd-card bd-card-accent">
+          <div class="badge badge-amber" style="margin-bottom:8px;">🤝 官方直联 · 达人找到谁？</div>
+          <h2 style="margin:0 0 6px;font-size:17px;">${escapeHtml(contact?.studio_name || '幸运呱科技 · 官方发行商务')}</h2>
+          <div class="meta" style="margin-bottom:8px;">对接人：<strong>${escapeHtml(contact?.contact_name || '幸运呱官方达人对接')}</strong> · ${escapeHtml(contact?.response_sla || '工作日 2 小时内对接高佣白名单')}</div>
+          <p class="tip" style="color:#d1fae5;margin-bottom:12px;">${escapeHtml(contact?.cooperate_note || '单条破 10 万播、高产垂类达人或 MCN 机构打包推多款，可直联商务申请 50%–60% 高佣白名单、定制实机片段与新游优先抢跑权。')}</p>
+          ${
+            contactChannels.length > 0
+              ? `<div class="btn-row">${contactChannels.join('')}</div>`
+              : `<div class="tip" style="padding:8px 10px;border-radius:8px;background:rgba(16,185,129,0.12);border:1px solid rgba(46,204,122,0.3);color:#a7f3d0;">👇 在下方 10 秒登记您的微信号/主页 ID，提交即直达幸运呱发行部 CRM，商务 2 小时内主动加您对接高佣白名单！</div>`
+          }
+        </div>
+      </div>
+    </section>`;
+
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -1448,6 +1492,12 @@ export function renderPublicCreatorKitHtml(
     .rules-box { background: var(--card-2); border: 1px solid rgba(245,158,11,0.3); border-radius: 14px; padding: 16px 18px; }
     .rules-box ol { margin: 8px 0 0; padding-left: 18px; font-size: 13px; color: #e2e8f0; }
     .rules-box li { margin-bottom: 6px; }
+    .bd-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+    .bd-card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px; }
+    .bd-card-accent { background: linear-gradient(135deg, rgba(16, 42, 34, 0.96), rgba(15, 23, 42, 0.92)); border-color: rgba(245, 158, 11, 0.42); }
+    .step-list { margin: 0; padding-left: 18px; font-size: 13px; color: #d1fae5; }
+    .step-list li { margin-bottom: 7px; }
+    .step-list code { background: rgba(46,204,122,0.16); color: #a7f3d0; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
     .toast {
       position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
       background: #059669; color: #fff; padding: 10px 18px; border-radius: 999px;
@@ -1460,13 +1510,13 @@ export function renderPublicCreatorKitHtml(
 <body>
   <div class="container">
     <header class="topbar">
-      <div class="brand">
+      <a class="brand" href="${escapeHtml(prefix)}/creator-kit">
         <img src="${escapeHtml(prefix)}/brand/favicon.svg" alt="" onerror="this.style.display='none'" />
         <div>
           幸运呱科技 · 官方小游戏达人自助领料站
-          <small>0 押金纯 CPS 高分成 · 无水印 30fps 实机母带 + 防查重爆款脚本</small>
+          <small>0 押金纯 CPS 高分成 · 无水印 30fps 实机母带 + 防查重爆款脚本（点此返回全部 8 款总站）</small>
         </div>
-      </div>
+      </a>
       <span class="badge badge-emerald">微信游戏发行人计划 / 抖音发行人 通用</span>
     </header>
 
@@ -1527,6 +1577,8 @@ export function renderPublicCreatorKitHtml(
       ${personaTabsHtml}
       <div class="script-grid" id="scriptGrid">${scriptsHtml}</div>
     </section>
+
+    ${bdCardHtml}
 
     <section class="section">
       <div class="rules-box" style="border-color:rgba(16,185,129,0.4);background:linear-gradient(135deg,rgba(6,78,59,0.28),rgba(15,23,42,0.85));">
@@ -1651,7 +1703,8 @@ export function renderPublicCreatorKitHtml(
             .then(function (j) {
               if (j && j.ok) {
                 fb.style.color = '#6ee7b7';
-                fb.textContent = '✅ ' + (j.message || '报名已登记！');
+                var bdExtra = ${JSON.stringify(contact?.wechat_id ? ` 也可直接加官方发行商务微信：${contact.wechat_id}（备注“达人领单”秒通过）` : '')};
+                fb.textContent = '✅ ' + (j.message || '报名已登记！') + bdExtra;
                 showToast('✅ 报名成功！可直接下载上方 30fps 母带开剪');
                 claimForm.reset();
               } else {
@@ -1666,6 +1719,288 @@ export function renderPublicCreatorKitHtml(
             .finally(function () {
               btn.disabled = false;
               btn.textContent = '🚀 一键报名领单';
+            });
+        });
+      }
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+/**
+ * 公开达人合作总站（/creator-kit 根页）：
+ * 面向达人 & MCN 机构的一站式 8 游选品大厅 + 3 步零押金挂载说明 + 商务直联卡 + 10 秒报名单。
+ */
+export function renderPublicCreatorKitIndexHtml(
+  catalog: PublicCreatorKitIndexItem[],
+  scenesMap: Map<string, Partial<WxCpsGameScenesStatus>>,
+  partnerContact?: CreatorPartnerContact | null,
+  basePrefix = '/game-analysis',
+): string {
+  const prefix = basePrefix.endsWith('/') ? basePrefix.slice(0, -1) : basePrefix;
+  const contact = partnerContact || null;
+
+  const cardsHtml = catalog
+    .map((item) => {
+      const scenes = scenesMap.get(item.game_key);
+      const livePct = scenes?.shortvideo?.open ? Number(scenes.shortvideo.reg_pct || 0) : 0;
+      const commBadge =
+        livePct >= 40
+          ? `<span class="badge badge-emerald">线上短视频 CPS ${livePct}%</span>`
+          : `<span class="badge badge-amber">目标高佣 ${escapeHtml(item.recommended_shortvideo_pct)}</span>`;
+      return `
+      <a class="game-card" href="${escapeHtml(prefix)}/creator-kit/${escapeHtml(item.game_key)}">
+        <div class="game-card-top">
+          <img src="${escapeHtml(prefix + item.icon_path)}" alt="${escapeHtml(item.display_name)}" onerror="this.style.display='none'" />
+          <div style="flex:1;min-width:0;">
+            <div class="badges" style="margin-bottom:4px;">
+              ${commBadge}
+              <span class="badge badge-slate">${item.video_count} 支视频 · ${item.script_count} 套脚本</span>
+            </div>
+            <h3>《${escapeHtml(item.display_name)}》</h3>
+            <div class="meta">${escapeHtml(item.genre_tag)}</div>
+          </div>
+        </div>
+        <div class="game-card-foot">
+          <span class="tier">${escapeHtml(item.tier_badge)}</span>
+          <span class="go">进入领料站 →</span>
+        </div>
+      </a>`;
+    })
+    .join('');
+
+  const gameOptionsHtml = catalog
+    .map((item) => `<option value="${escapeHtml(item.game_key)}">《${escapeHtml(item.display_name)}》· ${escapeHtml(item.genre_tag)}</option>`)
+    .join('');
+
+  const contactBtns: string[] = [];
+  if (contact?.wechat_id) {
+    contactBtns.push(
+      `<button class="btn btn-primary" type="button" data-copy="${escapeHtml(contact.wechat_id)}">💬 复制商务微信：${escapeHtml(contact.wechat_id)}</button>`,
+    );
+  }
+  if (contact?.contact_phone) {
+    contactBtns.push(
+      `<button class="btn btn-ghost" type="button" data-copy="${escapeHtml(contact.contact_phone)}">📞 电话：${escapeHtml(contact.contact_phone)}</button>`,
+    );
+  }
+  if (contact?.contact_email) {
+    contactBtns.push(
+      `<button class="btn btn-ghost" type="button" data-copy="${escapeHtml(contact.contact_email)}">✉️ 邮箱：${escapeHtml(contact.contact_email)}</button>`,
+    );
+  }
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>幸运呱科技 · 官方小游戏达人合作总站（0 押金纯 CPS 高分成）</title>
+  <link rel="icon" href="${escapeHtml(prefix)}/brand/favicon.svg" type="image/svg+xml" />
+  <style>
+    :root {
+      --bg: #071018;
+      --card: #0f1d2a;
+      --border: rgba(46, 204, 122, 0.24);
+      --text: #ecfdf5;
+      --muted: #94a3b8;
+      --emerald: #2ecc7a;
+      --amber: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", Arial, sans-serif;
+      background: radial-gradient(circle at top right, rgba(46, 204, 122, 0.14), transparent 45%), var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    a { color: inherit; text-decoration: none; }
+    .container { max-width: 1120px; margin: 0 auto; padding: 24px 16px 64px; }
+    .hero {
+      background: linear-gradient(135deg, rgba(14, 39, 34, 0.96), rgba(15, 23, 42, 0.96));
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 26px 24px;
+      margin-bottom: 22px;
+    }
+    .hero h1 { margin: 8px 0 8px; font-size: 26px; line-height: 1.25; }
+    .hero p { margin: 0; color: #cbd5e1; font-size: 14px; }
+    .badges { display: flex; gap: 8px; flex-wrap: wrap; }
+    .badge { display: inline-flex; align-items: center; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+    .badge-emerald { background: rgba(46, 204, 122, 0.18); color: #6ee7b7; border: 1px solid rgba(46, 204, 122, 0.35); }
+    .badge-amber { background: rgba(245, 158, 11, 0.18); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.35); }
+    .badge-slate { background: rgba(148, 163, 184, 0.15); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.25); }
+    .steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 18px; }
+    .step { background: rgba(0,0,0,0.26); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; padding: 12px 14px; font-size: 13px; color: #d1fae5; }
+    .step strong { display: block; color: #6ee7b7; margin-bottom: 4px; font-size: 14px; }
+    .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 22px 0 12px; }
+    .section-head h2 { margin: 0; font-size: 19px; }
+    .meta { color: var(--muted); font-size: 12px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 14px; }
+    .game-card {
+      background: var(--card);
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 16px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      transition: transform .15s ease, border-color .15s ease;
+    }
+    .game-card:hover { transform: translateY(-2px); border-color: var(--emerald); }
+    .game-card-top { display: flex; gap: 12px; align-items: flex-start; }
+    .game-card-top img { width: 58px; height: 58px; border-radius: 14px; object-fit: cover; border: 1px solid rgba(46,204,122,0.4); flex-shrink: 0; }
+    .game-card h3 { margin: 0 0 2px; font-size: 16px; color: #f8fafc; }
+    .game-card-foot { display: flex; justify-content: space-between; align-items: center; padding-top: 10px; border-top: 1px solid rgba(255,255,255,0.07); font-size: 12px; }
+    .game-card-foot .tier { color: #fcd34d; }
+    .game-card-foot .go { color: #6ee7b7; font-weight: 700; }
+    .bd-panel {
+      margin-top: 24px;
+      background: linear-gradient(135deg, rgba(16, 42, 34, 0.94), rgba(15, 23, 42, 0.94));
+      border: 1px solid rgba(245, 158, 11, 0.38);
+      border-radius: 18px;
+      padding: 20px;
+    }
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 8px 14px; border-radius: 9px; font-size: 13px; font-weight: 600; cursor: pointer;
+      border: 1px solid transparent;
+    }
+    .btn-primary { background: var(--emerald); color: #052014; }
+    .btn-ghost { background: rgba(255,255,255,0.06); color: var(--text); border-color: rgba(255,255,255,0.16); }
+    .toast {
+      position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
+      background: #059669; color: #fff; padding: 10px 18px; border-radius: 999px;
+      font-size: 13px; font-weight: 600; opacity: 0; pointer-events: none; transition: opacity .2s ease;
+    }
+    .toast.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <section class="hero">
+      <div class="badges">
+        <span class="badge badge-emerald">幸运呱科技 · 官方小游戏达人合作总站</span>
+        <span class="badge badge-amber">${escapeHtml(contact?.commission_headline || '0 押金纯 CPS · 现金牛主推 45%–55%（新游冲榜最高 60%）')}</span>
+      </div>
+      <h1>选一款高单产小游戏，5 分钟二创挂载拿高分成</h1>
+      <p>全矩阵 8 款已验变现自研小游戏，全部备齐 <strong>30fps 无水印纯实机母带 + 实测高播防查重脚本 + 小红书 3:4 精排图</strong>，微信视频号 CPS / 抖音游戏发行人计划通用。</p>
+      <div class="steps">
+        <div class="step"><strong>① 挑游戏 · 领母带</strong>点下方任意卡片，免费下载 30fps 无水印纯实机原片与脚本，免自己录屏。</div>
+        <div class="step"><strong>② 官方任务广场挂载</strong>在微信视频号小游戏推广计划 / 抖音发行人计划搜游戏名一键挂组件，0 押金无需提前签约。</div>
+        <div class="step"><strong>③ 自动结算 · 高佣加码</strong>官方按有效活跃次日自动结算；高产达人 / MCN 机构打包推多款，直联商务开 50%–60% 白名单。</div>
+      </div>
+    </section>
+
+    <div class="section-head">
+      <h2>🔥 全矩阵 ${catalog.length} 款高单产小游戏选品大厅</h2>
+      <span class="meta">点击任意游戏进入专属领料站，直接下载无水印原片与脚本</span>
+    </div>
+    <div class="grid">${cardsHtml}</div>
+
+    <section class="bd-panel">
+      <div class="badges" style="margin-bottom:8px;">
+        <span class="badge badge-amber">🤝 达人/MCN 商务直联</span>
+        <span class="badge badge-emerald">${escapeHtml(contact?.response_sla || '工作日 2 小时内响应')}</span>
+      </div>
+      <h2 style="margin:0 0 6px;font-size:19px;">${escapeHtml(contact?.studio_name || '幸运呱科技 · 官方发行商务')}（${escapeHtml(contact?.contact_name || '幸运呱官方达人对接')}）</h2>
+      <p style="margin:0;font-size:13px;color:#d1fae5;">${escapeHtml(contact?.cooperate_note || '单条破 10 万播、高产垂类达人或 MCN 机构批量合作，请直接加商务或留联系方式申请 50%–60% 高佣白名单与爆款保底加码。')}</p>
+      ${contactBtns.length ? `<div class="btn-row">${contactBtns.join('')}</div>` : ''}
+
+      <form id="indexClaimForm" style="margin-top:14px;display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:10px;align-items:end;">
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#cbd5e1;">
+          <span>意向合作游戏</span>
+          <select name="game_key" style="height:36px;border-radius:8px;border:1px solid rgba(148,163,184,0.3);background:#0b1322;color:#f8fafc;padding:0 10px;">
+            ${gameOptionsHtml}
+          </select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#cbd5e1;">
+          <span>主发平台</span>
+          <select name="platform" style="height:36px;border-radius:8px;border:1px solid rgba(148,163,184,0.3);background:#0b1322;color:#f8fafc;padding:0 10px;">
+            <option value="wx_channels">微信视频号（CPS 直挂）</option>
+            <option value="douyin">抖音（发行人计划）</option>
+            <option value="kuaishou">快手创作者</option>
+            <option value="xiaohongshu">小红书创作号</option>
+            <option value="bilibili">B 站 UP 主</option>
+          </select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#cbd5e1;">
+          <span>您的账号昵称 / 机构名 *</span>
+          <input name="creator_name" required maxlength="48" placeholder="例如：阿明爱玩小游戏" style="height:36px;border-radius:8px;border:1px solid rgba(148,163,184,0.3);background:#0b1322;color:#f8fafc;padding:0 10px;" />
+        </label>
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#cbd5e1;">
+          <span>微信号 / 联系方式 *</span>
+          <input name="contact_handle" required maxlength="80" placeholder="方便商务 2 小时内对接高佣白名单" style="height:36px;border-radius:8px;border:1px solid rgba(148,163,184,0.3);background:#0b1322;color:#f8fafc;padding:0 10px;" />
+        </label>
+        <button id="indexSubmitBtn" class="btn btn-primary" type="submit" style="height:36px;">🚀 10 秒登记领高佣</button>
+      </form>
+      <div id="indexFeedback" style="margin-top:8px;font-size:13px;color:#6ee7b7;min-height:18px;"></div>
+    </section>
+  </div>
+
+  <div class="toast" id="toast">已复制到剪贴板</div>
+  <script>
+    (function () {
+      var toast = document.getElementById('toast');
+      var timer = null;
+      function showToast(msg) {
+        toast.textContent = msg || '已复制到剪贴板';
+        toast.classList.add('show');
+        clearTimeout(timer);
+        timer = setTimeout(function () { toast.classList.remove('show'); }, 1800);
+      }
+      document.addEventListener('click', function (e) {
+        var btn = e.target.closest('[data-copy]');
+        if (!btn) return;
+        var text = btn.getAttribute('data-copy') || '';
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(function () { showToast('✅ 已复制：' + text); });
+        }
+      });
+      var form = document.getElementById('indexClaimForm');
+      if (form) {
+        form.addEventListener('submit', function (e) {
+          e.preventDefault();
+          var btn = document.getElementById('indexSubmitBtn');
+          var fb = document.getElementById('indexFeedback');
+          var fd = new FormData(form);
+          var body = {
+            game_key: String(fd.get('game_key') || 'biehuang'),
+            platform: String(fd.get('platform') || 'wx_channels'),
+            creator_name: String(fd.get('creator_name') || '').trim(),
+            contact_handle: String(fd.get('contact_handle') || '').trim(),
+            follower_tier: '领料总站自助报名',
+          };
+          if (!body.creator_name || !body.contact_handle) return;
+          btn.disabled = true;
+          btn.textContent = '提交中…';
+          fetch(${JSON.stringify(`${prefix}/api/public/creator-kit/claim`)}, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          })
+            .then(function (r) { return r.json(); })
+            .then(function (j) {
+              if (j && j.ok) {
+                fb.style.color = '#6ee7b7';
+                fb.textContent = '✅ ' + (j.message || '报名已登记！');
+                showToast('✅ 已直达幸运呱发行部 CRM！');
+                form.reset();
+              } else {
+                fb.style.color = '#fda4af';
+                fb.textContent = '❌ ' + ((j && j.error) || '提交失败');
+              }
+            })
+            .catch(function () {
+              fb.style.color = '#fda4af';
+              fb.textContent = '❌ 网络异常，请稍后重试';
+            })
+            .finally(function () {
+              btn.disabled = false;
+              btn.textContent = '🚀 10 秒登记领高佣';
             });
         });
       }

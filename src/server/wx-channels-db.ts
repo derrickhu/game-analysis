@@ -1,5 +1,6 @@
 import type mysql from 'mysql2/promise';
 
+import { evaluateChannelSessionHealth } from '../shared/channel-session-health';
 import { ALL_GAMES, resolveCanonicalGameKey } from '../shared/games';
 import {
   PUBLISHER_PLATFORM_META,
@@ -2680,6 +2681,70 @@ export async function getWxChannelsOverview(gameKey?: string): Promise<WxChannel
     })
     .sort((a, b) => b.id - a.id);
 
+  const pool = await getMysqlPool();
+  const [loginRows, queuedRows] = await Promise.all([
+    pool
+      .query<mysql.RowDataPacket[]>(
+        `SELECT platform, MAX(COALESCE(finished_at, updated_at)) AS last_login_at
+           FROM wx_channels_publish_jobs
+          WHERE action = 'bind_login' AND status = 'succeeded'
+          GROUP BY platform`,
+      )
+      .then(([rows]) => rows)
+      .catch(() => [] as mysql.RowDataPacket[]),
+    pool
+      .query<mysql.RowDataPacket[]>(
+        `SELECT platform,
+                COUNT(1) AS queued_cnt,
+                MIN(CASE WHEN scheduled_at <> '' THEN scheduled_at ELSE NULL END) AS next_scheduled_at
+           FROM wx_channels_publish_jobs
+          WHERE action = 'publish_video' AND status IN ('queued', 'running', 'awaiting_scan')
+          GROUP BY platform`,
+      )
+      .then(([rows]) => rows)
+      .catch(() => [] as mysql.RowDataPacket[]),
+  ]);
+
+  const lastLoginByPlatform = new Map<string, number>();
+  for (const r of loginRows) {
+    const plat = String(r.platform || '').trim();
+    const ts = Number(r.last_login_at || 0);
+    if (plat && ts > 0) lastLoginByPlatform.set(plat, ts);
+  }
+  const queuedByPlatform = new Map<string, { count: number; nextAt: string }>();
+  for (const r of queuedRows) {
+    const plat = String(r.platform || '').trim();
+    if (!plat) continue;
+    queuedByPlatform.set(plat, {
+      count: Number(r.queued_cnt || 0),
+      nextAt: String(r.next_scheduled_at || '').trim(),
+    });
+  }
+
+  const nowMs = Date.now();
+  const enrichedAccounts = accounts.map((acc) => {
+    const lastLoginAt = lastLoginByPlatform.get(acc.platform) ?? null;
+    const qInfo = queuedByPlatform.get(acc.platform) || { count: 0, nextAt: '' };
+    const health = evaluateChannelSessionHealth({
+      platform: acc.platform,
+      session_alive: acc.session_alive,
+      cookie_ttl_summary: acc.cookie_ttl_summary,
+      last_login_at: lastLoginAt,
+      last_synced_at: acc.last_synced_at,
+      last_error: acc.last_error,
+      next_scheduled_job_at: qInfo.nextAt,
+      queued_jobs_count: qInfo.count,
+      nowMs,
+    });
+    return {
+      ...acc,
+      last_login_at: lastLoginAt,
+      next_scheduled_job_at: qInfo.nextAt,
+      queued_jobs_count: qInfo.count,
+      session_health: health,
+    };
+  });
+
   return {
     ok: true,
     runner_online: runnerSummary.online,
@@ -2692,7 +2757,7 @@ export async function getWxChannelsOverview(gameKey?: string): Promise<WxChannel
         busy_job_id: r.busy_job_id,
         last_heartbeat_at: r.last_heartbeat_at,
       })),
-    accounts,
+    accounts: enrichedAccounts,
     jobs,
   };
 }

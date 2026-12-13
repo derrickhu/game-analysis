@@ -70,12 +70,15 @@ import {
   buildPublicCreatorKitPayload,
   listPublicCreatorKitCatalog,
   renderPublicCreatorKitHtml,
+  renderPublicCreatorKitIndexHtml,
 } from '../creator-kit';
 import {
   deleteCreatorOutreach,
   getCreatorOutreachOverview,
+  getCreatorPartnerContact,
   getPublishingExposureFunnel,
   getStudioEcosystemAudit,
+  saveCreatorPartnerContact,
   upsertCreatorOutreach,
   type UpsertCreatorOutreachInput,
 } from '../publishing-ecosystem';
@@ -902,10 +905,11 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
     request: { raw: { url?: string }; headers: Record<string, unknown>; params?: { gameKey?: string } },
     reply: { header: (k: string, v: string) => unknown; type: (t: string) => { send: (body: string) => unknown } },
   ) => {
-    const rawGameKey = request.params?.gameKey || 'biehuang';
-    const canonical = resolveCanonicalGameKey(rawGameKey);
-    const scenesMap = await listWxCpsSceneConfigsMap();
-    const payload = buildPublicCreatorKitPayload(canonical, scenesMap.get(canonical) || null);
+    const rawGameKey = request.params?.gameKey;
+    const [scenesMap, partnerContact] = await Promise.all([
+      listWxCpsSceneConfigsMap().catch(() => new Map()),
+      getCreatorPartnerContact().catch(() => null),
+    ]);
     const catalog = listPublicCreatorKitCatalog();
     const rawUrl = String(request.raw?.url || '');
     const host = String(request.headers?.host || '');
@@ -913,7 +917,16 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
       rawUrl.startsWith('/game-analysis/') || rawUrl === '/game-analysis' || host.includes('luckygua.cn')
         ? '/game-analysis'
         : '';
-    const html = renderPublicCreatorKitHtml(payload, catalog, basePrefix);
+
+    if (!rawGameKey) {
+      const html = renderPublicCreatorKitIndexHtml(catalog, scenesMap, partnerContact, basePrefix);
+      reply.header('Cache-Control', 'public, max-age=120');
+      return reply.type('text/html; charset=utf-8').send(html);
+    }
+
+    const canonical = resolveCanonicalGameKey(rawGameKey);
+    const payload = buildPublicCreatorKitPayload(canonical, scenesMap.get(canonical) || null);
+    const html = renderPublicCreatorKitHtml(payload, catalog, basePrefix, partnerContact);
     reply.header('Cache-Control', 'public, max-age=120');
     return reply.type('text/html; charset=utf-8').send(html);
   };
@@ -1031,6 +1044,25 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
       };
     } catch (error) {
       return reply.code(500).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // ── 达人商务对接人配置（同步生效于全部公开领料站 /creator-kit 与单游领料页）──
+  app.get('/api/publishing/cps/partner-contact', async () => {
+    const contact = await getCreatorPartnerContact();
+    return { ok: true, contact };
+  });
+
+  app.put('/api/publishing/cps/partner-contact', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as Record<string, unknown>;
+      const contact = await saveCreatorPartnerContact(body as never);
+      return { ok: true, contact };
+    } catch (error) {
+      return reply.code(400).send({
         ok: false,
         error: error instanceof Error ? error.message : String(error),
       });

@@ -858,6 +858,8 @@ export interface WxChannelsJobCachedMetrics {
   synced_at: number;
 }
 
+import type { ChannelSessionHealth } from './channel-session-health';
+
 export interface WxChannelsAccountRecord {
   platform: PublisherPlatform;
   account_key: string;
@@ -872,6 +874,10 @@ export interface WxChannelsAccountRecord {
   recent_posts: WxChannelsPostSummary[];
   last_synced_at: number;
   last_alive_at: number | null;
+  last_login_at?: number | null;
+  next_scheduled_job_at?: string;
+  queued_jobs_count?: number;
+  session_health?: ChannelSessionHealth;
   last_error: string;
   updated_at: number;
 }
@@ -1325,11 +1331,43 @@ export interface DouyinCpsReadinessRow {
   next_action: string;
 }
 
+export interface CreatorPartnerContact {
+  studio_name: string;
+  contact_name: string;
+  wechat_id: string;
+  contact_phone: string;
+  contact_email: string;
+  response_sla: string;
+  commission_headline: string;
+  cooperate_note: string;
+  updated_at: number;
+}
+
+export interface LiveCommissionGapRow {
+  game_key: string;
+  display_name: string;
+  wechat_app_id: string;
+  rev_per_100_new_cny: number | null;
+  live_shortvideo_open: boolean;
+  live_shortvideo_pct: number;
+  live_fuwu_pct: number;
+  target_shortvideo_pct: number;
+  target_label: string;
+  needs_raise: boolean;
+  sv_authors_30d: number;
+  kit_url: string;
+  task_title: string;
+}
+
 export interface CreatorOutreachOverviewResponse {
   ok: true;
   total_creators: number;
+  real_creators_count?: number;
+  template_slots_count?: number;
   summary_by_status: Record<CreatorOutreachStatus, number>;
   creators: CreatorOutreachRecord[];
+  partner_contact?: CreatorPartnerContact;
+  commission_radar?: LiveCommissionGapRow[];
   dual_platform_cps: {
     wechat_enabled_games: number;
     wechat_active_games: number;
