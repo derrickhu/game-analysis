@@ -17,6 +17,8 @@ import {
   evaluateBilibiliPostSubmit,
   evaluateDouyinEditorReadiness,
   evaluateDouyinPostSubmit,
+  evaluateKuaishouEditorReadiness,
+  evaluateKuaishouPostSubmit,
   evaluatePlatformAuthTruth,
   evaluatePlatformCommentApiResult,
   findMatchingDouyinWork,
@@ -25,6 +27,7 @@ import {
   matchesFileInputAccept,
   normalizePublisherPlatform,
   parseBilibiliVerifyResponse,
+  pickKuaishouActionButtonCandidate,
   pickVerifyLeafCandidate,
   sanitizePlatformTitle,
   splitDouyinCaptionAndTags,
@@ -646,4 +649,65 @@ test('快手创作者回归防线：禁止误贴重复鉴权块触发 url is not
   );
   // 快手二维码截取必须过滤无 qr/scan 特征的已登录态装饰图
   assert.match(src, /plat === 'kuaishou' && !\/qr\|scan\/i\.test/);
+  // 快手首传必须清理 react-joyride-portal 新手引导蒙层，防止拦截文案框点击
+  assert.match(src, /#react-joyride-portal/);
+});
+
+test('快手发布页上传完成门禁、DIV主发布键筛选与提交后验真（根治 Job #135 与未传完早退）', () => {
+  // 1) 上传 66% 时页面已出现「重新上传」与输入框，必须继续等待（绝不能提前放行）
+  const uploadingState = evaluateKuaishouEditorReadiness({
+    hasDesc: true,
+    videoReady: false,
+    uploadFinishApiOk: false,
+    bodyText: '发布视频 作品描述 66% 上传中 重新上传 99% 发布 取消',
+  });
+  assert.equal(uploadingState.ready, false);
+  assert.equal(uploadingState.failed, false);
+
+  // 2) 上传完成后「上传中」消失、video 就绪（哪怕活动区仍保留 99%），应放行
+  const readyState = evaluateKuaishouEditorReadiness({
+    hasDesc: true,
+    videoReady: true,
+    uploadFinishApiOk: true,
+    bodyText: '发布视频 作品描述 重新上传 99% 发布 取消',
+  });
+  assert.equal(readyState.ready, true);
+  assert.equal(readyState.failed, false);
+
+  // 3) 上传失败直接熔断
+  const failedState = evaluateKuaishouEditorReadiness({
+    hasDesc: true,
+    videoReady: false,
+    uploadFinishApiOk: false,
+    bodyText: '视频上传失败，请检查网络后重试',
+  });
+  assert.equal(failedState.failed, true);
+
+  // 4) 精准命中快手底部 `<div class="_button_3a3lq_1 _button-primary_3a3lq_60">发布</div>`，排除左侧「发布作品」与父容器「发布取消」
+  const picked = pickKuaishouActionButtonCandidate(
+    [
+      { text: '发布作品', cls: 'publish-button', disabled: false, hasMatchingChild: false, y: 88, width: 184, height: 40 },
+      { text: '发布取消', cls: '_edit-section-btns_ql0z6_118', disabled: false, hasMatchingChild: true, y: 1213, width: 627, height: 36 },
+      { text: '发布', cls: '_button_3a3lq_1 _button-primary_3a3lq_60', disabled: false, hasMatchingChild: false, y: 1213, width: 96, height: 36 },
+      { text: '取消', cls: '_button_3a3lq_1 _button-default_3a3lq_35', disabled: false, hasMatchingChild: false, y: 1213, width: 96, height: 36 },
+    ],
+    { isDraft: false },
+  );
+  assert.ok(picked);
+  assert.equal(picked.text, '发布');
+  assert.equal(picked.y, 1213);
+
+  // 5) 提交后验真：退回登录页必判失败，跳转 /article/manage 或 API 成功判完成
+  assert.equal(
+    evaluateKuaishouPostSubmit({ url: 'https://passport.kuaishou.com/pc/account/login', bodyText: '' }).failed,
+    true,
+  );
+  assert.equal(
+    evaluateKuaishouPostSubmit({ url: 'https://cp.kuaishou.com/article/manage/video', bodyText: '作品管理' }).done,
+    true,
+  );
+  assert.equal(
+    evaluateKuaishouPostSubmit({ url: 'https://cp.kuaishou.com/article/publish/video', bodyText: '', apiOk: true }).done,
+    true,
+  );
 });

@@ -2302,6 +2302,133 @@ export function findMatchingDouyinWork(rawItems = [], { titleText = '', bodyText
 }
 
 /**
+ * 纯函数判定快手创作者发布页（cp.kuaishou.com/article/publish/video）是否真正完成视频上传并进入可发布态。
+ * 根因防御（Job #135 + 实测 DOM）：
+ * 1) 快手在上传 0% 时就会渲染 `#work-description-edit`、`重新上传` 和可点击态 `发布` DIV，绝不能凭「重新上传」提前放行！
+ * 2) 快手页面里活动卡片等区域在上传完成后仍会保留 `99%` 字样，绝不能凭裸 `\d+%` 误判仍在上传！
+ * 3) 真正上传完成的强信号是：页面不再出现「上传中 / 正在上传 / 转码中」，且 `<video>` 预览就绪（readyState >= 2）或 `/upload/isolation/finish` 返回 200。
+ */
+export function evaluateKuaishouEditorReadiness(state) {
+  const txt = String(state?.bodyText || '');
+  const failMatch = txt.match(
+    /(视频上传失败|上传失败[^。\n]{0,24}|格式不支持|视频过大[^。\n]{0,20}|上传中断|文件损坏|时长超过[^。\n]{0,20})/,
+  );
+  if (failMatch) {
+    return { ready: false, failed: true, reason: failMatch[1].trim() };
+  }
+
+  const stillUploading = /上传中|正在上传|转码中|视频解析中|取消上传/.test(txt);
+  if (stillUploading) {
+    return { ready: false, failed: false, reason: '快手视频上传/转码进行中' };
+  }
+
+  const hasDesc = Boolean(state?.hasDesc);
+  const videoReady = Boolean(state?.videoReady);
+  const uploadFinishApiOk = Boolean(state?.uploadFinishApiOk);
+
+  if (hasDesc && (videoReady || uploadFinishApiOk)) {
+    return { ready: true, failed: false, reason: '' };
+  }
+  return {
+    ready: false,
+    failed: false,
+    reason: !hasDesc ? '等待快手作品描述编辑器渲染' : '等待快手视频预览或上传完成回执',
+  };
+}
+
+/**
+ * 纯函数从快手发布页候选按钮中精准选出底部主操作控件（实测为 `<div class="_button_3a3lq_1 _button-primary_3a3lq_60">发布</div>`，并非 `<button>`）。
+ * 严格排除左侧导航「发布作品」、外层容器「发布取消」以及禁用态控件。
+ */
+export function pickKuaishouActionButtonCandidate(candidates = [], { isDraft = false } = {}) {
+  const targetRe = isDraft ? /^(存草稿|保存草稿|暂存草稿|暂存离开)$/ : /^(发布|立即发布)$/;
+  const valid = (candidates || []).filter((c) => {
+    const t = String(c?.text || '').trim();
+    if (!targetRe.test(t)) return false;
+    if (c?.disabled) return false;
+    if (c?.hasMatchingChild) return false;
+    if (Number(c?.width || 0) < 30 || Number(c?.height || 0) < 20) return false;
+    return true;
+  });
+  if (!valid.length) return null;
+  // 优先选 primary 样式且位置靠下（底部提交栏，绝非顶部/左侧导航）
+  valid.sort((a, b) => {
+    const aPri = /primary/i.test(String(a.cls || '')) ? 1 : 0;
+    const bPri = /primary/i.test(String(b.cls || '')) ? 1 : 0;
+    if (bPri !== aPri) return bPri - aPri;
+    return Number(b.y || 0) - Number(a.y || 0);
+  });
+  return valid[0];
+}
+
+/**
+ * 纯函数判定快手点击「发布」后的真实回执（Fail-Closed）。
+ */
+export function evaluateKuaishouPostSubmit(state, { isDraft = false } = {}) {
+  const url = String(state?.url || '');
+  const txt = String(state?.bodyText || '');
+
+  if (state?.apiError) {
+    return { done: false, failed: true, error: String(state.apiError).slice(0, 120) };
+  }
+  if (SECURITY_PROMPT_REGEX.test(txt)) {
+    return { done: false, failed: false, needsSecurity: true, error: '' };
+  }
+  if (/passport\.kuaishou\.com|\/login\b/i.test(url)) {
+    return { done: false, failed: true, error: '提交发布时快手登录态失效并退回登录页，请重新扫码后重试' };
+  }
+  const errMatch = txt.match(
+    /(发布失败[^。\n]{0,30}|请填写[^。\n]{0,18}|不能超过[^。\n]{0,16}|字数超[^。\n]{0,16}|请等待视频上传完成|视频正在上传[^。\n]{0,20}|上传中，请稍后|包含敏感词[^。\n]{0,20}|涉嫌违规[^。\n]{0,20}|操作过于频繁[^。\n]{0,20}|请先上传[^。\n]{0,16})/,
+  );
+  if (errMatch) {
+    return { done: false, failed: true, error: errMatch[1].trim() };
+  }
+  const leftEditor = url.includes('/article/manage');
+  const successToast = isDraft
+    ? /草稿保存成功|已保存至草稿|保存草稿成功/.test(txt)
+    : /发布成功|作品已发布|作品发布成功|投稿成功/.test(txt);
+  if (state?.apiOk === true || leftEditor || successToast) {
+    return { done: true, failed: false, error: '' };
+  }
+  return { done: false, failed: false, error: '' };
+}
+
+/**
+ * 清理快手首次/新登录态在发布页弹出的 `#react-joyride-portal` 新手引导遮罩与气泡（根治 Job #135 拦截点击超时）。
+ */
+async function dismissKuaishouOverlays(page) {
+  for (let step = 0; step < 6; step += 1) {
+    const clicked = await clickFirstVisible(page, [
+      '#react-joyride-portal [data-action="skip"]',
+      '#react-joyride-portal [data-action="close"]',
+      '#react-joyride-portal [aria-label="Close"]',
+      '#react-joyride-portal [aria-label="Skip"]',
+      '#react-joyride-portal button:has-text("跳过")',
+      '#react-joyride-portal button:has-text("我知道了")',
+      '#react-joyride-portal button:has-text("关闭")',
+      '#react-joyride-portal button:has-text("完成")',
+      '#react-joyride-portal button:has-text("下一步")',
+      '#react-joyride-portal button',
+      'button:has-text("我知道了")',
+      { text: '我知道了', exact: true },
+      'button:has-text("跳过")',
+      'button:has-text("暂不")',
+    ]);
+    if (!clicked) break;
+    await sleep(250);
+  }
+  await page.keyboard.press('Escape').catch(() => {});
+  await sleep(150);
+  await page
+    .evaluate(() => {
+      document
+        .querySelectorAll('#react-joyride-portal, .react-joyride__overlay, .react-joyride__spotlight, [class*="react-joyride"]')
+        .forEach((el) => el.remove());
+    })
+    .catch(() => {});
+}
+
+/**
  * 纯函数：解析 B 站官方风险控制 SDK（`api.bilibili.com/x/gaia-vgate/v1|v2/*`）的 JSON 回执。
  * 注意：B 站 `/validate` 在短信验证码错误时仍返回外层 `code: 0`，但 `data.is_valid === 0`，必须识别为校验失败。
  */
@@ -3012,95 +3139,48 @@ export async function runSocialPublishJob(browser, job, helpers) {
       }
     }
 
-    // ── 平台 1.5：快手创作者服务平台（cp.kuaishou.com · 1080p 视频上传 + #话题 + API/列表双验真）───
+    // ── 平台 1.5：快手创作者服务平台（cp.kuaishou.com · 1080p 视频上传 + 清引导遮罩 + DIV主发布键 + 作品库双验真）───
     if (platform === 'kuaishou') {
       const found = await waitUploadInputOrRecover('video', { timeoutMs: 20_000 });
       stage = 'upload_video';
       await helpers.reportProgress({ status: 'running', step_text: '正在向快手创作者平台上传 1080p 视频…' });
-      await found.input.setInputFiles(localFiles[0]);
 
-      stage = 'upload_wait';
-      const editorDeadline = Date.now() + 180_000;
-      let ksEditorReady = false;
-      while (Date.now() < editorDeadline) {
-        if (await helpers.isCancelled()) throw new Error('任务已取消');
-        const st = await page
-          .evaluate(() => {
-            const txt = document.body?.innerText || '';
-            const descEl = document.querySelector(
-              '[contenteditable="true"], textarea[placeholder*="描述"], textarea[placeholder*="作品"], textarea[placeholder*="介绍"]',
-            );
-            const vis = (el) => {
-              if (!el) return false;
-              const r = el.getBoundingClientRect();
-              return r.width > 20 && r.height > 15;
-            };
-            const pubBtn = [...document.querySelectorAll('button, [role="button"]')].find((b) => {
-              const t = (b.textContent || '').trim();
-              return (t === '发布' || t === '立即发布') && vis(b);
-            });
-            const pubEnabled = Boolean(
-              pubBtn &&
-                !pubBtn.disabled &&
-                pubBtn.getAttribute('aria-disabled') !== 'true' &&
-                !/disabled/i.test(String(pubBtn.className || '')),
-            );
-            const uploadedHint = /上传成功|上传完成|重新上传|更换视频/.test(txt);
-            const stillUploading = /上传中\s*\d+%|正在上传/.test(txt);
-            const failedHint = /上传失败|格式不支持|视频过大/.test(txt);
-            return { hasDesc: vis(descEl), pubEnabled, uploadedHint, stillUploading, failedHint };
-          })
-          .catch(() => ({ hasDesc: false, pubEnabled: false, uploadedHint: false, stillUploading: false, failedHint: false }));
-
-        if (st.failedHint) throw new Error('快手视频上传失败（格式或大小校验未通过）');
-        if (st.hasDesc && (st.uploadedHint || (st.pubEnabled && !st.stillUploading))) {
-          ksEditorReady = true;
-          break;
-        }
-        await sleep(1800);
-      }
-      if (!ksEditorReady) throw new Error('等待快手视频上传转码超时（3 分钟）');
-
-      for (let i = 0; i < 3; i += 1) {
-        const dismissed = await clickFirstVisible(page, [
-          'button:has-text("我知道了")',
-          { text: '我知道了', exact: true },
-          'button:has-text("跳过")',
-        ]);
-        if (!dismissed) break;
-        await sleep(300);
-      }
-
-      stage = 'fill_form';
-      await helpers.reportProgress({ status: 'running', step_text: '视频上传完成，正在自动填写快手作品文案与话题…' });
-      const ksCaption = [titleText, fullBody].filter(Boolean).join('\n').trim().slice(0, 500);
-      const ksEditor = page
-        .locator('[contenteditable="true"], textarea[placeholder*="描述"], textarea[placeholder*="作品"], textarea')
-        .first();
-      if (!(await ksEditor.isVisible().catch(() => false))) {
-        throw new Error('快手发布页未找到作品描述输入框');
-      }
-      await ksEditor.click();
-      await sleep(200);
-      await page.keyboard.press('Meta+A').catch(() => {});
-      await page.keyboard.press('Backspace').catch(() => {});
-      await page.keyboard.insertText(ksCaption);
-      await sleep(300);
-      await page.keyboard.press('Escape').catch(() => {});
-
+      let ksUploadFinishApiOk = false;
       let ksApiOk = false;
       let ksApiError = '';
       let ksPhotoId = '';
-      const onKsPubResp = async (res) => {
-        if (res.request().method() !== 'POST') return;
+      let ksManageWorks = [];
+      const ksPublishStartedAt = Date.now();
+      const onKsResp = async (res) => {
         const u = res.url();
-        if (!/\/rest\/cp\/works\/.*(?:submit|publish|draft|save)/i.test(u)) return;
+        if (/\/rest\/cp\/works\/.*\/photo\/list/i.test(u) && res.status() === 200) {
+          try {
+            const j = await res.json();
+            const arr = j?.data?.list || j?.data?.works || j?.list || [];
+            if (Array.isArray(arr) && arr.length >= ksManageWorks.length) {
+              ksManageWorks = arr;
+            }
+          } catch {}
+          return;
+        }
+        if (res.request().method() !== 'POST') return;
+        if (
+          res.status() === 200 &&
+          /\/api\/upload\/complete|\/rest\/cp\/works\/.*\/upload\/(?:isolation\/)?finish/i.test(u)
+        ) {
+          ksUploadFinishApiOk = true;
+          return;
+        }
+        if (!/\/rest\/cp\/works\/.*(?:submit|publish|create|draft|save)/i.test(u)) return;
+        if (/\/(?:cover\/edit\/recommend|upload\/|tips\/|config|publish\/time)/i.test(u)) return;
         try {
           const j = await res.json();
           const rc = Number(j?.result ?? j?.code ?? -1);
           if (rc === 1 || rc === 0 || j?.success === true) {
             ksApiOk = true;
-            const pid = String(j?.data?.photoId || j?.data?.workId || j?.photoId || '').trim();
+            const pid = String(
+              j?.data?.photoId || j?.data?.workId || j?.photoId || j?.data?.id || '',
+            ).trim();
             if (pid) ksPhotoId = pid;
           } else {
             const msg = String(j?.message || j?.error_msg || j?.msg || `result=${rc}`);
@@ -3108,51 +3188,250 @@ export async function runSocialPublishJob(browser, job, helpers) {
           }
         } catch {}
       };
-      page.on('response', onKsPubResp);
+      page.on('response', onKsResp);
 
       try {
-        const ksBtn = isDraft
-          ? page.locator('button:has-text("存草稿"), button:has-text("保存草稿")').first()
-          : page.locator('button:has-text("发布")').filter({ hasNotText: '发布作品' }).last();
-        if (!(await ksBtn.isVisible().catch(() => false))) {
-          throw new Error(`未找到快手「${isDraft ? '存草稿' : '发布'}」按钮`);
+        await found.input.setInputFiles(localFiles[0]);
+
+        // 1) 严格等待视频真实上传完成（<video> 预览就绪或 finish API 200，且页面不再显示「上传中」）
+        stage = 'upload_wait';
+        const editorDeadline = Date.now() + 240_000;
+        let ksEditorReady = false;
+        while (Date.now() < editorDeadline) {
+          if (await helpers.isCancelled()) throw new Error('任务已取消');
+          const domState = await page
+            .evaluate(() => {
+              const txt = document.body?.innerText || '';
+              const descEl = document.querySelector(
+                '#work-description-edit, [contenteditable="true"], textarea[placeholder*="描述"], textarea[placeholder*="作品"]',
+              );
+              const vis = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 20 && r.height > 15;
+              };
+              const video = document.querySelector('video');
+              const videoReady = Boolean(
+                video && (video.readyState >= 2 || (video.currentSrc && video.duration > 0)),
+              );
+              return { hasDesc: vis(descEl), videoReady, bodyText: txt };
+            })
+            .catch(() => ({ hasDesc: false, videoReady: false, bodyText: '' }));
+
+          const check = evaluateKuaishouEditorReadiness({
+            ...domState,
+            uploadFinishApiOk: ksUploadFinishApiOk,
+          });
+          if (check.failed) throw new Error(`快手视频上传失败：${check.reason}`);
+          if (check.ready) {
+            ksEditorReady = true;
+            break;
+          }
+          await sleep(2000);
         }
-        await ksBtn.scrollIntoViewIfNeeded().catch(() => {});
-        await sleep(300);
+        if (!ksEditorReady) throw new Error('等待快手视频上传转码超时（4 分钟）');
+
+        // 额外缓冲 1.5 秒让封面帧推荐接口就绪，并彻底清理 `#react-joyride-portal` 遮罩
+        await sleep(1500);
+        await dismissKuaishouOverlays(page);
+
+        stage = 'fill_form';
+        await helpers.reportProgress({
+          status: 'running',
+          step_text: '视频上传完成，正在自动填写快手作品文案与话题…',
+        });
+        const ksCaption = [titleText, fullBody].filter(Boolean).join('\n').trim().slice(0, 500);
+        const ksEditor = page
+          .locator('#work-description-edit, [contenteditable="true"], textarea[placeholder*="描述"], textarea[placeholder*="作品"]')
+          .first();
+        if (!(await ksEditor.isVisible().catch(() => false))) {
+          throw new Error('快手发布页未找到作品描述输入框 (#work-description-edit)');
+        }
+        await ksEditor.scrollIntoViewIfNeeded().catch(() => {});
+        await dismissKuaishouOverlays(page);
+        try {
+          await ksEditor.click({ timeout: 8000 });
+        } catch {
+          await dismissKuaishouOverlays(page);
+          await ksEditor.click({ force: true, timeout: 8000 });
+        }
+        await sleep(200);
+        await page.keyboard.press('Meta+A').catch(() => {});
+        await page.keyboard.press('Backspace').catch(() => {});
+        await page.keyboard.insertText(ksCaption);
+        await sleep(350);
+        await page.keyboard.press('Escape').catch(() => {});
+        const actualKsDesc = await ksEditor
+          .evaluate((el) => (el.innerText || el.value || '').trim())
+          .catch(() => '');
+        if (ksCaption && !actualKsDesc) {
+          throw new Error('快手作品描述写入失败（回读为空）');
+        }
+
+        // 2) 精准定位底部主「发布」DIV（快手实测为 `<div class="_button_3a3lq_1 _button-primary_3a3lq_60">发布</div>`，并非 `<button>`）
+        await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight)).catch(() => {});
+        await sleep(400);
+        await dismissKuaishouOverlays(page);
+
+        const actionCandidates = await page
+          .evaluate(() => {
+            const out = [];
+            const all = document.querySelectorAll(
+              'button, [role="button"], div[class*="button"], div[class*="btn"], span[class*="button"]',
+            );
+            for (const el of all) {
+              const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+              if (!t || t.length > 16) continue;
+              const style = window.getComputedStyle(el);
+              if (style.display === 'none' || style.visibility === 'hidden') continue;
+              const r = el.getBoundingClientRect();
+              if (r.width < 30 || r.height < 20) continue;
+              let hasMatchingChild = false;
+              for (const ch of el.querySelectorAll('button, [role="button"], div, span')) {
+                const ct = (ch.innerText || ch.textContent || '').replace(/\s+/g, ' ').trim();
+                if (/^(发布|立即发布|存草稿|保存草稿|暂存草稿|暂存离开)$/.test(ct)) {
+                  const cr = ch.getBoundingClientRect();
+                  if (cr.width >= 20 && cr.height >= 16) {
+                    hasMatchingChild = true;
+                    break;
+                  }
+                }
+              }
+              const cls = String(el.className || '');
+              const disabled =
+                Boolean(el.disabled) ||
+                el.getAttribute('aria-disabled') === 'true' ||
+                /\bdisabled\b|is-disabled/i.test(cls);
+              out.push({
+                text: t,
+                cls,
+                disabled,
+                hasMatchingChild,
+                x: r.left,
+                y: r.top,
+                width: r.width,
+                height: r.height,
+                cx: r.left + r.width / 2,
+                cy: r.top + r.height / 2,
+              });
+            }
+            return out;
+          })
+          .catch(() => []);
+
+        const pickedBtn = pickKuaishouActionButtonCandidate(actionCandidates, { isDraft });
+        if (!pickedBtn) {
+          throw new Error(
+            isDraft
+              ? '快手网页端视频发布页不支持单独存草稿，请切换为「立即发布」模式'
+              : '未找到快手底部可点击的「发布」按钮（已排除左侧导航「发布作品」）',
+          );
+        }
+
         stage = 'submit_click';
         await helpers.reportProgress({
           status: 'running',
-          step_text: isDraft ? '正在保存快手草稿…' : '正在提交快手正式发布…',
+          step_text: isDraft ? '正在保存快手草稿…' : '正在提交快手正式发布并核验回执…',
         });
-        await ksBtn.click();
-        await sleep(3200);
+        await page.mouse.click(pickedBtn.cx, pickedBtn.cy);
+        await sleep(2500);
+
+        await clickFirstVisible(page, [
+          'div[role="dialog"] button:has-text("确认发布")',
+          'div[role="dialog"] button:has-text("继续发布")',
+          'div[role="dialog"] button:has-text("确定")',
+        ]);
 
         stage = 'security_verify';
         await waitIfSecurityPrompt(platform, page, helpers);
 
+        stage = 'submit_verify';
         const verifyDeadline = Date.now() + 25_000;
         let confirmed = ksApiOk;
         while (Date.now() < verifyDeadline && !confirmed) {
-          if (ksApiError) throw new Error(`快手发布接口返回拒绝：${ksApiError}`);
-          if (ksApiOk) {
+          const postState = await page
+            .evaluate(() => ({
+              url: location.href,
+              bodyText: (document.body?.innerText || '').slice(0, 1600),
+            }))
+            .catch(() => ({ url: page.url(), bodyText: '' }));
+          const check = evaluateKuaishouPostSubmit(
+            { ...postState, apiOk: ksApiOk, apiError: ksApiError },
+            { isDraft },
+          );
+          if (check.needsSecurity) {
+            await waitIfSecurityPrompt(platform, page, helpers);
+            continue;
+          }
+          if (check.failed) {
+            throw new Error(`快手发布页校验拦阻：${check.error}`);
+          }
+          if (check.done) {
             confirmed = true;
             break;
           }
-          const curUrl = page.url();
-          const txt = await page.evaluate(() => (document.body?.innerText || '').slice(0, 1200)).catch(() => '');
-          if (curUrl.includes('/article/manage') || /发布成功|草稿保存成功|已保存至草稿/.test(txt)) {
-            confirmed = true;
-            break;
-          }
-          await sleep(1000);
+          await sleep(1200);
         }
         if (ksApiError) throw new Error(`快手发布接口返回拒绝：${ksApiError}`);
         if (!confirmed) {
-          throw new Error('快手点击发布后未收到成功回执或跳转作品管理页，已拒绝误标成功，请检查截图');
+          throw new Error('快手点击发布后 25 秒内未收到成功回执或跳转作品管理页，已拒绝误标成功，请检查截图');
         }
         if (ksPhotoId) verifiedFeedId = ksPhotoId;
+
+        // 3) 正式发布后进入作品管理页核验并立即回流最新作品到经分大盘
+        if (!isDraft) {
+          stage = 'verify_kuaishou_work_list';
+          await helpers.reportProgress({
+            status: 'running',
+            step_text: '正在快手「作品管理」列表核验该视频已入库并同步数据…',
+          });
+          await page
+            .goto(SOCIAL_PLATFORMS.kuaishou.manageUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 })
+            .catch(() => {});
+          await sleep(3500);
+          if (ksManageWorks.length > 0) {
+            const latest =
+              ksManageWorks.find((it) => {
+                const ct = Number(it.uploadTime || it.createTime || it.publishTime || 0);
+                const ms = ct > 1e12 ? ct : ct * 1000;
+                return ms >= ksPublishStartedAt - 120_000;
+              }) || ksManageWorks[0];
+            if (!verifiedFeedId && latest) {
+              verifiedFeedId = String(latest.photoId || latest.workId || latest.id || '').trim();
+            }
+            if (typeof helpers.pushAccountSync === 'function') {
+              const freshPosts = ksManageWorks.slice(0, 20).map((it) => {
+                const ct = Number(it.uploadTime || it.createTime || it.publishTime || it.timestamp || 0);
+                const caption = String(it.caption || it.title || it.workTitle || '').trim();
+                return {
+                  feed_id: String(it.photoId || it.workId || it.id || ''),
+                  title: caption.split(/\r?\n/)[0].slice(0, 60),
+                  description: caption,
+                  create_time: ct > 0 ? (ct > 1e12 ? ct : ct * 1000) : 0,
+                  status_label: String(it.statusDesc || it.statusText || (it.isDraft ? '草稿' : '已发布')),
+                  play_count: Number(it.playCount || it.viewCount || it.stat?.playCount || 0),
+                  like_count: Number(it.likeCount || it.stat?.likeCount || 0),
+                  comment_count: Number(it.commentCount || it.stat?.commentCount || 0),
+                  forward_count: Number(it.shareCount || it.forwardCount || 0),
+                  fav_count: Number(it.collectCount || 0),
+                  cover_url: String(it.coverUrl || it.cover || ''),
+                };
+              });
+              await helpers
+                .pushAccountSync({
+                  platform: 'kuaishou',
+                  account_key: accountKey,
+                  nickname: saved.nickname || '快手创作者',
+                  feeds_count: freshPosts.length,
+                  session_alive: true,
+                  recent_posts: freshPosts,
+                })
+                .catch(() => {});
+            }
+          }
+        }
       } finally {
-        page.off('response', onKsPubResp);
+        page.off('response', onKsResp);
       }
     }
 
