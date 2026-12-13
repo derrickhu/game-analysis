@@ -1505,23 +1505,51 @@ export async function getStudioEcosystemAudit(): Promise<StudioEcosystemAuditRes
 }
 
 /**
- * M8.3 顶级发行「曝光 → 进游 48h 转化脉冲 & 6 大爆款基因实时赛马漏斗」：
- * 将五平台官方实时作品曝光与互动、已发表任务归属、48h 实时新增/搜一搜脉冲、
- * 14 天百新变现及公开达人领料站母带完备度打通，一眼锁定赢家基因与高单产曝光缺口。
+ * 内容效果排行与曝光→进游转化聚合：
+ * 将五平台官方实时作品曝光与互动、已发表任务归属、口令/创意直归因、48h 实时新增/搜一搜、
+ * 14 天百新变现及达人领料站素材完备度打通，产出可排序的单条视频榜与跨平台母片榜。
  */
 export async function getPublishingExposureFunnel(days = 14): Promise<ExposureFunnelReport> {
   assertMysql();
   const safeDays = Math.max(2, Math.min(30, Math.round(Number(days) || 14)));
   const pool = await getMysqlPool();
-  const [accounts, portfolio, jobRows] = await Promise.all([
+  const [accounts, portfolio, jobRows, creativeAttrRows, codeAttrRows] = await Promise.all([
     listWxChannelsAccounts(),
     getPublishingPortfolioOverview({ days: safeDays }),
     pool
       .query<mysql.RowDataPacket[]>(
-        `SELECT id, game_key, platform, creative_id, short_title, published_feed_id
+        `SELECT id, game_key, platform, creative_id, short_title, published_feed_id, gift_code, cover_url, finished_at
            FROM wx_channels_publish_jobs
           WHERE action = 'publish_video' AND status = 'succeeded' AND publish_mode <> 'draft'
           ORDER BY id DESC LIMIT 400`,
+      )
+      .then(([rows]) => rows)
+      .catch(() => [] as mysql.RowDataPacket[]),
+    pool
+      .query<mysql.RowDataPacket[]>(
+        `SELECT game_key, creative_id, COUNT(*) AS users
+           FROM user_attribution
+          WHERE creative_id IS NOT NULL AND creative_id <> ''
+          GROUP BY game_key, creative_id`,
+      )
+      .then(([rows]) => rows)
+      .catch(() => [] as mysql.RowDataPacket[]),
+    pool
+      .query<mysql.RowDataPacket[]>(
+        `SELECT game_key,
+                UPPER(TRIM(COALESCE(
+                  NULLIF(JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.gift_code')), 'null'),
+                  NULLIF(JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.backfill_code')), 'null'),
+                  ''
+                ))) AS gift_code,
+                COUNT(*) AS users
+           FROM user_attribution
+          WHERE raw_json IS NOT NULL
+            AND (
+              JSON_EXTRACT(raw_json, '$.gift_code') IS NOT NULL
+              OR JSON_EXTRACT(raw_json, '$.backfill_code') IS NOT NULL
+            )
+          GROUP BY game_key, gift_code`,
       )
       .then(([rows]) => rows)
       .catch(() => [] as mysql.RowDataPacket[]),
@@ -1536,7 +1564,30 @@ export async function getPublishingExposureFunnel(days = 14): Promise<ExposureFu
     creative_id: String(r.creative_id || ''),
     short_title: String(r.short_title || ''),
     published_feed_id: String(r.published_feed_id || ''),
+    gift_code: String(r.gift_code || '').trim().toUpperCase(),
+    cover_url: String(r.cover_url || '').trim(),
+    finished_at: r.finished_at != null ? Number(r.finished_at) : null,
   }));
+
+  const attributedByCreative: Record<string, number> = {};
+  for (const r of creativeAttrRows || []) {
+    const gk = resolveCanonicalGameKey(String(r.game_key || ''));
+    const cid = String(r.creative_id || '').trim();
+    const users = Number(r.users || 0);
+    if (gk && cid && users > 0) {
+      attributedByCreative[`${gk}::${cid}`] = (attributedByCreative[`${gk}::${cid}`] || 0) + users;
+    }
+  }
+
+  const attributedByGiftCode: Record<string, number> = {};
+  for (const r of codeAttrRows || []) {
+    const gk = resolveCanonicalGameKey(String(r.game_key || ''));
+    const code = String(r.gift_code || '').trim().toUpperCase();
+    const users = Number(r.users || 0);
+    if (gk && code && users > 0) {
+      attributedByGiftCode[`${gk}::${code}`] = (attributedByGiftCode[`${gk}::${code}`] || 0) + users;
+    }
+  }
 
   const pulse = portfolio.realtime_pulse;
   return buildExposureToInstallFunnel({
@@ -1569,5 +1620,7 @@ export async function getPublishingExposureFunnel(days = 14): Promise<ExposureFu
       video_count: k.video_count,
       script_count: k.script_count,
     })),
+    attributedByCreative,
+    attributedByGiftCode,
   });
 }

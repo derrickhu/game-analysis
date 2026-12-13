@@ -26,45 +26,45 @@ export interface HookGeneMeta {
 export const HOOK_GENE_META: Record<HookGeneKey, HookGeneMeta> = {
   H6_COMPARATIVE_SUBSTITUTE: {
     key: 'H6_COMPARATIVE_SUBSTITUTE',
-    label: 'H6 热游/经典玩法平替借势',
-    shortLabel: '玩法平替借势',
+    label: '经典玩法平替',
+    shortLabel: '玩法平替',
     color: 'magenta',
-    formula: '用经典/热游核心手感破冰，主打轻量免下载平替（不拉踩竞品）',
+    formula: '借助熟悉玩法降低理解门槛，突出微信免下载即点即玩',
   },
   H2_ODDLY_SATISFYING: {
     key: 'H2_ODDLY_SATISFYING',
-    label: 'H2 强迫症清屏/满屏解压',
-    shortLabel: '强迫症清屏',
+    label: '解压清屏',
+    shortLabel: '解压清屏',
     color: 'green',
-    formula: '3 秒满屏清空 / 神勺连捞 / 极速收纳的直接感官多巴胺',
+    formula: '前 3 秒直接展示满屏消除、连击或收纳的直觉爽感',
   },
   H3_COMMUTE_SLICE: {
     key: 'H3_COMMUTE_SLICE',
-    label: 'H3 睡前/午休/通勤真实切片',
-    shortLabel: '睡前通勤切片',
+    label: '睡前/通勤场景',
+    shortLabel: '生活切片',
     color: 'cyan',
-    formula: '睡前放空 / 地铁三站 / 玻璃花房等零广告感生活场景安利',
+    formula: '贴合睡前、午休、地铁等碎片时间试玩体验',
   },
   H1_SKIT_MEME: {
     key: 'H1_SKIT_MEME',
-    label: 'H1 职场/情侣反差喜剧老梗',
-    shortLabel: '职场反差喜剧',
+    label: '职场/日常反差',
+    shortLabel: '日常反差',
     color: 'gold',
-    formula: '老板抓包真香 / 闺蜜吐槽 / 睡前抢手机 4.5 秒实拍反差钩',
+    formula: '职场、情侣或朋友打赌的轻剧情切入，再过渡到实机画面',
   },
   H4_CRAFT_DEVLOG: {
     key: 'H4_CRAFT_DEVLOG',
-    label: 'H4 机制实录/开发日志/手办美学',
-    shortLabel: '机制实录日志',
+    label: '机制拆解/开发日志',
+    shortLabel: '实录拆解',
     color: 'geekblue',
-    formula: '45–60s 横屏机制拆解 + 评论区下版本内容投票 / 潮玩细节展示',
+    formula: '45–60 秒玩法拆解或制作幕后，搭配评论区互动投票',
   },
   H5_CHALLENGE_DEBATE: {
     key: 'H5_CHALLENGE_DEBATE',
-    label: 'H5 残血极限翻盘/流派争论',
-    shortLabel: '残血翻盘挑衅',
+    label: '卡关挑战/流派对比',
+    shortLabel: '挑战对比',
     color: 'volcano',
-    formula: '第 8 波丝血反杀 / 关底 Boss 蒸发 + 评论区流派二选一挑衅',
+    formula: '残血过关、高分挑战或流派选择对比，引导评论讨论',
   },
 };
 
@@ -156,6 +156,79 @@ export interface ExposureFunnelGameRow {
   action_note: string;
 }
 
+export interface ExposureFunnelVideoRow {
+  row_key: string;
+  platform: PublisherPlatform;
+  platform_label: string;
+  platform_color: string;
+  feed_id: string;
+  job_id: number | null;
+  creative_id: string;
+  game_key: string;
+  game_name: string;
+  is_studio_game: boolean;
+  title: string;
+  cover_url: string;
+  create_time: number;
+  status_label: string;
+  gene_key: HookGeneKey;
+  gene_label: string;
+  gene_color: string;
+  plays: number;
+  likes: number;
+  comments: number;
+  shares: number;
+  favs: number;
+  engagements: number;
+  engagement_rate: number | null;
+  gift_code: string;
+  attributed_users: number;
+  game_new_48h: number;
+  game_wx_search_48h: number;
+  game_rev_per_100_new_cny: number;
+  game_avg_plays: number;
+  lift_vs_game_avg: number | null;
+  effect_score: number;
+}
+
+export interface ExposureFunnelPieceRow {
+  piece_key: string;
+  creative_id: string;
+  game_key: string;
+  game_name: string;
+  is_studio_game: boolean;
+  title: string;
+  cover_url: string;
+  gene_key: HookGeneKey;
+  gene_label: string;
+  gene_color: string;
+  published_platforms: PublisherPlatform[];
+  missing_platforms: PublisherPlatform[];
+  total_plays: number;
+  total_likes: number;
+  total_comments: number;
+  total_shares: number;
+  total_favs: number;
+  total_engagements: number;
+  engagement_rate: number | null;
+  attributed_users: number;
+  game_new_48h: number;
+  game_wx_search_48h: number;
+  game_rev_per_100_new_cny: number;
+  best_platform: PublisherPlatform | null;
+  best_platform_plays: number;
+  latest_create_time: number;
+  platform_breakdown: Array<{
+    platform: PublisherPlatform;
+    short_label: string;
+    tag_color: string;
+    plays: number;
+    engagements: number;
+    feed_id: string;
+  }>;
+  effect_score: number;
+}
+
 export interface ExposureFunnelReport {
   ok: true;
   generated_at: number;
@@ -165,6 +238,12 @@ export interface ExposureFunnelReport {
     total_plays: number;
     total_engagements: number;
     avg_engagement_rate: number | null;
+    studio_posts: number;
+    studio_plays: number;
+    studio_engagements: number;
+    unmapped_posts: number;
+    unmapped_plays: number;
+    direct_attributed_users: number;
     online_platforms: number;
     total_platforms: number;
     offline_platforms: Array<{ platform: PublisherPlatform; label: string; reason: string }>;
@@ -174,6 +253,8 @@ export interface ExposureFunnelReport {
     wx_search_48h: number;
     search_per_1k_plays: number | null;
   };
+  video_leaderboard: ExposureFunnelVideoRow[];
+  piece_leaderboard: ExposureFunnelPieceRow[];
   hook_leaderboard: ExposureFunnelHookRow[];
   platform_funnel: ExposureFunnelPlatformRow[];
   game_opportunity_matrix: ExposureFunnelGameRow[];
@@ -194,6 +275,9 @@ export interface ExposureFunnelBuildInput {
     creative_id: string;
     short_title: string;
     published_feed_id: string;
+    gift_code?: string;
+    cover_url?: string;
+    finished_at?: number | null;
   }>;
   portfolioGames: Array<{
     game_key: string;
@@ -221,6 +305,9 @@ export interface ExposureFunnelBuildInput {
     video_count: number;
     script_count: number;
   }>;
+  /** 可选：来自 user_attribution 的真实直归因人数（按 game_key::creative_id 或 game_key::GIFT_CODE） */
+  attributedByCreative?: Record<string, number>;
+  attributedByGiftCode?: Record<string, number>;
 }
 
 const GAME_NAME_HINTS: Array<{ game_key: string; keywords: string[] }> = [
@@ -232,20 +319,55 @@ const GAME_NAME_HINTS: Array<{ game_key: string; keywords: string[] }> = [
   { game_key: 'huahua', keywords: ['花花妙屋', '玻璃花房', '鲜花', '花束', '花店'] },
   { game_key: 'petTower', keywords: ['灵宠消消塔', '智龙迷城', '转珠', '通天塔', '灵宠', '玉蝉'] },
   { game_key: 'dresssort', keywords: ['一裙又一裙', '衣帽间', '礼服', '换装整理', '裙子'] },
+  { game_key: 'caizhu', keywords: ['彩珠五连', '五子连珠', '彩珠'] },
+  { game_key: 'wujin_wenzhang', keywords: ['无尽纹章', '纹章'] },
+  { game_key: 'cunkou', keywords: ['村口大战外星人', '村口'] },
+  { game_key: 'duanju', keywords: ['翻盘女王'] },
+  { game_key: 'mori', keywords: ['末日囤货狂', '囤货'] },
+  { game_key: 'mohuo', keywords: ['刷宝大侠'] },
+  { game_key: 'naiyou', keywords: ['奶油捏捏消'] },
 ];
+
+const FALLBACK_GAME_NAMES: Record<string, string> = {
+  biehuang: '宋江别慌张',
+  songjiang: '营救宋江',
+  blackrosa: '墨字防线',
+  hotpot: '别捞水果',
+  jiancai: '扫荡菜场',
+  huahua: '花花妙屋',
+  petTower: '灵宠消消塔',
+  dresssort: '一裙又一裙',
+  caizhu: '彩珠五连',
+  wujin_wenzhang: '无尽纹章',
+  cunkou: '村口大战外星人',
+  duanju: '翻盘女王',
+  mori: '末日囤货狂',
+  mohuo: '刷宝大侠',
+  naiyou: '奶油捏捏消',
+};
 
 function normKey(s: string): string {
   return String(s || '')
     .toLowerCase()
+    .replace(/#[^\s#]+/g, ' ')
     .replace(/[^\p{L}\p{N}]+/gu, '');
 }
 
-function inferPostGameKey(
+interface MatchedJobMeta {
+  job_id: number | null;
+  game_key: string;
+  creative_id: string;
+  gift_code: string;
+  cover_url: string;
+  finished_at: number;
+}
+
+function inferPostJobMeta(
   platform: PublisherPlatform,
   post: WxChannelsPostSummary,
-  jobsByFeedId: Map<string, { game_key: string; creative_id: string }>,
-  jobsByTitle: Map<string, { game_key: string; creative_id: string }>,
-): { game_key: string; creative_id: string } {
+  jobsByFeedId: Map<string, MatchedJobMeta>,
+  jobsByTitle: Map<string, MatchedJobMeta>,
+): MatchedJobMeta {
   const fid = String(post.feed_id || '').trim();
   if (fid && jobsByFeedId.has(`${platform}::${fid}`)) {
     return jobsByFeedId.get(`${platform}::${fid}`)!;
@@ -257,28 +379,71 @@ function inferPostGameKey(
   const blob = `${post.title || ''} ${post.description || ''}`;
   for (const h of GAME_NAME_HINTS) {
     if (h.keywords.some((kw) => blob.includes(kw))) {
-      return { game_key: h.game_key, creative_id: '' };
+      return {
+        job_id: null,
+        game_key: h.game_key,
+        creative_id: '',
+        gift_code: '',
+        cover_url: '',
+        finished_at: 0,
+      };
     }
   }
-  return { game_key: 'unmapped', creative_id: '' };
+  return {
+    job_id: null,
+    game_key: 'unmapped',
+    creative_id: '',
+    gift_code: '',
+    cover_url: '',
+    finished_at: 0,
+  };
+}
+
+/**
+ * 确定性综合效果排序分（仅用于列表默认排序，不作为前端评分展示）：
+ * 优先权重：直归因进游 > 按游戏百新产值加权的真实播放 > 互动量与互动率 > 该游戏48h搜一搜背景信号。
+ */
+export function computeVideoEffectScore(params: {
+  plays: number;
+  engagements: number;
+  engagementRate: number | null;
+  attributedUsers: number;
+  gameRevPer100: number;
+  gameWxSearch48h: number;
+  isStudioGame: boolean;
+}): number {
+  const plays = Math.max(0, Number(params.plays || 0));
+  const eng = Math.max(0, Number(params.engagements || 0));
+  const attr = Math.max(0, Number(params.attributedUsers || 0));
+  const rev100 = Math.max(0, Number(params.gameRevPer100 || 0));
+  const search48 = Math.max(0, Number(params.gameWxSearch48h || 0));
+
+  const valueMultiplier = params.isStudioGame ? 0.5 + Math.min(rev100, 40) / 20 : 0.25;
+  const engRateBonus =
+    plays >= 30 && params.engagementRate !== null ? Math.min(params.engagementRate * 100, 12) * 10 : 0;
+  const searchSignal = params.isStudioGame && plays >= 40 ? Math.min(search48, 30) * 4 : 0;
+
+  return Math.round(attr * 160 + plays * valueMultiplier + eng * 12 + engRateBonus + searchSignal);
 }
 
 export function buildExposureToInstallFunnel(input: ExposureFunnelBuildInput): ExposureFunnelReport {
-  const jobsByFeedId = new Map<string, { game_key: string; creative_id: string }>();
-  const jobsByTitle = new Map<string, { game_key: string; creative_id: string }>();
+  const jobsByFeedId = new Map<string, MatchedJobMeta>();
+  const jobsByTitle = new Map<string, MatchedJobMeta>();
   for (const j of input.publishedJobs || []) {
+    const meta: MatchedJobMeta = {
+      job_id: j.id,
+      game_key: j.game_key,
+      creative_id: j.creative_id || '',
+      gift_code: String(j.gift_code || '').trim().toUpperCase(),
+      cover_url: String(j.cover_url || '').trim(),
+      finished_at: Number(j.finished_at || 0),
+    };
     if (j.published_feed_id) {
-      jobsByFeedId.set(`${j.platform}::${j.published_feed_id}`, {
-        game_key: j.game_key,
-        creative_id: j.creative_id,
-      });
+      jobsByFeedId.set(`${j.platform}::${j.published_feed_id}`, meta);
     }
     const tk = normKey(j.short_title);
     if (tk.length >= 4 && !jobsByTitle.has(`${j.platform}::${tk}`)) {
-      jobsByTitle.set(`${j.platform}::${tk}`, {
-        game_key: j.game_key,
-        creative_id: j.creative_id,
-      });
+      jobsByTitle.set(`${j.platform}::${tk}`, meta);
     }
   }
 
@@ -286,6 +451,14 @@ export function buildExposureToInstallFunnel(input: ExposureFunnelBuildInput): E
   for (const acc of input.accounts || []) {
     accountByPlat.set(acc.platform, acc);
   }
+
+  const portfolioByGame = new Map(
+    (input.portfolioGames || []).map((g) => [g.game_key, g]),
+  );
+  const pulseByGame = new Map(input.gamePulse48h.map((g) => [g.game_key, g]));
+  const kitByGame = new Map(input.creatorKitCatalog.map((k) => [k.game_key, k]));
+  const attrByCreative = input.attributedByCreative || {};
+  const attrByCode = input.attributedByGiftCode || {};
 
   const hookAgg = new Map<
     HookGeneKey,
@@ -304,9 +477,27 @@ export function buildExposureToInstallFunnel(input: ExposureFunnelBuildInput): E
   const platformFunnel: ExposureFunnelPlatformRow[] = [];
   const offlinePlatforms: Array<{ platform: PublisherPlatform; label: string; reason: string }> = [];
 
+  const rawVideos: Array<{
+    platform: PublisherPlatform;
+    post: WxChannelsPostSummary;
+    matched: MatchedJobMeta;
+    gene: HookGeneKey;
+    plays: number;
+    likes: number;
+    comments: number;
+    shares: number;
+    favs: number;
+    engagements: number;
+  }> = [];
+
   let totalPosts = 0;
   let totalPlays = 0;
   let totalEngagements = 0;
+  let studioPosts = 0;
+  let studioPlays = 0;
+  let studioEngagements = 0;
+  let unmappedPosts = 0;
+  let unmappedPlays = 0;
   let onlinePlatforms = 0;
 
   for (const plat of PUBLISHER_PLATFORM_ORDER) {
@@ -324,61 +515,86 @@ export function buildExposureToInstallFunnel(input: ExposureFunnelBuildInput): E
       });
     }
 
-    let pPlays = 0;
-    let pEng = 0;
+    let pPostsStudio = 0;
+    let pPlaysStudio = 0;
+    let pEngStudio = 0;
+
     for (const post of posts) {
       const plays = Math.max(0, Number(post.play_count || 0));
-      const eng =
-        Math.max(0, Number(post.like_count || 0)) +
-        Math.max(0, Number(post.comment_count || 0)) +
-        Math.max(0, Number(post.forward_count || 0)) +
-        Math.max(0, Number(post.fav_count || 0));
-      pPlays += plays;
-      pEng += eng;
+      const likes = Math.max(0, Number(post.like_count || 0));
+      const comments = Math.max(0, Number(post.comment_count || 0));
+      const shares = Math.max(0, Number(post.forward_count || 0));
+      const favs = Math.max(0, Number(post.fav_count || 0));
+      const eng = likes + comments + shares + favs;
 
-      const matched = inferPostGameKey(plat, post, jobsByFeedId, jobsByTitle);
+      totalPosts += 1;
+      totalPlays += plays;
+      totalEngagements += eng;
+
+      const matched = inferPostJobMeta(plat, post, jobsByFeedId, jobsByTitle);
       const gene = classifyPostHookGene({
         title: post.title,
         creative_id: matched.creative_id,
         description: post.description,
       });
-      const hg = hookAgg.get(gene)!;
-      hg.posts += 1;
-      hg.plays += plays;
-      hg.engagements += eng;
-      if (!hg.topPost || plays > hg.topPost.plays) {
-        hg.topPost = {
-          platform: plat,
-          title: post.title || '（无标题）',
-          plays,
-          game_key: matched.game_key,
-        };
-      }
+
+      rawVideos.push({
+        platform: plat,
+        post,
+        matched,
+        gene,
+        plays,
+        likes,
+        comments,
+        shares,
+        favs,
+        engagements: eng,
+      });
 
       if (matched.game_key !== 'unmapped') {
+        studioPosts += 1;
+        studioPlays += plays;
+        studioEngagements += eng;
+        pPostsStudio += 1;
+        pPlaysStudio += plays;
+        pEngStudio += eng;
+
+        // 仅用真实归属到工作室游戏的视频计算题材排行，避免个人非游戏旧贴（如洛克王国手游）污染结论
+        const hg = hookAgg.get(gene)!;
+        hg.posts += 1;
+        hg.plays += plays;
+        hg.engagements += eng;
+        if (!hg.topPost || plays > hg.topPost.plays) {
+          hg.topPost = {
+            platform: plat,
+            title: post.title || '（无标题）',
+            plays,
+            game_key: matched.game_key,
+          };
+        }
+
         const ge = gameExposure.get(matched.game_key) || { posts: 0, plays: 0, engagements: 0 };
         ge.posts += 1;
         ge.plays += plays;
         ge.engagements += eng;
         gameExposure.set(matched.game_key, ge);
+      } else {
+        unmappedPosts += 1;
+        unmappedPlays += plays;
       }
     }
 
-    totalPosts += posts.length;
-    totalPlays += pPlays;
-    totalEngagements += pEng;
-
-    const avgPlays = posts.length > 0 ? Math.round(pPlays / posts.length) : 0;
-    const engRate = pPlays > 0 ? pEng / pPlays : null;
+    const avgPlays = pPostsStudio > 0 ? Math.round(pPlaysStudio / pPostsStudio) : 0;
+    const engRate = pPlaysStudio > 0 ? pEngStudio / pPlaysStudio : null;
     let warning = '';
     if (isOffline) {
-      warning = lastErr || '登录态过期，请扫码续期';
-    } else if (plat === 'wx_channels' && pPlays >= 500) {
-      warning = '自然曝光充沛，认证通过后优先挂小游戏直达卡';
-    } else if (plat === 'bilibili' && posts.length >= 5 && avgPlays < 15) {
-      warning = 'B站偏爱 55–60s 横屏开发实录+评论区投票';
-    } else if (plat === 'douyin' && posts.length >= 5 && avgPlays < 30) {
-      warning = '抖音严控同标题连发，保持 4h 错峰跨游穿插';
+      warning = lastErr || '登录态已过期，需扫码续期';
+    } else if (plat === 'wx_channels' && pPlaysStudio >= 500) {
+      warning = '已有稳定播放，待认证后可挂小游戏直达链接';
+    } else if (plat === 'bilibili' && pPostsStudio >= 5 && avgPlays < 15) {
+      warning = 'B站篇均较低，更适合 45–60 秒横屏玩法拆解';
+    } else if (plat === 'douyin' && pPostsStudio >= 5 && avgPlays < 30) {
+      warning = '保持 4 小时错峰与跨游戏间隔，避免同标题连发';
     }
 
     platformFunnel.push({
@@ -387,15 +603,261 @@ export function buildExposureToInstallFunnel(input: ExposureFunnelBuildInput): E
       short_label: meta.shortLabel,
       tag_color: meta.tagColor,
       nickname: acc?.nickname || meta.defaultAccountKey,
-      posts: posts.length,
-      plays: pPlays,
+      posts: pPostsStudio,
+      plays: pPlaysStudio,
       avg_plays: avgPlays,
-      engagements: pEng,
+      engagements: pEngStudio,
       engagement_rate: engRate,
       online: !isOffline,
       status_warning: warning,
     });
   }
+
+  // 构建单条视频排行榜 + 按母片跨平台聚合榜
+  const usedAttrKeys = new Set<string>();
+  let totalDirectAttr = 0;
+
+  const videoLeaderboard: ExposureFunnelVideoRow[] = rawVideos.map((rv, idx) => {
+    const platMeta = PUBLISHER_PLATFORM_META[rv.platform];
+    const geneMeta = HOOK_GENE_META[rv.gene];
+    const gk = rv.matched.game_key;
+    const isStudio = gk !== 'unmapped';
+    const pg = isStudio ? portfolioByGame.get(gk) : undefined;
+    const gp = isStudio ? pulseByGame.get(gk) : undefined;
+    const ge = isStudio ? gameExposure.get(gk) : undefined;
+
+    const gameName = isStudio ? pg?.display_name || FALLBACK_GAME_NAMES[gk] || gk : '未归属旧贴';
+    const gameNew48h = gp ? (gp.today_new || 0) + (gp.yesterday_new || 0) : 0;
+    const gameSearch48h = gp ? (gp.today_wx_search || 0) + (gp.yesterday_wx_search || 0) : 0;
+    const gameRev100 = Number(pg?.rev_per_100_new_cny || 0);
+    const gameAvgPlays = ge && ge.posts > 0 ? Math.round(ge.plays / ge.posts) : 0;
+    const lift =
+      isStudio && ge && ge.posts >= 2 && gameAvgPlays > 0
+        ? Math.round((rv.plays / gameAvgPlays) * 10) / 10
+        : null;
+
+    let attributedUsers = 0;
+    if (isStudio) {
+      const codeKey = rv.matched.gift_code ? `${gk}::${rv.matched.gift_code}` : '';
+      const creativeKey = rv.matched.creative_id ? `${gk}::${rv.matched.creative_id}` : '';
+      if (codeKey && attrByCode[codeKey]) {
+        attributedUsers = Math.max(attributedUsers, Number(attrByCode[codeKey] || 0));
+        if (!usedAttrKeys.has(`code::${codeKey}`)) {
+          usedAttrKeys.add(`code::${codeKey}`);
+          totalDirectAttr += attributedUsers;
+        }
+      } else if (creativeKey && attrByCreative[creativeKey]) {
+        attributedUsers = Math.max(attributedUsers, Number(attrByCreative[creativeKey] || 0));
+        if (!usedAttrKeys.has(`cid::${creativeKey}`)) {
+          usedAttrKeys.add(`cid::${creativeKey}`);
+          totalDirectAttr += attributedUsers;
+        }
+      }
+    }
+
+    const engRate = rv.plays > 0 ? rv.engagements / rv.plays : null;
+    const createTime = Number(rv.post.create_time || 0) || rv.matched.finished_at || 0;
+    const effectScore = computeVideoEffectScore({
+      plays: rv.plays,
+      engagements: rv.engagements,
+      engagementRate: engRate,
+      attributedUsers,
+      gameRevPer100: gameRev100,
+      gameWxSearch48h: gameSearch48h,
+      isStudioGame: isStudio,
+    });
+
+    return {
+      row_key: `${rv.platform}::${rv.post.feed_id || normKey(rv.post.title) || idx}`,
+      platform: rv.platform,
+      platform_label: platMeta.shortLabel,
+      platform_color: platMeta.tagColor,
+      feed_id: String(rv.post.feed_id || ''),
+      job_id: rv.matched.job_id,
+      creative_id: rv.matched.creative_id,
+      game_key: gk,
+      game_name: gameName,
+      is_studio_game: isStudio,
+      title: String(rv.post.title || '（无标题）').trim(),
+      cover_url: String(rv.post.cover_url || rv.matched.cover_url || '').trim(),
+      create_time: createTime,
+      status_label: String(rv.post.status_label || '已发布'),
+      gene_key: rv.gene,
+      gene_label: geneMeta.shortLabel,
+      gene_color: geneMeta.color,
+      plays: rv.plays,
+      likes: rv.likes,
+      comments: rv.comments,
+      shares: rv.shares,
+      favs: rv.favs,
+      engagements: rv.engagements,
+      engagement_rate: engRate,
+      gift_code: rv.matched.gift_code,
+      attributed_users: attributedUsers,
+      game_new_48h: gameNew48h,
+      game_wx_search_48h: gameSearch48h,
+      game_rev_per_100_new_cny: gameRev100,
+      game_avg_plays: gameAvgPlays,
+      lift_vs_game_avg: lift,
+      effect_score: effectScore,
+    };
+  }).sort((a, b) => {
+    if (a.is_studio_game !== b.is_studio_game) return a.is_studio_game ? -1 : 1;
+    return b.effect_score - a.effect_score || b.plays - a.plays || b.engagements - a.engagements;
+  });
+
+  // 按母片跨平台聚合（同一 creative_id 或 同游戏同规范标题合并）
+  const pieceMap = new Map<
+    string,
+    {
+      piece_key: string;
+      creative_id: string;
+      game_key: string;
+      game_name: string;
+      is_studio_game: boolean;
+      title: string;
+      cover_url: string;
+      gene_key: HookGeneKey;
+      gene_label: string;
+      gene_color: string;
+      total_plays: number;
+      total_likes: number;
+      total_comments: number;
+      total_shares: number;
+      total_favs: number;
+      total_engagements: number;
+      attributed_users: number;
+      game_new_48h: number;
+      game_wx_search_48h: number;
+      game_rev_per_100_new_cny: number;
+      latest_create_time: number;
+      byPlatform: Map<
+        PublisherPlatform,
+        { platform: PublisherPlatform; short_label: string; tag_color: string; plays: number; engagements: number; feed_id: string }
+      >;
+    }
+  >();
+
+  for (const v of videoLeaderboard) {
+    const pKey = v.creative_id
+      ? `${v.game_key}::cid::${v.creative_id}`
+      : `${v.game_key}::title::${normKey(v.title).slice(0, 18) || v.row_key}`;
+    let cur = pieceMap.get(pKey);
+    if (!cur) {
+      cur = {
+        piece_key: pKey,
+        creative_id: v.creative_id,
+        game_key: v.game_key,
+        game_name: v.game_name,
+        is_studio_game: v.is_studio_game,
+        title: v.title,
+        cover_url: v.cover_url,
+        gene_key: v.gene_key,
+        gene_label: v.gene_label,
+        gene_color: v.gene_color,
+        total_plays: 0,
+        total_likes: 0,
+        total_comments: 0,
+        total_shares: 0,
+        total_favs: 0,
+        total_engagements: 0,
+        attributed_users: 0,
+        game_new_48h: v.game_new_48h,
+        game_wx_search_48h: v.game_wx_search_48h,
+        game_rev_per_100_new_cny: v.game_rev_per_100_new_cny,
+        latest_create_time: v.create_time,
+        byPlatform: new Map(),
+      };
+      pieceMap.set(pKey, cur);
+    }
+    if (!cur.cover_url && v.cover_url) cur.cover_url = v.cover_url;
+    if (v.create_time > cur.latest_create_time) cur.latest_create_time = v.create_time;
+    cur.total_plays += v.plays;
+    cur.total_likes += v.likes;
+    cur.total_comments += v.comments;
+    cur.total_shares += v.shares;
+    cur.total_favs += v.favs;
+    cur.total_engagements += v.engagements;
+    cur.attributed_users = Math.max(cur.attributed_users, v.attributed_users);
+
+    const prevPlat = cur.byPlatform.get(v.platform);
+    if (!prevPlat) {
+      cur.byPlatform.set(v.platform, {
+        platform: v.platform,
+        short_label: v.platform_label,
+        tag_color: v.platform_color,
+        plays: v.plays,
+        engagements: v.engagements,
+        feed_id: v.feed_id,
+      });
+    } else {
+      cur.byPlatform.set(v.platform, {
+        platform: v.platform,
+        short_label: v.platform_label,
+        tag_color: v.platform_color,
+        plays: prevPlat.plays + v.plays,
+        engagements: prevPlat.engagements + v.engagements,
+        feed_id: v.plays >= prevPlat.plays ? v.feed_id || prevPlat.feed_id : prevPlat.feed_id || v.feed_id,
+      });
+    }
+  }
+
+  const pieceLeaderboard: ExposureFunnelPieceRow[] = Array.from(pieceMap.values())
+    .map((p) => {
+      const breakdown = PUBLISHER_PLATFORM_ORDER.filter((pl) => p.byPlatform.has(pl)).map(
+        (pl) => p.byPlatform.get(pl)!,
+      );
+      const publishedPlatforms = breakdown.map((b) => b.platform);
+      const missingPlatforms = PUBLISHER_PLATFORM_ORDER.filter((pl) => !p.byPlatform.has(pl));
+      const best = breakdown.reduce<(typeof breakdown)[number] | null>(
+        (acc, item) => (!acc || item.plays > acc.plays ? item : acc),
+        null,
+      );
+      const engRate = p.total_plays > 0 ? p.total_engagements / p.total_plays : null;
+      const effectScore = computeVideoEffectScore({
+        plays: p.total_plays,
+        engagements: p.total_engagements,
+        engagementRate: engRate,
+        attributedUsers: p.attributed_users,
+        gameRevPer100: p.game_rev_per_100_new_cny,
+        gameWxSearch48h: p.game_wx_search_48h,
+        isStudioGame: p.is_studio_game,
+      });
+      return {
+        piece_key: p.piece_key,
+        creative_id: p.creative_id,
+        game_key: p.game_key,
+        game_name: p.game_name,
+        is_studio_game: p.is_studio_game,
+        title: p.title,
+        cover_url: p.cover_url,
+        gene_key: p.gene_key,
+        gene_label: p.gene_label,
+        gene_color: p.gene_color,
+        published_platforms: publishedPlatforms,
+        missing_platforms: missingPlatforms,
+        total_plays: p.total_plays,
+        total_likes: p.total_likes,
+        total_comments: p.total_comments,
+        total_shares: p.total_shares,
+        total_favs: p.total_favs,
+        total_engagements: p.total_engagements,
+        engagement_rate: engRate,
+        attributed_users: p.attributed_users,
+        game_new_48h: p.game_new_48h,
+        game_wx_search_48h: p.game_wx_search_48h,
+        game_rev_per_100_new_cny: p.game_rev_per_100_new_cny,
+        best_platform: best?.platform || null,
+        best_platform_plays: best?.plays || 0,
+        latest_create_time: p.latest_create_time,
+        platform_breakdown: breakdown,
+        effect_score: effectScore,
+      };
+    })
+    .sort((a, b) => {
+      if (a.is_studio_game !== b.is_studio_game) return a.is_studio_game ? -1 : 1;
+      return b.effect_score - a.effect_score || b.total_plays - a.total_plays;
+    });
 
   const hookLeaderboard: ExposureFunnelHookRow[] = HOOK_GENE_ORDER.map((k) => {
     const meta = HOOK_GENE_META[k];
@@ -403,16 +865,16 @@ export function buildExposureToInstallFunnel(input: ExposureFunnelBuildInput): E
     const avgPlays = a.posts > 0 ? Math.round(a.plays / a.posts) : 0;
     const engRate = a.plays > 0 ? a.engagements / a.plays : null;
     let verdict: ExposureFunnelHookRow['verdict'] = 'testing';
-    let hint = '样本较少，建议跨 2–3 款高单产游戏继续赛马';
+    let hint = '样本较少，可再补发 2–3 篇观察均播与互动';
     if (a.posts >= 2 && (avgPlays >= 180 || (a.topPost && a.topPost.plays >= 300))) {
       verdict = 'winning';
-      hint = '🏆 已验证爆款基因：立即复制到高单产现金牛 + 沉淀进达人领料站百倍放大';
+      hint = '均播表现较好，可优先安排给百新收入较高的游戏复拍';
     } else if (a.posts >= 2 && avgPlays >= 75) {
       verdict = 'rising';
-      hint = '📈 表现稳健：保留主体结构，高频替换前 3 秒钩子冲击二阶流量池';
+      hint = '播放稳定，可保留主结构微调前 3 秒开场继续测';
     } else if (a.posts >= 5 && avgPlays < 25) {
       verdict = 'needs_refresh';
-      hint = '⚠️ 篇均偏低：停止原模板复制，切换平替借势或 60s 横屏实录重测';
+      hint = '当前均播偏低，建议暂停同模板重复发片并更换切入角度';
     }
     return {
       gene_key: k,
@@ -431,9 +893,6 @@ export function buildExposureToInstallFunnel(input: ExposureFunnelBuildInput): E
     };
   }).sort((a, b) => b.avg_plays - a.avg_plays || b.total_plays - a.total_plays);
 
-  const pulseByGame = new Map(input.gamePulse48h.map((g) => [g.game_key, g]));
-  const kitByGame = new Map(input.creatorKitCatalog.map((k) => [k.game_key, k]));
-
   const gameOpportunityMatrix: ExposureFunnelGameRow[] = (input.portfolioGames || [])
     .map((g) => {
       const exp = gameExposure.get(g.game_key) || { posts: 0, plays: 0, engagements: 0 };
@@ -446,24 +905,24 @@ export function buildExposureToInstallFunnel(input: ExposureFunnelBuildInput): E
       const kitScripts = kit?.script_count || 0;
 
       let leverageTag: ExposureFunnelGameRow['leverage_tag'] = 'steady';
-      let leverageLabel = '常规追踪';
-      let actionNote = '维持错峰放量并观测 48h 搜一搜脉冲';
+      let leverageLabel = '常规观察';
+      let actionNote = '按排期正常更新，持续观察 48h 搜一搜和留存';
 
       if (rev100 >= 15 && exp.plays < 150) {
         leverageTag = 'ignite_cashcow';
-        leverageLabel = '🔥 高单产缺曝光·立即点火';
+        leverageLabel = '高单产·缺曝光';
         actionNote =
           kitVideos === 0
-            ? `百新 ¥${rev100.toFixed(2)} 但官号仅 ${exp.plays} 播且缺 30fps 母带，立即补母带+平替图文+CPS 招募`
-            : `百新 ¥${rev100.toFixed(2)} 变现强劲但官号仅 ${exp.plays} 播，优先切「玩法平替借势」五平台放量`;
+            ? `近14天百新 ¥${rev100.toFixed(2)}，官号仅 ${exp.plays} 播且暂无达人母带，优先补素材并排片`
+            : `近14天百新 ¥${rev100.toFixed(2)}，官号仅 ${exp.plays} 播，可优先安排五平台发片测试`;
       } else if (rev100 >= 12 && exp.plays >= 150) {
         leverageTag = 'scale_winner';
-        leverageLabel = '🏆 赢家现金牛·达人百倍放大';
-        actionNote = `官号已验 ${exp.plays.toLocaleString()} 播 + 百新 ¥${rev100.toFixed(2)}，直接推公开领料站挂 CPS 放大 50+ 达人`;
+        leverageLabel = '高单产·已起量';
+        actionNote = `官号已累计 ${exp.plays.toLocaleString()} 播，百新 ¥${rev100.toFixed(2)}，适合持续排片并同步给达人领料站`;
       } else if (exp.plays >= 300 && rev100 < 5) {
         leverageTag = 'fix_conversion';
-        leverageLabel = '🧪 曝光旺但单产偏低·补互推/调变现';
-        actionNote = `官号曝光 ${exp.plays.toLocaleString()} 播，适合做矩阵流量入口向高百新现金牛导流并调优广告位`;
+        leverageLabel = '有曝光·单产偏低';
+        actionNote = `官号播放 ${exp.plays.toLocaleString()} 但百新仅 ¥${rev100.toFixed(2)}，先排查广告变现或配置向高单产游戏互推`;
       }
 
       return {
@@ -502,21 +961,27 @@ export function buildExposureToInstallFunnel(input: ExposureFunnelBuildInput): E
       : null;
 
   const insights: string[] = [];
-  const topHook = hookLeaderboard.find((h) => h.posts > 0);
-  if (topHook) {
+  const topStudioVideo = videoLeaderboard.find((v) => v.is_studio_game && v.plays > 0);
+  if (topStudioVideo) {
+    const revStr =
+      topStudioVideo.game_rev_per_100_new_cny > 0
+        ? `，对应游戏近14天百新 ¥${topStudioVideo.game_rev_per_100_new_cny.toFixed(1)}`
+        : '';
+    const attrStr =
+      topStudioVideo.attributed_users > 0 ? `，直归因进游 +${topStudioVideo.attributed_users} 人` : '';
     insights.push(
-      `🏆 当前第一爆款基因：「${topHook.short_label}」篇均 ${topHook.avg_plays.toLocaleString()} 播（共 ${topHook.posts} 篇 · ${topHook.total_plays.toLocaleString()} 播），代表作「${topHook.top_post?.title?.slice(0, 22) || ''}」。`,
+      `当前综合表现最佳：${topStudioVideo.game_name} · ${topStudioVideo.platform_label}「${topStudioVideo.title.slice(0, 22)}」(${topStudioVideo.plays.toLocaleString()} 播${attrStr}${revStr})。`,
     );
   }
   const igniteList = gameOpportunityMatrix.filter((g) => g.leverage_tag === 'ignite_cashcow').slice(0, 3);
   if (igniteList.length > 0) {
     insights.push(
-      `🔥 高单产急需点火现金牛：${igniteList.map((g) => `《${g.display_name}》(百新¥${g.rev_per_100_new_cny.toFixed(1)}/仅${g.official_plays}播)`).join('、')}，优先给它们排满五平台错峰与 CPS 达人任务。`,
+      `待补内容曝光：${igniteList.map((g) => `《${g.display_name}》(百新¥${g.rev_per_100_new_cny.toFixed(1)}，当前${g.official_plays}播)`).join('、')}，建议优先安排排片验证进游。`,
     );
   }
   if (offlinePlatforms.length > 0) {
     insights.push(
-      `⚠️ 通道保活预警：${offlinePlatforms.map((p) => `${p.label}(${p.reason.slice(0, 24)})`).join('；')}，建议立即扫码续期避免错峰队列中断。`,
+      `通道待续期：${offlinePlatforms.map((p) => `${p.label}(${p.reason.slice(0, 24)})`).join('；')}，扫码恢复后排期单可正常发射。`,
     );
   }
 
@@ -528,7 +993,13 @@ export function buildExposureToInstallFunnel(input: ExposureFunnelBuildInput): E
       total_posts: totalPosts,
       total_plays: totalPlays,
       total_engagements: totalEngagements,
-      avg_engagement_rate: totalPlays > 0 ? totalEngagements / totalPlays : null,
+      avg_engagement_rate: studioPlays > 0 ? studioEngagements / studioPlays : totalPlays > 0 ? totalEngagements / totalPlays : null,
+      studio_posts: studioPosts,
+      studio_plays: studioPlays,
+      studio_engagements: studioEngagements,
+      unmapped_posts: unmappedPosts,
+      unmapped_plays: unmappedPlays,
+      direct_attributed_users: totalDirectAttr,
       online_platforms: onlinePlatforms,
       total_platforms: PUBLISHER_PLATFORM_ORDER.length,
       offline_platforms: offlinePlatforms,
@@ -536,8 +1007,10 @@ export function buildExposureToInstallFunnel(input: ExposureFunnelBuildInput): E
       yesterday_same_hour_new_users: input.pulseSummary.yesterday_same_hour_new_users,
       yod_growth_pct: yodGrowthPct,
       wx_search_48h: wxSearch48h,
-      search_per_1k_plays: totalPlays >= 200 ? (wxSearch48h / totalPlays) * 1000 : null,
+      search_per_1k_plays: studioPlays >= 200 ? (wxSearch48h / studioPlays) * 1000 : null,
     },
+    video_leaderboard: videoLeaderboard,
+    piece_leaderboard: pieceLeaderboard,
     hook_leaderboard: hookLeaderboard,
     platform_funnel: platformFunnel,
     game_opportunity_matrix: gameOpportunityMatrix,

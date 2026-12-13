@@ -352,7 +352,7 @@ export function PublishingChannelsAutoPanel({
   const [loading, setLoading] = useState(false);
 
   const [pieceFilter, setPieceFilter] = useState<'all' | 'pending' | 'missing' | 'published' | 'warning'>('all');
-  const [pieceSort, setPieceSort] = useState<'default' | 'plays' | 'engagement'>('default');
+  const [pieceSort, setPieceSort] = useState<'effect' | 'plays' | 'engagement' | 'default'>('effect');
   const [directionFilter, setDirectionFilter] = useState<string | null>(null);
   const [accountsExpanded, setAccountsExpanded] = useState(false);
   const [batchSubmitting, setBatchSubmitting] = useState(false);
@@ -803,6 +803,22 @@ export function PublishingChannelsAutoPanel({
       if (pieceFilter === 'warning') return (perf?.warnings.length || 0) > 0;
       return true;
     });
+    if (pieceSort === 'effect') {
+      return [...filtered].sort((a, b) => {
+        const pa = pipelineAnalytics.piecePerfByKey[a.piece_key];
+        const pb = pipelineAnalytics.piecePerfByKey[b.piece_key];
+        if ((pb?.total_attributed_users || 0) !== (pa?.total_attributed_users || 0)) {
+          return (pb?.total_attributed_users || 0) - (pa?.total_attributed_users || 0);
+        }
+        if ((pb?.composite_score || 0) !== (pa?.composite_score || 0)) {
+          return (pb?.composite_score || 0) - (pa?.composite_score || 0);
+        }
+        if ((pb?.total_plays || 0) !== (pa?.total_plays || 0)) {
+          return (pb?.total_plays || 0) - (pa?.total_plays || 0);
+        }
+        return (b.latest_updated_at || 0) - (a.latest_updated_at || 0);
+      });
+    }
     if (pieceSort === 'plays') {
       return [...filtered].sort((a, b) => {
         const pa = pipelineAnalytics.piecePerfByKey[a.piece_key];
@@ -953,7 +969,7 @@ export function PublishingChannelsAutoPanel({
       if (res.job.status === 'succeeded') {
         message.info(`「${PUBLISHER_PLATFORM_META[platform].shortLabel}」已有已发记录（#${res.job.id}），已为你同步最新已发状态`);
       } else {
-        message.success(`已为「${PUBLISHER_PLATFORM_META[platform].shortLabel}」按顶级平台原生标准生成标题、正文与置顶首评！`);
+        message.success(`已为「${PUBLISHER_PLATFORM_META[platform].shortLabel}」生成标题、正文与首评`);
       }
       await loadOverview();
       setDrawerJobId(res.job.id);
@@ -1112,7 +1128,7 @@ export function PublishingChannelsAutoPanel({
         }),
       });
       message.success(
-        `✨ 已按顶级发行标准重写 #${job.id}（${gen.lint.score}分 ${gen.lint.grade}级 · 零AI味/零硬广）并自动保存！`,
+        `已重写 #${job.id} 文案（合规检查 ${gen.lint.score}分）并自动保存`,
       );
       await loadOverview();
     } catch (err) {
@@ -1221,7 +1237,7 @@ export function PublishingChannelsAutoPanel({
           updated += 1;
         }
       }
-      message.success(`✨ 已按业界顶级标准全量升级 ${updated} 条待审平台文案（全员 S 级 · 零 AI 味/零串台）！`);
+      message.success(`已优化 ${updated} 条待审文案`);
       await loadOverview();
     } catch (err) {
       message.error(err instanceof Error ? err.message : '批量洗稿失败');
@@ -2236,7 +2252,7 @@ export function PublishingChannelsAutoPanel({
         title={
           <Space wrap size={10}>
             <span style={{ fontSize: 15, fontWeight: 700, color: '#f8fafc' }}>
-              🎬 内容母片管线 × 传播表现与买量复用
+              内容管线与分发记录
             </span>
             <Tag color="blue" style={{ margin: 0 }}>共 {matrixStats.totalPieces} 支母片</Tag>
             <Tag color="green" style={{ margin: 0 }}>🟢 已完成 {matrixStats.publishedSlots}</Tag>
@@ -2251,7 +2267,7 @@ export function PublishingChannelsAutoPanel({
         }
         extra={
           <Space wrap size={8}>
-            <Tooltip title="按「去AI味 / 去硬广 / 平台原生异构 / 口令进首评」顶级发行标准一键重写全部待审文案">
+            <Tooltip title="按各平台规范重写待审标题、正文与首评">
               <Button
                 size="small"
                 icon={<ThunderboltOutlined />}
@@ -2259,10 +2275,10 @@ export function PublishingChannelsAutoPanel({
                 disabled={matrixStats.allPendingJobIds.length === 0}
                 onClick={() => void handleRewriteAllPending()}
               >
-                ✨ AI 顶级洗稿全部待审
+                优化待审文案
               </Button>
             </Tooltip>
-            <Tooltip title="打开智能错峰排期预演台：透明查看 4 层防重拦截、跨游戏穿插顺序与每条精确 CST 发射时间（支持 2h/4h/6h 间隔与全工作室跨游放量），确认后一键启动">
+            <Tooltip title="预览跨游戏与跨平台的错峰排期时间表，确认后批量入队">
               <Button
                 size="small"
                 type="primary"
@@ -2280,7 +2296,7 @@ export function PublishingChannelsAutoPanel({
                     : undefined
                 }
               >
-                🧠 智能错峰排期预演与放量 ({matrixStats.allPendingJobIds.length})
+                错峰排期预演 ({matrixStats.allPendingJobIds.length})
               </Button>
             </Tooltip>
             <Tooltip title="立即把全部待审任务放进并行队列，不做 4h 错峰间隔（适合少量测试）">
@@ -2335,9 +2351,10 @@ export function PublishingChannelsAutoPanel({
                   value={pieceSort}
                   onChange={(v) => setPieceSort(v as typeof pieceSort)}
                   options={[
-                    { label: '默认', value: 'default' },
-                    { label: '🔥 播放最高', value: 'plays' },
-                    { label: '💬 互动最高', value: 'engagement' },
+                    { label: '综合效果', value: 'effect' },
+                    { label: '播放最高', value: 'plays' },
+                    { label: '互动率', value: 'engagement' },
+                    { label: '最新更新', value: 'default' },
                   ]}
                 />
               </Space>
@@ -3492,7 +3509,7 @@ export function PublishingChannelsAutoPanel({
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                     <Space size={8}>
                       <span style={{ fontWeight: 700, fontSize: 13, color: '#f8fafc' }}>
-                        ✨ 顶级发行文案体检
+                        文案合规检查
                       </span>
                       <span
                         style={{
@@ -3534,7 +3551,7 @@ export function PublishingChannelsAutoPanel({
                   </div>
                   {liveLint.issues.length === 0 ? (
                     <Text style={{ fontSize: 12, color: '#86efac' }}>
-                      ✅ 已通过 6 项顶级发行红线（零 AI 自曝 · 零卖惨 · 零通稿堆词 · 零跨平台串台 · 口令收首评）
+                      文案格式与发布规范检查通过
                     </Text>
                   ) : (
                     <Space direction="vertical" size={4} style={{ width: '100%' }}>

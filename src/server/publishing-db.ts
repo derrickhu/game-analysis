@@ -2635,16 +2635,16 @@ export async function getPublishingPortfolioOverview(options?: {
       (realRev >= realRevScaleThreshold * 2 && (effRevPer100 === null || effRevPer100 >= 4))
     ) {
       verdict = 'scale_now';
-      verdictLabel = '🔥 主力放大';
-      verdictReason = `每100名新客约赚 ¥${(effRevPer100 ?? 0).toFixed(1)}，次留 ${d1PctLabel}，实结收入 ¥${realRev.toFixed(2)}；变现效率已跑通，优先把短视频/矩阵/达人曝光集中给它！`;
+      verdictLabel = '优先放量';
+      verdictReason = `每100名新客收入约 ¥${(effRevPer100 ?? 0).toFixed(1)}，次留 ${d1PctLabel}，实结收入 ¥${realRev.toFixed(2)}；变现效率较好，可优先安排短视频、互推与达人曝光。`;
     } else if (
       (u.newUsers >= 30 || u.activeUsers >= 80) &&
       effRevPer100 !== null &&
       effRevPer100 < 5
     ) {
       verdict = 'fix_monetization';
-      verdictLabel = '🧪 先调变现';
-      verdictReason = `近 ${windowDays} 天有 ${u.activeUsers} 活跃 / ${u.newUsers} 新增，但每100名新客仅赚 ¥${effRevPer100.toFixed(1)}（广告触发偏弱）；建议先调激励广告位，同时把老客矩阵导给主力游戏。`;
+      verdictLabel = '先调变现';
+      verdictReason = `近 ${windowDays} 天活跃 ${u.activeUsers} / 新增 ${u.newUsers}，每100名新客收入 ¥${effRevPer100.toFixed(1)}（偏低）；建议先优化广告入口，或通过互推导流至高单产游戏。`;
     } else if (
       u.newUsers > 0 ||
       u.activeUsers > 0 ||
@@ -2652,11 +2652,11 @@ export async function getPublishingPortfolioOverview(options?: {
       (pendingByGame.get(gk) || 0) > 0
     ) {
       verdict = 'cold_start';
-      verdictLabel = '🌱 冷启待点火';
+      verdictLabel = '冷启测试';
       verdictReason =
         effRevPer100 !== null && effRevPer100 >= 5
-          ? `近 ${windowDays} 天仅 ${u.newUsers} 新增（日均 ${avgDailyNew} 人），但每100新客约赚 ¥${effRevPer100.toFixed(1)} 效率不差；适合用短视频/矩阵先测试 100 名种子玩家验证放量潜力。`
-          : `近 ${windowDays} 天新增 ${u.newUsers} 人（日均 ${avgDailyNew} 人），尚未起量；先通过 1 批短视频或矩阵互推测试 100 名种子玩家再看赚钱效率。`;
+          ? `近 ${windowDays} 天新增 ${u.newUsers} 人（日均 ${avgDailyNew} 人），每100新客收入约 ¥${effRevPer100.toFixed(1)}；可安排一批短视频或互推补充样本验证放量效果。`
+          : `近 ${windowDays} 天新增 ${u.newUsers} 人（日均 ${avgDailyNew} 人），样本较少；先发一批短视频或配置互推观察留存与变现。`;
     }
 
     return {

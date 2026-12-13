@@ -6,7 +6,7 @@ import {
   classifyPostHookGene,
 } from '../../shared/publishing-exposure-funnel';
 
-test('M8.3 爆款基因归类器：精准区分 H6 平替借势 / H4 开发实录 / H1 职场喜剧 / H2 强迫症清屏', () => {
+test('题材归类器：准确区分玩法平替 / 实录拆解 / 日常反差 / 解压清屏', () => {
   assert.equal(
     classifyPostHookGene({ title: '爱玩智龙迷城的看过来！国风转珠爬塔真香' }),
     'H6_COMPARATIVE_SUBSTITUTE',
@@ -33,7 +33,7 @@ test('M8.3 爆款基因归类器：精准区分 H6 平替借势 / H4 开发实�
   );
 });
 
-test('M8.3 曝光→进游转化赛马漏斗：精准识别 H6 赢家基因、高单产零曝光现金牛与离线平台预警', () => {
+test('内容效果排行与归因漏斗：排除未归属旧贴污染、正确按游戏效果排序并聚合跨平台母片', () => {
   const report = buildExposureToInstallFunnel({
     windowDays: 14,
     accounts: [
@@ -55,13 +55,23 @@ test('M8.3 曝光→进游转化赛马漏斗：精准识别 H6 赢家基因、�
           { feed_id: 'w1', title: '3秒清空一整屏，强迫症看了真舒服', description: '', status_label: '已发表', play_count: 381, like_count: 4, comment_count: 1, forward_count: 0, fav_count: 0, create_time: 1003 },
         ],
       },
+      {
+        platform: 'douyin',
+        nickname: '游戏人生',
+        last_error: '',
+        recent_posts: [
+          { feed_id: 'd1', title: '3秒清空一整屏，强迫症看了真舒服', description: '', status_label: '已发表', play_count: 140, like_count: 2, comment_count: 1, forward_count: 0, fav_count: 0, create_time: 1004 },
+        ],
+      },
     ],
     publishedJobs: [
-      { id: 1, game_key: 'petTower', platform: 'xiaohongshu', creative_id: 'petTower_xhs_v7', short_title: '爱玩智龙迷城的看过来', published_feed_id: 'x1' },
+      { id: 1, game_key: 'petTower', platform: 'xiaohongshu', creative_id: 'petTower_xhs_v7', short_title: '爱玩智龙迷城的看过来', published_feed_id: 'x1', gift_code: 'XHS01' },
       { id: 2, game_key: 'blackrosa', platform: 'wx_channels', creative_id: 'br_h2', short_title: '3秒清空一整屏，强迫症看了真舒服', published_feed_id: 'w1' },
+      { id: 3, game_key: 'blackrosa', platform: 'douyin', creative_id: 'br_h2', short_title: '3秒清空一整屏，强迫症看了真舒服', published_feed_id: 'd1' },
     ],
     portfolioGames: [
       { game_key: 'dresssort', display_name: '一裙又一裙', new_users: 12, real_revenue_cny: 2.66, rev_per_100_new_cny: 22.17, exposure_verdict: 'cold_start' },
+      { game_key: 'petTower', display_name: '灵宠消消塔', new_users: 90, real_revenue_cny: 16.4, rev_per_100_new_cny: 18.22, exposure_verdict: 'scale_now' },
       { game_key: 'blackrosa', display_name: '墨字防线', new_users: 166, real_revenue_cny: 22.96, rev_per_100_new_cny: 13.83, exposure_verdict: 'scale_now' },
       { game_key: 'hotpot', display_name: '别捞水果', new_users: 320, real_revenue_cny: 3.2, rev_per_100_new_cny: 1.0, exposure_verdict: 'fix_monetization' },
     ],
@@ -73,32 +83,67 @@ test('M8.3 曝光→进游转化赛马漏斗：精准识别 H6 赢家基因、�
     },
     gamePulse48h: [
       { game_key: 'blackrosa', today_new: 10, yesterday_new: 8, today_wx_search: 3, yesterday_wx_search: 2 },
+      { game_key: 'petTower', today_new: 12, yesterday_new: 9, today_wx_search: 4, yesterday_wx_search: 2 },
     ],
     creatorKitCatalog: [
       { game_key: 'dresssort', video_count: 0, script_count: 1 },
       { game_key: 'blackrosa', video_count: 4, script_count: 2 },
     ],
+    attributedByGiftCode: {
+      'petTower::XHS01': 5,
+    },
   });
 
   assert.equal(report.ok, true);
-  assert.equal(report.totals.total_posts, 4);
-  assert.equal(report.totals.total_plays, 3472);
+  assert.equal(report.totals.total_posts, 5);
+  assert.equal(report.totals.studio_posts, 4);
+  assert.equal(report.totals.studio_plays, 981);
+  assert.equal(report.totals.unmapped_posts, 1);
+  assert.equal(report.totals.unmapped_plays, 2631);
+  assert.equal(report.totals.direct_attributed_users, 5);
   assert.equal(report.totals.wx_search_48h, 20);
   assert.ok(report.totals.yod_growth_pct && report.totals.yod_growth_pct > 0.2);
   assert.equal(report.totals.offline_platforms.some((p) => p.platform === 'wx_channels'), true);
 
-  // H6 平替借势必须排第 1 且判定为 winning
-  assert.equal(report.hook_leaderboard[0].gene_key, 'H6_COMPARATIVE_SUBSTITUTE');
-  assert.equal(report.hook_leaderboard[0].verdict, 'winning');
-  assert.equal(report.hook_leaderboard[0].avg_plays, 1490);
+  // 未归属旧贴（洛克王国手游 2631 播）绝不能污染工作室题材均值与榜首
+  const h6 = report.hook_leaderboard.find((h) => h.gene_key === 'H6_COMPARATIVE_SUBSTITUTE');
+  assert.ok(h6);
+  assert.equal(h6.posts, 1);
+  assert.equal(h6.total_plays, 349);
+  assert.equal(h6.top_post?.game_key, 'petTower');
 
-  // 高单产零曝光现金牛 dresssort 必须排在机会矩阵第 1 位
+  // 单条视频榜：带真实口令直归因 +5 人的 petTower 视频综合排第 1，未归属旧贴排在工作室视频之后
+  assert.equal(report.video_leaderboard[0].feed_id, 'x1');
+  assert.equal(report.video_leaderboard[0].attributed_users, 5);
+  assert.equal(report.video_leaderboard[0].is_studio_game, true);
+  const unmappedVideo = report.video_leaderboard.find((v) => v.feed_id === 'x2');
+  assert.ok(unmappedVideo);
+  assert.equal(unmappedVideo.is_studio_game, false);
+  assert.equal(report.video_leaderboard[report.video_leaderboard.length - 1].feed_id, 'x2');
+
+  // 跨平台母片聚合榜：br_h2 正确合并 wx_channels(381) + douyin(140) = 521 播，且标出缺失平台
+  const brPiece = report.piece_leaderboard.find((p) => p.creative_id === 'br_h2');
+  assert.ok(brPiece);
+  assert.equal(brPiece.total_plays, 521);
+  assert.deepEqual(brPiece.published_platforms, ['wx_channels', 'douyin']);
+  assert.equal(brPiece.missing_platforms.length, 3);
+  assert.equal(brPiece.best_platform, 'wx_channels');
+
+  // 高单产缺曝光游戏 dresssort 必须排在机会矩阵第 1 位
   assert.equal(report.game_opportunity_matrix[0].game_key, 'dresssort');
   assert.equal(report.game_opportunity_matrix[0].leverage_tag, 'ignite_cashcow');
 
-  // 已验证赢家 blackrosa 必须判为 scale_winner
+  // 已起量游戏 blackrosa 必须判为 scale_winner 且汇总 381+140+111 = 632 播
   const br = report.game_opportunity_matrix.find((g) => g.game_key === 'blackrosa');
   assert.ok(br);
   assert.equal(br.leverage_tag, 'scale_winner');
-  assert.equal(br.official_plays, 492);
+  assert.equal(br.official_plays, 632);
+
+  // 绝不包含浮夸 AI 话术（百倍/翻倍/现金牛/赢家繁殖/顶级）
+  const blob = JSON.stringify({
+    insights: report.executive_insights,
+    hooks: report.hook_leaderboard,
+    games: report.game_opportunity_matrix,
+  });
+  assert.doesNotMatch(blob, /百倍|翻倍|现金牛|赢家繁殖|顶级|破池|点火/);
 });

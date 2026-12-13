@@ -223,15 +223,15 @@ export function PublishingExecutiveHero({
     if (eff && eff > todayKey && (curCps?.reg_new_users ?? 0) === 0) {
       return {
         type: 'info' as const,
-        headline: `${gameName} 处于免费冷启就绪态：CPS 将于明日 (${eff}) 正式生效，待审视频 ${officialStats.pendingJobs} 条`,
-        detail: `全工作室其他游戏近 30 天已靠 CPS 跑出 ${studioCps?.total_reg_new ?? 0} 名 0 前置费新增（¥${(studioCps?.total_rev ?? 0).toFixed(2)}），但 100% 来自服务商收录、短视频达人仍是 0——官号认证通过后第一时间挂直链发片打样，即可率先打通短视频增长飞轮。`,
+        headline: `${gameName} CPS 将于 ${eff} 生效，当前待审视频 ${officialStats.pendingJobs} 条`,
+        detail: `其余游戏近 30 天 CPS 累计新增 ${studioCps?.total_reg_new ?? 0} 人（¥${(studioCps?.total_rev ?? 0).toFixed(2)}），主要来自服务商收录；短视频达人播放为 0，待视频号挂小游戏链接后可开始测试短视频带量。`,
       };
     }
     if ((curCps?.reg_new_users ?? 0) > 0 && (curCps?.sv_video_plays ?? 0) === 0) {
       return {
         type: 'success' as const,
-        headline: `${gameName} 已获 ${curCps?.reg_new_users} 名 0 前置费 CPS 新增（贡献 ¥${curCps?.total_revenue_cny.toFixed(2)} · eCPM ¥${curCps?.avg_ecpm_cny.toFixed(1)}）`,
-        detail: `目前 CPS 流量全部来自服务商自然收录（单人产值 ¥${curCps?.rev_per_new_user_cny.toFixed(3)}）；短视频达人播放仍为 0，主动发官号爆款或定向招募腰部达人是最大增量口。`,
+        headline: `${gameName} CPS 新增 ${curCps?.reg_new_users} 人（收入 ¥${curCps?.total_revenue_cny.toFixed(2)} · eCPM ¥${curCps?.avg_ecpm_cny.toFixed(1)}）`,
+        detail: `目前新增来自服务商收录（单人产值 ¥${curCps?.rev_per_new_user_cny.toFixed(3)}），短视频达人播放仍为 0，可同步推进官号发片和达人合作测试。`,
       };
     }
     if ((summary?.total_new_users ?? 0) === 0) {

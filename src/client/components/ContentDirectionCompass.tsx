@@ -169,7 +169,7 @@ export function ContentDirectionCompass({
             }}
           >
             <CompassOutlined style={{ color: '#38bdf8', fontSize: 16 }} />
-            内容表现复盘 × 下一批制作方向罗盘
+            当前游戏内容表现概览
           </span>
           <span
             style={{
@@ -181,7 +181,7 @@ export function ContentDirectionCompass({
               border: '1px solid rgba(148, 163, 184, 0.2)',
             }}
           >
-            已追踪 {totals.tracked_slots}/{totals.published_slots} 条已发作品 · 100% 实回流数据
+            已追踪 {totals.tracked_slots}/{totals.published_slots} 条已发作品
           </span>
         </Space>
 
@@ -567,7 +567,7 @@ export function ContentDirectionCompass({
                     }}
                   >
                     <FireOutlined style={{ color: '#f59e0b' }} />
-                    下一批内容制作方向建议
+                    下一步执行建议
                   </span>
                   {totals.total_plays > 0 && (
                     <Button
@@ -576,7 +576,7 @@ export function ContentDirectionCompass({
                       style={{ padding: 0, height: 'auto', fontSize: 11 }}
                       onClick={onSortByPlays}
                     >
-                      按播放降序看赢家 →
+                      按播放降序查看 →
                     </Button>
                   )}
                 </div>
