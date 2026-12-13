@@ -89,6 +89,8 @@ app.addHook('onRequest', async (request, reply) => {
     (isReadMethod && (urlPath === '/creator-kit' || urlPath.startsWith('/creator-kit/'))) ||
     ((isReadMethod || request.method === 'OPTIONS') &&
       (urlPath === '/api/public/creator-kit' || urlPath.startsWith('/api/public/creator-kit/'))) ||
+    ((request.method === 'POST' || request.method === 'OPTIONS') &&
+      urlPath === '/api/public/creator-kit/claim') ||
     (isReadMethod && (urlPath.startsWith('/game-icons/') || urlPath.startsWith('/brand/')));
   if (
     urlPath === '/api/health' ||

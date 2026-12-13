@@ -387,6 +387,66 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
         />
       </Card>
 
+      {/* M6.2 公开达人自助领料总站 + 三平台百人招募群发包 */}
+      <Alert
+        type="info"
+        showIcon
+        message="🚀 外部达人百倍放大引擎（公开免登录领料站 + 10 秒自助报名直落下方 CRM）"
+        description={
+          <Space direction="vertical" size={8} style={{ width: '100%' }}>
+            <Text style={{ fontSize: 12 }}>
+              发给任意达人/MCN 机构一条链接即可下载全矩阵 8 款游戏 30fps 无水印实机母带并自助报名登记：
+              <a
+                href="https://www.luckygua.cn/game-analysis/creator-kit"
+                target="_blank"
+                rel="noopener noreferrer"
+                style={{ marginLeft: 6, fontWeight: 600 }}
+              >
+                https://www.luckygua.cn/game-analysis/creator-kit
+              </a>
+            </Text>
+            <Space wrap size={8}>
+              <Button
+                size="small"
+                icon={<CopyOutlined />}
+                onClick={() => {
+                  const text =
+                    '你好！我们是幸运呱自研小游戏团队，目前《营救宋江》《宋江别慌张》《墨字防线》《扫荡菜场》《花花妙屋》《别捞水果》全线开放微信小游戏 CPS（0 押金、纯按活跃后付，阶梯 35%-50% 高佣）。\n我们做好了免登录达人领料站，里面直接备齐了 30fps 无水印纯实机母带 + 100 分参考样片 + 防查重脚本，5 分钟就能出一条原创视频：\nhttps://www.luckygua.cn/game-analysis/creator-kit\n感兴趣的话可以直接在页面底部 10 秒留个微信/视频号名，我这边给你开高佣白名单！';
+                  navigator.clipboard?.writeText(text);
+                  message.success('已复制【微信视频号 CPS 高佣招募群发包】');
+                }}
+              >
+                复制微信视频号 CPS 招募包
+              </Button>
+              <Button
+                size="small"
+                icon={<CopyOutlined />}
+                onClick={() => {
+                  const text =
+                    '哈喽老师！看你平时测评解压/策略小游戏互动特别好～我们自研了几款强爽感竖屏小游戏（水浒肉鸽《宋江别慌张》、水墨汉字塔防《墨字防线》、早市解压《扫荡菜场》、治愈合成《花花妙屋》），现开放抖音游戏发行人计划/星图合作。\n无需自己录屏，我们给你准备了 30fps 无水印高清实机原片和 5 种防查重脚本切口，直接二创配音就能发：\nhttps://www.luckygua.cn/game-analysis/creator-kit\n方便的话点开链接底部留个联系方式，优先安排高佣任务！';
+                  navigator.clipboard?.writeText(text);
+                  message.success('已复制【抖音发行人计划/快手招募包】');
+                }}
+              >
+                复制抖音/快手发行人招募包
+              </Button>
+              <Button
+                size="small"
+                icon={<CopyOutlined />}
+                onClick={() => {
+                  const text =
+                    '宝子你好！特别喜欢你的睡前/解压安利风格～我们工作室自研了几款免下载、点开就能玩的微信解压小游戏（治愈玻璃花房《花花妙屋》、早市扫货《扫荡菜场》、睡前单手塔防《宋江别慌张》），想邀请你试玩分享。\n领料站里有现成的高清无水印实机素材和氛围图文参考，点开就能领：\nhttps://www.luckygua.cn/game-analysis/creator-kit\n如果喜欢这个画风可以在页面底部留个号，我们同步对接长期 CPS 分成或样片合作～';
+                  navigator.clipboard?.writeText(text);
+                  message.success('已复制【小红书/B站 KOC 种草招募包】');
+                }}
+              >
+                复制小红书/B站 KOC 招募包
+              </Button>
+            </Space>
+          </Space>
+        }
+      />
+
       {/* M3.2 Part B: 20 位高匹配达人冷启私信建联台账 CRM */}
       <Card
         size="small"

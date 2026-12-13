@@ -534,6 +534,8 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
       const body = (request.body || {}) as {
         job_ids?: number[];
         publish_mode?: 'draft' | 'publish_now' | 'schedule';
+        stagger_hours?: number;
+        skip_duplicate_titles?: boolean;
         actor?: string;
       };
       if (!Array.isArray(body.job_ids) || body.job_ids.length === 0) {
@@ -542,6 +544,8 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
       const res = await batchApproveWxChannelsJobs({
         jobIds: body.job_ids,
         publishMode: body.publish_mode,
+        staggerHours: body.stagger_hours,
+        skipDuplicateTitles: body.skip_duplicate_titles,
         actor: body.actor,
       });
       return { ok: true, ...res };
@@ -848,6 +852,77 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
     reply.header('Cache-Control', 'public, max-age=120');
     return reply.type('text/html; charset=utf-8').send(html);
   };
+
+  // ── 公开免登录：达人自助领单报名接口（带限流，零内网 BI 泄露，直落 CRM）──
+  const publicClaimRateMap = new Map<string, number[]>();
+
+  app.options('/api/public/creator-kit/claim', async (_request, reply) => {
+    reply
+      .header('Access-Control-Allow-Origin', '*')
+      .header('Access-Control-Allow-Methods', 'POST, OPTIONS')
+      .header('Access-Control-Allow-Headers', 'Content-Type');
+    return reply.code(204).send();
+  });
+
+  app.post('/api/public/creator-kit/claim', async (request, reply) => {
+    reply.header('Access-Control-Allow-Origin', '*');
+    const ip = String(request.ip || request.headers['x-forwarded-for'] || 'unknown').split(',')[0].trim();
+    const now = Date.now();
+    const recent = (publicClaimRateMap.get(ip) || []).filter((ts) => now - ts < 10 * 60_000);
+    if (recent.length >= 10) {
+      return reply.code(429).send({ ok: false, error: '提交过于频繁，请 10 分钟后再试' });
+    }
+    const body = (request.body || {}) as {
+      game_key?: string;
+      platform?: string;
+      creator_name?: string;
+      contact_handle?: string;
+      follower_tier?: string;
+      vertical?: string;
+    };
+    const creatorName = String(body.creator_name || '').trim().slice(0, 48);
+    const contactHandle = String(body.contact_handle || '').trim().slice(0, 80);
+    if (!creatorName || !contactHandle) {
+      return reply.code(400).send({ ok: false, error: '请填写您的达人昵称和联系方式/主页号' });
+    }
+    const canonicalGame = resolveCanonicalGameKey(String(body.game_key || 'biehuang'));
+    const validPlatforms = new Set(['wx_channels', 'douyin', 'kuaishou', 'xiaohongshu', 'bilibili']);
+    const rawPlat = String(body.platform || 'wx_channels').trim().toLowerCase();
+    const platform = (validPlatforms.has(rawPlat) ? rawPlat : 'wx_channels') as
+      | 'wx_channels'
+      | 'douyin'
+      | 'kuaishou'
+      | 'xiaohongshu'
+      | 'bilibili';
+    const followerTier = String(body.follower_tier || '1千-5万').trim().slice(0, 32);
+    const vertical = String(body.vertical || '小游戏测评/实机解说').trim().slice(0, 48);
+    try {
+      const saved = await upsertCreatorOutreach({
+        platform,
+        creator_name: creatorName,
+        contact_handle: contactHandle,
+        follower_tier: followerTier,
+        vertical,
+        target_game_key: canonicalGame,
+        status: 'replied',
+        notes: '🌟 达人从公开领料站自主领单报名（高意向优先跟进）',
+      });
+      recent.push(now);
+      publicClaimRateMap.set(ip, recent);
+      return {
+        ok: true,
+        claim_id: saved.id,
+        game_key: canonicalGame,
+        kit_url: `https://www.luckygua.cn/game-analysis/creator-kit/${canonicalGame}`,
+        message: '报名已登记！您可直接下载本页 30fps 无水印母带开剪，我们会在 24 小时内通过您留下的方式对接高佣白名单。',
+      };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : '报名登记失败，请稍后重试',
+      });
+    }
+  });
 
   app.get('/creator-kit', async (request, reply) => {
     return handleCreatorKitPage(request as never, reply as never);

@@ -74,6 +74,8 @@ test('M1.1 Public Creator Kit never leaks internal BI metrics (revenue, DAU, eCP
     assert.ok(htmlStr.includes('<!DOCTYPE html>'));
     assert.ok(htmlStr.includes('/game-analysis/creator-kit/'));
     assert.ok(htmlStr.includes('data-copy='));
+    assert.ok(htmlStr.includes('id="creatorClaimForm"'));
+    assert.ok(htmlStr.includes('/game-analysis/api/public/creator-kit/claim'));
   }
 });
 

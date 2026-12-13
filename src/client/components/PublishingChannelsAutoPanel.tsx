@@ -1109,31 +1109,49 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
     }
   };
 
-  /** 一键批准某支母片所有待审平台（或全局全部待审） */
-  const handleBatchApprove = async (jobIds: number[], label: string) => {
+  /** 一键批准某支母片所有待审平台（或全局全部待审，支持智能错峰防判重） */
+  const handleBatchApprove = async (
+    jobIds: number[],
+    label: string,
+    opts?: { staggerHours?: number; skipDuplicateTitles?: boolean },
+  ) => {
     if (!jobIds.length) {
       message.info('当前没有待批准的发片单');
       return;
     }
     setBatchSubmitting(true);
     try {
-      const res = await fetchJson<{ ok: boolean; approved?: number; jobs?: WxChannelsPublishJobRecord[]; error?: string }>(
-        '/api/publishing/channels/jobs/approve-batch',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            job_ids: jobIds,
-            publish_mode: 'publish_now',
-          }),
-        },
-      );
+      const staggerHours = Number(opts?.staggerHours || 0);
+      const res = await fetchJson<{
+        ok: boolean;
+        approved?: number;
+        skipped_duplicates?: Array<{ id: number; platform: string; short_title: string; reason: string }>;
+        stagger_hours?: number;
+        jobs?: WxChannelsPublishJobRecord[];
+        error?: string;
+      }>('/api/publishing/channels/jobs/approve-batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          job_ids: jobIds,
+          publish_mode: 'publish_now',
+          stagger_hours: staggerHours > 0 ? staggerHours : undefined,
+          skip_duplicate_titles: opts?.skipDuplicateTitles ?? staggerHours > 0,
+        }),
+      });
       if (!res.ok) throw new Error(res.error || '批量批准失败');
       recentDispatchUntilRef.current = Date.now() + 20_000;
       setPollingKick((n) => n + 1);
-      message.success(
-        `🚀 ${label}已提交 ${res.approved ?? jobIds.length} 个平台进入后台并行队列（跨平台同时发片），可继续操作其他内容，完成或需确认时自动提醒`,
-      );
+      const dupCount = res.skipped_duplicates?.length || 0;
+      if (staggerHours > 0) {
+        message.success(
+          `🧠 ${label}智能错峰排期已激活：入队 ${res.approved ?? 0} 条（跨游戏穿插 · 单平台间隔 ${staggerHours}h · 自动避开凌晨）${dupCount > 0 ? `，已拦截 ${dupCount} 条同平台重复标题` : ''}`,
+        );
+      } else {
+        message.success(
+          `🚀 ${label}已提交 ${res.approved ?? jobIds.length} 个平台进入后台并行队列（跨平台同时发片），可继续操作其他内容，完成或需确认时自动提醒`,
+        );
+      }
       await loadOverview({ silent: true });
     } catch (err) {
       message.error(err instanceof Error ? err.message : '批量批准失败');
@@ -1839,25 +1857,42 @@ export function PublishingChannelsAutoPanel({ gameKey, onSelectGame, onContentCh
                 ✨ AI 顶级洗稿全部待审
               </Button>
             </Tooltip>
-            <Button
-              size="small"
-              type="primary"
-              icon={<RocketOutlined />}
-              loading={batchSubmitting}
-              disabled={!overview?.runner_online || matrixStats.allPendingJobIds.length === 0}
-              onClick={() => void handleBatchApprove(matrixStats.allPendingJobIds, '全部待审')}
-              style={
-                !overview?.runner_online || matrixStats.allPendingJobIds.length === 0
-                  ? {
-                      background: 'rgba(148, 163, 184, 0.16)',
-                      borderColor: 'rgba(148, 163, 184, 0.3)',
-                      color: '#94a3b8',
-                    }
-                  : undefined
-              }
-            >
-              🚀 一键立即发表全部待审 ({matrixStats.allPendingJobIds.length})
-            </Button>
+            <Tooltip title="顶级发行防判重排期：跨游戏穿插、单平台每隔 4 小时自动释放 1 条、自动跳过凌晨 00:30-08:30 低效时段，并自动拦截同平台近 14 天重复标题">
+              <Button
+                size="small"
+                type="primary"
+                icon={<RocketOutlined />}
+                loading={batchSubmitting}
+                disabled={!overview?.runner_online || matrixStats.allPendingJobIds.length === 0}
+                onClick={() =>
+                  void handleBatchApprove(matrixStats.allPendingJobIds, '全部待审', {
+                    staggerHours: 4,
+                    skipDuplicateTitles: true,
+                  })
+                }
+                style={
+                  !overview?.runner_online || matrixStats.allPendingJobIds.length === 0
+                    ? {
+                        background: 'rgba(148, 163, 184, 0.16)',
+                        borderColor: 'rgba(148, 163, 184, 0.3)',
+                        color: '#94a3b8',
+                      }
+                    : undefined
+                }
+              >
+                🧠 一键智能错峰发全部待审 ({matrixStats.allPendingJobIds.length})
+              </Button>
+            </Tooltip>
+            <Tooltip title="立即把全部待审任务放进并行队列，不做 4h 错峰间隔（适合少量测试）">
+              <Button
+                size="small"
+                loading={batchSubmitting}
+                disabled={!overview?.runner_online || matrixStats.allPendingJobIds.length === 0}
+                onClick={() => void handleBatchApprove(matrixStats.allPendingJobIds, '全部待审')}
+              >
+                ⚡ 立即全发
+              </Button>
+            </Tooltip>
           </Space>
         }
       >

@@ -971,14 +971,27 @@ export async function claimNextWxChannelsJob(
   }
 
   const [candidates] = await pool.query<mysql.RowDataPacket[]>(
-    `SELECT id, platform, account_key FROM wx_channels_publish_jobs
+    `SELECT id, platform, account_key, action, publish_mode, scheduled_at FROM wx_channels_publish_jobs
       WHERE status = 'queued'
       ORDER BY FIELD(action, 'bind_login', 'sync_account', 'publish_video'), created_at ASC
-      LIMIT 24`,
+      LIMIT 100`,
+  );
+
+  const nowMs = Date.now();
+  const readyCandidates = candidates.filter((row) =>
+    isQueuedJobReadyToClaim(
+      {
+        platform: String(row.platform || 'wx_channels'),
+        action: String(row.action || 'publish_video'),
+        publish_mode: String(row.publish_mode || 'publish_now'),
+        scheduled_at: String(row.scheduled_at || ''),
+      },
+      nowMs,
+    ),
   );
 
   const eligible = filterEligibleQueuedJobs(
-    candidates.map((row) => ({
+    readyCandidates.map((row) => ({
       id: Number(row.id),
       platform: String(row.platform || 'wx_channels'),
       account_key: String(row.account_key || ''),
@@ -1146,31 +1159,283 @@ export async function updateWxChannelsJobProgress(
   return updated;
 }
 
+const CST_OFFSET_MS = 8 * 3600_000;
+
+export function formatCstDateTime(epochMs: number): string {
+  const d = new Date(epochMs + CST_OFFSET_MS);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+}
+
+export function parseCstDateTimeMs(raw: string): number | null {
+  const m = String(raw || '')
+    .trim()
+    .match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/);
+  if (!m) return null;
+  const utcMs = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), 0, 0);
+  if (!Number.isFinite(utcMs)) return null;
+  return utcMs - CST_OFFSET_MS;
+}
+
+/**
+ * 顶级发行黄金时段排期计算：
+ * - slotIndex = 0 立即发出；
+ * - slotIndex >= 1 按 staggerHours 递推，若落入凌晨低效窗口 [00:30, 08:30) CST 则自动顺延至当日 09:00 CST。
+ */
+export function computeGoldenHourSlotMs(baseMs: number, slotIndex: number, staggerHours: number): number {
+  if (slotIndex <= 0) return baseMs;
+  const stepMs = Math.max(1, Math.min(24, Number(staggerHours) || 4)) * 3600_000;
+  let cur = baseMs;
+  for (let i = 0; i < slotIndex; i += 1) {
+    cur += stepMs;
+    const cst = new Date(cur + CST_OFFSET_MS);
+    const mins = cst.getUTCHours() * 60 + cst.getUTCMinutes();
+    if (mins >= 30 && mins < 8 * 60 + 30) {
+      const snappedUtc = Date.UTC(cst.getUTCFullYear(), cst.getUTCMonth(), cst.getUTCDate(), 9, 0, 0, 0);
+      cur = snappedUtc - CST_OFFSET_MS;
+    }
+  }
+  return cur;
+}
+
+export function isQueuedJobReadyToClaim(
+  row: { platform: string; action: string; publish_mode: string; scheduled_at: string },
+  nowMs: number = Date.now(),
+): boolean {
+  if (row.action !== 'publish_video') return true;
+  const sched = String(row.scheduled_at || '').trim();
+  if (!sched) return true;
+  // 微信视频号原生支持定时发表，若为 schedule 模式可立即认领交由视频号后台定时；
+  // 其余平台（或显式以 publish_now + scheduled_at 错峰排期的任务）在定时窗口到达前保持 queued 等待。
+  if (row.platform === 'wx_channels' && row.publish_mode === 'schedule') return true;
+  const targetMs = parseCstDateTimeMs(sched);
+  if (targetMs === null) return true;
+  return targetMs <= nowMs;
+}
+
+export interface StaggeredPlanInputJob {
+  id: number;
+  platform: string;
+  game_key: string;
+  short_title: string;
+  publish_mode: WxChannelsPublishMode;
+}
+
+export interface StaggeredPlanAssignment {
+  id: number;
+  platform: string;
+  game_key: string;
+  slotIndex: number;
+  publishMode: WxChannelsPublishMode;
+  scheduledAt: string;
+}
+
+export interface StaggeredPlanResult {
+  assignments: StaggeredPlanAssignment[];
+  skippedDuplicates: Array<{ id: number; platform: string; short_title: string; reason: string }>;
+}
+
+function normalizeTitleKey(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+/**
+ * 纯函数：按平台分组 + 跨游戏轮询穿插 + 黄金时段错峰排期 + 同平台近 14 天重复标题拦截，
+ * 根治抖音/B 站同日连发重复标题导致的冷启压权问题。
+ */
+export function planStaggeredBatchSchedule(
+  jobs: StaggeredPlanInputJob[],
+  opts: {
+    nowMs?: number;
+    staggerHours: number;
+    existingPlatformTitles?: Map<string, Set<string>>;
+    skipDuplicateTitles?: boolean;
+  },
+): StaggeredPlanResult {
+  const nowMs = opts.nowMs ?? Date.now();
+  const staggerHours = Math.max(0, Math.min(24, Number(opts.staggerHours) || 0));
+  const skipDup = opts.skipDuplicateTitles ?? staggerHours > 0;
+  const byPlatform = new Map<string, StaggeredPlanInputJob[]>();
+  for (const job of jobs) {
+    const plat = cleanPlatform(job.platform);
+    const list = byPlatform.get(plat) || [];
+    list.push(job);
+    byPlatform.set(plat, list);
+  }
+
+  const assignments: StaggeredPlanAssignment[] = [];
+  const skippedDuplicates: Array<{ id: number; platform: string; short_title: string; reason: string }> = [];
+
+  for (const [plat, platJobs] of byPlatform.entries()) {
+    const seenTitles = new Set<string>(opts.existingPlatformTitles?.get(plat) || []);
+    const accepted: StaggeredPlanInputJob[] = [];
+    for (const job of platJobs) {
+      const tKey = normalizeTitleKey(job.short_title);
+      if (skipDup && tKey.length >= 6 && seenTitles.has(tKey)) {
+        skippedDuplicates.push({
+          id: job.id,
+          platform: plat,
+          short_title: job.short_title,
+          reason: `该平台近期已存在同名作品「${job.short_title.slice(0, 20)}」，已自动防判重跳过`,
+        });
+        continue;
+      }
+      if (tKey) seenTitles.add(tKey);
+      accepted.push(job);
+    }
+
+    // 跨游戏轮询穿插（避免同平台连续发同一款游戏）
+    const queuesByGame = new Map<string, StaggeredPlanInputJob[]>();
+    for (const job of accepted) {
+      const gk = job.game_key || 'default';
+      const q = queuesByGame.get(gk) || [];
+      q.push(job);
+      queuesByGame.set(gk, q);
+    }
+    const interleaved: StaggeredPlanInputJob[] = [];
+    const gameKeys = Array.from(queuesByGame.keys());
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const gk of gameKeys) {
+        const q = queuesByGame.get(gk);
+        if (q && q.length > 0) {
+          interleaved.push(q.shift()!);
+          progressed = true;
+        }
+      }
+    }
+
+    interleaved.forEach((job, slotIdx) => {
+      if (staggerHours <= 0 || slotIdx === 0) {
+        assignments.push({
+          id: job.id,
+          platform: plat,
+          game_key: job.game_key,
+          slotIndex: slotIdx,
+          publishMode: 'publish_now',
+          scheduledAt: '',
+        });
+      } else {
+        const slotMs = computeGoldenHourSlotMs(nowMs, slotIdx, staggerHours);
+        assignments.push({
+          id: job.id,
+          platform: plat,
+          game_key: job.game_key,
+          slotIndex: slotIdx,
+          publishMode: 'publish_now',
+          scheduledAt: formatCstDateTime(slotMs),
+        });
+      }
+    });
+  }
+
+  return { assignments, skippedDuplicates };
+}
+
 export async function batchApproveWxChannelsJobs(input: {
   jobIds: number[];
   publishMode?: WxChannelsPublishMode;
+  staggerHours?: number;
+  skipDuplicateTitles?: boolean;
   actor?: string;
-}): Promise<{ approved: number; jobs: WxChannelsPublishJobRecord[] }> {
+}): Promise<{
+  approved: number;
+  skipped_duplicates: Array<{ id: number; platform: string; short_title: string; reason: string }>;
+  stagger_hours: number;
+  jobs: WxChannelsPublishJobRecord[];
+}> {
   await ensureWxChannelsTables();
   const ids = Array.from(
     new Set((input.jobIds || []).map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0)),
-  ).slice(0, 30);
-  if (ids.length === 0) return { approved: 0, jobs: [] };
+  ).slice(0, 60);
+  if (ids.length === 0) return { approved: 0, skipped_duplicates: [], stagger_hours: 0, jobs: [] };
 
-  const jobs: WxChannelsPublishJobRecord[] = [];
+  const candidates: WxChannelsPublishJobRecord[] = [];
   for (const id of ids) {
     const existing = await getWxChannelsJob(id);
     if (!existing || existing.action !== 'publish_video') continue;
     if (existing.status !== 'pending_review' && existing.status !== 'failed') continue;
-    const updated = await reviewAndDispatchWxChannelsJob({
-      id,
-      decision: existing.status === 'failed' ? 'retry' : 'approve',
-      publish_mode: input.publishMode || (existing.publish_mode === 'schedule' ? 'schedule' : 'publish_now'),
-      actor: input.actor || '负责人批量批准',
-    });
-    if (updated) jobs.push(updated);
+    candidates.push(existing);
   }
-  return { approved: jobs.length, jobs };
+
+  const staggerHours = Math.max(0, Math.min(24, Number(input.staggerHours || 0)));
+  const skipDup = input.skipDuplicateTitles ?? staggerHours > 0;
+
+  const existingPlatformTitles = new Map<string, Set<string>>();
+  if (skipDup && candidates.length > 0) {
+    const pool = await getMysqlPool();
+    const cutoff = Date.now() - 14 * 86_400_000;
+    const [recentRows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT platform, short_title FROM wx_channels_publish_jobs
+        WHERE action = 'publish_video'
+          AND status IN ('succeeded', 'queued', 'running', 'awaiting_scan')
+          AND updated_at >= ?`,
+      [cutoff],
+    );
+    for (const r of recentRows) {
+      const p = cleanPlatform(String(r.platform || 'wx_channels'));
+      const t = normalizeTitleKey(String(r.short_title || ''));
+      if (!t) continue;
+      const set = existingPlatformTitles.get(p) || new Set<string>();
+      set.add(t);
+      existingPlatformTitles.set(p, set);
+    }
+  }
+
+  const plan = planStaggeredBatchSchedule(
+    candidates.map((c) => ({
+      id: c.id,
+      platform: c.platform,
+      game_key: c.game_key,
+      short_title: c.short_title,
+      publish_mode: c.publish_mode,
+    })),
+    {
+      staggerHours,
+      existingPlatformTitles,
+      skipDuplicateTitles: skipDup,
+    },
+  );
+
+  const byId = new Map(candidates.map((c) => [c.id, c]));
+  const jobs: WxChannelsPublishJobRecord[] = [];
+  const pool = await getMysqlPool();
+
+  for (const item of plan.assignments) {
+    const existing = byId.get(item.id);
+    if (!existing) continue;
+    const targetMode: WxChannelsPublishMode =
+      staggerHours > 0
+        ? item.publishMode
+        : input.publishMode || (existing.publish_mode === 'schedule' ? 'schedule' : 'publish_now');
+    const updated = await reviewAndDispatchWxChannelsJob({
+      id: item.id,
+      decision: existing.status === 'failed' ? 'retry' : 'approve',
+      publish_mode: targetMode,
+      scheduled_at: staggerHours > 0 ? item.scheduledAt : undefined,
+      actor: input.actor || (staggerHours > 0 ? `负责人智能错峰批准(${staggerHours}h)` : '负责人批量批准'),
+    });
+    if (updated) {
+      if (staggerHours > 0 && item.scheduledAt) {
+        await pool.query(
+          `UPDATE wx_channels_publish_jobs SET step_text = ? WHERE id = ? AND status = 'queued'`,
+          [`⏰ 智能错峰排期：将于 ${item.scheduledAt} 自动发片（跨游穿插·防判重）`, item.id],
+        );
+        updated.step_text = `⏰ 智能错峰排期：将于 ${item.scheduledAt} 自动发片（跨游穿插·防判重）`;
+      }
+      jobs.push(updated);
+    }
+  }
+  return {
+    approved: jobs.length,
+    skipped_duplicates: plan.skippedDuplicates,
+    stagger_hours: staggerHours,
+    jobs,
+  };
 }
 
 export class WxChannelsError extends Error {

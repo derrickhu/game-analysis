@@ -210,6 +210,16 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
         url: `${CDN_BASE}/publishing/review/biehuang/v5/biehuang_sgrade_h3_v4.mp4`,
       },
       {
+        id: 'bh_bili_devlog_v6',
+        label: '【B 站横屏 60s 开发实录 v6】听劝连夜重画 32 位武器 + 58K 清屏实机',
+        badge: '16:9 横屏 DevLog',
+        resolution: '1920×1080 · 30fps',
+        duration_hint: '59.5s · 19.5 MB',
+        watermark_free: false,
+        usage_tip: '专供 B 站/长视频 UP 主参考的诚恳独立开发实录结构（含新旧武器重绘对比、58K 高光与评论区投票互动）。',
+        url: `${CDN_BASE}/publishing/review/biehuang/bili_devlog_v6/biehuang_bili_devlog_v6.mp4`,
+      },
+      {
         id: 'bh_ref_h4',
         label: '【S 级样片 v4】Q 萌手办种草 · 32 位水浒好汉实机大招',
         badge: '高评论种草 · 100分',
@@ -221,6 +231,30 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
       },
     ],
     images: [
+      {
+        id: 'bh_xhs_v6_1',
+        label: '小红书 3:4 精排图 1 · 睡前盲盒塔防封面',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/biehuang/xhs_v6/slide_1.jpg`,
+      },
+      {
+        id: 'bh_xhs_v6_2',
+        label: '小红书 3:4 精排图 2 · 95 刮痧 vs 58K 满屏暴击',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/biehuang/xhs_v6/slide_2.jpg`,
+      },
+      {
+        id: 'bh_xhs_v6_3',
+        label: '小红书 3:4 精排图 3 · 通勤 3 分钟单手随时停',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/biehuang/xhs_v6/slide_3.jpg`,
+      },
+      {
+        id: 'bh_xhs_v6_4',
+        label: '小红书 3:4 精排图 4 · 微信搜一搜直达 + 真口令',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/biehuang/xhs_v6/slide_4.jpg`,
+      },
       {
         id: 'bh_img_v01',
         label: '竖版高清封面 · 满屏暴击割草',
@@ -621,7 +655,32 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
         url: `${CDN_BASE}/publishing/review/huahua/v6/huahua_sgrade_h1_v6.mp4`,
       },
     ],
-    images: [],
+    images: [
+      {
+        id: 'hh_xhs_v6_1',
+        label: '小红书 3:4 精排图 1 · 阳光玻璃花房治愈封面',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/huahua/xhs_v6/slide_1.jpg`,
+      },
+      {
+        id: 'hh_xhs_v6_2',
+        label: '小红书 3:4 精排图 2 · 7×9 清爽合成板实机',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/huahua/xhs_v6/slide_2.jpg`,
+      },
+      {
+        id: 'hh_xhs_v6_3',
+        label: '小红书 3:4 精排图 3 · 空木屋变身鲜花玻璃房对比',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/huahua/xhs_v6/slide_3.jpg`,
+      },
+      {
+        id: 'hh_xhs_v6_4',
+        label: '小红书 3:4 精排图 4 · 微信搜一搜免下载秒开指南',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/huahua/xhs_v6/slide_4.jpg`,
+      },
+    ],
     gift_codes: [],
     scripts: [
       {
@@ -673,7 +732,32 @@ const CREATOR_KIT_SEEDS: CreatorKitSeedEntry[] = [
         url: `${CDN_BASE}/publishing/review/jiancai/v6/jiancai_sgrade_h1_v6.mp4`,
       },
     ],
-    images: [],
+    images: [
+      {
+        id: 'jc_xhs_v6_1',
+        label: '小红书 3:4 精排图 1 · 河沿早市狂扫封面',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/jiancai/xhs_v6/slide_1.jpg`,
+      },
+      {
+        id: 'jc_xhs_v6_2',
+        label: '小红书 3:4 精排图 2 · 清空蔬菜摊 + 拆朝天椒盲袋',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/jiancai/xhs_v6/slide_2.jpg`,
+      },
+      {
+        id: 'jc_xhs_v6_3',
+        label: '小红书 3:4 精排图 3 · 回家开炒升级烹饪台循环',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/jiancai/xhs_v6/slide_3.jpg`,
+      },
+      {
+        id: 'jc_xhs_v6_4',
+        label: '小红书 3:4 精排图 4 · 微信搜一搜免下载直接扫',
+        aspect: '1080×1440',
+        url: `${CDN_BASE}/publishing/review/jiancai/xhs_v6/slide_4.jpg`,
+      },
+    ],
     gift_codes: [],
     scripts: [
       {
@@ -1217,6 +1301,46 @@ export function renderPublicCreatorKitHtml(
     </section>
 
     <section class="section">
+      <div class="rules-box" style="border-color:rgba(16,185,129,0.4);background:linear-gradient(135deg,rgba(6,78,59,0.28),rgba(15,23,42,0.85));">
+        <div class="section-head" style="margin-bottom:10px;">
+          <h2 style="margin:0;font-size:17px;">🤝 10 秒自助领单 · 登记高佣白名单（0 押金纯 CPS）</h2>
+          <span class="muted">留个账号昵称与微信/主页号，提交即登记到幸运呱官方合作库，高产达人直通 45%–50% 阶梯分佣</span>
+        </div>
+        <form id="creatorClaimForm" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;align-items:end;">
+          <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#cbd5e1;">
+            <span>主发平台</span>
+            <select name="platform" style="height:36px;border-radius:8px;border:1px solid rgba(148,163,184,0.3);background:#0f172a;color:#f8fafc;padding:0 10px;">
+              <option value="wx_channels">微信视频号（CPS 直挂）</option>
+              <option value="douyin">抖音（发行人计划）</option>
+              <option value="kuaishou">快手创作者</option>
+              <option value="xiaohongshu">小红书创作号</option>
+              <option value="bilibili">B 站 UP 主</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#cbd5e1;">
+            <span>您的账号昵称 *</span>
+            <input name="creator_name" required maxlength="48" placeholder="例如：阿明爱玩小游戏" style="height:36px;border-radius:8px;border:1px solid rgba(148,163,184,0.3);background:#0f172a;color:#f8fafc;padding:0 10px;" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#cbd5e1;">
+            <span>微信号 / 达人主页 ID *</span>
+            <input name="contact_handle" required maxlength="80" placeholder="方便对接高佣任务与新游优先体验" style="height:36px;border-radius:8px;border:1px solid rgba(148,163,184,0.3);background:#0f172a;color:#f8fafc;padding:0 10px;" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#cbd5e1;">
+            <span>当前粉量区间</span>
+            <select name="follower_tier" style="height:36px;border-radius:8px;border:1px solid rgba(148,163,184,0.3);background:#0f172a;color:#f8fafc;padding:0 10px;">
+              <option value="0-1千（新号冷启）">0-1千（新号冷启）</option>
+              <option value="1千-1万（潜力腰尾）" selected>1千-1万（潜力腰尾）</option>
+              <option value="1万-10万（垂直中腰）">1万-10万（垂直中腰）</option>
+              <option value="10万+（头部/机构MCN）">10万+（头部/机构MCN）</option>
+            </select>
+          </label>
+          <button id="claimSubmitBtn" class="btn btn-primary" type="submit" style="height:36px;justify-content:center;">🚀 一键报名领单</button>
+        </form>
+        <div id="claimFeedback" style="margin-top:8px;font-size:13px;color:#6ee7b7;min-height:18px;"></div>
+      </div>
+    </section>
+
+    <section class="section">
       <div class="rules-box">
         <h2 style="margin:0;font-size:16px;">🛡️ 平台挂载与防限流底线</h2>
         <ol>${complianceHtml}</ol>
@@ -1268,6 +1392,55 @@ export function renderPublicCreatorKitHtml(
           });
         }
       });
+
+      var claimForm = document.getElementById('creatorClaimForm');
+      if (claimForm) {
+        claimForm.addEventListener('submit', function (e) {
+          e.preventDefault();
+          var btn = document.getElementById('claimSubmitBtn');
+          var fb = document.getElementById('claimFeedback');
+          var fd = new FormData(claimForm);
+          var body = {
+            game_key: ${JSON.stringify(payload.game_key)},
+            platform: String(fd.get('platform') || 'wx_channels'),
+            creator_name: String(fd.get('creator_name') || '').trim(),
+            contact_handle: String(fd.get('contact_handle') || '').trim(),
+            follower_tier: String(fd.get('follower_tier') || '1千-1万（潜力腰尾）'),
+          };
+          if (!body.creator_name || !body.contact_handle) {
+            fb.style.color = '#fda4af';
+            fb.textContent = '请填写您的账号昵称与微信号/主页 ID';
+            return;
+          }
+          btn.disabled = true;
+          btn.textContent = '提交中…';
+          fetch(${JSON.stringify(`${prefix}/api/public/creator-kit/claim`)}, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          })
+            .then(function (r) { return r.json(); })
+            .then(function (j) {
+              if (j && j.ok) {
+                fb.style.color = '#6ee7b7';
+                fb.textContent = '✅ ' + (j.message || '报名已登记！');
+                showToast('✅ 报名成功！可直接下载上方 30fps 母带开剪');
+                claimForm.reset();
+              } else {
+                fb.style.color = '#fda4af';
+                fb.textContent = '❌ ' + ((j && j.error) || '提交失败，请重试');
+              }
+            })
+            .catch(function () {
+              fb.style.color = '#fda4af';
+              fb.textContent = '❌ 网络异常，请稍后再试';
+            })
+            .finally(function () {
+              btn.disabled = false;
+              btn.textContent = '🚀 一键报名领单';
+            });
+        });
+      }
     })();
   </script>
 </body>
