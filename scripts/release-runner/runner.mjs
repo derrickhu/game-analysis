@@ -19,7 +19,11 @@ import {
   STUDIO_WX_GAMES,
   exactWxVersion,
   findStudioWxGame,
+  getWxHelperStatus,
   keepaliveAllBoundGames,
+  openWxHelperOnboarding,
+  resolveWxHelperWorkspace,
+  stopWxHelperWorkspace,
   submitWechatAuditViaHelper,
   syncAllStudioGamesViaHelper,
   syncWechatStatusViaHelper,
@@ -434,6 +438,7 @@ async function captureOfficialQr(page) {
   } catch {}
 
   const selectors = [
+    'img.login-qr-img',
     'img[src*="scanloginqrcode"]',
     'img[src*="qrcheck"]',
     'img[src*="getqrcode"]',
@@ -466,12 +471,16 @@ async function captureOfficialQr(page) {
       for (let i = 0; i < Math.min(cnt, 8); i++) {
         const el = locs.nth(i);
         if (!(await el.isVisible().catch(() => false))) continue;
+        const imgReady = await el
+          .evaluate((node) => node.tagName !== 'IMG' || (node.complete && node.naturalWidth >= 80))
+          .catch(() => true);
+        if (!imgReady) continue;
         const box = await el.boundingBox().catch(() => null);
         if (!box) continue;
         const ratio = box.width / Math.max(1, box.height);
         if (box.width >= 110 && box.width <= 460 && box.height >= 110 && box.height <= 460 && ratio >= 0.65 && ratio <= 1.55) {
-          // 稍微外扩 14px 保留白边，便于微信/抖音识别
-          const pad = 14;
+          // 稍微外扩 20px 保留白边（安静区），便于微信长按直接识别
+          const pad = 20;
           const clip = {
             x: Math.max(0, Math.floor(box.x - pad)),
             y: Math.max(0, Math.floor(box.y - pad)),
@@ -1254,6 +1263,135 @@ async function ensureWechatLoginForGame(ctx, page, job, savedSession) {
   throw new Error(`扫码登录的微信小游戏账号与目标「${job.display_name}」不一致，请重新点击并在微信里选择「${job.display_name}」`);
 }
 
+/**
+ * 检查腾讯官方小游戏助手（@weadmin/minigame-helper）全局授权态：
+ * - 若 24 小时全局授权仍有效，直接零扫码放行（~1.5s）；
+ * - 若授权已过期，自动在无头浏览器打开官方 onboarding 页面，实时截取官方微信扫码二维码，
+ *   以 awaiting_scan 推送到手机小程序/Web 弹窗供老板直接扫码确认；扫码成功后自动继续提审，
+ *   不再以「未完成」草草失败或要求去 Mac 打开 localhost！
+ */
+async function ensureWxHelperLoggedInWithScan(job) {
+  const resolved = resolveWxHelperWorkspace(job.game_key || job.app_id);
+  if (!resolved) {
+    return { ok: false, failureCode: 'not_found' };
+  }
+
+  let st = await getWxHelperStatus(resolved.gameKey, { autoStart: true, stopAfter: false }).catch(() => null);
+  if (!st?.running) {
+    return { ok: false, failureCode: 'service_unavailable' };
+  }
+  if (st.loggedIn) {
+    if (!st.matchedAppId) {
+      return { ok: false, failureCode: 'mismatch', workspaceDir: resolved.workspaceDir, gameKey: resolved.gameKey };
+    }
+    return { ok: true, scanned: false, workspaceDir: resolved.workspaceDir, gameKey: resolved.gameKey };
+  }
+
+  let onboardingUrl = st.onboardingUrl || '';
+  if (!onboardingUrl) {
+    const opened = await openWxHelperOnboarding(resolved.gameKey).catch(() => null);
+    onboardingUrl = opened?.url || '';
+  }
+  if (!onboardingUrl) {
+    return { ok: false, failureCode: 'service_unavailable', workspaceDir: resolved.workspaceDir, gameKey: resolved.gameKey };
+  }
+
+  await reportProgress(job.id, {
+    status: 'running',
+    step_text: '微信提审授权已过期，正在获取官方确认二维码…',
+  });
+
+  const launchOpts = {
+    headless: true,
+    args: ['--no-proxy-server', '--no-first-run', '--no-default-browser-check'],
+  };
+  if (fs.existsSync(CHROME_PATH)) {
+    launchOpts.executablePath = CHROME_PATH;
+  } else {
+    launchOpts.channel = 'chrome';
+  }
+
+  const browser = await chromium.launch(launchOpts);
+  try {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: 'zh-CN' });
+    const page = await context.newPage();
+    await page.goto(onboardingUrl, { waitUntil: 'domcontentloaded', timeout: 20_000 });
+    await page.waitForTimeout(1500);
+
+    const qrVisible = await page.locator('img.login-qr-img').first().isVisible({ timeout: 3000 }).catch(() => false);
+    if (!qrVisible) {
+      await clickFirstVisible(page, ['button:has-text("登录")', 'text=立即登录', 'text=微信登录'], 3000);
+      await page.waitForTimeout(1500);
+    }
+    await page
+      .waitForFunction(
+        () => {
+          const img = document.querySelector('img.login-qr-img');
+          return Boolean(img && img.complete && img.naturalWidth >= 80);
+        },
+        { timeout: 12_000 },
+      )
+      .catch(() => {});
+
+    const timeoutMs = 240_000;
+    const started = Date.now();
+    let lastQrPush = 0;
+    let lastStatusCheck = 0;
+
+    while (Date.now() - started < timeoutMs) {
+      if (await isJobCancelled(job.id)) {
+        throw new Error('任务已被用户取消，本次未提审');
+      }
+
+      const qrStillOpen = await page.locator('img.login-qr-img').first().isVisible({ timeout: 300 }).catch(() => false);
+      const shouldCheckAuth = !qrStillOpen || Date.now() - lastStatusCheck >= 2500;
+      if (shouldCheckAuth) {
+        lastStatusCheck = Date.now();
+        const cur = await getWxHelperStatus(resolved.gameKey, { autoStart: false, stopAfter: false }).catch(() => null);
+        if (cur?.loggedIn) {
+          if (!cur.matchedAppId) {
+            throw new Error('扫码确认的应用与目标游戏不一致，已拦截未提审');
+          }
+          console.log(`[wx-helper] ✅ 手机扫码授权成功 (${resolved.displayName})，自动继续提交审核`);
+          return { ok: true, scanned: true, workspaceDir: resolved.workspaceDir, gameKey: resolved.gameKey };
+        }
+      }
+
+      if (Date.now() - lastQrPush >= 15_000) {
+        const expired = await page
+          .locator('text=二维码已过期, text=已失效, text=点击刷新, text=重新获取, .login-qr-refresh')
+          .first()
+          .isVisible({ timeout: 400 })
+          .catch(() => false);
+        if (expired) {
+          await clickFirstVisible(page, ['.login-qr-refresh', 'text=点击刷新', 'text=重新获取', 'text=刷新'], 1500);
+          await page.waitForTimeout(1200);
+        } else if (!qrStillOpen) {
+          await clickFirstVisible(page, ['button:has-text("登录")', 'text=微信登录'], 1500);
+          await page.waitForTimeout(1200);
+        }
+        const qrData = await captureOfficialQr(page);
+        await reportProgress(job.id, {
+          status: 'awaiting_scan',
+          step_text: '请扫码确认微信授权，确认后自动继续提审',
+          scan_hint: '长按或保存二维码用微信扫一扫，确认一次后全部游戏约24小时无需重复扫码',
+          qr_image_data_url: qrData,
+        });
+        lastQrPush = Date.now();
+      }
+      await page.waitForTimeout(900);
+    }
+    throw new Error('等待微信扫码确认超时（4分钟），本次未提审，请重新点击发起');
+  } catch (err) {
+    if (resolved.gameKey !== 'petTower') {
+      await stopWxHelperWorkspace(resolved.workspaceDir).catch(() => {});
+    }
+    throw err;
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
 async function executeWechatJob(job) {
   // 0. sync_feedback：纯 HTTP 复用持久化 MP Cookie 极速拉取微信游戏圈帖子/评论 + 微信官方用户反馈
   if (job.action === 'sync_feedback') {
@@ -1327,17 +1465,50 @@ async function executeWechatJob(job) {
     }
   }
 
-  // 提审单通道、单次执行。未知回执也必须终结，不在网页重放。
+  // 提审单通道、单次执行。若 24h 授权过期，实时推送官方二维码到手机端扫码确认后再自动提审；未知回执终结，不在网页重放。
   if (job.action === 'submit_audit') {
+    if (!wxJobTarget(job)) {
+      throw new Error('微信提审目标版本缺失或不一致，未提审');
+    }
     await reportProgress(job.id, {
       status: 'running',
-      step_text: `正在提交「${job.display_name}」v${job.version} 审核…`,
+      step_text: `正在核对「${job.display_name}」v${job.version} 微信提审授权…`,
     });
-    const result = await submitWechatAuditViaHelper(job).catch(() => null);
-    if ((result?.available === false || result?.ok === false) && !result.needs_review) {
-      throw new Error(wxHelperAuditFailureMessage(result));
+    const auth = await ensureWxHelperLoggedInWithScan(job);
+    if (!auth.ok) {
+      if (auth.workspaceDir && auth.gameKey !== 'petTower') {
+        await stopWxHelperWorkspace(auth.workspaceDir).catch(() => {});
+      }
+      throw new Error(wxHelperAuditFailureMessage({ available: false, failureCode: auth.failureCode }));
     }
-    return reportProgress(job.id, wxWriteProgress(job, null, result?.live_snapshot, result));
+    try {
+      await reportProgress(job.id, {
+        status: 'running',
+        step_text: `正在提交「${job.display_name}」v${job.version} 审核…`,
+        qr_image_data_url: null,
+        scan_hint: '',
+      });
+      const result = await submitWechatAuditViaHelper(job).catch(() => null);
+      if ((result?.available === false || result?.ok === false) && !result.needs_review) {
+        throw new Error(wxHelperAuditFailureMessage(result));
+      }
+      const progress = wxWriteProgress(job, null, result?.live_snapshot, result);
+      await reportProgress(job.id, progress);
+      if (auth.scanned) {
+        // 本次扫码已刷新全局 macOS Keychain 授权，后台重启保活锚点以同步恢复全部 16 款游戏
+        const anchorWs = resolveWxHelperWorkspace('petTower')?.workspaceDir;
+        if (anchorWs && anchorWs !== auth.workspaceDir) {
+          stopWxHelperWorkspace(anchorWs)
+            .then(() => keepaliveAllBoundGames())
+            .catch(() => {});
+        }
+      }
+      return progress;
+    } finally {
+      if (auth.workspaceDir && auth.gameKey !== 'petTower') {
+        await stopWxHelperWorkspace(auth.workspaceDir).catch(() => {});
+      }
+    }
   }
 
   const target = wxJobTarget(job);
