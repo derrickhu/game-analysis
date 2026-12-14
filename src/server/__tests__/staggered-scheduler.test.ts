@@ -12,6 +12,7 @@ import {
   planOfflineRecoveryReschedule,
   planStaggeredBatchSchedule,
   resolveEffectiveScheduledAt,
+  resolveMultiPlatformAutoMode,
 } from '../wx-channels-db';
 
 test('M6.1 黄金时段排期器：跳过凌晨 [00:30, 08:30) CST 并精确解析/格式化上海时间', () => {
@@ -281,4 +282,13 @@ test('小红书反 AI 托管保护：启用 platformMinStaggerHours + humanJitte
   const second = plan.assignments[1].scheduledAt;
   assert.ok(second.startsWith('2026-12-15 17:'), `expected >=8h gap (17:xx), got ${second}`);
   assert.ok(!second.endsWith(':00'), `expected human minute jitter (non-:00), got ${second}`);
+});
+
+test('一份母片五端通吃独立适配：小红书自动走安全草稿箱，视频号/抖音/快手/B站不受任何影响继续全自动直发', () => {
+  assert.equal(resolveMultiPlatformAutoMode('xiaohongshu', 'publish_now'), 'draft');
+  assert.equal(resolveMultiPlatformAutoMode('wx_channels', 'publish_now'), 'publish_now');
+  assert.equal(resolveMultiPlatformAutoMode('douyin', 'publish_now'), 'publish_now');
+  assert.equal(resolveMultiPlatformAutoMode('kuaishou', 'publish_now'), 'publish_now');
+  assert.equal(resolveMultiPlatformAutoMode('bilibili', 'publish_now'), 'publish_now');
+  assert.equal(resolveMultiPlatformAutoMode('wx_channels', 'schedule'), 'schedule');
 });

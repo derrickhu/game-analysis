@@ -2751,6 +2751,21 @@ export async function previewStaggeredBatchSchedule(input: {
   });
 }
 
+/**
+ * 多平台协同分发模式独立适配规则（一份母片五端通吃，互不影响）：
+ * - 微信视频号 / 抖音 / 快手 / B 站：保持 100% 全自动无人值守直发（publish_now / schedule）；
+ * - 小红书：独立适配为安全草稿箱模式（draft），由 AI 完成去站外词、上传视频/图文与文案标签填单，
+ *   负责人每天打开小红书 App 3 秒真机点发布，彻底规避「AI托管笔记」风控且完全不影响其他 4 平台自动化！
+ *   （若负责人在小红书单平台抽屉中手动点「直发」，仍尊重单平台人工显式指令。）
+ */
+export function resolveMultiPlatformAutoMode(
+  platform: PublisherPlatform,
+  requestedMode: WxChannelsPublishMode = 'publish_now',
+): WxChannelsPublishMode {
+  if (platform === 'xiaohongshu') return 'draft';
+  return requestedMode;
+}
+
 export async function batchApproveWxChannelsJobs(input: {
   jobIds?: number[];
   scope?: 'selected' | 'all_pending';
@@ -2780,21 +2795,39 @@ export async function batchApproveWxChannelsJobs(input: {
   for (const item of plan.assignments) {
     const existing = byId.get(item.id);
     if (!existing) continue;
-    const targetMode: WxChannelsPublishMode =
+    const baseMode: WxChannelsPublishMode =
       staggerHours > 0
         ? item.publishMode
         : input.publishMode || (existing.publish_mode === 'schedule' ? 'schedule' : 'publish_now');
+    const targetMode = resolveMultiPlatformAutoMode(existing.platform, baseMode);
+    const xhsCleaned =
+      existing.platform === 'xiaohongshu'
+        ? sanitizeXiaohongshuComplianceCopy({
+            short_title: existing.short_title,
+            description: existing.description,
+            tags: existing.tags,
+            pinned_comment: existing.pinned_comment,
+          })
+        : null;
     try {
       const updated = await reviewAndDispatchWxChannelsJob({
         id: item.id,
-        decision: existing.status === 'failed' ? 'retry' : 'approve',
+        decision: existing.platform === 'xiaohongshu' ? 'to_draft' : existing.status === 'failed' ? 'retry' : 'approve',
         publish_mode: targetMode,
-        scheduled_at: staggerHours > 0 ? item.scheduledAt : '',
-        allow_staggered_schedule: staggerHours > 0,
+        scheduled_at: existing.platform === 'xiaohongshu' ? '' : staggerHours > 0 ? item.scheduledAt : '',
+        allow_staggered_schedule: existing.platform !== 'xiaohongshu' && staggerHours > 0,
+        ...(xhsCleaned
+          ? {
+              short_title: xhsCleaned.short_title,
+              description: xhsCleaned.description,
+              tags: xhsCleaned.tags,
+              pinned_comment: xhsCleaned.pinned_comment,
+            }
+          : {}),
         actor: input.actor || (staggerHours > 0 ? `负责人智能错峰批准(${staggerHours}h)` : '负责人批量批准'),
       });
       if (updated) {
-        if (staggerHours > 0 && item.scheduledAt) {
+        if (existing.platform !== 'xiaohongshu' && staggerHours > 0 && item.scheduledAt) {
           await pool.query(
             `UPDATE wx_channels_publish_jobs SET step_text = ? WHERE id = ? AND status = 'queued'`,
             [`⏰ 智能错峰排期：将于 ${item.scheduledAt} 自动发片（跨游穿插·防判重）`, item.id],
@@ -2954,11 +2987,27 @@ export async function publishPieceAcrossAllPlatforms(
     const platJobs = allJobs.filter((j) => j.platform === plat);
     const pieceJobsOnPlat = platJobs.filter(isSamePieceJob);
 
+    // 小红书安全草稿箱防重：若本片已成功上传至小红书草稿箱，一键全平台发时不再重复上传草稿
+    if (plat === 'xiaohongshu') {
+      const existingDraft = pieceJobsOnPlat.find((j) => j.status === 'succeeded' && j.publish_mode === 'draft');
+      if (existingDraft) {
+        skippedPublished.push({
+          platform: plat,
+          platform_label: pLabel,
+          job_id: existingDraft.id,
+          reason: `小红书已存入安全草稿箱 (#${existingDraft.id})，打开小红书 App 即可一键发布`,
+        });
+        continue;
+      }
+    }
+
     // 优先找一条已有的同片任务（按状态优先级；含已存草稿未正式发布的单子）
     const reusable =
       pieceJobsOnPlat.find((j) => j.status === 'pending_review') ||
       pieceJobsOnPlat.find((j) => j.status === 'failed') ||
-      pieceJobsOnPlat.find((j) => j.status === 'succeeded' && j.publish_mode === 'draft') ||
+      (plat !== 'xiaohongshu'
+        ? pieceJobsOnPlat.find((j) => j.status === 'succeeded' && j.publish_mode === 'draft')
+        : undefined) ||
       pieceJobsOnPlat.find((j) => j.status === 'rejected' || j.status === 'cancelled') ||
       null;
 
@@ -3048,11 +3097,18 @@ export async function publishPieceAcrossAllPlatforms(
         reusable?.account_key ||
         defaultAccountKeyForPlatform(plat);
 
+      const targetMode = resolveMultiPlatformAutoMode(plat, 'publish_now');
+
       if (reusable) {
         const updated = await reviewAndDispatchWxChannelsJob({
           id: reusable.id,
-          decision: reusable.status === 'failed' || reusable.status === 'succeeded' ? 'retry' : 'approve',
-          publish_mode: 'publish_now',
+          decision:
+            plat === 'xiaohongshu'
+              ? 'to_draft'
+              : reusable.status === 'failed' || reusable.status === 'succeeded'
+                ? 'retry'
+                : 'approve',
+          publish_mode: targetMode,
           account_key: accountKey,
           actor,
         });
@@ -3084,7 +3140,7 @@ export async function publishPieceAcrossAllPlatforms(
           account_key: accountKey,
           creative_id: creativeId,
           action: 'publish_video',
-          publish_mode: 'publish_now',
+          publish_mode: targetMode,
           video_url: videoUrl,
           cover_url: coverUrl,
           image_urls: imageUrls,
@@ -3092,7 +3148,7 @@ export async function publishPieceAcrossAllPlatforms(
           description: copy.description,
           tags: copy.tags,
           gift_code: copy.gift_code,
-          pinned_comment: copy.pinned_comment,
+          pinned_comment: plat === 'xiaohongshu' ? '' : copy.pinned_comment,
           mount_minigame_name: plat === 'wx_channels' ? displayName : '',
           mount_minigame_appid: plat === 'wx_channels' ? wechatAppId : '',
           require_minigame_mount: false,
