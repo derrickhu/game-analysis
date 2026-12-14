@@ -148,6 +148,14 @@ export const STUDIO_WX_GAMES = [
     networkType: 1,
   },
   {
+    gameKey: 'sanguozc',
+    displayName: '三国占城令',
+    appId: 'wxd2971652f7d2f1ea',
+    originalId: '',
+    engine: 'Unity',
+    networkType: 1,
+  },
+  {
     gameKey: 'train',
     displayName: '无限列车守则',
     appId: 'wx2d10f756ca7074ea',

@@ -145,7 +145,7 @@ const ECPM_TABLE: Record<string, number> = {
   'mohuo.reward': 25,
   'mohuo._default': 15,
 
-  // naiyou（奶油捏捏消）全 IAA 激励视频广告位与 code_5 RewardedAdPlacement 对齐
+  // naiyou（奶油捏捏消）全 IAA 激励视频广告位与历史 RewardedAdPlacement 对齐
   'naiyou.reward.victory_double': 26,
   'naiyou.reward.crisis_revive': 28,
   'naiyou.reward.booster_free': 25,
@@ -154,6 +154,21 @@ const ECPM_TABLE: Record<string, number> = {
   'naiyou.reward.offline_double': 26,
   'naiyou.reward': 25,
   'naiyou._default': 15,
+
+  // sanguozc（三国占城令）全 IAA 激励视频广告位与 code_5 RewardGate 对齐
+  'sanguozc.reward.stratagem_take_all': 30,
+  'sanguozc.reward.stratagem_reroll_gold': 28,
+  'sanguozc.reward.chest_speedup': 26,
+  'sanguozc.reward.chest_double': 28,
+  'sanguozc.reward.victory_double_wood': 27,
+  'sanguozc.reward.defeat_revenge': 28,
+  'sanguozc.reward.battle_speed_daily': 26,
+  'sanguozc.reward.offline_territory_2x': 27,
+  'sanguozc.reward.emergency_airdrop': 28,
+  'sanguozc.reward.shop_refresh': 24,
+  'sanguozc.reward.arena_ticket_refill': 25,
+  'sanguozc.reward': 27,
+  'sanguozc._default': 18,
 
   // dresssort（一裙又一裙）
   'dresssort.reward.energy': 24,

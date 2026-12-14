@@ -248,11 +248,20 @@ export const ALL_GAMES: GameDescriptor[] = [
     gameKey: 'naiyou',
     displayName: '奶油捏捏消',
     wechatAppId: 'wxea7d98de649f5f58',
-    workspaceDir: 'code_5',
     hasAnalyticsSdk: true,
     hasSnapshotIngest: false,
     gameplayPanels: ['level_progress'],
     monetization: { ads: true, iap: false, ecpmProfile: 'naiyou' },
+  },
+  {
+    gameKey: 'sanguozc',
+    displayName: '三国占城令',
+    wechatAppId: 'wxd2971652f7d2f1ea',
+    workspaceDir: 'code_5',
+    hasAnalyticsSdk: true,
+    hasSnapshotIngest: false,
+    gameplayPanels: ['level_progress'],
+    monetization: { ads: true, iap: false, ecpmProfile: 'sanguozc' },
   },
 ];
 

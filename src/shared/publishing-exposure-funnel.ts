@@ -326,6 +326,7 @@ const GAME_NAME_HINTS: Array<{ game_key: string; keywords: string[] }> = [
   { game_key: 'mori', keywords: ['末日囤货狂', '囤货'] },
   { game_key: 'mohuo', keywords: ['刷宝大侠'] },
   { game_key: 'naiyou', keywords: ['奶油捏捏消'] },
+  { game_key: 'sanguozc', keywords: ['三国占城令', '占城令', '六边形占城', '合营占城', '瓷玉沙盘'] },
 ];
 
 const FALLBACK_GAME_NAMES: Record<string, string> = {
@@ -344,6 +345,7 @@ const FALLBACK_GAME_NAMES: Record<string, string> = {
   mori: '末日囤货狂',
   mohuo: '刷宝大侠',
   naiyou: '奶油捏捏消',
+  sanguozc: '三国占城令',
 };
 
 function normKey(s: string): string {

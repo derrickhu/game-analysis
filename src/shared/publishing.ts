@@ -587,7 +587,7 @@ export const STUDIO_GALAXIES: StudioGalaxyMeta[] = [
     shortLabel: '塔防割草群',
     color: '#2563EB',
     audience: '泛男/策略解压、长局高 eCPM',
-    gameKeys: ['biehuang', 'songjiang', 'blackrosa', 'mohuo', 'wujin_wenzhang', 'cunkou'],
+    gameKeys: ['biehuang', 'songjiang', 'blackrosa', 'mohuo', 'wujin_wenzhang', 'cunkou', 'sanguozc'],
   },
   {
     id: 'casual_puzzle',
