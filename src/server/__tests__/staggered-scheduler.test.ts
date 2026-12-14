@@ -5,8 +5,11 @@ import {
   buildStaggeredPreviewSummary,
   computeGoldenHourSlotMs,
   formatCstDateTime,
+  isAuthSessionFailureError,
+  isInCstGoldenHour,
   isQueuedJobReadyToClaim,
   parseCstDateTimeMs,
+  planOfflineRecoveryReschedule,
   planStaggeredBatchSchedule,
   resolveEffectiveScheduledAt,
 } from '../wx-channels-db';
@@ -178,4 +181,83 @@ test('跨批次防撞车：平台近期刚发片或已有未来错峰队列时�
   assert.equal(byId.get(203), '2026-12-14 09:00');
   // B 站距离上次发表已超过 4h（10:00 -> 16:25）-> 第 1 条立即发射
   assert.equal(byId.get(204), 'NOW');
+});
+
+test('断线自愈识别：精准识别扫码超时/登录态失效错误，不误捞业务违规失败单', () => {
+  assert.equal(
+    isAuthSessionFailureError('等待快手创作者扫码超时（10 分钟），请重试 [stage=in_flight_auth_recovery]'),
+    true,
+  );
+  assert.equal(isAuthSessionFailureError('视频号登录态已失效，请重新扫码'), true);
+  assert.equal(isAuthSessionFailureError('Cookie 已过期，未登录'), true);
+  assert.equal(isAuthSessionFailureError('未找到上传控件'), false);
+  assert.equal(isAuthSessionFailureError('标题包含违规词被平台拦截'), false);
+
+  assert.equal(isInCstGoldenHour(parseCstDateTimeMs('2026-12-14 22:45')!), true);
+  assert.equal(isInCstGoldenHour(parseCstDateTimeMs('2026-12-15 02:15')!), false);
+  assert.equal(isInCstGoldenHour(parseCstDateTimeMs('2026-12-15 09:00')!), true);
+});
+
+test('断线续期错峰补发：快手 #113/#112 在 22:45 恢复时首条立即补发、次条避开明日 09:00/13:00 顺延至 17:00', () => {
+  const nowMs = parseCstDateTimeMs('2026-12-14 22:45')!;
+  const existingFuture = [
+    parseCstDateTimeMs('2026-12-15 09:00')!,
+    parseCstDateTimeMs('2026-12-15 13:00')!,
+  ];
+  const plan = planOfflineRecoveryReschedule(
+    [
+      {
+        id: 112,
+        platform: 'kuaishou',
+        game_key: 'blackrosa',
+        short_title: '魔潮大魔王',
+        status: 'failed',
+        scheduled_at: '2026-12-14 21:00',
+        error_message: '等待快手创作者扫码超时（10 分钟）',
+        publish_mode: 'publish_now',
+      },
+      {
+        id: 113,
+        platform: 'kuaishou',
+        game_key: 'blackrosa',
+        short_title: '无尽30波',
+        status: 'failed',
+        scheduled_at: '2026-12-14 17:00',
+        error_message: '等待快手创作者扫码超时（10 分钟）',
+        publish_mode: 'publish_now',
+      },
+    ],
+    { nowMs, existingSlotTimestampsMs: existingFuture, staggerHours: 4 },
+  );
+
+  assert.equal(plan.length, 2);
+  // 原排期更早的 #113 先补发：22:45 在黄金时段且距明日 09:00 > 3.5h，立即发出
+  assert.equal(plan[0].id, 113);
+  assert.equal(plan[0].immediate, true);
+  assert.equal(plan[0].next_scheduled_at, '');
+  // #112 顺延错峰：22:45+4h 落入凌晨窗顺延 09:00（撞 #111）-> 13:00（撞 #179）-> 自动排至 17:00！
+  assert.equal(plan[1].id, 112);
+  assert.equal(plan[1].immediate, false);
+  assert.equal(plan[1].next_scheduled_at, '2026-12-15 17:00');
+});
+
+test('凌晨续期保护 + 多条积压不扎堆：凌晨 02:00 恢复时绝不半夜连发，自动从 09:00 起 4h 错峰顺延', () => {
+  const nowMs = parseCstDateTimeMs('2026-12-15 02:00')!;
+  const plan = planOfflineRecoveryReschedule(
+    [
+      { id: 301, platform: 'wx_channels', game_key: 'biehuang', short_title: 'A', status: 'queued', scheduled_at: '2026-12-14 14:00', error_message: '', publish_mode: 'publish_now' },
+      { id: 302, platform: 'wx_channels', game_key: 'songjiang', short_title: 'B', status: 'queued', scheduled_at: '2026-12-14 18:00', error_message: '', publish_mode: 'publish_now' },
+      { id: 303, platform: 'wx_channels', game_key: 'petTower', short_title: 'C', status: 'failed', scheduled_at: '2026-12-14 22:00', error_message: '登录态失效', publish_mode: 'publish_now' },
+    ],
+    { nowMs, existingSlotTimestampsMs: [], staggerHours: 4 },
+  );
+
+  assert.deepEqual(
+    plan.map((p) => `${p.id}:${p.next_scheduled_at}`),
+    [
+      '301:2026-12-15 09:00',
+      '302:2026-12-15 13:00',
+      '303:2026-12-15 17:00',
+    ],
+  );
 });

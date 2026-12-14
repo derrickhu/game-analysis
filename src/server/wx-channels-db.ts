@@ -462,6 +462,12 @@ export async function upsertWxChannelsAccountSync(
     [accountKey],
   );
   const mapped = mapAccountRow(rows[0]);
+
+  // 登录态在线时自动巡检并捞回：该平台因掉线/扫码超时失败的发片单 + 积压过期排期，按黄金时段 4h 错峰自动补发
+  if (alive === 1) {
+    await recoverOfflinePublishingJobsForPlatform(resolvedPlatform, accountKey).catch(() => {});
+  }
+
   return hydratedPosts.length > 0
     ? { ...mapped, feeds_count: Math.max(mapped.feeds_count, hydratedPosts.length), recent_posts: hydratedPosts }
     : mapped;
@@ -1058,8 +1064,20 @@ export async function claimNextWxChannelsJob(
     occupiedLanes.add(makeSocialLaneKey(String(row.platform || ''), String(row.account_key || '')));
   }
 
+  // 登录态失效车道冻结保护：账号已离线（session_alive = 0）时，自动冻结该平台定时/错峰排期单，
+  // 防止无人值守期间把后续排期一条条认领出来打成扫码超时 failed；扫码续期单（bind_login）照常放行。
+  const offlineLanes = new Set<string>();
+  const [acctRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT platform, account_key, session_alive FROM wx_channels_accounts`,
+  );
+  for (const acc of acctRows) {
+    if (!Number(acc.session_alive)) {
+      offlineLanes.add(makeSocialLaneKey(String(acc.platform || ''), String(acc.account_key || '')));
+    }
+  }
+
   const [candidates] = await pool.query<mysql.RowDataPacket[]>(
-    `SELECT id, platform, account_key, action, publish_mode, scheduled_at FROM wx_channels_publish_jobs
+    `SELECT id, platform, account_key, action, publish_mode, scheduled_at, step_text FROM wx_channels_publish_jobs
       WHERE status = 'queued'
       ORDER BY FIELD(action, 'bind_login', 'sync_account', 'publish_video'),
                CASE WHEN scheduled_at IS NULL OR scheduled_at = '' THEN 0 ELSE 1 END,
@@ -1069,8 +1087,9 @@ export async function claimNextWxChannelsJob(
   );
 
   const nowMs = Date.now();
-  const readyCandidates = candidates.filter((row) =>
-    isQueuedJobReadyToClaim(
+  const frozenIds: number[] = [];
+  const readyCandidates = candidates.filter((row) => {
+    const ready = isQueuedJobReadyToClaim(
       {
         platform: String(row.platform || 'wx_channels'),
         action: String(row.action || 'publish_video'),
@@ -1078,8 +1097,33 @@ export async function claimNextWxChannelsJob(
         scheduled_at: String(row.scheduled_at || ''),
       },
       nowMs,
-    ),
-  );
+    );
+    if (!ready) return false;
+    const isScheduledPublish =
+      String(row.action || 'publish_video') === 'publish_video' &&
+      String(row.scheduled_at || '').trim() !== '';
+    const laneKey = makeSocialLaneKey(String(row.platform || ''), String(row.account_key || ''));
+    if (isScheduledPublish && offlineLanes.has(laneKey)) {
+      if (!String(row.step_text || '').includes('自动冻结')) {
+        frozenIds.push(Number(row.id));
+      }
+      return false;
+    }
+    return true;
+  });
+
+  if (frozenIds.length > 0) {
+    const ph = frozenIds.map(() => '?').join(', ');
+    await pool
+      .query(
+        `UPDATE wx_channels_publish_jobs
+            SET step_text = '⏸️ 登录态已失效，排期已自动冻结保护；扫码续期后将自动错峰补发',
+                updated_at = ?
+          WHERE id IN (${ph}) AND status = 'queued'`,
+        [nowMs, ...frozenIds],
+      )
+      .catch(() => {});
+  }
 
   const eligible = filterEligibleQueuedJobs(
     readyCandidates.map((row) => ({
@@ -1299,6 +1343,26 @@ export async function updateWxChannelsJobProgress(
     await recordPublishedJobReceipt(pool, updated, now).catch(() => {});
     return getWxChannelsJob(input.id);
   }
+  // 若发片单因登录态失效/扫码超时失败，自动将该平台账号标为离线（避免后续定时排期接连撞墙失败），
+  // 仅当账号近期 30 秒内未刚完成新扫码登录时才降级，防止覆盖并发续期结果。
+  if (
+    updated &&
+    updated.action === 'publish_video' &&
+    updated.status === 'failed' &&
+    isAuthSessionFailureError(updated.error_message)
+  ) {
+    await pool
+      .query(
+        `UPDATE wx_channels_accounts
+            SET session_alive = 0,
+                last_error = ?,
+                updated_at = ?
+          WHERE account_key = ?
+            AND (last_alive_at IS NULL OR last_alive_at < ?)`,
+        [cleanStr(updated.error_message, 255), now, updated.account_key, now - 30_000],
+      )
+      .catch(() => {});
+  }
   return updated;
 }
 
@@ -1354,6 +1418,395 @@ export function isQueuedJobReadyToClaim(
   const targetMs = parseCstDateTimeMs(sched);
   if (targetMs === null) return true;
   return targetMs <= nowMs;
+}
+
+/**
+ * 识别因平台登录态过期 / 扫码超时导致的发片失败（区别于视频违规、缺素材等业务错误）。
+ */
+export function isAuthSessionFailureError(errorMessage: string): boolean {
+  const err = String(errorMessage || '').trim();
+  if (!err) return false;
+  return /扫码超时|登录态失效|登录态已失效|登录已失效|重新扫码|未登录|请先扫码|请扫码|in_flight_auth_recovery|会话过期|cookie.*过期|cookie.*失效|session.*expired|auth.*expired|请重新登录/i.test(
+    err,
+  );
+}
+
+/**
+ * 判断时间戳是否处于北京时间黄金可发时段（避开凌晨 00:30–08:30）。
+ */
+export function isInCstGoldenHour(epochMs: number): boolean {
+  const cst = new Date(epochMs + CST_OFFSET_MS);
+  const mins = cst.getUTCHours() * 60 + cst.getUTCMinutes();
+  return !(mins >= 30 && mins < 8 * 60 + 30);
+}
+
+function snapToGoldenHourMs(epochMs: number): number {
+  if (isInCstGoldenHour(epochMs)) return epochMs;
+  const cst = new Date(epochMs + CST_OFFSET_MS);
+  const snappedUtc = Date.UTC(cst.getUTCFullYear(), cst.getUTCMonth(), cst.getUTCDate(), 9, 0, 0, 0);
+  return snappedUtc - CST_OFFSET_MS;
+}
+
+export interface OfflineRecoveryCandidate {
+  id: number;
+  platform: string;
+  game_key: string;
+  short_title: string;
+  status: string;
+  scheduled_at: string;
+  error_message: string;
+  publish_mode: WxChannelsPublishMode;
+}
+
+export interface OfflineRecoveryAssignment {
+  id: number;
+  prev_status: string;
+  prev_scheduled_at: string;
+  next_scheduled_at: string;
+  immediate: boolean;
+  reason: string;
+}
+
+/**
+ * 纯函数：登录态恢复后，把因掉线失败或过期积压的发片任务重新错峰排期：
+ * - 绝不把多条过期任务扎堆瞬间突发连发；
+ * - 严格避开凌晨 00:30–08:30，且与同平台近期刚发/已有未来排期保持 ≥ minGapHours（默认 3.5h）间隔；
+ * - 若当前处于黄金时段且同平台距离最近已发/未来排期均已满足间隔，第 1 条立刻补发，后续每条按 staggerHours 顺延至空闲黄金槽位。
+ */
+export function planOfflineRecoveryReschedule(
+  candidates: OfflineRecoveryCandidate[],
+  opts: {
+    nowMs?: number;
+    existingSlotTimestampsMs?: number[];
+    staggerHours?: number;
+    minGapHours?: number;
+  } = {},
+): OfflineRecoveryAssignment[] {
+  if (!candidates.length) return [];
+  const nowMs = opts.nowMs ?? Date.now();
+  const staggerHours = Math.max(1, Math.min(24, Number(opts.staggerHours) || 4));
+  const minGapMs = Math.max(1, Number(opts.minGapHours ?? 3.5)) * 3600_000;
+
+  const occupiedSlots: number[] = (opts.existingSlotTimestampsMs || [])
+    .filter((ms) => Number.isFinite(ms) && ms > 0)
+    .slice()
+    .sort((a, b) => a - b);
+
+  // 按原排期升序（早过期先补发），同时间按 id 升序
+  const ordered = candidates.slice().sort((a, b) => {
+    const am = parseCstDateTimeMs(a.scheduled_at) ?? 0;
+    const bm = parseCstDateTimeMs(b.scheduled_at) ?? 0;
+    return am - bm || a.id - b.id;
+  });
+
+  const findConflict = (slotMs: number): number | null => {
+    for (const occ of occupiedSlots) {
+      if (Math.abs(slotMs - occ) < minGapMs) return occ;
+    }
+    return null;
+  };
+
+  const assignments: OfflineRecoveryAssignment[] = [];
+  let cursorMs = snapToGoldenHourMs(nowMs);
+
+  for (const job of ordered) {
+    // 若当前在黄金时段，且此刻与所有已占用槽位无冲突，立即补发第 1 条
+    if (isInCstGoldenHour(nowMs) && findConflict(nowMs) === null) {
+      occupiedSlots.push(nowMs);
+      occupiedSlots.sort((a, b) => a - b);
+      cursorMs = computeGoldenHourSlotMs(nowMs, 1, staggerHours);
+      assignments.push({
+        id: job.id,
+        prev_status: job.status,
+        prev_scheduled_at: job.scheduled_at || '',
+        next_scheduled_at: '',
+        immediate: true,
+        reason:
+          job.status === 'failed'
+            ? '登录态已恢复，立即补发掉线失败单'
+            : '登录态已恢复，立即补发积压首条',
+      });
+      continue;
+    }
+
+    // 否则从 cursorMs 开始寻找下一个无冲突的黄金时段空闲槽位
+    let probeMs = snapToGoldenHourMs(Math.max(cursorMs, nowMs));
+    for (let guard = 0; guard < 120; guard += 1) {
+      const conflict = findConflict(probeMs);
+      if (conflict === null) break;
+      probeMs = computeGoldenHourSlotMs(Math.max(probeMs, conflict), 1, staggerHours);
+    }
+
+    occupiedSlots.push(probeMs);
+    occupiedSlots.sort((a, b) => a - b);
+    cursorMs = computeGoldenHourSlotMs(probeMs, 1, staggerHours);
+    const nextSched = formatCstDateTime(probeMs);
+    assignments.push({
+      id: job.id,
+      prev_status: job.status,
+      prev_scheduled_at: job.scheduled_at || '',
+      next_scheduled_at: nextSched,
+      immediate: false,
+      reason:
+        job.status === 'failed'
+          ? `登录态恢复，自动顺延错峰补排至 ${nextSched}`
+          : `过期积压自动错峰顺延至 ${nextSched}`,
+    });
+  }
+
+  return assignments;
+}
+
+export interface RecoverOfflineJobsResult {
+  platform: PublisherPlatform;
+  account_key: string;
+  recovered_failed: number;
+  restaggered_overdue: number;
+  skipped_duplicates: number;
+  items: Array<{
+    id: number;
+    game_key: string;
+    short_title: string;
+    prev_status: string;
+    prev_scheduled_at: string;
+    next_scheduled_at: string;
+    immediate: boolean;
+  }>;
+}
+
+/**
+ * 账号扫码恢复在线后，自动捞回该平台因登录失效/扫码超时失败的片子 + 积压已过期排队片，
+ * 经防重校验后按黄金时段 4h 错峰安全补排，彻底避免漏发与扎堆突发连发。
+ */
+export async function recoverOfflinePublishingJobsForPlatform(
+  platform: PublisherPlatform,
+  accountKey?: string,
+  opts?: { staggerHours?: number; lookbackDays?: number },
+): Promise<RecoverOfflineJobsResult> {
+  await ensureWxChannelsTables();
+  const pool = await getMysqlPool();
+  const plat = cleanPlatform(platform);
+  const accKey = cleanAccountKey(accountKey || defaultAccountKeyForPlatform(plat));
+  const now = Date.now();
+  const staggerHours = Math.max(1, Math.min(24, Number(opts?.staggerHours) || 4));
+  const lookbackMs = Math.max(1, Math.min(14, Number(opts?.lookbackDays) || 7)) * 86_400_000;
+  const failedCutoff = now - lookbackMs;
+
+  const [rawRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM wx_channels_publish_jobs
+      WHERE platform = ?
+        AND account_key = ?
+        AND action = 'publish_video'
+        AND (
+          status = 'queued'
+          OR (status = 'failed' AND updated_at >= ?)
+        )
+      ORDER BY id ASC`,
+    [plat, accKey, failedCutoff],
+  );
+
+  const authFailedJobs: WxChannelsPublishJobRecord[] = [];
+  const overdueQueuedJobs: WxChannelsPublishJobRecord[] = [];
+  const healthyFutureSlotsMs: number[] = [];
+
+  for (const r of rawRows) {
+    const job = mapJobRow(r, { omitLargeImages: true });
+    if (job.status === 'failed') {
+      if (isAuthSessionFailureError(job.error_message)) {
+        authFailedJobs.push(job);
+      }
+      continue;
+    }
+    if (job.status === 'queued') {
+      const schedMs = parseCstDateTimeMs(job.scheduled_at);
+      if (schedMs === null) {
+        // 无定时说明本就是立即发布单，视为当下占用槽位
+        healthyFutureSlotsMs.push(now);
+      } else if (schedMs > now) {
+        healthyFutureSlotsMs.push(schedMs);
+      } else if (schedMs <= now - 10 * 60_000 || String(job.step_text || '').includes('自动冻结')) {
+        overdueQueuedJobs.push(job);
+      } else {
+        // 刚刚到点（10 分钟内）的正常单，不干扰
+        healthyFutureSlotsMs.push(schedMs);
+      }
+    }
+  }
+
+  // 若无登录失败单，且过期积压队列 <= 1 条且未被冻结，无需重排（保持正常秒级认领）
+  const hasFrozenOverdue = overdueQueuedJobs.some((j) => String(j.step_text || '').includes('自动冻结'));
+  const toRecoverRaw: WxChannelsPublishJobRecord[] = [
+    ...authFailedJobs,
+    ...(overdueQueuedJobs.length >= 2 || hasFrozenOverdue || authFailedJobs.length > 0 ? overdueQueuedJobs : []),
+  ];
+
+  if (toRecoverRaw.length === 0) {
+    return {
+      platform: plat,
+      account_key: accKey,
+      recovered_failed: 0,
+      restaggered_overdue: 0,
+      skipped_duplicates: 0,
+      items: [],
+    };
+  }
+
+  // 查询该平台最近一次已正式发表时间，防止刚发完又紧贴补发
+  const [recentSuccessRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT MAX(COALESCE(finished_at, updated_at)) AS latest_ms
+       FROM wx_channels_publish_jobs
+      WHERE platform = ?
+        AND account_key = ?
+        AND action = 'publish_video'
+        AND status = 'succeeded'
+        AND publish_mode <> 'draft'`,
+    [plat, accKey],
+  );
+  const latestSuccessMs = Number(recentSuccessRows[0]?.latest_ms || 0);
+  if (latestSuccessMs > 0) {
+    healthyFutureSlotsMs.push(latestSuccessMs);
+  }
+
+  // 防重闸门：确认待补发片子期间未被手动或其它任务发出，且同批内不重复排期
+  const verifiedCandidates: WxChannelsPublishJobRecord[] = [];
+  const seenPieceKeys = new Set<string>();
+  let skippedDuplicates = 0;
+  for (const job of toRecoverRaw) {
+    const pieceKey = `${resolveCanonicalGameKey(job.game_key)}::${cleanStr(job.creative_id, 128) || normalizeMediaUrlKey(job.video_url || '') || `job_${job.id}`}`;
+    if (seenPieceKeys.has(pieceKey)) {
+      skippedDuplicates += 1;
+      await pool.query(
+        `UPDATE wx_channels_publish_jobs
+            SET status = 'cancelled',
+                step_text = ?,
+                finished_at = ?,
+                updated_at = ?
+          WHERE id = ?`,
+        [cleanStr('🛡️ 补发前防重拦截：同批已有相同片子待补发，自动合并去重', 255), now, now, job.id],
+      );
+      continue;
+    }
+    const guard = await checkServerPublishDuplicateGuard({
+      id: job.id,
+      game_key: job.game_key,
+      platform: plat,
+      creative_id: job.creative_id,
+      video_url: job.video_url,
+      short_title: job.short_title,
+      publish_mode: job.publish_mode,
+    }).catch(() => ({ blocked: false, category: 'none' as const, reason: '' }));
+    if (
+      guard.blocked &&
+      (guard.category === 'already_published' ||
+        guard.category === 'live_feed_exists' ||
+        (guard.category === 'already_active' && guard.existing_job_id !== job.id))
+    ) {
+      skippedDuplicates += 1;
+      await pool.query(
+        `UPDATE wx_channels_publish_jobs
+            SET status = 'cancelled',
+                step_text = ?,
+                finished_at = ?,
+                updated_at = ?
+          WHERE id = ?`,
+        [cleanStr(`🛡️ 补发前防重拦截：${guard.reason}`, 255), now, now, job.id],
+      );
+      continue;
+    }
+    seenPieceKeys.add(pieceKey);
+    verifiedCandidates.push(job);
+  }
+
+  const plan = planOfflineRecoveryReschedule(
+    verifiedCandidates.map((j) => ({
+      id: j.id,
+      platform: j.platform,
+      game_key: j.game_key,
+      short_title: j.short_title,
+      status: j.status,
+      scheduled_at: j.scheduled_at,
+      error_message: j.error_message,
+      publish_mode: j.publish_mode,
+    })),
+    {
+      nowMs: now,
+      existingSlotTimestampsMs: healthyFutureSlotsMs,
+      staggerHours,
+    },
+  );
+
+  const byId = new Map(verifiedCandidates.map((j) => [j.id, j]));
+  let recoveredFailed = 0;
+  let restaggeredOverdue = 0;
+  const items: RecoverOfflineJobsResult['items'] = [];
+
+  for (const a of plan) {
+    const src = byId.get(a.id);
+    if (!src) continue;
+    const stepText = a.immediate
+      ? '🔄 账号续期成功，已自动捞回并立即补发'
+      : `🔄 账号续期成功，已自动错峰补排至 ${a.next_scheduled_at}`;
+    await pool.query(
+      `UPDATE wx_channels_publish_jobs
+          SET status = 'queued',
+              publish_mode = 'publish_now',
+              scheduled_at = ?,
+              error_message = '',
+              scan_hint = '',
+              qr_image_data_url = NULL,
+              finished_at = NULL,
+              step_text = ?,
+              updated_at = ?
+        WHERE id = ?`,
+      [a.next_scheduled_at, stepText, now, a.id],
+    );
+    if (src.status === 'failed') recoveredFailed += 1;
+    else restaggeredOverdue += 1;
+    items.push({
+      id: a.id,
+      game_key: src.game_key,
+      short_title: src.short_title,
+      prev_status: a.prev_status,
+      prev_scheduled_at: a.prev_scheduled_at,
+      next_scheduled_at: a.next_scheduled_at,
+      immediate: a.immediate,
+    });
+  }
+
+  return {
+    platform: plat,
+    account_key: accKey,
+    recovered_failed: recoveredFailed,
+    restaggered_overdue: restaggeredOverdue,
+    skipped_duplicates: skippedDuplicates,
+    items,
+  };
+}
+
+export async function recoverAllOnlinePlatformsOverdueJobs(): Promise<{
+  total_recovered_failed: number;
+  total_restaggered_overdue: number;
+  total_skipped_duplicates: number;
+  platforms: RecoverOfflineJobsResult[];
+}> {
+  await ensureWxChannelsTables();
+  const pool = await getMysqlPool();
+  const [acctRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT platform, account_key FROM wx_channels_accounts WHERE session_alive = 1`,
+  );
+  const results: RecoverOfflineJobsResult[] = [];
+  for (const r of acctRows) {
+    const plat = cleanPlatform(String(r.platform || 'wx_channels'));
+    const accKey = cleanAccountKey(String(r.account_key || ''));
+    const res = await recoverOfflinePublishingJobsForPlatform(plat, accKey);
+    results.push(res);
+  }
+  return {
+    total_recovered_failed: results.reduce((s, x) => s + x.recovered_failed, 0),
+    total_restaggered_overdue: results.reduce((s, x) => s + x.restaggered_overdue, 0),
+    total_skipped_duplicates: results.reduce((s, x) => s + x.skipped_duplicates, 0),
+    platforms: results,
+  };
 }
 
 export interface StaggeredPlanInputJob {

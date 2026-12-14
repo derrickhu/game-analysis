@@ -43,6 +43,7 @@ import {
   getWxChannelsOverview,
   previewStaggeredBatchSchedule,
   publishPieceAcrossAllPlatforms,
+  recoverAllOnlinePlatformsOverdueJobs,
   reviewAndDispatchWxChannelsJob,
   submitWxChannelsVerifyCommand,
   updateWxChannelsJobDraft,
@@ -751,6 +752,19 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
     } catch (error) {
       const status = error instanceof WxChannelsError ? error.statusCode : 400;
       return reply.code(status).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // 账号恢复在线后全平台一键巡检补排（捞回掉线失败单 + 积压过期排期，按 4h 黄金时段自动错峰）
+  app.post('/api/publishing/channels/recover-overdue', async (_request, reply) => {
+    try {
+      const res = await recoverAllOnlinePlatformsOverdueJobs();
+      return { ok: true, ...res };
+    } catch (error) {
+      return reply.code(400).send({
         ok: false,
         error: error instanceof Error ? error.message : String(error),
       });
