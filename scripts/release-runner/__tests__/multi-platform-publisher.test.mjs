@@ -10,6 +10,7 @@ import {
   buildAutoFirstCommentText,
   classifySocialPublishError,
   formatFirstCommentReceipt,
+  resolveXhsPostStatus,
   cleanSocialAccountKey,
   clickFirstVisible,
   computeVerifyModalClip,
@@ -614,6 +615,34 @@ test('M2.2 自动首评文本清洗与回执格式化：草稿跳过、超长截
     ' · 首评待补发(稿件审核中暂不可评)',
   );
   assert.equal(formatFirstCommentReceipt({ ok: false, skipped: true }), '');
+
+  // 小红书默认禁用自动抢首评（防「AI托管笔记：发文/互动」风控），其他平台照常
+  assert.equal(
+    buildAutoFirstCommentText({ platform: 'xiaohongshu', pinned_comment: '欢迎在评论区交流阵容' }, false),
+    '',
+  );
+  assert.equal(
+    buildAutoFirstCommentText({ platform: 'douyin', pinned_comment: '欢迎在评论区交流阵容' }, false),
+    '欢迎在评论区交流阵容',
+  );
+
+  // 小红书 tab_status=3 必须识别为「未通过」并附带 punish_reason，绝不误报「审核中」
+  assert.deepEqual(
+    resolveXhsPostStatus({ tab_status: 3, permission_msg: '', punish_reason: '笔记存在推广其他平台的内容' }),
+    { statusLabel: '未通过', punishSummary: '笔记存在推广其他平台的内容' },
+  );
+  assert.deepEqual(
+    resolveXhsPostStatus({ tab_status: 3, permission_msg: '仅自己可见', punish_reason: 'AI托管笔记' }),
+    { statusLabel: '未通过·仅自己可见', punishSummary: 'AI托管笔记' },
+  );
+  assert.deepEqual(
+    resolveXhsPostStatus({ tab_status: 1, permission_msg: '' }),
+    { statusLabel: '已发布', punishSummary: '' },
+  );
+  assert.deepEqual(
+    resolveXhsPostStatus({ tab_status: 2, permission_msg: '' }),
+    { statusLabel: '审核中', punishSummary: '' },
+  );
 });
 
 test('快手创作者回归防线：禁止误贴重复鉴权块触发 url is not defined，且全链路登录/评论契约安全', () => {

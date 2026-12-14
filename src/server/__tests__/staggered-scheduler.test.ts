@@ -261,3 +261,24 @@ test('凌晨续期保护 + 多条积压不扎堆：凌晨 02:00 恢复时绝不�
     ],
   );
 });
+
+test('小红书反 AI 托管保护：启用 platformMinStaggerHours + humanJitter 时间隔 >=8h 且非 :00 整点', () => {
+  const nowMs = parseCstDateTimeMs('2026-12-15 09:00')!;
+  const plan = planStaggeredBatchSchedule(
+    [
+      { id: 501, platform: 'xiaohongshu', game_key: 'blackrosa', short_title: '测试笔记一二三四五六', publish_mode: 'publish_now' },
+      { id: 502, platform: 'xiaohongshu', game_key: 'petTower', short_title: '测试笔记七八九十十一', publish_mode: 'publish_now' },
+    ],
+    {
+      nowMs,
+      staggerHours: 4,
+      platformMinStaggerHours: { xiaohongshu: 8 },
+      humanJitter: true,
+    },
+  );
+  assert.equal(plan.assignments.length, 2);
+  assert.equal(plan.assignments[0].scheduledAt, '');
+  const second = plan.assignments[1].scheduledAt;
+  assert.ok(second.startsWith('2026-12-15 17:'), `expected >=8h gap (17:xx), got ${second}`);
+  assert.ok(!second.endsWith(':00'), `expected human minute jitter (non-:00), got ${second}`);
+});

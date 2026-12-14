@@ -45,6 +45,7 @@ import {
   publishPieceAcrossAllPlatforms,
   recoverAllOnlinePlatformsOverdueJobs,
   reviewAndDispatchWxChannelsJob,
+  sanitizeXiaohongshuQueueJobs,
   submitWxChannelsVerifyCommand,
   updateWxChannelsJobDraft,
   updateWxChannelsJobProgress,
@@ -762,6 +763,20 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
   app.post('/api/publishing/channels/recover-overdue', async (_request, reply) => {
     try {
       const res = await recoverAllOnlinePlatformsOverdueJobs();
+      return { ok: true, ...res };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // 小红书队列一键合规净化（去微信/搜一搜站外词 + 切换安全草稿箱或 8h 拟人低频排期）
+  app.post('/api/publishing/channels/xhs/sanitize-queue', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as { mode?: 'draft' | 'stagger_safe' };
+      const res = await sanitizeXiaohongshuQueueJobs({ mode: body.mode });
       return { ok: true, ...res };
     } catch (error) {
       return reply.code(400).send({

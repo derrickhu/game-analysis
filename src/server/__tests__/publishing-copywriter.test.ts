@@ -3,8 +3,10 @@ import test from 'node:test';
 
 import {
   COPY_ANGLE_OPTIONS,
+  hasXiaohongshuComplianceRisk,
   lintPublishingCopy,
   PLATFORM_COPY_LIMITS,
+  sanitizeXiaohongshuComplianceCopy,
   type CopyAngle,
 } from '../../shared/publishing-copy-lint';
 import {
@@ -170,4 +172,22 @@ test('P0/P1: 快手口令推断 KS01-KS04 与 10 维实时细分流量来源归�
   assert.equal(classifyGranularTrafficSource({ launchScene: '1049', channelGroup: 'organic_other' }), 'wx_qrcode');
   assert.equal(classifyGranularTrafficSource({ launchScene: '1089', channelGroup: 'organic_other' }), 'revisit_bar');
   assert.equal(classifyGranularTrafficSource({ launchScene: '', channel: 'unknown', channelGroup: 'organic_other' }), 'unknown_missing_scene');
+});
+
+test('小红书零站外引流红线：强拦截微信/搜一搜/小程序/指路，并支持一键合规净化', () => {
+  const riskyDraft = {
+    short_title: '抓大鹅玩累了？来微信捞一锅水果太解压了',
+    description: '最近在微信里试了《别捞水果》，微信免下载秒开。指路在图 4：微信搜一搜《别捞水果》点开直接玩！',
+    tags: ['极度解压', '微信小游戏', '别捞水果'],
+    pinned_comment: '微信直接搜《别捞水果》即点即玩',
+  };
+  const lint = lintPublishingCopy('xiaohongshu', riskyDraft);
+  assert.equal(lint.issues.some((i) => i.category === 'compliance' && i.severity === 'error'), true);
+  assert.equal(hasXiaohongshuComplianceRisk(riskyDraft).risky, true);
+
+  const cleaned = sanitizeXiaohongshuComplianceCopy(riskyDraft);
+  assert.equal(cleaned.changed, true);
+  assert.equal(hasXiaohongshuComplianceRisk(cleaned).risky, false);
+  assert.equal(cleaned.tags.includes('微信小游戏'), false);
+  assert.equal(cleaned.pinned_comment, '');
 });

@@ -19,6 +19,10 @@ import {
   filterEligibleQueuedJobs,
   makeSocialLaneKey,
 } from '../shared/publishing-async-state';
+import {
+  hasXiaohongshuComplianceRisk,
+  sanitizeXiaohongshuComplianceCopy,
+} from '../shared/publishing-copy-lint';
 import { getMysqlPool, isMysqlMode } from './db';
 import { generateTier0PlatformCopy } from './publishing-copywriter';
 import { deletePromoCreative } from './publishing-db';
@@ -747,7 +751,7 @@ export async function listWxChannelsJobs(opts?: {
 
 export interface ReviewWxChannelsJobInput {
   id: number;
-  decision: 'approve' | 'reject' | 'cancel' | 'retry';
+  decision: 'approve' | 'reject' | 'cancel' | 'retry' | 'to_draft';
   publish_mode?: WxChannelsPublishMode;
   scheduled_at?: string;
   short_title?: string;
@@ -918,6 +922,72 @@ export async function reviewAndDispatchWxChannelsJob(
     return getWxChannelsJob(input.id);
   }
 
+  if (input.decision === 'to_draft') {
+    let nextTitle = input.short_title !== undefined ? cleanStr(input.short_title, 64) : existing.short_title;
+    let nextDesc = input.description !== undefined ? String(input.description).trim() : existing.description;
+    let nextTags = Array.isArray(input.tags)
+      ? input.tags.map((t) => String(t).replace(/^#+/, '').trim()).filter(Boolean).slice(0, 12)
+      : existing.tags;
+    let nextPin = input.pinned_comment !== undefined ? String(input.pinned_comment).trim() : existing.pinned_comment;
+    if (existing.platform === 'xiaohongshu') {
+      const cleaned = sanitizeXiaohongshuComplianceCopy({
+        short_title: nextTitle,
+        description: nextDesc,
+        tags: nextTags,
+        pinned_comment: nextPin,
+      });
+      nextTitle = cleaned.short_title;
+      nextDesc = cleaned.description;
+      nextTags = cleaned.tags;
+      nextPin = cleaned.pinned_comment;
+    }
+    const nextSched = input.scheduled_at !== undefined ? cleanStr(input.scheduled_at, 32) : '';
+    await pool.query(
+      `UPDATE wx_channels_publish_jobs
+          SET publish_mode = 'draft',
+              scheduled_at = ?,
+              short_title = ?,
+              description = ?,
+              tags_json = ?,
+              pinned_comment = ?,
+              status = 'queued',
+              runner_id = '',
+              step_text = ?,
+              scan_hint = '',
+              qr_image_data_url = NULL,
+              error_message = '',
+              reviewed_by = ?,
+              review_note = ?,
+              reviewed_at = ?,
+              finished_at = NULL,
+              updated_at = ?
+        WHERE id = ?`,
+      [
+        nextSched,
+        nextTitle,
+        nextDesc,
+        JSON.stringify(nextTags),
+        nextPin,
+        existing.platform === 'xiaohongshu'
+          ? '📝 已去站外词并转为安全草稿箱模式，等待本机执行器上传草稿（上传后在手机 App 3 秒点发布）'
+          : '📝 已转为草稿箱模式，等待本机执行器上传草稿…',
+        actor,
+        note || '转为草稿箱安全模式',
+        now,
+        now,
+        input.id,
+      ],
+    );
+    return getWxChannelsJob(input.id);
+  }
+
+  // 允许对「正在排期等待中的 queued 任务」点「立即发布」（清空 scheduled_at 提前触发）
+  const isExpeditingQueuedJob =
+    existing.status === 'queued' &&
+    Boolean(String(existing.scheduled_at || '').trim()) &&
+    !input.allow_staggered_schedule &&
+    (input.publish_mode === 'publish_now' || existing.publish_mode === 'publish_now');
+
   // approve or retry -> 先过 4 层防重复发布硬闸门，再入队 'queued'
   const forceRepublish = Boolean(input.force_republish);
   const effectiveTitle =
@@ -931,7 +1001,7 @@ export async function reviewAndDispatchWxChannelsJob(
         creative_id: existing.creative_id,
         video_url: existing.video_url,
         short_title: effectiveTitle,
-        status: existing.status,
+        status: isExpeditingQueuedJob ? undefined : existing.status,
         publish_mode: existing.publish_mode,
       },
       { forceRepublish, checkTitleDup: false },
@@ -1143,6 +1213,38 @@ export async function claimNextWxChannelsJob(
     // 终极服务端防重保险丝（Runner 认领前最后一道闸门）：
     // 若同平台 + 同母片（creative_id 或 video_url）已存在其他已正式发布或正在执行的任务，自动拦截取消冗余排队单，绝不下发重复发布！
     const fullRow = await getWxChannelsJob(id, { omitLargeImages: true });
+
+    // 小红书零站外引流硬保险丝：非草稿模式下，若标题/正文/标签/首评仍含「微信/搜一搜/小程序/指路」，
+    // 认领前自动熔断退回 pending_review 拦停，绝不让违规文案发出触发「推广其他平台」处罚！
+    if (fullRow && fullRow.action === 'publish_video' && plat === 'xiaohongshu' && fullRow.publish_mode !== 'draft') {
+      const xhsRisk = hasXiaohongshuComplianceRisk({
+        short_title: fullRow.short_title,
+        description: fullRow.description,
+        tags: fullRow.tags,
+        pinned_comment: fullRow.pinned_comment,
+      });
+      if (xhsRisk.risky) {
+        const hitStr = xhsRisk.matches.slice(0, 3).join('、');
+        await pool
+          .query(
+            `UPDATE wx_channels_publish_jobs
+                SET status = 'pending_review',
+                    step_text = ?,
+                    updated_at = ?
+              WHERE id = ? AND status = 'queued'`,
+            [
+              cleanStr(
+                `🛡️ 小红书合规熔断：含站外引流词（${hitStr}），已自动拦停防违规；可在队列点「去词转草稿」安全上传`,
+                255,
+              ),
+              now,
+              id,
+            ],
+          )
+          .catch(() => {});
+        continue;
+      }
+    }
     if (
       fullRow &&
       fullRow.action === 'publish_video' &&
@@ -1588,7 +1690,9 @@ export async function recoverOfflinePublishingJobsForPlatform(
   const plat = cleanPlatform(platform);
   const accKey = cleanAccountKey(accountKey || defaultAccountKeyForPlatform(plat));
   const now = Date.now();
-  const staggerHours = Math.max(1, Math.min(24, Number(opts?.staggerHours) || 4));
+  const baseStaggerHours = Math.max(1, Math.min(24, Number(opts?.staggerHours) || 4));
+  // 小红书反 AI 托管风控保护：补发间隔至少 8 小时（每日最多 1–2 篇）
+  const staggerHours = plat === 'xiaohongshu' ? Math.max(baseStaggerHours, 8) : baseStaggerHours;
   const lookbackMs = Math.max(1, Math.min(14, Number(opts?.lookbackDays) || 7)) * 86_400_000;
   const failedCutoff = now - lookbackMs;
 
@@ -1806,6 +1910,130 @@ export async function recoverAllOnlinePlatformsOverdueJobs(): Promise<{
     total_restaggered_overdue: results.reduce((s, x) => s + x.restaggered_overdue, 0),
     total_skipped_duplicates: results.reduce((s, x) => s + x.skipped_duplicates, 0),
     platforms: results,
+  };
+}
+
+/**
+ * 一键合规净化小红书排队/待审队列：
+ * 1) 全量清除标题/正文/标签/首评中的「微信/搜一搜/小程序/指路」站外引流词；
+ * 2) mode='draft'：切换为「安全草稿箱模式」（AI 自动上传素材并填好文案，负责人打开小红书 App 3 秒真机点发布，彻底规避「AI托管笔记」风控）；
+ * 3) mode='stagger_safe'：保持自动直发，但自动拉宽至 ≥8h 间隔（每日最多 1–2 篇）+ 拟人随机分钟抖动（消除 :00 整点指纹）。
+ */
+export async function sanitizeXiaohongshuQueueJobs(opts: {
+  mode?: 'draft' | 'stagger_safe';
+} = {}): Promise<{
+  mode: 'draft' | 'stagger_safe';
+  scanned: number;
+  sanitized_copy_count: number;
+  updated_count: number;
+  items: Array<{
+    id: number;
+    game_key: string;
+    short_title: string;
+    publish_mode: WxChannelsPublishMode;
+    scheduled_at: string;
+    copy_cleaned: boolean;
+  }>;
+}> {
+  await ensureWxChannelsTables();
+  const pool = await getMysqlPool();
+  const mode = opts.mode === 'stagger_safe' ? 'stagger_safe' : 'draft';
+  const now = Date.now();
+
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM wx_channels_publish_jobs
+      WHERE platform = 'xiaohongshu'
+        AND action = 'publish_video'
+        AND status IN ('queued', 'pending_review')
+      ORDER BY CASE WHEN scheduled_at IS NULL OR scheduled_at = '' THEN 0 ELSE 1 END, scheduled_at ASC, id ASC`,
+  );
+
+  const jobs = rows.map((r) => mapJobRow(r, { omitLargeImages: true }));
+  let sanitizedCopyCount = 0;
+  let updatedCount = 0;
+  const items: Array<{
+    id: number;
+    game_key: string;
+    short_title: string;
+    publish_mode: WxChannelsPublishMode;
+    scheduled_at: string;
+    copy_cleaned: boolean;
+  }> = [];
+
+  // 计算 stagger_safe 时的 8h + 拟人分钟抖动槽位
+  const staggerMap = new Map<number, string>();
+  if (mode === 'stagger_safe' && jobs.length > 0) {
+    const startBase = snapToGoldenHourMs(now + 60 * 60_000);
+    jobs.forEach((job, idx) => {
+      const baseSlot = computeGoldenHourSlotMs(startBase, idx, 8);
+      const jitterMin = 4 + ((Math.abs(job.id) * 17 + (idx + 1) * 11) % 23);
+      staggerMap.set(job.id, formatCstDateTime(baseSlot + jitterMin * 60_000));
+    });
+  }
+
+  for (let idx = 0; idx < jobs.length; idx += 1) {
+    const job = jobs[idx];
+    const cleaned = sanitizeXiaohongshuComplianceCopy({
+      short_title: job.short_title,
+      description: job.description,
+      tags: job.tags,
+      pinned_comment: job.pinned_comment,
+    });
+    if (cleaned.changed) sanitizedCopyCount += 1;
+
+    const nextMode: WxChannelsPublishMode = mode === 'draft' ? 'draft' : 'publish_now';
+    const nextSched =
+      mode === 'draft'
+        ? idx === 0
+          ? ''
+          : formatCstDateTime(now + idx * 4 * 60_000)
+        : staggerMap.get(job.id) || job.scheduled_at;
+    const nextStep =
+      mode === 'draft'
+        ? '🛡️ 已去除站外词并转为安全草稿箱模式：AI 自动上传至小红书草稿箱，手机 App 3 秒点发布'
+        : `🛡️ 已去除站外词并按低频拟人节奏排期至 ${nextSched}（≥8h 间隔·关闭机器首评）`;
+
+    await pool.query(
+      `UPDATE wx_channels_publish_jobs
+          SET short_title = ?,
+              description = ?,
+              tags_json = ?,
+              pinned_comment = ?,
+              publish_mode = ?,
+              scheduled_at = ?,
+              status = CASE WHEN status = 'pending_review' THEN 'pending_review' ELSE 'queued' END,
+              step_text = ?,
+              updated_at = ?
+        WHERE id = ?`,
+      [
+        cleaned.short_title,
+        cleaned.description,
+        JSON.stringify(cleaned.tags),
+        cleaned.pinned_comment,
+        nextMode,
+        nextSched,
+        cleanStr(nextStep, 255),
+        now,
+        job.id,
+      ],
+    );
+    updatedCount += 1;
+    items.push({
+      id: job.id,
+      game_key: job.game_key,
+      short_title: cleaned.short_title,
+      publish_mode: nextMode,
+      scheduled_at: nextSched,
+      copy_cleaned: cleaned.changed,
+    });
+  }
+
+  return {
+    mode,
+    scanned: jobs.length,
+    sanitized_copy_count: sanitizedCopyCount,
+    updated_count: updatedCount,
+    items,
   };
 }
 
@@ -2095,11 +2323,15 @@ export function planStaggeredBatchSchedule(
     /** 各平台已有最新排期/刚发表的时间戳（epoch ms），用于跨批次连续错峰不撞车、不紧贴刚发作品二次连发 */
     existingPlatformLatestSlotMs?: Map<string, number>;
     skipDuplicateTitles?: boolean;
+    /** 按平台覆盖最小错峰间隔（例如小红书反 AI 托管至少 8h，单日最多 1–2 篇） */
+    platformMinStaggerHours?: Partial<Record<PublisherPlatform, number>>;
+    /** 是否对小红书等高风控平台叠加拟人化分钟随机抖动（+4~26 分钟，消除 09:00/13:00 机械整点指纹） */
+    humanJitter?: boolean;
   },
 ): StaggeredPlanResult {
   const nowMs = opts.nowMs ?? Date.now();
-  const staggerHours = Math.max(0, Math.min(24, Number(opts.staggerHours) || 0));
-  const skipDup = opts.skipDuplicateTitles ?? staggerHours > 0;
+  const baseStaggerHours = Math.max(0, Math.min(24, Number(opts.staggerHours) || 0));
+  const skipDup = opts.skipDuplicateTitles ?? baseStaggerHours > 0;
   const byPlatform = new Map<string, StaggeredPlanInputJob[]>();
   for (const job of jobs) {
     const plat = cleanPlatform(job.platform);
@@ -2112,6 +2344,14 @@ export function planStaggeredBatchSchedule(
   const skippedDuplicates: Array<{ id: number; platform: string; short_title: string; reason: string }> = [];
 
   for (const [plat, platJobs] of byPlatform.entries()) {
+    const minPlatHours = Number(opts.platformMinStaggerHours?.[plat as PublisherPlatform] || 0);
+    const staggerHours = baseStaggerHours > 0 ? Math.max(baseStaggerHours, minPlatHours) : 0;
+    const applyJitter = (slotMs: number, jobId: number, slotIdx: number): number => {
+      if (!opts.humanJitter || plat !== 'xiaohongshu') return slotMs;
+      // 确定性拟人抖动 +4 ~ +26 分钟，避免 09:00:00 / 13:00:00 机器卡点特征
+      const jitterMin = 4 + ((Math.abs(jobId) * 17 + (slotIdx + 1) * 11) % 23);
+      return slotMs + jitterMin * 60_000;
+    };
     const seenTitles = new Set<string>(
       Array.from(opts.existingPlatformTitles?.get(plat) || [])
         .map((t) => normalizeTitleKey(t))
@@ -2174,7 +2414,7 @@ export function planStaggeredBatchSchedule(
         });
       } else if (deferFirstSlot && existingLatestMs) {
         // 该平台近期刚发过片或已有未来错峰队列 -> 自动顺接在最新已有槽位之后，杜绝跨批次撞车与紧贴连发
-        const slotMs = computeGoldenHourSlotMs(existingLatestMs, slotIdx + 1, staggerHours);
+        const slotMs = applyJitter(computeGoldenHourSlotMs(existingLatestMs, slotIdx + 1, staggerHours), job.id, slotIdx);
         assignments.push({
           id: job.id,
           platform: plat,
@@ -2193,7 +2433,7 @@ export function planStaggeredBatchSchedule(
           scheduledAt: '',
         });
       } else {
-        const slotMs = computeGoldenHourSlotMs(nowMs, slotIdx, staggerHours);
+        const slotMs = applyJitter(computeGoldenHourSlotMs(nowMs, slotIdx, staggerHours), job.id, slotIdx);
         assignments.push({
           id: job.id,
           platform: plat,
@@ -2476,6 +2716,8 @@ async function prepareStaggeredBatchPlan(input: {
       staggerHours,
       existingPlatformLatestSlotMs,
       skipDuplicateTitles: false, // 已由上方更严格的 4 层防重器统一把关
+      platformMinStaggerHours: { xiaohongshu: 8 },
+      humanJitter: true,
     },
   );
 

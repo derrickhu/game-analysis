@@ -3,6 +3,7 @@ import {
   COPY_ANGLE_OPTIONS,
   lintPublishingCopy,
   PLATFORM_COPY_LIMITS,
+  sanitizeXiaohongshuComplianceCopy,
   type CopyAngle,
   type CopyLintResult,
 } from '../shared/publishing-copy-lint';
@@ -1079,16 +1080,32 @@ function buildDeterministicFallback(
     : undefined;
   if (curated && (!input.angle || input.angle === 'auto' || input.angle === curated.angle)) {
     const p = curated.byPlatform[plat] || curated.byPlatform.douyin;
-    const short_title = clampTitle(p.short_title, plat);
+    let short_title = clampTitle(p.short_title, plat);
+    let description = p.description;
     const maxTags = PLATFORM_COPY_LIMITS[plat].tagMax;
-    const tags =
+    let tags =
       p.tags.length > maxTags && maxTags >= 2
         ? [...p.tags.slice(0, maxTags - 1), p.tags[p.tags.length - 1]]
         : p.tags.slice(0, maxTags);
-    const pinned_comment = p.pinned_comment(giftCode);
+    let pinned_comment = p.pinned_comment(giftCode);
+    // 小红书零站外引流红线：自动去除任何微信/搜一搜/小程序词，只保留纯社区玩法交流与游戏内口令
+    if (plat === 'xiaohongshu') {
+      const sanitized = sanitizeXiaohongshuComplianceCopy({
+        short_title,
+        description,
+        tags,
+        pinned_comment,
+      });
+      short_title = clampTitle(sanitized.short_title, plat);
+      description = sanitized.description;
+      tags = sanitized.tags.slice(0, maxTags);
+      pinned_comment = giftCode
+        ? `游戏里左上角头像 → 口令兑换输【${giftCode}】有开局补给，欢迎在评论区聊聊你最顺手的阵容～`
+        : `《${name}》你们最高打到第几关了？欢迎评论区交流打法！`;
+    }
     const lint = lintPublishingCopy(plat, {
       short_title,
-      description: p.description,
+      description,
       tags,
       pinned_comment,
     });
@@ -1098,7 +1115,7 @@ function buildDeterministicFallback(
       platform: plat,
       angle: curated.angle,
       short_title,
-      description: p.description,
+      description,
       tags,
       gift_code: giftCode,
       pinned_comment,
@@ -1476,20 +1493,39 @@ function buildDeterministicFallback(
   };
 
   const chosen = templates[resolvedAngle][plat];
-  const short_title = clampTitle(chosen.title, plat);
-  const pinned_comment = giftCode
+  let short_title = clampTitle(chosen.title, plat);
+  let description = chosen.body;
+  let tags = chosen.tags;
+  let pinned_comment = giftCode
     ? plat === 'wx_channels'
       ? `点左下角直接开局，进游戏左上角头像 → 口令兑换输【${giftCode}】领开局招募令与补给。`
-      : `微信搜《${name}》即点即玩，左上角头像 → 口令兑换输【${giftCode}】领开局补给。`
+      : plat === 'xiaohongshu'
+        ? `游戏里左上角头像 → 口令兑换输【${giftCode}】有开局补给，欢迎在评论区聊聊你最顺手的阵容～`
+        : `微信搜《${name}》即点即玩，左上角头像 → 口令兑换输【${giftCode}】领开局补给。`
     : plat === 'wx_channels'
       ? `点左下角直接开一局《${name}》，评论区聊聊你最高打到第几关！`
-      : `评论区问游戏名的：微信直接搜《${name}》即点即玩，欢迎晒战绩！`;
+      : plat === 'xiaohongshu'
+        ? `《${name}》你们最高推到第几关了？欢迎在评论区聊聊最顺手的打法！`
+        : `评论区问游戏名的：微信直接搜《${name}》即点即玩，欢迎晒战绩！`;
+
+  if (plat === 'xiaohongshu') {
+    const sanitized = sanitizeXiaohongshuComplianceCopy({
+      short_title,
+      description,
+      tags,
+      pinned_comment,
+    });
+    short_title = clampTitle(sanitized.short_title, plat);
+    description = sanitized.description;
+    tags = sanitized.tags;
+    if (sanitized.pinned_comment) pinned_comment = sanitized.pinned_comment;
+  }
 
   const angleMeta = COPY_ANGLE_OPTIONS.find((a) => a.value === resolvedAngle);
   const lint = lintPublishingCopy(plat, {
     short_title,
-    description: chosen.body,
-    tags: chosen.tags,
+    description,
+    tags,
     pinned_comment,
   });
 
@@ -1499,11 +1535,11 @@ function buildDeterministicFallback(
     platform: plat,
     angle: resolvedAngle,
     short_title,
-    description: chosen.body,
-    tags: chosen.tags,
+    description,
+    tags,
     gift_code: giftCode,
     pinned_comment,
-    rationale: `按「${angleMeta?.shortLabel || resolvedAngle} × ${PUBLISHER_PLATFORM_META[plat].shortLabel}原生算法」生成：去广告感、无AI自曝、口令轻收置顶首评`,
+    rationale: `按「${angleMeta?.shortLabel || resolvedAngle} × ${PUBLISHER_PLATFORM_META[plat].shortLabel}原生算法」生成：去广告感、无AI自曝、合规零站外引流`,
     lint,
   };
 }
@@ -1540,10 +1576,11 @@ const PLATFORM_STYLE_BRIEF: Record<PublisherPlatform, string> = {
 
   xiaohongshu: `目标平台：【小红书】
 - 核心受众：看重真实生活切片、审美细节、搭子安利，极度反感官方硬广与“新宠/挖到宝/神器/求试玩”。
+- ⚠️ 绝对合规红线（违反必限流/未通过）：标题、正文、标签、评论区**一律严禁出现「微信 / 微信小游戏 / 搜一搜 / 小程序 / 指路在图 / 站外跳转 / VX」等任何站外引流词**！只自然聊游戏玩法体验和《游戏名》，绝不引导跳去微信！
 - 标题：严格 10-20 个字，有真实生活场景感或审美惊叹（如“地铁坐过两站…”“谁把水浒好汉做成手办了”）。
-- 正文：90-175 字，第一人称真实体感细节，分 3 个短自然段（用 \\n\\n 留白），最多 1-2 个克制 emoji，文末抛 1 个真实互动问题 + 一句极轻的「ps. 暗号放评论区置顶了。」；严禁在正文写口令兑换路径和奖励明细！
-- 置顶首评：亲切自然——「微信搜《游戏名》即点即玩，左上角头像 → 口令兑换输【口令】领开局补给」。
-- 标签：4-6 个真实小红书搜索词（严禁 #AI做游戏 #独立游戏开发）。`,
+- 正文：90-175 字，第一人称真实体感细节，分 3 个短自然段（用 \\n\\n 留白），最多 1-2 个克制 emoji，文末抛 1 个真实互动问题；严禁在正文写口令兑换路径和站外引导！
+- 置顶首评：仅做社区内自然玩法探讨（严禁提微信/搜一搜）；若指定了口令，仅轻提「游戏里左上角头像 → 口令兑换输【口令】领开局补给」。
+- 标签：4-6 个真实小红书搜索词（严禁 #微信小游戏 #AI做游戏 #独立游戏开发）。`,
 
   bilibili: `目标平台：【B站】
 - 核心受众：年轻玩家与硬核/整活受众，极度反感营销号、“AI做的”和“小团队连夜听劝卖惨”，最吃反套路整活、机制实测与真诚探讨。

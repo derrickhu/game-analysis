@@ -168,6 +168,94 @@ const UNIVERSAL_RULES: RuleDef[] = [
   },
 ];
 
+export const XHS_EXTERNAL_REDIRECT_RE =
+  /微信(?:小游戏|小程序|搜一搜|直接搜|搜|免下载|秒开|里|消息)?|搜一搜|微信小程序|小程序|指路在图\s*\d*|加微|微信号|\bvx\b|v信|站外跳转/i;
+
+export function hasXiaohongshuComplianceRisk(draft: {
+  short_title?: string;
+  description?: string;
+  tags?: string[];
+  pinned_comment?: string;
+}): { risky: boolean; matches: string[] } {
+  const joined = [
+    String(draft.short_title || ''),
+    String(draft.description || ''),
+    Array.isArray(draft.tags) ? draft.tags.join(' ') : '',
+    String(draft.pinned_comment || ''),
+  ].join('\n');
+  const matches = Array.from(
+    new Set(
+      (joined.match(new RegExp(XHS_EXTERNAL_REDIRECT_RE.source, 'gi')) || []).map((s) => s.trim()).filter(Boolean),
+    ),
+  );
+  return { risky: matches.length > 0, matches };
+}
+
+/**
+ * 清洗小红书历史/待发文案中的站外引流词（微信/搜一搜/小程序/指路在图等），
+ * 保留真实玩法体验与游戏名，防止触发小红书「推广其他平台」未通过处罚。
+ */
+export function sanitizeXiaohongshuComplianceCopy(draft: {
+  short_title?: string;
+  description?: string;
+  tags?: string[];
+  pinned_comment?: string;
+}): {
+  short_title: string;
+  description: string;
+  tags: string[];
+  pinned_comment: string;
+  changed: boolean;
+} {
+  const origTitle = String(draft.short_title || '').trim();
+  const origDesc = String(draft.description || '').trim();
+  const origTags = Array.isArray(draft.tags) ? draft.tags.map((t) => String(t).trim()).filter(Boolean) : [];
+  const origPin = String(draft.pinned_comment || '').trim();
+
+  const cleanTitle = origTitle
+    .replace(/来微信/g, '顺手')
+    .replace(/微信(?:搜一搜|直接搜|搜|小游戏|小程序|免下载|秒开|里)?/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  const cleanDesc = origDesc
+    .replace(/指路在图\s*\d*[^。\n！!]*[。\n！!]?/g, '')
+    .replace(/最近(?:沉迷)?在微信里(?:试了|捞|玩)/g, '最近顺手试了')
+    .replace(/在微信里/g, '最近')
+    .replace(/来微信消息/g, '来消息')
+    .replace(/微信免下载秒开[，,]?/g, '打开就能玩，')
+    .replace(/微信(?:搜一搜|直接搜|搜)\s*《([^》]+)》[^。\n！!]*[。\n！!]?/g, '《$1》直接开局就行。')
+    .replace(/微信(?:小游戏|小程序|搜一搜|直接搜|免下载|秒开)/gi, '轻度小游戏')
+    .replace(/微信/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  const cleanTags = Array.from(
+    new Set(
+      origTags
+        .map((t) => (/微信|小程序|搜一搜/i.test(t) ? '休闲小游戏' : t))
+        .filter(Boolean),
+    ),
+  );
+
+  // 小红书默认关闭机器自动首评（防「AI托管笔记：发文/互动」风控），同步清空含站外引流的首评
+  const cleanPin = XHS_EXTERNAL_REDIRECT_RE.test(origPin) ? '' : origPin;
+
+  const changed =
+    cleanTitle !== origTitle ||
+    cleanDesc !== origDesc ||
+    cleanPin !== origPin ||
+    cleanTags.join('|') !== origTags.join('|');
+
+  return {
+    short_title: cleanTitle || origTitle,
+    description: cleanDesc || origDesc,
+    tags: cleanTags,
+    pinned_comment: cleanPin,
+    changed,
+  };
+}
+
 export function lintPublishingCopy(
   platform: PublisherPlatform,
   draft: {
@@ -229,6 +317,21 @@ export function lintPublishingCopy(
       reason: `当前平台是 ${platform}，文案中出现小红书专属称呼，发生跨平台串台！`,
     });
     penalty += 30;
+  }
+
+  // 4.5 小红书专属零站外引流红线（实证：标题/正文/标签/首评出现微信/搜一搜/小程序/指路必触发「推广其他平台」限流与审核未通过）
+  if (platform === 'xiaohongshu') {
+    const xhsMatch = allText.match(XHS_EXTERNAL_REDIRECT_RE);
+    if (xhsMatch) {
+      issues.push({
+        category: 'compliance',
+        severity: 'error',
+        match: xhsMatch[0],
+        reason:
+          '小红书严禁标题/正文/标签/评论区出现「微信/搜一搜/小程序/指路」等站外引流词，必触发「推广其他平台」限流与审核未通过！请只聊游戏玩法与游戏名，不提外部平台',
+      });
+      penalty += 40;
+    }
   }
 
   // 5. 平台字数红线检查

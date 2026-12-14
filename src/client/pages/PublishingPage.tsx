@@ -64,6 +64,7 @@ import type { PublishingPillarKey } from '../../shared/publishing-executive-summ
 import { GameIcon } from '../components/GameIcon';
 import { PublishingAcquisitionPanel, type AcquisitionSubTab } from '../components/PublishingAcquisitionPanel';
 import { PublishingChannelsAutoPanel } from '../components/PublishingChannelsAutoPanel';
+import { PublishingQueuePanel } from '../components/PublishingQueuePanel';
 import { PublishingCpsPanel } from '../components/PublishingCpsPanel';
 import { PublishingCreativeReviewPanel } from '../components/PublishingCreativeReviewPanel';
 import { PublishingExecutiveHero } from '../components/PublishingExecutiveHero';
@@ -123,7 +124,7 @@ type DatePresetKey = 'today' | 'yesterday' | '48h' | '7d' | '14d' | '30d';
 export function PublishingPage() {
   const [pillar, setPillar] = useState<PublishingPillarKey>('overview');
   const [acquisitionSubTab, setAcquisitionSubTab] = useState<AcquisitionSubTab>('ua_readiness');
-  const [contentSubTab, setContentSubTab] = useState<'dispatch' | 'assets' | 'posts'>('dispatch');
+  const [contentSubTab, setContentSubTab] = useState<'dispatch' | 'queue' | 'assets' | 'posts'>('dispatch');
   const [singleTab, setSingleTab] = useState<'overview_ledger' | 'content_pipe' | 'cps_matrix'>('overview_ledger');
   const [renewPlatform, setRenewPlatform] = useState<PublisherPlatform | null>(null);
   const [gameKey, setGameKey] = useState<string>(() => {
@@ -279,7 +280,7 @@ export function PublishingPage() {
         setAcquisitionSubTab(opts.subTab as AcquisitionSubTab);
       }
       if (target === 'content' && opts?.subTab) {
-        setContentSubTab(opts.subTab as 'dispatch' | 'assets' | 'posts');
+        setContentSubTab(opts.subTab as 'dispatch' | 'queue' | 'assets' | 'posts');
       }
       setPillar(target);
     },
@@ -1076,18 +1077,21 @@ export function PublishingPage() {
                   (j) => j.action === 'publish_video' && j.status === 'pending_review',
                 ).length;
                 const queuedCnt = channelsOverview.jobs.filter(
-                  (j) => j.action === 'publish_video' && (j.status === 'queued' || j.status === 'running'),
+                  (j) => j.action === 'publish_video' && (j.status === 'queued' || j.status === 'running' || j.status === 'awaiting_scan'),
+                ).length;
+                const failedCnt = channelsOverview.jobs.filter(
+                  (j) => j.action === 'publish_video' && j.status === 'failed',
                 ).length;
                 return (
                   <Tag
-                    color="processing"
+                    color={failedCnt > 0 ? 'error' : 'processing'}
                     style={{ margin: 0, cursor: 'pointer', fontSize: 11 }}
                     onClick={() => {
-                      setContentSubTab('dispatch');
+                      setContentSubTab('queue');
                       setPillar('content');
                     }}
                   >
-                    📦 待审 {pendingCnt} · 错峰排期中 {queuedCnt}
+                    📋 发布队列：排期中 {queuedCnt}{failedCnt > 0 ? ` · 失败 ${failedCnt}` : ''} · 待审 {pendingCnt}
                   </Tag>
                 );
               })()}
@@ -1178,9 +1182,19 @@ export function PublishingPage() {
               <Col>
                 <Segmented
                   value={contentSubTab}
-                  onChange={(v) => setContentSubTab(v as 'dispatch' | 'assets' | 'posts')}
+                  onChange={(v) => setContentSubTab(v as 'dispatch' | 'queue' | 'assets' | 'posts')}
                   options={[
                     { label: '🎬 内容传播工作台', value: 'dispatch' },
+                    {
+                      label: `📋 发布队列 (${
+                        (channelsOverview?.jobs || []).filter(
+                          (j) =>
+                            j.action === 'publish_video' &&
+                            ['queued', 'running', 'awaiting_scan', 'failed'].includes(j.status),
+                        ).length
+                      })`,
+                      value: 'queue',
+                    },
                     { label: `🧬 素材审阅与创意基因 (${creatives.length})`, value: 'assets' },
                     {
                       label: `📺 作品播放 ↔ 搜一搜对照 (${portfolio?.realtime_pulse?.recent_posts_48h?.length ?? 0})`,
@@ -1206,6 +1220,16 @@ export function PublishingPage() {
               }}
               initialRenewPlatform={renewPlatform}
               onHandledRenewPlatform={() => setRenewPlatform(null)}
+              onOpenQueue={() => setContentSubTab('queue')}
+            />
+          )}
+
+          {contentSubTab === 'queue' && (
+            <PublishingQueuePanel
+              onRenewPlatform={handleQuickRenewPlatform}
+              onQueueChanged={() => {
+                void loadGlobalChannelsStatus();
+              }}
             />
           )}
 
@@ -1495,7 +1519,15 @@ export function PublishingPage() {
                   label: `🎬 内容管线与素材 (${previewableCreativeCount})`,
                   children: (
                     <Space direction="vertical" size={16} style={{ width: '100%' }}>
-                      <PublishingChannelsAutoPanel gameKey={gameKey} onSelectGame={setGameKey} onContentChanged={loadAll} />
+                      <PublishingChannelsAutoPanel
+                        gameKey={gameKey}
+                        onSelectGame={setGameKey}
+                        onContentChanged={loadAll}
+                        onOpenQueue={() => {
+                          setContentSubTab('queue');
+                          setPillar('content');
+                        }}
+                      />
                       <Card size="small" title={`高清素材审阅 (${previewableCreativeCount})`}>
                         <PublishingCreativeReviewPanel gameKey={gameKey} creatives={creatives} onUpdated={loadAll} />
                       </Card>

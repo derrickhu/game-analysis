@@ -1189,14 +1189,13 @@ async function scrapePlatformAccountStats(platform, page) {
       for (const n of rawNotes.slice(0, 120)) {
         const vt = Number(n.visible_time || 0);
         const parsedTime = vt > 0 ? (vt > 1e12 ? vt : vt * 1000) : Date.parse(String(n.time || '').replace(' ', 'T')) || 0;
-        const permMsg = String(n.permission_msg || '').trim();
-        const statusLabel = permMsg || (Number(n.tab_status) === 1 ? '已发布' : '审核中');
+        const resolved = resolveXhsPostStatus(n);
         posts.push({
           feed_id: String(n.id || ''),
           title: String(n.display_title || '').trim(),
-          description: '',
+          description: resolved.punishSummary,
           create_time: Number.isFinite(parsedTime) ? parsedTime : 0,
-          status_label: statusLabel,
+          status_label: resolved.statusLabel,
           play_count: Number(n.view_count || 0),
           like_count: Number(n.likes || 0),
           comment_count: Number(n.comments_count || 0),
@@ -4188,14 +4187,13 @@ export async function runSocialPublishJob(browser, job, helpers) {
                 const vt = Number(n.visible_time || 0);
                 const parsedTime =
                   vt > 0 ? (vt > 1e12 ? vt : vt * 1000) : Date.parse(String(n.time || '').replace(' ', 'T')) || 0;
-                const permMsg = String(n.permission_msg || '').trim();
-                const statusLabel = permMsg || (Number(n.tab_status) === 1 ? '已发布' : '审核中');
+                const resolved = resolveXhsPostStatus(n);
                 return {
                   feed_id: String(n.id || ''),
                   title: String(n.display_title || '').trim(),
-                  description: '',
+                  description: resolved.punishSummary,
                   create_time: Number.isFinite(parsedTime) ? parsedTime : 0,
-                  status_label: statusLabel,
+                  status_label: resolved.statusLabel,
                   play_count: Number(n.view_count || 0),
                   like_count: Number(n.likes || 0),
                   comment_count: Number(n.comments_count || 0),
@@ -4817,10 +4815,45 @@ export async function runSocialPublishJob(browser, job, helpers) {
 }
 
 /**
- * M2.2 规范化自动首评文本（草稿模式或空文案直接跳过，超长安全截断至 240 字）。
+ * 精准映射小红书 `/api/galaxy/v2/creator/note/user/posted` 的真实状态：
+ * - tab_status = 1 -> 已发布
+ * - tab_status = 2 -> 审核中
+ * - tab_status = 3 -> 未通过（违规/限流/自嗨，附带官方 punish_reason 摘要，绝不误报为「审核中」！）
+ */
+export function resolveXhsPostStatus(note) {
+  const tabSt = Number(note?.tab_status);
+  const permMsg = String(note?.permission_msg || '').trim();
+  const punishRaw = String(note?.punish_reason || '').replace(/\s+/g, ' ').trim();
+  if (tabSt === 3 || Boolean(note?.process_id && punishRaw)) {
+    const statusLabel = permMsg && permMsg !== '未通过' ? `未通过·${permMsg}` : '未通过';
+    return {
+      statusLabel,
+      punishSummary: punishRaw.slice(0, 180),
+    };
+  }
+  if (tabSt === 1) {
+    return {
+      statusLabel: permMsg || '已发布',
+      punishSummary: '',
+    };
+  }
+  return {
+    statusLabel: permMsg || '审核中',
+    punishSummary: '',
+  };
+}
+
+/**
+ * M2.2 规范化自动首评文本（草稿模式、空文案、或小红书默认防「AI托管互动」风控直接跳过，超长安全截断至 240 字）。
  */
 export function buildAutoFirstCommentText(job, isDraft = false) {
   if (isDraft) return '';
+  if (
+    String(job?.platform || '').trim().toLowerCase() === 'xiaohongshu' &&
+    process.env.XHS_ALLOW_AUTO_COMMENT !== 'true'
+  ) {
+    return '';
+  }
   const raw = String(job?.pinned_comment || '').replace(/\r\n/g, '\n').trim();
   if (!raw) return '';
   return raw.length > 240 ? `${raw.slice(0, 237)}...` : raw;

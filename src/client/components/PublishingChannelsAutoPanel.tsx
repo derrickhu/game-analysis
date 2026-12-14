@@ -224,6 +224,8 @@ interface Props {
   /** 从全局状态栏点击「立即续期」跳转进来时，自动展开账号区并拉起该平台扫码续期 */
   initialRenewPlatform?: PublisherPlatform | null;
   onHandledRenewPlatform?: () => void;
+  /** 快捷跳转至五平台实时「发布队列」总控视图 */
+  onOpenQueue?: () => void;
 }
 
 /**
@@ -344,6 +346,7 @@ export function PublishingChannelsAutoPanel({
   onContentChanged,
   initialRenewPlatform,
   onHandledRenewPlatform,
+  onOpenQueue,
 }: Props) {
   const [notifyApi, notifyContextHolder] = notification.useNotification();
   const [overview, setOverview] = useState<WxChannelsOverviewResponse | null>(null);
@@ -1763,6 +1766,22 @@ export function PublishingChannelsAutoPanel({
             </Col>
             <Col xs={24} lg={7} style={{ textAlign: 'right' }}>
               <Space wrap>
+                {onOpenQueue && (() => {
+                  const allPubJobs = (overview?.jobs || []).filter((j) => j.action === 'publish_video');
+                  const qCnt = allPubJobs.filter((j) => ['queued', 'running', 'awaiting_scan'].includes(j.status)).length;
+                  const fCnt = allPubJobs.filter((j) => j.status === 'failed').length;
+                  return (
+                    <Button
+                      size="small"
+                      type={fCnt > 0 ? 'primary' : 'default'}
+                      danger={fCnt > 0}
+                      icon={<ClockCircleOutlined />}
+                      onClick={onOpenQueue}
+                    >
+                      发布队列 ({qCnt}{fCnt > 0 ? ` · 失败${fCnt}` : ''})
+                    </Button>
+                  );
+                })()}
                 <Button
                   size="small"
                   onClick={() => setAccountsExpanded((v) => !v)}
