@@ -10,7 +10,9 @@ import {
   parseWechatMpCodeDataJson,
   parseWechatMpVersionText,
   normalizeChromeUserAgent,
+  pickAliveMpAnchorSession,
   pickWechatDevSubmitCard,
+  probeWechatMpViaAnchorSwitch,
   summarizeWxCookieTtl,
 } from '../wx-mp-session.mjs';
 
@@ -373,4 +375,132 @@ test('mergeSetCookiesIntoStorageState updates existing cookies and appends new o
   assert.equal(sid.value, 'new_sid');
   assert.equal(sid.expires, Math.floor(now / 1000) + 345600);
   assert.equal(dt.value, 'new_ticket');
+});
+
+test('pickAliveMpAnchorSession selects preferred alive anchor and skips excluded/expired games', () => {
+  const cookies = [{ name: 'slave_sid', value: 'ok', domain: 'mp.weixin.qq.com', path: '/', expires: -1 }];
+  const sessions = [
+    { gameKey: 'petTower', alive: false, token: 't1', storageState: { cookies } },
+    { gameKey: 'hotpot', alive: true, token: 't2', storageState: { cookies }, lastAliveAt: 200 },
+    { gameKey: 'cunkou', alive: true, token: 't3', storageState: { cookies }, lastAliveAt: 100 },
+  ];
+  assert.equal(pickAliveMpAnchorSession('petTower', sessions)?.gameKey, 'cunkou');
+  assert.equal(pickAliveMpAnchorSession('cunkou', sessions)?.gameKey, 'hotpot');
+  assert.equal(pickAliveMpAnchorSession('petTower', [sessions[0]]), null);
+});
+
+test('probeWechatMpViaAnchorSwitch switches to target, parses audit_approved, and always restores anchor session', async () => {
+  const calls = [];
+  const savedAnchor = {
+    gameKey: 'cunkou',
+    alive: true,
+    token: 'tok_cunkou_0',
+    userAgent: 'Mozilla/5.0 Chrome/131.0.0.0',
+    storageState: { cookies: [{ name: 'slave_sid', value: 'sid0', domain: 'mp.weixin.qq.com', path: '/', expires: -1 }] },
+  };
+  let persisted = null;
+
+  const mockFetch = async (url, opts) => {
+    calls.push({ url, method: opts?.method || 'GET', body: opts?.body || '' });
+    if (url.includes('/wxamp/cgi/switchAccount') && String(opts?.body).includes('wx53b03390106eff65')) {
+      return {
+        status: 200,
+        headers: { getSetCookie: () => ['slave_sid=sid_pt; Path=/; Domain=mp.weixin.qq.com'] },
+        json: async () => ({ ret: 0, token: 'tok_pt_1' }),
+      };
+    }
+    if (url.includes('/wxamp/cgi/route') && url.includes('token=tok_pt_1')) {
+      return {
+        status: 200,
+        headers: { getSetCookie: () => [] },
+        json: async () => ({
+          ret: 0,
+          user_nick_name: '灵宠消消塔',
+          code_data: JSON.stringify({
+            online_info: { basic_info: { version: '2.40.10' } },
+            experience_info: { basic_info: { version: '2.40.12', status: 3, audit_status: 2, fail_reason: '' } },
+            develop_info: { info_list: [{ basic_info: { version: '2.40.17' }, is_exper: true }] },
+          }),
+        }),
+      };
+    }
+    if (url.includes('/wxamp/cgi/switchAccount') && String(opts?.body).includes('wx4afec790790030e8')) {
+      return {
+        status: 200,
+        headers: { getSetCookie: () => ['slave_sid=sid_ck_2; Path=/; Domain=mp.weixin.qq.com'] },
+        json: async () => ({ ret: 0, token: 'tok_cunkou_2' }),
+      };
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+
+  const res = await probeWechatMpViaAnchorSwitch('petTower', '灵宠消消塔', {
+    fetchImpl: mockFetch,
+    listSessions: () => [savedAnchor],
+    loadSession: (k) => (k === 'cunkou' ? savedAnchor : null),
+    saveSession: (k, patch) => {
+      persisted = { k, patch };
+    },
+    markExpired: () => {},
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.alive, true);
+  assert.equal(res.mode, 'anchor_http');
+  assert.equal(res.anchorGameKey, 'cunkou');
+  assert.equal(res.snapshot.audit_version, '2.40.12');
+  assert.equal(res.snapshot.audit_status_label, '过审待发外网');
+  assert.equal(calls.length, 3);
+  assert.equal(persisted?.k, 'cunkou');
+  assert.equal(persisted?.patch?.token, 'tok_cunkou_2');
+  assert.equal(
+    persisted?.patch?.storageState?.cookies?.find((c) => c.name === 'slave_sid')?.value,
+    'sid_ck_2',
+  );
+});
+
+test('probeWechatMpViaAnchorSwitch rejects cross-account mismatch (Fail-Closed) and still restores anchor', async () => {
+  let restored = false;
+  const savedAnchor = {
+    gameKey: 'cunkou',
+    alive: true,
+    token: 'tok0',
+    storageState: { cookies: [{ name: 'slave_sid', value: 's0', domain: 'mp.weixin.qq.com', path: '/', expires: -1 }] },
+  };
+  const mockFetch = async (url, opts) => {
+    if (url.includes('/wxamp/cgi/switchAccount') && String(opts?.body).includes('wx53b03390106eff65')) {
+      return { status: 200, headers: { getSetCookie: () => [] }, json: async () => ({ ret: 0, token: 'tok1' }) };
+    }
+    if (url.includes('/wxamp/cgi/route')) {
+      return {
+        status: 200,
+        headers: { getSetCookie: () => [] },
+        json: async () => ({
+          ret: 0,
+          user_nick_name: '营救宋江', // wrong game!
+          code_data: JSON.stringify({
+            online_info: { basic_info: { version: '1.3.9' } },
+            experience_info: { basic_info: { version: '1.3.11', status: 3, fail_reason: '' } },
+          }),
+        }),
+      };
+    }
+    if (url.includes('/wxamp/cgi/switchAccount') && String(opts?.body).includes('wx4afec790790030e8')) {
+      restored = true;
+      return { status: 200, headers: { getSetCookie: () => [] }, json: async () => ({ ret: 0, token: 'tok2' }) };
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+
+  const res = await probeWechatMpViaAnchorSwitch('petTower', '灵宠消消塔', {
+    fetchImpl: mockFetch,
+    listSessions: () => [savedAnchor],
+    loadSession: () => savedAnchor,
+    saveSession: () => {},
+    markExpired: () => {},
+  });
+
+  assert.equal(res.ok, false);
+  assert.match(res.reason, /账号不匹配/);
+  assert.equal(restored, true);
 });

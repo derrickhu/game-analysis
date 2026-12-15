@@ -905,6 +905,296 @@ export async function probeWechatMpSessionHttp(gameKey, expectedDisplayName = ''
   }
 }
 
+const MP_ANCHOR_PREFERRED_ORDER = ['cunkou', 'songjiang', 'biehuang', 'hotpot', 'petTower'];
+
+/**
+ * 从本地已保存的 MP 会话中挑选一个存活且带 originalId 的锚点游戏，
+ * 用于通过官方 `switchAccount` 跨全工作室 16 款同主体小游戏零扫码读取真实三态与审核进度。
+ */
+export function pickAliveMpAnchorSession(excludeGameKey = '', savedSessions = listSavedMpSessions()) {
+  const candidates = (Array.isArray(savedSessions) ? savedSessions : []).filter((s) => {
+    if (!s || s.alive === false || !s.token || !s.storageState?.cookies?.length) return false;
+    if (excludeGameKey && s.gameKey === excludeGameKey) return false;
+    const desc = findStudioWxGame(s.gameKey);
+    return Boolean(desc?.originalId && desc?.appId);
+  });
+  if (candidates.length === 0) return null;
+  for (const key of MP_ANCHOR_PREFERRED_ORDER) {
+    const hit = candidates.find((s) => s.gameKey === key);
+    if (hit) return hit;
+  }
+  return [...candidates].sort((a, b) => Number(b.lastAliveAt || 0) - Number(a.lastAliveAt || 0))[0];
+}
+
+function buildWxCookieHeader(storageState) {
+  return (Array.isArray(storageState?.cookies) ? storageState.cookies : [])
+    .filter((c) => c && /weixin\.qq\.com$/i.test(String(c.domain || '')))
+    .map((c) => `${c.name}=${c.value}`)
+    .join('; ');
+}
+
+/**
+ * 复用任意 1 个存活的同主体微信 MP 锚点会话，通过 `/wxamp/cgi/switchAccount` 切换至目标游戏，
+ * 零扫码读取目标游戏真实线上/审核/草稿三态，并在 finally 中严格切回原锚点游戏并持久化最新 Cookie/Token。
+ *
+ * 合规与防串号守卫：
+ *   - 仅执行只读查询（getcodepage），绝不触发任何写操作；
+ *   - 严格校验返回 `account_name` 归属目标游戏，串号即 Fail-Closed；
+ *   - 上层调用须串行加锁（与 wx-cps / wx-feedback 共享互斥锁），杜绝并发切号冲突。
+ */
+export async function probeWechatMpViaAnchorSwitch(
+  gameKey,
+  expectedDisplayName = '',
+  {
+    browserGetter = null,
+    fetchImpl = fetch,
+    loadSession = loadMpSession,
+    saveSession = saveMpSession,
+    markExpired = markMpSessionExpired,
+    listSessions = listSavedMpSessions,
+  } = {},
+) {
+  const targetDesc = findStudioWxGame(gameKey);
+  if (!targetDesc?.originalId || !targetDesc?.appId) {
+    return { ok: false, alive: false, mode: 'anchor_http', reason: `游戏 ${gameKey} 未配置微信原始 ID，无法通过共享锚点查审` };
+  }
+
+  const triedAnchors = new Set();
+  while (true) {
+    const remaining = (listSessions() || []).filter((s) => s && !triedAnchors.has(s.gameKey));
+    const anchorMeta = pickAliveMpAnchorSession(gameKey, remaining);
+    if (!anchorMeta) {
+      return { ok: false, alive: false, mode: 'anchor_http', reason: '本地无可用的存活微信 MP 共享锚点会话' };
+    }
+    triedAnchors.add(anchorMeta.gameKey);
+
+    const anchor = loadSession(anchorMeta.gameKey);
+    const anchorDesc = findStudioWxGame(anchorMeta.gameKey);
+    if (!anchor?.token || !anchor?.storageState?.cookies?.length || !anchorDesc?.originalId) {
+      continue;
+    }
+
+    const ua = normalizeChromeUserAgent(anchor.userAgent);
+    let workingState = {
+      ...(anchor.storageState || {}),
+      cookies: (anchor.storageState.cookies || []).map((c) => ({ ...c })),
+    };
+    let mpToken = String(anchor.token);
+    let switchedAway = false;
+    let anchorExpired = false;
+    let totalSetCookies = 0;
+
+    const mergeResp = (res) => {
+      const sc = typeof res?.headers?.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+      if (sc.length > 0) {
+        const merged = mergeSetCookiesIntoStorageState(workingState, sc);
+        workingState = merged.storageState;
+        totalSetCookies += merged.updatedCount;
+      }
+    };
+
+    const switchTo = async (username, appid) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 14_000);
+      try {
+        const res = await fetchImpl(
+          `https://mp.weixin.qq.com/wxamp/cgi/switchAccount?token=${encodeURIComponent(mpToken)}&lang=zh_CN`,
+          {
+            method: 'POST',
+            headers: {
+              Cookie: buildWxCookieHeader(workingState),
+              Referer: 'https://mp.weixin.qq.com/',
+              'Content-Type': 'application/x-www-form-urlencoded',
+              'User-Agent': ua,
+            },
+            body: `username=${encodeURIComponent(username)}&appid=${encodeURIComponent(appid)}`,
+            redirect: 'manual',
+            signal: controller.signal,
+          },
+        );
+        mergeResp(res);
+        if (res.status === 301 || res.status === 302 || res.status === 401 || res.status === 403) {
+          return { ok: false, expired: true, reason: `switchAccount 返回 HTTP ${res.status}` };
+        }
+        const j = await res.json().catch(() => null);
+        const ret = Number(j?.ret ?? j?.base_resp?.ret ?? -1);
+        if (ret === 200003 || ret === 200040) {
+          return { ok: false, expired: true, reason: `微信 MP 锚点登录态已过期 (ret=${ret})` };
+        }
+        if (ret === 0 && j?.token) {
+          mpToken = String(j.token);
+          return { ok: true };
+        }
+        return { ok: false, expired: false, reason: `switchAccount 失败 (ret=${ret})` };
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    let tryNextAnchor = false;
+    try {
+      const sw = await switchTo(targetDesc.originalId, targetDesc.appId);
+      if (!sw.ok) {
+        if (sw.expired) {
+          anchorExpired = true;
+          markExpired(anchorMeta.gameKey, sw.reason);
+          tryNextAnchor = true;
+          continue;
+        }
+        return { ok: false, alive: false, mode: 'anchor_http', anchorGameKey: anchorMeta.gameKey, reason: sw.reason };
+      }
+      switchedAway = true;
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 14_000);
+      let apiRes;
+      let apiJson = null;
+      try {
+        apiRes = await fetchImpl(buildWechatCodeDataApiUrl(mpToken), {
+          method: 'GET',
+          headers: {
+            Cookie: buildWxCookieHeader(workingState),
+            'User-Agent': ua,
+            Referer: buildWechatVersionPageUrl(mpToken),
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+        mergeResp(apiRes);
+        apiJson = await apiRes.json().catch(() => null);
+      } finally {
+        clearTimeout(timer);
+      }
+
+      const parsed = parseWechatMpCodeDataJson(apiJson);
+      if (parsed.expired) {
+        anchorExpired = true;
+        markExpired(anchorMeta.gameKey, parsed.reason);
+        tryNextAnchor = true;
+        continue;
+      }
+
+      if (parsed.needsHeadless && typeof browserGetter === 'function') {
+        const browser = await browserGetter();
+        const ctx = await browser.newContext({
+          storageState: workingState,
+          userAgent: ua,
+          viewport: { width: 1360, height: 900 },
+          locale: 'zh-CN',
+        });
+        try {
+          const page = await ctx.newPage();
+          await page.goto(buildWechatVersionPageUrl(mpToken), { waitUntil: 'domcontentloaded', timeout: 25_000 });
+          await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => {});
+          await waitForWechatVersionPageReady(page, 12_000);
+          const auth = await isMpSessionLoggedIn(page);
+          if (!auth.ok) {
+            if (auth.definiteExpired) {
+              anchorExpired = true;
+              markExpired(anchorMeta.gameKey, auth.reason);
+              tryNextAnchor = true;
+              continue;
+            }
+            return { ok: false, alive: false, transient: true, mode: 'anchor_headless', anchorGameKey: anchorMeta.gameKey, reason: auth.reason };
+          }
+          if (auth.token) mpToken = auth.token;
+          const detected = await detectLoggedInWxGame(page);
+          if (detected.matched && detected.matched.gameKey !== gameKey) {
+            return {
+              ok: false,
+              alive: false,
+              mode: 'anchor_headless',
+              anchorGameKey: anchorMeta.gameKey,
+              reason: `共享锚点切换后账号不匹配：期望 ${expectedDisplayName || targetDesc.displayName}，实得 ${detected.matched.displayName}`,
+            };
+          }
+          const snapshot = await scrapeWechatMpVersionPage(page);
+          const freshState = await ctx.storageState().catch(() => null);
+          if (freshState?.cookies?.length) workingState = freshState;
+          if (!snapshot?.session_alive) {
+            return { ok: false, alive: false, transient: true, mode: 'anchor_headless', anchorGameKey: anchorMeta.gameKey, reason: '无头页未能读取版本快照' };
+          }
+          return {
+            ok: true,
+            alive: true,
+            mode: 'anchor_headless',
+            anchorGameKey: anchorMeta.gameKey,
+            token: mpToken,
+            setCookieCount: totalSetCookies,
+            cookieTtl: summarizeWxCookieTtl(workingState),
+            snapshot,
+          };
+        } finally {
+          await ctx.close().catch(() => {});
+        }
+      }
+
+      if (!parsed.ok || !parsed.snapshot) {
+        return {
+          ok: false,
+          alive: false,
+          transient: !parsed.expired,
+          mode: 'anchor_http',
+          anchorGameKey: anchorMeta.gameKey,
+          reason: parsed.reason || '共享锚点查询版本态失败',
+        };
+      }
+
+      const snapshot = parsed.snapshot;
+      if (snapshot.account_name) {
+        const matched = STUDIO_WX_GAMES.find((g) => g.displayName === snapshot.account_name);
+        if (matched && matched.gameKey !== gameKey) {
+          return {
+            ok: false,
+            alive: false,
+            mode: 'anchor_http',
+            anchorGameKey: anchorMeta.gameKey,
+            reason: `共享锚点切换后账号不匹配：期望 ${expectedDisplayName || targetDesc.displayName}，实得 ${matched.displayName}`,
+          };
+        }
+      }
+
+      return {
+        ok: true,
+        alive: true,
+        mode: 'anchor_http',
+        anchorGameKey: anchorMeta.gameKey,
+        token: mpToken,
+        setCookieCount: totalSetCookies,
+        cookieTtl: summarizeWxCookieTtl(workingState),
+        snapshot,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        alive: false,
+        transient: true,
+        mode: 'anchor_http',
+        anchorGameKey: anchorMeta.gameKey,
+        reason: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      if (switchedAway && !anchorExpired) {
+        await switchTo(anchorDesc.originalId, anchorDesc.appId).catch(() => {});
+      }
+      if (!anchorExpired && !tryNextAnchor) {
+        const cookieTtl = summarizeWxCookieTtl(workingState);
+        saveSession(anchorMeta.gameKey, {
+          token: mpToken,
+          userAgent: ua,
+          storageState: workingState,
+          alive: true,
+          consecutiveAuthFails: 0,
+          lastAliveAt: Date.now(),
+          cookieTtlSummary: cookieTtl.summary,
+          lastError: '',
+        });
+      }
+    }
+  }
+}
+
 /**
  * 使用指定游戏已保存的独立 MP Cookie 在无头浏览器中刷新一次会话 & 抓取真实三态。
  * 返回：

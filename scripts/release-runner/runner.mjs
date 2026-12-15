@@ -45,9 +45,11 @@ import {
   markMpSessionExpired,
   normalizeChromeUserAgent,
   parseWechatMpCodeDataJson,
+  pickAliveMpAnchorSession,
   probeWechatMpFilingHeadless,
   probeWechatMpSessionHeadless,
   probeWechatMpSessionHttp,
+  probeWechatMpViaAnchorSwitch,
   saveMpSession,
   scrapeWechatMpVersionPage,
   summarizeWxCookieTtl,
@@ -180,16 +182,42 @@ function getReportedBusyJobId() {
 
 /**
  * 优先使用纯后台轻量 HTTP JSON 接口探测并保活 MP 会话（~300ms、0 无头浏览器）；
- * 仅在遇到审核中/灰度等需页面精确渲染的审核态时自动无缝回退无头浏览器（Fail-Closed）。
+ * 遇到审核中/灰度等需页面精确渲染的审核态时自动无缝回退无头浏览器（Fail-Closed）；
+ * 若目标游戏自身独立 MP 会话缺失或已过期，自动借用本机任意 1 个存活的同主体 MP 锚点通过 `switchAccount` 零扫码读取真实审核与三态，
+ * 全程串行加锁（withGamempLock），杜绝与 CPS / 游戏圈采集并发切号互踢。
  */
 async function probeWechatMpSessionSmart(gameKey, expectedDisplayName = '') {
-  const httpRes = await probeWechatMpSessionHttp(gameKey, expectedDisplayName);
-  if (httpRes.ok || !httpRes.needsHeadless) {
-    return httpRes;
-  }
-  console.log(`[wx-mp-http] ${expectedDisplayName || gameKey} ${httpRes.reason} -> 自动回退无头页面核验`);
-  const browser = await ensureHeadlessBrowser();
-  return probeWechatMpSessionHeadless(browser, gameKey, expectedDisplayName);
+  return withGamempLock(async () => {
+    const saved = loadMpSession(gameKey);
+    if (saved?.token && saved?.storageState?.cookies?.length && saved.alive !== false) {
+      const httpRes = await probeWechatMpSessionHttp(gameKey, expectedDisplayName);
+      if (httpRes.ok) {
+        return httpRes;
+      }
+      if (httpRes.needsHeadless) {
+        console.log(`[wx-mp-http] ${expectedDisplayName || gameKey} ${httpRes.reason} -> 自动回退无头页面核验`);
+        const browser = await ensureHeadlessBrowser();
+        const hdRes = await probeWechatMpSessionHeadless(browser, gameKey, expectedDisplayName);
+        if (hdRes.ok) return hdRes;
+        if (hdRes.transient) return hdRes;
+      } else if (httpRes.transient) {
+        return httpRes;
+      }
+    }
+
+    // 目标游戏自身 MP 会话不存在或已过期时，自动借用本机存活的同主体锚点会话零扫码跨游查审
+    if (pickAliveMpAnchorSession(gameKey)) {
+      const anchorRes = await probeWechatMpViaAnchorSwitch(gameKey, expectedDisplayName, {
+        browserGetter: ensureHeadlessBrowser,
+      });
+      if (anchorRes.ok) {
+        return anchorRes;
+      }
+      return anchorRes;
+    }
+
+    return { ok: false, alive: false, mode: 'http', reason: saved?.lastError || '本地暂无存活的微信 MP 会话' };
+  });
 }
 
 async function resetHeadlessBrowser() {
@@ -1437,44 +1465,49 @@ async function executeWechatJob(job) {
     return;
   }
 
-  // 普通刷新只用已有 MP 快照或助手；仅显式绑定任务允许进入交互登录。
+  // 普通刷新优先用已有 MP 会话或共享锚点零扫码直查真实审核三态；仅显式绑定任务允许进入交互扫码登录。
   if (job.action === 'sync_status') {
     const forceMpLogin = job.options?.force_mp_login === true;
     await reportProgress(job.id, {
       status: 'running',
       step_text: forceMpLogin
         ? `正在接入「${job.display_name}」微信 MP 实时盯审会话…`
-        : `正在刷新「${job.display_name}」微信最新版本状态…`,
+        : `正在刷新「${job.display_name}」微信审核与版本状态…`,
     });
-    const saved = loadMpSession(job.game_key);
-    if (saved?.token && saved?.storageState?.cookies?.length) {
-      const probed = await probeWechatMpSessionSmart(job.game_key, job.display_name).catch(() => null);
-      if (probed?.ok && probed.alive && probed.snapshot) {
-        const s = probed.snapshot;
-        const modeTag = probed.mode === 'http' ? '后台HTTP' : '无头页';
-        const summary = [
-          s.online_version ? `线上 v${s.online_version}` : '',
-          s.audit_status_label ? `审核:${s.audit_status_label}${s.audit_version ? ` v${s.audit_version}` : ''}` : '无在审版本',
-          s.exp_version ? `草稿 v${s.exp_version}` : '',
-        ]
-          .filter(Boolean)
-          .join(' · ');
-        await reportProgress(job.id, {
-          status: 'succeeded',
-          step_text: `✅ 已免扫码同步微信三态 [${modeTag}]（${summary}）`,
-          live_snapshot: { ...s, sync_source: 'mp_session' },
-        });
-        return;
-      }
-      console.log(`[wx-mp] ${job.display_name} 未取得实时快照${forceMpLogin ? '，切换扫码续期' : '，尝试助手同步开发版'}`);
+    const probed = await probeWechatMpSessionSmart(job.game_key, job.display_name).catch(() => null);
+    if (probed?.ok && probed.alive && probed.snapshot) {
+      const s = probed.snapshot;
+      const modeTag =
+        probed.mode === 'anchor_http'
+          ? `共享锚点HTTP:${probed.anchorGameKey || 'anchor'}`
+          : probed.mode === 'anchor_headless'
+            ? `共享锚点无头页:${probed.anchorGameKey || 'anchor'}`
+            : probed.mode === 'http'
+              ? '后台HTTP'
+              : '无头页';
+      const summary = [
+        s.online_version ? `线上 v${s.online_version}` : '',
+        s.audit_status_label ? `审核:${s.audit_status_label}${s.audit_version ? ` v${s.audit_version}` : ''}` : '无在审版本',
+        s.exp_version ? `草稿 v${s.exp_version}` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      await reportProgress(job.id, {
+        status: 'succeeded',
+        step_text: `✅ 已免扫码同步微信三态 [${modeTag}]（${summary}）`,
+        live_snapshot: { ...s, sync_source: 'mp_session' },
+      });
+      return;
     }
+    console.log(`[wx-mp] ${job.display_name} 未取得实时快照 (${probed?.reason || '无可用MP会话'})${forceMpLogin ? '，切换扫码续期' : '，尝试助手同步开发版'}`);
 
     if (!forceMpLogin) {
       const helperRes = await syncWechatStatusViaHelper(job).catch(() => null);
       if (helperRes?.available && helperRes.ok) {
+        const expVer = helperRes.live_snapshot?.exp_version || '';
         return reportProgress(job.id, {
           status: 'succeeded',
-          step_text: helperRes.step_text,
+          step_text: `仅同步了开发版${expVer ? ` v${expVer}` : ''}（未查到微信审核进度：本机 MP 会话均已过期，请点「本人核验微信审核状态」扫码任意 1 款恢复全游自动盯审）`,
           live_snapshot: helperRes.live_snapshot,
         });
       }
@@ -1995,15 +2028,17 @@ async function runInteractiveDouyinLogin(resetDouyin = false) {
  */
 async function pollSavedWechatMpSessions({ includeExpired = false, verbose = false, forceAll = false } = {}) {
   if (wxMpPolling || busyJobId) return;
-  const savedList = listSavedMpSessions().filter((s) => includeExpired || s.alive !== false);
-  if (savedList.length === 0) {
+  const allSaved = listSavedMpSessions();
+  const savedList = allSaved.filter((s) => includeExpired || s.alive !== false);
+  const hasAliveAnchor = Boolean(pickAliveMpAnchorSession('', allSaved));
+  if (savedList.length === 0 && !hasAliveAnchor) {
     if (verbose) console.log(`[wx-mp-poll] 当前尚无已保存的微信 MP 会话（日常查开发版与提审已由 1 次全局登录覆盖全 16 款；仅需自动盯审/发外网时按需扫码）`);
     return;
   }
 
   wxMpPolling = true;
   try {
-    // 拉取云端在审清单，优先巡检当前处于 audit_submitted / audit_approved 的游戏
+    // 拉取云端在审清单，优先巡检当前处于 audit_submitted / audit_approved 的游戏（即使该游戏独立 Cookie 已过期，也可通过共享锚点零扫码盯审！）
     let priorityKeys = new Set();
     try {
       const tRes = await apiReq('GET', '/api/manage/releases/runner/wx-poll-targets');
@@ -2015,22 +2050,46 @@ async function pollSavedWechatMpSessions({ includeExpired = false, verbose = fal
     } catch {}
 
     const now = Date.now();
-    const dueList = savedList.filter((s) => {
-      if (forceAll) return true;
+    const targetMap = new Map();
+    for (const s of savedList) {
       const isPriority = priorityKeys.has(s.gameKey) || Boolean(s.lastSnapshot?.audit_status_label);
-      if (isPriority) return true;
       const lastAt = Number(s.lastAliveAt || 0);
-      return !lastAt || now - lastAt >= WX_MP_IDLE_POLL_INTERVAL_MS;
-    });
+      if (forceAll || isPriority || !lastAt || now - lastAt >= WX_MP_IDLE_POLL_INTERVAL_MS) {
+        targetMap.set(s.gameKey, {
+          gameKey: s.gameKey,
+          displayName: s.displayName || findStudioWxGame(s.gameKey)?.displayName || s.gameKey,
+          lastAliveAt: lastAt,
+          hasOwnAliveSession: s.alive !== false,
+          hasAuditHint: Boolean(s.lastSnapshot?.audit_status_label),
+        });
+      }
+    }
 
+    // 只要本机存在至少 1 个存活 MP 锚点，自动把云端所有在审/待发外网游戏纳入 3 分钟实时盯审队列
+    if (hasAliveAnchor) {
+      for (const pk of priorityKeys) {
+        if (targetMap.has(pk)) continue;
+        const desc = findStudioWxGame(pk);
+        if (!desc?.originalId || !desc?.appId) continue;
+        targetMap.set(pk, {
+          gameKey: desc.gameKey,
+          displayName: desc.displayName,
+          lastAliveAt: 0,
+          hasOwnAliveSession: false,
+          hasAuditHint: true,
+        });
+      }
+    }
+
+    const dueList = [...targetMap.values()];
     if (dueList.length === 0) {
       if (verbose) console.log(`[wx-mp-poll] 本轮无到期需巡检的 MP 会话（稳态游戏每 ${Math.round(WX_MP_IDLE_POLL_INTERVAL_MS / 60000)} 分钟巡检一次）`);
       return;
     }
 
     const ordered = [...dueList].sort((a, b) => {
-      const pa = priorityKeys.has(a.gameKey) || a.lastSnapshot?.audit_status_label ? 0 : 1;
-      const pb = priorityKeys.has(b.gameKey) || b.lastSnapshot?.audit_status_label ? 0 : 1;
+      const pa = priorityKeys.has(a.gameKey) || a.hasAuditHint ? 0 : 1;
+      const pb = priorityKeys.has(b.gameKey) || b.hasAuditHint ? 0 : 1;
       return pa - pb || (a.lastAliveAt || 0) - (b.lastAliveAt || 0);
     });
 
@@ -2039,7 +2098,14 @@ async function pollSavedWechatMpSessions({ includeExpired = false, verbose = fal
       const res = await probeWechatMpSessionSmart(s.gameKey, s.displayName);
       if (res.ok && res.alive && res.snapshot) {
         const snap = res.snapshot;
-        const modeTag = res.mode === 'http' ? 'HTTP' : 'HEADLESS';
+        const modeTag =
+          res.mode === 'anchor_http'
+            ? `ANCHOR-HTTP:${res.anchorGameKey || 'anchor'}`
+            : res.mode === 'anchor_headless'
+              ? `ANCHOR-HD:${res.anchorGameKey || 'anchor'}`
+              : res.mode === 'http'
+                ? 'HTTP'
+                : 'HEADLESS';
         const syncRes = await pushWechatMpSyncToServer(s.gameKey, {
           sync_source: 'mp_session',
           session_alive: true,
@@ -2059,15 +2125,15 @@ async function pollSavedWechatMpSessions({ includeExpired = false, verbose = fal
         console.log(
           `[wx-mp-poll][${modeTag}] ✅ ${s.displayName}(${s.gameKey}) 保活成功 | 线上=${snap.online_version || '-'} 审核=${snap.audit_status_label || '无'}${snap.audit_version ? ` v${snap.audit_version}` : ''} 草稿=${snap.exp_version || '-'}${ttlInfo}${trans ? ` | 🚀 状态推进: ${trans}` : ''}`,
         );
-      } else if (!res.transient) {
+      } else if (!res.transient && s.hasOwnAliveSession) {
         await pushWechatMpSyncToServer(s.gameKey, {
           sync_source: 'mp_session',
           session_alive: false,
           error: res.reason || '微信 MP 会话已过期',
         });
         console.warn(`[wx-mp-poll] ⚠️ ${s.displayName}(${s.gameKey}) 会话已过期：${res.reason}`);
-      } else if (verbose) {
-        console.warn(`[wx-mp-poll] ⏳ ${s.displayName}(${s.gameKey}) 本轮网络抖动跳过：${res.reason}`);
+      } else if (verbose || priorityKeys.has(s.gameKey)) {
+        console.warn(`[wx-mp-poll] ⏳ ${s.displayName}(${s.gameKey}) 本轮跳过：${res.reason || '未取得快照'}`);
       }
     }
   } finally {
