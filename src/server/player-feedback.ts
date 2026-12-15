@@ -20,13 +20,15 @@ import type {
   FeedbackRoadmapDigest,
   FeedbackSentiment,
   FeedbackSource,
+  FeedbackSyncHealthIssue,
   FeedbackSyncHealthStatus,
+  FeedbackSyncHealthSummary,
   FeedbackSyncStatusRecord,
   FeedbackTriageStatus,
   PlayerFeedbackItemRecord,
 } from '../shared/player-feedback';
 import { getMysqlPool } from './db';
-import { listWechatMpSessionSnapshots } from './release-runner';
+import { isRunnerOnlineForPlatform, listWechatMpSessionSnapshots } from './release-runner';
 import { feedbackDeviceInfo, redactFeedbackText } from './wechat-feedback-privacy';
 
 let feedbackTablesEnsured = false;
@@ -244,10 +246,10 @@ export function evaluateFeedbackHeuristic(input: {
   }
 
   const isBug = /黑屏|白屏|闪退|卡死|卡顿|掉帧|进不去|打不开|一直闪|闪烁|花屏|报错|bug|BUG|崩溃|无法进入|点不动|没反应|无响应|加载不了|音频|没声音|功能异常/.test(rawText);
-  const isSaveAd = /存档|丢档|清档|没了|重头|广告|看广|没发奖|没给奖励|不发奖|看不了广告|无广告|激励视频|充值|扣费|未到账/.test(rawText);
+  const isSaveAd = /存档|丢档|清档|回档|回到解放前|进度重置|数据没了|进度没了|全部重置|重新开始|没了|重头|广告|看广|没发奖|没给奖励|不发奖|看不了广告|无广告|激励视频|充值|扣费|未到账/.test(rawText);
   const isBalance = /太难|过不去|卡关|打不过|数值|削弱|加强|太肝|太氪|广告太多|广告太密|弹出广告|弹窗|爆率|概率|掉率|节奏|枯燥|无聊|体力|金币不够|钻石/.test(rawText);
   const isExpectation = /货不对板|和广告不一样|宣传|骗人|虚假|看不懂|不会玩|怎么玩|没有引导|教程|提示不清/.test(rawText);
-  const isSuggestion = /建议|希望|能不能|可以加|增加|新增|优化|改进|要是能|最好有|更新|期待|什么时候出/.test(rawText);
+  const isSuggestion = /建议|希望|能不能|可以加|增加|新增|优化|改进|要是能|最好有|更新|还有更新吗|还更新吗|什么时候更新|不更新了吗|期待|什么时候出/.test(rawText);
   const isPositive = /好玩|上头|登顶|通关|过关|不错|挺好|喜欢|良心|解压|爽|香|美名扬|推荐/.test(rawText);
 
   let category: FeedbackCategory = 'feature_praise';
@@ -541,6 +543,144 @@ async function writeFeedbackBatch(
   return { ok: true, game_key: gameKey, inserted, updated, total_processed: items.length };
 }
 
+export function computeFeedbackSyncHealth(input: {
+  games: FeedbackGameOverviewRow[];
+  filterGameKey?: string;
+  runnerOnline: boolean;
+  latestItemAt: number | null;
+  latestValuableAt: number | null;
+  hiddenNewerCount: number;
+  nowMs?: number;
+}): FeedbackSyncHealthSummary {
+  const now = input.nowMs ?? Date.now();
+  const scopedGames =
+    input.filterGameKey && input.filterGameKey !== 'all'
+      ? input.games.filter((g) => g.game_key === input.filterGameKey)
+      : input.games;
+
+  let lastSyncAt: number | null = null;
+  let lastOkSyncAt: number | null = null;
+  let okChannels = 0;
+  let errorChannels = 0;
+  let expiredChannels = 0;
+  let needsBindChannels = 0;
+  let circleOk = 0;
+  const issues: FeedbackSyncHealthIssue[] = [];
+
+  for (const g of scopedGames) {
+    for (const ch of g.channels || []) {
+      const syncedAt = Number(ch.synced_at || 0);
+      if (syncedAt > 0 && (lastSyncAt == null || syncedAt > lastSyncAt)) lastSyncAt = syncedAt;
+      if (ch.status === 'ok') {
+        okChannels += 1;
+        if (ch.source === 'wechat_game_circle') circleOk += 1;
+        if (syncedAt > 0 && (lastOkSyncAt == null || syncedAt > lastOkSyncAt)) lastOkSyncAt = syncedAt;
+      } else if (ch.status === 'needs_bind') {
+        needsBindChannels += 1;
+      } else if (ch.status === 'cookie_expired') {
+        expiredChannels += 1;
+        issues.push({
+          game_key: g.game_key,
+          display_name: g.display_name,
+          source: ch.source,
+          status: ch.status,
+          message: ch.message || '微信登录态已过期，需扫码续期',
+          synced_at: syncedAt,
+        });
+      } else {
+        errorChannels += 1;
+        issues.push({
+          game_key: g.game_key,
+          display_name: g.display_name,
+          source: ch.source,
+          status: ch.status,
+          message: ch.message || '同步接口异常',
+          synced_at: syncedAt,
+        });
+      }
+    }
+  }
+
+  const staleMinutes = lastOkSyncAt != null ? Math.max(0, Math.floor((now - lastOkSyncAt) / 60_000)) : null;
+  const reasons: string[] = [];
+
+  if (!input.runnerOnline) {
+    reasons.push('本机执行器离线，微信游戏圈暂无法拉取最新帖子（微信官方用户反馈不受影响）');
+  }
+  if (expiredChannels > 0) {
+    const firstExp = issues.find((i) => i.status === 'cookie_expired');
+    reasons.push(
+      `有 ${expiredChannels} 个渠道登录态过期（${firstExp?.display_name || ''}：${firstExp?.message || '请扫码续期'}）`,
+    );
+  }
+  if (errorChannels > 0) {
+    const firstErr = issues.find((i) => i.status === 'error');
+    const srcLabel =
+      firstErr?.source === 'wechat_game_circle'
+        ? '游戏圈'
+        : firstErr?.source === 'wechat_mp_feedback'
+          ? '微信用户反馈'
+          : firstErr?.source === 'taptap_review'
+            ? 'TapTap'
+            : firstErr?.source || '渠道';
+    reasons.push(
+      `有 ${errorChannels} 个渠道拉取报错（${firstErr?.display_name || ''} ${srcLabel}：${firstErr?.message || '请求失败'}）`,
+    );
+  }
+  if (lastOkSyncAt == null) {
+    reasons.push('尚未有成功的同步记录，当前数据可能为空或非最新');
+  } else if (staleMinutes != null && staleMinutes >= 120) {
+    const hours = (staleMinutes / 60).toFixed(1).replace(/\.0$/, '');
+    reasons.push(`距离上次成功同步已过去 ${hours} 小时，当前内容可能不是最新`);
+  }
+
+  let status: 'ok' | 'partial' | 'stale' | 'error' = 'ok';
+  if (
+    (okChannels === 0 && (errorChannels + expiredChannels > 0 || !input.runnerOnline)) ||
+    (expiredChannels > 0 && circleOk === 0 && issues.some((i) => i.source === 'wechat_game_circle'))
+  ) {
+    status = 'error';
+  } else if (lastOkSyncAt == null || (staleMinutes != null && staleMinutes >= 120)) {
+    status = 'stale';
+  } else if (!input.runnerOnline || errorChannels > 0 || expiredChannels > 0) {
+    status = 'partial';
+  }
+
+  let headline = '舆情同步正常，已是最新';
+  if (status === 'error') {
+    headline = '舆情拉取失败，当前未更新到最新';
+  } else if (status === 'stale') {
+    headline = '舆情较久未更新，当前可能不是最新';
+  } else if (status === 'partial') {
+    headline = '部分渠道同步异常，最新内容可能不全';
+  } else if (staleMinutes != null) {
+    headline =
+      staleMinutes <= 1
+        ? '刚刚已同步至最新'
+        : staleMinutes < 60
+          ? `${staleMinutes} 分钟前已同步至最新`
+          : `${Math.floor(staleMinutes / 60)} 小时前已同步`;
+  }
+
+  return {
+    status,
+    runner_online: input.runnerOnline,
+    last_sync_at: lastSyncAt,
+    last_ok_sync_at: lastOkSyncAt,
+    stale_minutes: staleMinutes,
+    ok_channels: okChannels,
+    error_channels: errorChannels,
+    expired_channels: expiredChannels,
+    needs_bind_channels: needsBindChannels,
+    latest_item_at: input.latestItemAt,
+    latest_valuable_at: input.latestValuableAt,
+    hidden_newer_count: Math.max(0, Number(input.hiddenNewerCount || 0)),
+    headline,
+    reasons,
+    issues: issues.slice(0, 12),
+  };
+}
+
 export async function getPlayerFeedbackOverview(opts?: {
   days?: number;
   game_key?: string;
@@ -567,7 +707,10 @@ export async function getPlayerFeedbackOverview(opts?: {
   }
   const breakdownWhereSql = `WHERE ${breakdownWhereParts.join(' AND ')}`;
 
-  const [[aggRows], [archiveRows], [catRows], [srcRows], [syncRows], mpSessionMap] = await Promise.all([
+  const latestWhereSql = filterGameKey ? 'WHERE is_official = 0 AND game_key = ?' : 'WHERE is_official = 0';
+  const latestParams = filterGameKey ? [filterGameKey] : [];
+
+  const [[aggRows], [archiveRows], [catRows], [srcRows], [syncRows], [latestRows], mpSessionMap, runnerOnline] = await Promise.all([
     pool.query(
       `SELECT game_key,
               COUNT(*) AS total_items,
@@ -605,7 +748,15 @@ export async function getPlayerFeedbackOverview(opts?: {
       breakdownParams,
     ),
     pool.query(`SELECT * FROM player_feedback_sync_runs ORDER BY synced_at DESC`),
+    pool.query(
+      `SELECT MAX(published_at) AS latest_item_at,
+              MAX(CASE WHEN ai_is_valuable = 1 THEN published_at ELSE NULL END) AS latest_valuable_at
+         FROM player_feedback_items
+         ${latestWhereSql}`,
+      latestParams,
+    ),
     listWechatMpSessionSnapshots().catch(() => new Map()),
+    isRunnerOnlineForPlatform('wechat').catch(() => false),
   ]);
 
   const aggMap = new Map<string, Record<string, unknown>>();
@@ -723,6 +874,35 @@ export async function getPlayerFeedbackOverview(opts?: {
     return b.total_items - a.total_items;
   });
 
+  const latestRow = (latestRows as Array<{ latest_item_at?: number | null; latest_valuable_at?: number | null }>)[0] || {};
+  const latestItemAt = latestRow.latest_item_at != null ? Number(latestRow.latest_item_at) : null;
+  const latestValuableAt = latestRow.latest_valuable_at != null ? Number(latestRow.latest_valuable_at) : null;
+  let hiddenNewerCount = 0;
+  if (latestItemAt != null && (latestValuableAt == null || latestItemAt > latestValuableAt)) {
+    const cutoff = Math.max(latestValuableAt || 0, Date.now() - 7 * 86_400_000);
+    const hiddenParams: unknown[] = [cutoff];
+    const hiddenGameClause = filterGameKey ? ' AND game_key = ?' : '';
+    if (filterGameKey) hiddenParams.push(filterGameKey);
+    const [hiddenRows] = await pool.query(
+      `SELECT COUNT(*) AS cnt
+         FROM player_feedback_items
+        WHERE is_official = 0
+          AND ai_is_valuable = 0
+          AND published_at > ?${hiddenGameClause}`,
+      hiddenParams,
+    );
+    hiddenNewerCount = Number((hiddenRows as Array<{ cnt?: number }>)[0]?.cnt || 0);
+  }
+
+  const syncHealth = computeFeedbackSyncHealth({
+    games,
+    filterGameKey,
+    runnerOnline,
+    latestItemAt,
+    latestValuableAt,
+    hiddenNewerCount,
+  });
+
   return {
     window_days: windowDays,
     games,
@@ -738,6 +918,7 @@ export async function getPlayerFeedbackOverview(opts?: {
     },
     category_counts: categoryCounts,
     source_counts: sourceCounts,
+    sync_health: syncHealth,
   };
 }
 
@@ -1015,10 +1196,10 @@ export async function runAiTriageForFeedback(opts: {
 请严格按 JSON 返回：{"items":[{ "id": number, "category": "bug_crash"|"save_ad_issue"|"balance_monetization"|"expectation_gap"|"feature_praise"|"noise_spam", "sentiment": "negative"|"neutral"|"positive", "value_score": 0-100, "is_valuable": boolean, "priority": "P0"|"P1"|"P2"|"P3", "summary": "25字以内直击本质的一句话摘要", "action_suggestion": "具体可执行的研发/数值/运营动作建议（50字以内）" }]}
 
 打分铁律：
-- 85-100 (P0): 明确可复现的黑屏/闪退/闪烁/丢档/广告未发奖（尤其带具体机型或系统信息）或 1-2星严重负面体验
+- 85-100 (P0): 明确可复现的黑屏/闪退/闪烁/丢档/回档/进度重置（如“一朝回到解放前”“进度没了”）/广告未发奖（尤其带具体机型或系统信息）或 1-2星严重负面体验
 - 65-84 (P1): 明确指出卡关/数值失衡/找不到道具或攻略缺失/广告太密/引导误解，或来自核心老玩家（如已玩数百小时/通关顶层）的具体玩法改进建议
-- 60-64 (P2): 有真实玩家体验洞察的夸赞、提问或轻量建议（如明确提到哪个关卡/玩法/题材很爽、值得放大）
-- 0-59 (P3, is_valuable=false): 纯打卡、表情包（[强]）、无信息量分享转发、泛泛的“一起来玩”`;
+- 60-64 (P2): 有真实玩家体验洞察的夸赞、催更/更新询问（如“游戏还有更新吗”“什么时候更新”）、提问或轻量建议（如明确提到哪个关卡/玩法/题材很爽、值得放大）
+- 0-59 (P3, is_valuable=false): 纯打卡、纯表情包（[强]/[爱心]）、无任何文字诉求的分享转发、泛泛的“一起来玩”`;
 
   interface AiTriageRow {
     id: number;
@@ -1074,13 +1255,20 @@ export async function runAiTriageForFeedback(opts: {
   for (const item of substantiveItems) {
     const ai = aiMap.get(item.id);
     const h = evaluateFeedbackHeuristic(item);
-    const category = ai?.category && validCats.has(ai.category) ? ai.category : h.category;
+    let category = ai?.category && validCats.has(ai.category) ? ai.category : h.category;
     const sentiment = ai?.sentiment && validSent.has(ai.sentiment) ? ai.sentiment : h.sentiment;
-    const score = typeof ai?.value_score === 'number' && Number.isFinite(ai.value_score)
+    let score = typeof ai?.value_score === 'number' && Number.isFinite(ai.value_score)
       ? Math.max(0, Math.min(100, Math.round(ai.value_score)))
       : h.value_score;
-    const isValuable = typeof ai?.is_valuable === 'boolean' ? ai.is_valuable : score >= 60 && category !== 'noise_spam';
-    const priority = ai?.priority && validPrio.has(ai.priority) ? ai.priority : h.priority;
+    let isValuable = typeof ai?.is_valuable === 'boolean' ? ai.is_valuable : score >= 60 && category !== 'noise_spam';
+    let priority = ai?.priority && validPrio.has(ai.priority) ? ai.priority : h.priority;
+    // 防漏兜底：规则基线命中明确丢档/回档/严重故障（P0）时，绝不被 LLM 误压成低价值水帖
+    if (h.priority === 'P0' && (h.category === 'save_ad_issue' || h.category === 'bug_crash') && !isValuable) {
+      category = h.category;
+      score = Math.max(score, 80);
+      isValuable = true;
+      priority = 'P1';
+    }
     const summary = String(ai?.summary || h.summary).trim().slice(0, 250);
     const action = String(ai?.action_suggestion || h.action_suggestion).trim().slice(0, 500);
 

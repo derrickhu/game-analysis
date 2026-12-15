@@ -266,21 +266,29 @@ export function FeedbackPage() {
       else message.success(res.message || '已同步');
       const jobId = res.job?.id;
       if (jobId) {
-        for (let i = 0; i < 20; i++) {
-          await new Promise((r) => setTimeout(r, 2000));
+        let finished = false;
+        for (let i = 0; i < 45; i++) {
+          await new Promise((r) => setTimeout(r, 2500));
           const jr = await fetchJson<{ ok: boolean; job?: { status: string; step_text?: string; error_message?: string } }>(
             `/api/manage/releases/jobs/${jobId}`,
           ).catch(() => null);
           const st = jr?.job?.status;
           if (st === 'succeeded') {
-            message.success(jr?.job?.step_text || '全游舆情同步完成！');
+            finished = true;
+            const txt = jr?.job?.step_text || '全游舆情同步完成！';
+            if (txt.includes('⚠️') || /失败|部分更新/.test(txt)) message.warning(txt);
+            else message.success(txt);
             await loadAll();
             return;
           }
           if (st === 'failed') {
-            message.warning(jr?.job?.error_message || '同步任务未完成');
+            finished = true;
+            message.error(jr?.job?.error_message || jr?.job?.step_text || '同步任务失败，当前舆情未更新到最新');
             break;
           }
+        }
+        if (!finished) {
+          message.warning('游戏圈拉取耗时较长，后台仍在继续同步，当前展示可能还不是最新，请稍后刷新');
         }
       }
       await loadAll();
@@ -682,7 +690,10 @@ export function FeedbackPage() {
               </span>
             </div>
             <div className="fb-hero-sub">
-              微信用户反馈可单独从官方接口同步，不依赖本机执行器。游戏圈和其他渠道按各自授权同步。
+              微信用户反馈走微信官方接口直拉（不依赖本机执行器）；游戏圈按本机执行器与 MP 会话自动汇聚
+              {overview?.sync_health?.last_ok_sync_at
+                ? ` · 最近成功同步：${dayjs(overview.sync_health.last_ok_sync_at).format('MM-DD HH:mm')}（${overview.sync_health.headline}）`
+                : ''}
             </div>
           </div>
 
@@ -721,6 +732,40 @@ export function FeedbackPage() {
           </Space>
         </div>
       </div>
+
+      {/* 1.5 同步健康与未更新告警条（拉取失败/登录态过期/执行器离线/数据陈旧必显原因） */}
+      {overview?.sync_health && overview.sync_health.status !== 'ok' && (
+        <Alert
+          type={overview.sync_health.status === 'error' ? 'error' : 'warning'}
+          showIcon
+          style={{ marginBottom: 14, borderRadius: 12 }}
+          message={overview.sync_health.headline}
+          description={
+            overview.sync_health.reasons.length > 0
+              ? overview.sync_health.reasons.join('；')
+              : '部分或全部渠道未成功拉取，当前数据可能不是最新，请检查执行器与微信登录态后重试。'
+          }
+          action={
+            <Button size="small" loading={syncing} onClick={() => void handleSyncNow()}>
+              重试同步
+            </Button>
+          }
+        />
+      )}
+
+      {valuableOnly && overview?.sync_health && overview.sync_health.hidden_newer_count > 0 && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 14, borderRadius: 12 }}
+          message={`已同步至最新（${overview.sync_health.latest_item_at ? dayjs(overview.sync_health.latest_item_at).format('MM-DD HH:mm') : ''}），另有 ${overview.sync_health.hidden_newer_count} 条近期玩家原声被「仅看高价值」折叠`}
+          action={
+            <Button size="small" type="link" onClick={() => setValuableOnly(false)}>
+              展开查看全部最新
+            </Button>
+          }
+        />
+      )}
 
       {/* 2. Executive 4 KPI Glass Tiles */}
       <div className="fb-kpi-grid">

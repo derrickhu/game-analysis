@@ -104,6 +104,33 @@ export interface FeedbackGameOverviewRow {
   mp_session_alive: boolean;
 }
 
+export interface FeedbackSyncHealthIssue {
+  game_key: string;
+  display_name: string;
+  source: FeedbackSource;
+  status: FeedbackSyncHealthStatus;
+  message: string;
+  synced_at: number;
+}
+
+export interface FeedbackSyncHealthSummary {
+  status: 'ok' | 'partial' | 'stale' | 'error';
+  runner_online: boolean;
+  last_sync_at: number | null;
+  last_ok_sync_at: number | null;
+  stale_minutes: number | null;
+  ok_channels: number;
+  error_channels: number;
+  expired_channels: number;
+  needs_bind_channels: number;
+  latest_item_at: number | null;
+  latest_valuable_at: number | null;
+  hidden_newer_count: number;
+  headline: string;
+  reasons: string[];
+  issues: FeedbackSyncHealthIssue[];
+}
+
 export interface FeedbackOverviewPayload {
   window_days: number;
   games: FeedbackGameOverviewRow[];
@@ -119,6 +146,7 @@ export interface FeedbackOverviewPayload {
   };
   category_counts: Record<FeedbackCategory, number>;
   source_counts: Record<FeedbackSource, number>;
+  sync_health?: FeedbackSyncHealthSummary;
 }
 
 export interface FeedbackRoadmapBucketItem {

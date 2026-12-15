@@ -265,26 +265,31 @@ export async function collectGameCircleForApp({
     }
 
     if (circleErr && allPosts.length === 0) {
-      const needsBind = circleErr.errcode === 2024040001 || /绑定官方账号/.test(String(circleErr.errmsg || ''));
+      const errMsg = String(circleErr.errmsg || '');
+      const needsBind = circleErr.errcode === 2024040001 || /绑定官方账号/.test(errMsg);
+      const circleNotOpened = circleErr.errcode === -10000400 && officialOpenids.size === 0;
       return {
         items,
         channel: {
           source: 'wechat_game_circle',
-          status: needsBind ? 'needs_bind' : 'error',
+          status: needsBind || circleNotOpened ? 'needs_bind' : 'error',
           fetched_count: 0,
           total_remote: 0,
           message: needsBind
             ? '游戏圈尚未绑定官方管理号：在微信公众平台「游戏能力地图 → 游戏圈 → 基础设置」绑定一次即可自动同步全部玩家帖'
-            : `拉取游戏圈失败 (${circleErr.errcode}: ${circleErr.errmsg || ''})`,
+            : circleNotOpened
+              ? '游戏圈尚未开通或未绑定官方管理号 (-10000400)：在微信公众平台开通并绑定游戏圈后将自动同步'
+              : `拉取游戏圈失败 (${circleErr.errcode}: ${errMsg})`,
         },
       };
     }
 
     let circleItemCount = 0;
-    let cardEnriched = 0;
+    const validPosts = allPosts.filter((t) => Boolean(t && t.topic_id && !t.deleted));
 
-    for (const t of allPosts) {
-      if (!t || !t.topic_id || t.deleted) continue;
+    // 预分配每帖是否需要补查老玩家标签与评论，同游内并发 4 路加速 3~4x（复用已绑定的同一 gToken）
+    let cardBudget = Math.max(0, Number(maxDetailPosts || 0));
+    const prepared = validPosts.map((t) => {
       const topicId = String(t.topic_id);
       const creator = t.creater || {};
       const authorOpenid = String(creator.openid || '');
@@ -299,20 +304,50 @@ export async function collectGameCircleForApp({
         ...(Array.isArray(t.preview_pic_list) ? t.preview_pic_list : []),
         ...(Array.isArray(t.cover_pic_list) ? t.cover_pic_list : []),
       ].filter(Boolean);
+      const wantCard = !isOfficial && Boolean(t.content_id) && cardBudget > 0 && !isLowSignalPostText(title, cleanText);
+      if (wantCard) cardBudget -= 1;
+      const wantReplies = Number(t.reply_count || 0) > 0;
+      return { t, topicId, creator, authorOpenid, authorName, isOfficial, title, cleanText, mediaUrls, wantCard, wantReplies, authorTags: [], replies: [] };
+    });
 
-      // 仅对实质发声帖补查老玩家游玩时长标签，跳过纯空白打卡帖提速 3x
-      let authorTags = [];
-      if (!isOfficial && t.content_id && cardEnriched < maxDetailPosts && !isLowSignalPostText(title, cleanText)) {
-        cardEnriched += 1;
-        const rCard = await fetchJsonSafe(
-          `https://gamemp.weixin.qq.com/cgi-bin/gamecircleopenmpweb/getcontentcarddetail?need_comment=false&content_id=${encodeURIComponent(t.content_id)}&preview_key=&token=${encodeURIComponent(gToken)}&auth_type=4`,
-          { headers: { Cookie: jar.header(), Referer: 'https://gamemp.weixin.qq.com/', 'User-Agent': ua } },
-          jar,
-        );
-        const tagList = rCard.json?.data?.content_card?.base_info?.author?.tag_list || [];
-        authorTags = tagList.map((x) => String(x?.tag_name || '').trim()).filter(Boolean);
-      }
+    const detailTasks = prepared.filter((p) => p.wantCard || p.wantReplies);
+    if (detailTasks.length > 0) {
+      let idx = 0;
+      const workerCount = Math.min(4, detailTasks.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (idx < detailTasks.length) {
+            const p = detailTasks[idx++];
+            if (p.wantCard) {
+              const rCard = await fetchJsonSafe(
+                `https://gamemp.weixin.qq.com/cgi-bin/gamecircleopenmpweb/getcontentcarddetail?need_comment=false&content_id=${encodeURIComponent(p.t.content_id)}&preview_key=&token=${encodeURIComponent(gToken)}&auth_type=4`,
+                { headers: { Cookie: jar.header(), Referer: 'https://gamemp.weixin.qq.com/', 'User-Agent': ua } },
+                jar,
+              );
+              const tagList = rCard.json?.data?.content_card?.base_info?.author?.tag_list || [];
+              p.authorTags = tagList.map((x) => String(x?.tag_name || '').trim()).filter(Boolean);
+            }
+            if (p.wantReplies) {
+              const detData = encodeURIComponent(
+                JSON.stringify({ topic_id: Number(p.t.topic_id), page_type: 1, cur_page: 0, limit: 30, need_topic: false }),
+              );
+              const rDet = await fetchJsonSafe(
+                `https://gamemp.weixin.qq.com/cgi-bin/gamecircleopenmpweb/topicsearchgetdetail?token=${encodeURIComponent(gToken)}&auth_type=4&data=${detData}`,
+                { headers: { Cookie: jar.header(), Referer: 'https://gamemp.weixin.qq.com/', 'User-Agent': ua } },
+                jar,
+              );
+              p.replies = [
+                ...(Array.isArray(rDet.json?.data?.reply_list) ? rDet.json.data.reply_list : []),
+                ...(Array.isArray(rDet.json?.data?.child_reply_list) ? rDet.json.data.child_reply_list : []),
+              ];
+            }
+          }
+        }),
+      );
+    }
 
+    for (const p of prepared) {
+      const { t, topicId, creator, authorOpenid, authorName, isOfficial, title, cleanText, mediaUrls, authorTags, replies } = p;
       items.push({
         source: 'wechat_game_circle',
         item_type: 'post',
@@ -334,46 +369,32 @@ export async function collectGameCircleForApp({
       });
       circleItemCount += 1;
 
-      if (Number(t.reply_count || 0) > 0) {
-        const detData = encodeURIComponent(
-          JSON.stringify({ topic_id: Number(t.topic_id), page_type: 1, cur_page: 0, limit: 30, need_topic: false }),
-        );
-        const rDet = await fetchJsonSafe(
-          `https://gamemp.weixin.qq.com/cgi-bin/gamecircleopenmpweb/topicsearchgetdetail?token=${encodeURIComponent(gToken)}&auth_type=4&data=${detData}`,
-          { headers: { Cookie: jar.header(), Referer: 'https://gamemp.weixin.qq.com/', 'User-Agent': ua } },
-          jar,
-        );
-        const replies = [
-          ...(Array.isArray(rDet.json?.data?.reply_list) ? rDet.json.data.reply_list : []),
-          ...(Array.isArray(rDet.json?.data?.child_reply_list) ? rDet.json.data.child_reply_list : []),
-        ];
-        for (const rep of replies) {
-          const rid = String(rep?.reply_id || rep?.local_reply_id || '').trim();
-          const repText = stripHtmlToText(rep?.content || '');
-          if (!rid || !repText) continue;
-          const rc = rep.creator || {};
-          const rcOpenid = String(rc.openid || '');
-          items.push({
-            source: 'wechat_game_circle',
-            item_type: 'comment',
-            external_id: `gc_reply_${topicId}_${rid}`,
-            parent_external_id: `gc_post_${topicId}`,
-            title: title || cleanText.slice(0, 40) || `回复帖子 #${topicId}`,
-            content: repText,
-            author_name: String(rc.nick_name || '').trim(),
-            author_openid: rcOpenid,
-            author_avatar: String(rc.head_img_url || ''),
-            author_tags: [],
-            is_official: Boolean(rcOpenid && officialOpenids.has(rcOpenid)),
-            media_urls: Array.isArray(rep.pic_url_list) ? rep.pic_url_list.filter(Boolean) : [],
-            device_info: null,
-            view_count: 0,
-            like_count: Number(rep.love_count || 0),
-            reply_count: 0,
-            published_at: Number(rep.create_time || t.publish_time || 0) * 1000,
-          });
-          circleItemCount += 1;
-        }
+      for (const rep of replies) {
+        const rid = String(rep?.reply_id || rep?.local_reply_id || '').trim();
+        const repText = stripHtmlToText(rep?.content || '');
+        if (!rid || !repText) continue;
+        const rc = rep.creator || {};
+        const rcOpenid = String(rc.openid || '');
+        items.push({
+          source: 'wechat_game_circle',
+          item_type: 'comment',
+          external_id: `gc_reply_${topicId}_${rid}`,
+          parent_external_id: `gc_post_${topicId}`,
+          title: title || cleanText.slice(0, 40) || `回复帖子 #${topicId}`,
+          content: repText,
+          author_name: String(rc.nick_name || '').trim(),
+          author_openid: rcOpenid,
+          author_avatar: String(rc.head_img_url || ''),
+          author_tags: [],
+          is_official: Boolean(rcOpenid && officialOpenids.has(rcOpenid)),
+          media_urls: Array.isArray(rep.pic_url_list) ? rep.pic_url_list.filter(Boolean) : [],
+          device_info: null,
+          view_count: 0,
+          like_count: Number(rep.love_count || 0),
+          reply_count: 0,
+          published_at: Number(rep.create_time || t.publish_time || 0) * 1000,
+        });
+        circleItemCount += 1;
       }
     }
 
@@ -605,6 +626,90 @@ export async function collectTapTapReviewsForApp(appId, maxItems = 30) {
       total_remote: total,
       message: items.length > 0 ? `TapTap(#${appId}) 已同步 ${items.length} 条玩家评价` : `TapTap(#${appId}) 暂无玩家评价`,
     },
+  };
+}
+
+/**
+ * 汇总本轮执行器舆情同步的真实结果，严禁把全量失败或登录态过期伪装成成功。
+ */
+export function summarizeFeedbackSyncOutcome(summary) {
+  const s = summary || {};
+  const results = Array.isArray(s.results) ? s.results : [];
+  let circleOk = 0;
+  let circleNeedsBind = 0;
+  let circleFailed = 0;
+  let tapOk = 0;
+  let tapFailed = 0;
+  const failureSamples = [];
+
+  for (const r of results) {
+    for (const ch of r?.channels || []) {
+      if (ch.source === 'wechat_game_circle') {
+        if (ch.status === 'ok') circleOk += 1;
+        else if (ch.status === 'needs_bind') circleNeedsBind += 1;
+        else {
+          circleFailed += 1;
+          if (failureSamples.length < 2) {
+            failureSamples.push(`${r.name || r.gameKey}：${ch.message || ch.status}`);
+          }
+        }
+      } else if (ch.source === 'taptap_review') {
+        if (ch.status === 'ok') tapOk += 1;
+        else {
+          tapFailed += 1;
+          if (failureSamples.length < 2) {
+            failureSamples.push(`${r.name || r.gameKey} TapTap：${ch.message || ch.status}`);
+          }
+        }
+      }
+    }
+  }
+
+  if (s.gatewayError) {
+    return {
+      status: 'failed',
+      partial: false,
+      step_text: `❌ 微信游戏圈未更新：${s.gatewayError}`,
+      error_message: `微信游戏圈未更新到最新：${s.gatewayError}`,
+    };
+  }
+
+  if (results.length === 0) {
+    return {
+      status: 'failed',
+      partial: false,
+      step_text: '❌ 本轮未扫描到可同步游戏，数据未更新',
+      error_message: '本轮未扫描到可同步游戏，当前舆情未更新到最新，请检查微信 MP 登录态或游戏配置',
+    };
+  }
+
+  if (circleOk === 0 && circleFailed > 0) {
+    const sample = failureSamples.join('；');
+    return {
+      status: 'failed',
+      partial: false,
+      step_text: `❌ 微信游戏圈全部拉取失败（${circleFailed} 款），当前未更新到最新`,
+      error_message: `微信游戏圈全部拉取失败（${circleFailed} 款未更新）：${sample || '请检查微信 MP 登录态或网络'}`,
+    };
+  }
+
+  const totalErrors = circleFailed + tapFailed;
+  if (totalErrors > 0) {
+    const sample = failureSamples.join('；');
+    return {
+      status: 'succeeded',
+      partial: true,
+      step_text: `⚠️ 部分更新：游戏圈成功 ${circleOk} 款、失败 ${circleFailed} 款（新增 ${s.totalInserted || 0} 条）。异常：${sample}`,
+      error_message: '',
+    };
+  }
+
+  const bindNote = circleNeedsBind > 0 ? `（另有 ${circleNeedsBind} 款待开通/绑游戏圈）` : '';
+  return {
+    status: 'succeeded',
+    partial: false,
+    step_text: `✅ 玩家舆情已同步至最新：扫描 ${s.gamesScanned || results.length} 款，游戏圈成功 ${circleOk} 款，拉取 ${s.totalFetched || 0} 条（新增 ${s.totalInserted || 0} 条）${bindNote}`,
+    error_message: '',
   };
 }
 

@@ -5,6 +5,7 @@ import {
   isLowSignalPostText,
   parseMpFeedbackDevice,
   stripHtmlToText,
+  summarizeFeedbackSyncOutcome,
 } from '../wx-feedback-collector.mjs';
 
 test('stripHtmlToText converts WeChat Game Circle HTML cleanly into readable lines', () => {
@@ -46,4 +47,54 @@ test('isLowSignalPostText skips empty check-ins while preserving real player fee
   assert.equal(isLowSignalPostText('', '1'), true);
   assert.equal(isLowSignalPostText('', '这游戏攻略好少啊'), false);
   assert.equal(isLowSignalPostText('黑屏', '进去玩不了'), false);
+});
+
+test('summarizeFeedbackSyncOutcome fails loudly when gateway expired or all game circles fail', () => {
+  const expired = summarizeFeedbackSyncOutcome({
+    gamesScanned: 16,
+    totalFetched: 0,
+    totalInserted: 0,
+    gatewayError: '微信 MP 会话已全部过期',
+    results: [],
+  });
+  assert.equal(expired.status, 'failed');
+  assert.match(expired.error_message, /已全部过期/);
+
+  const allErr = summarizeFeedbackSyncOutcome({
+    gamesScanned: 2,
+    totalFetched: 0,
+    totalInserted: 0,
+    results: [
+      { gameKey: 'biehuang', name: '宋江别慌张', channels: [{ source: 'wechat_game_circle', status: 'error', message: 'timeout' }] },
+      { gameKey: 'huahua', name: '花花妙屋', channels: [{ source: 'wechat_game_circle', status: 'error', message: 'ret=-1' }] },
+    ],
+  });
+  assert.equal(allErr.status, 'failed');
+  assert.match(allErr.error_message, /全部拉取失败/);
+
+  const partial = summarizeFeedbackSyncOutcome({
+    gamesScanned: 2,
+    totalFetched: 12,
+    totalInserted: 1,
+    results: [
+      { gameKey: 'biehuang', name: '宋江别慌张', channels: [{ source: 'wechat_game_circle', status: 'ok', fetched_count: 12 }] },
+      { gameKey: 'huahua', name: '花花妙屋', channels: [{ source: 'wechat_game_circle', status: 'error', message: 'HTTP 502' }] },
+    ],
+  });
+  assert.equal(partial.status, 'succeeded');
+  assert.equal(partial.partial, true);
+  assert.match(partial.step_text, /⚠️ 部分更新/);
+
+  const ok = summarizeFeedbackSyncOutcome({
+    gamesScanned: 2,
+    totalFetched: 12,
+    totalInserted: 2,
+    results: [
+      { gameKey: 'biehuang', name: '宋江别慌张', channels: [{ source: 'wechat_game_circle', status: 'ok', fetched_count: 12 }] },
+      { gameKey: 'sanguozc', name: '三国占城令', channels: [{ source: 'wechat_game_circle', status: 'needs_bind', fetched_count: 0 }] },
+    ],
+  });
+  assert.equal(ok.status, 'succeeded');
+  assert.equal(ok.partial, false);
+  assert.match(ok.step_text, /已同步至最新/);
 });

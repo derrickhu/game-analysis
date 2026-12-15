@@ -56,9 +56,9 @@ import {
 import { runWechatMpMemberGrant } from './wx-mp-member-grant.mjs';
 import {
   collectGameCircleForApp,
-  collectMpUserFeedbackForSession,
   collectTapTapReviewsForApp,
   initGamempGateway,
+  summarizeFeedbackSyncOutcome,
 } from './wx-feedback-collector.mjs';
 
 const TAPTAP_APP_IDS = {
@@ -146,6 +146,7 @@ const activeSocialLanes = new Map();
 let wxMpPolling = false;
 let wxHelperSyncing = false;
 let wxFeedbackPolling = false;
+let wxFeedbackPollingPromise = null;
 let wxChannelsPolling = false;
 let lastWakeWatchAt = Date.now();
 let sharedContext = null;
@@ -1393,22 +1394,34 @@ async function ensureWxHelperLoggedInWithScan(job) {
 }
 
 async function executeWechatJob(job) {
-  // 0. sync_feedback：纯 HTTP 复用持久化 MP Cookie 极速拉取微信游戏圈帖子/评论 + 微信官方用户反馈
+  // 0. sync_feedback：纯 HTTP 复用持久化 MP Cookie 极速拉取微信游戏圈帖子/评论 + TapTap 公网评价
   if (job.action === 'sync_feedback') {
     const syncAll = Boolean(job.options?.sync_all_games);
     await reportProgress(job.id, {
       status: 'running',
       step_text: syncAll
-        ? '正在用已保存的微信 MP 会话批量拉取全部游戏的微信游戏圈与用户反馈…'
-        : `正在拉取「${job.display_name}」微信游戏圈与用户反馈…`,
+        ? '正在用已保存的微信 MP 会话批量拉取全游微信游戏圈与 TapTap 评价…'
+        : `正在拉取「${job.display_name}」微信游戏圈与 TapTap 评价…`,
     });
     const summary = await syncFeedbackForSavedWechatGames({
       targetGameKey: syncAll ? '' : job.game_key,
       verbose: true,
+      waitIfBusy: true,
+      fastInteractive: syncAll,
+      onProgress: async (done, total, currentName) => {
+        if (done === 1 || done === total || done % 4 === 0) {
+          await reportProgress(job.id, {
+            status: 'running',
+            step_text: `正在拉取微信游戏圈（${done}/${total}：${currentName}）…`,
+          });
+        }
+      },
     });
+    const outcome = summarizeFeedbackSyncOutcome(summary);
     await reportProgress(job.id, {
-      status: 'succeeded',
-      step_text: `✅ 玩家舆情同步完成：共扫描 ${summary.gamesScanned} 款游戏，拉取 ${summary.totalFetched} 条（新增 ${summary.totalInserted} 条）`,
+      status: outcome.status,
+      step_text: outcome.step_text,
+      error_message: outcome.error_message,
     });
     return;
   }
@@ -2325,112 +2338,153 @@ async function runInteractiveWechatMpLogin(targetArgs = []) {
   );
 }
 
-async function syncFeedbackForSavedWechatGames({ targetGameKey = '', verbose = false } = {}) {
-  if (wxFeedbackPolling) return { gamesScanned: 0, totalFetched: 0, totalInserted: 0, results: [] };
-  wxFeedbackPolling = true;
-  const results = [];
-  let totalFetched = 0;
-  let totalInserted = 0;
-  try {
-    const allSaved = listSavedMpSessions();
-    const aliveSaved = allSaved.filter((s) => s.alive !== false && s.token);
-    if (!aliveSaved.length) {
-      if (verbose) console.log('[wx-feedback] 暂无已登录的微信 MP 会话可供建立跨全游游戏圈网关');
-      return { gamesScanned: 0, totalFetched: 0, totalInserted: 0, results };
+async function syncFeedbackForSavedWechatGames({
+  targetGameKey = '',
+  verbose = false,
+  waitIfBusy = false,
+  fastInteractive = false,
+  onProgress = null,
+} = {}) {
+  if (wxFeedbackPolling) {
+    if (waitIfBusy && wxFeedbackPollingPromise) {
+      const prev = await wxFeedbackPollingPromise.catch(() => null);
+      if (prev && (!targetGameKey || prev.targetGameKey === targetGameKey)) return prev;
+    } else {
+      return { gamesScanned: 0, totalFetched: 0, totalInserted: 0, results: [], skippedBusy: true };
     }
-
-    // 使用任意 1 个存活 MP 会话建立全局 gamemp 网关（可跨全工作室 15 款微信小游戏拉取游戏圈！）
-    let gateway = null;
-    for (const candidate of aliveSaved) {
-      const savedFull = loadMpSession(candidate.gameKey);
-      if (!savedFull) continue;
-      const g = await initGamempGateway(savedFull);
-      if (g.ok) {
-        gateway = g;
-        break;
-      }
-    }
-
-    const activeStudioGames = STUDIO_WX_GAMES.filter((g) => g.gameKey !== 'train' && Boolean(g.appId));
-    const targetGames = targetGameKey
-      ? activeStudioGames.filter((g) => g.gameKey === targetGameKey)
-      : activeStudioGames;
-
-    if (!targetGames.length) {
-      return { gamesScanned: 0, totalFetched: 0, totalInserted: 0, results };
-    }
-
-    for (const gInfo of targetGames) {
-      const ownSaved = loadMpSession(gInfo.gameKey);
-      const name = gInfo.displayName || gInfo.gameKey;
-      try {
-        const items = [];
-        const channels = [];
-
-        // 1) 微信游戏圈（跨全游统一网关，覆盖全部 15 款游戏！）
-        if (gateway?.ok) {
-          const gc = await collectGameCircleForApp({
-            gateway,
-            appId: gInfo.appId,
-            displayName: name,
-            maxPages: 4,
-            pageSize: 25,
-            maxDetailPosts: 10,
-          });
-          items.push(...gc.items);
-          channels.push(gc.channel);
-        }
-
-        // 2) 微信公众平台官方「用户反馈」（仅对有独立 MP 会话的游戏同步，含机型与异常工单）
-        if (ownSaved) {
-          const mp = await collectMpUserFeedbackForSession(ownSaved, { maxPages: 2 });
-          items.push(...mp.items);
-          channels.push(mp.channel);
-        }
-
-        // 3) TapTap 公网玩家评价（本机直采，零登录，规避云主机 IP 限流）
-        const tapAppId = TAPTAP_APP_IDS[gInfo.gameKey];
-        if (tapAppId) {
-          const tap = await collectTapTapReviewsForApp(tapAppId, 40);
-          items.push(...tap.items);
-          channels.push(tap.channel);
-        }
-
-        if (!channels.length) continue;
-
-        const ingestRes = await apiReq('POST', '/api/manage/feedback/ingest', {
-          game_key: gInfo.gameKey,
-          items,
-          channels,
-          auto_ai_triage: true,
-        });
-        const fetched = items.length;
-        const inserted = Number(ingestRes?.inserted || 0);
-        totalFetched += fetched;
-        totalInserted += inserted;
-        const chSummary = channels
-          .map((c) => {
-            const label =
-              c.source === 'wechat_game_circle'
-                ? '游戏圈'
-                : c.source === 'taptap_review'
-                  ? 'TapTap'
-                  : '用户反馈';
-            return `${label}:${c.status}(${c.fetched_count})`;
-          })
-          .join(' | ');
-        console.log(
-          `[wx-feedback] ✅ ${name}(${gInfo.gameKey}) 同步完成 | ${chSummary} | 新增=${inserted} 更新=${ingestRes?.updated || 0}`,
-        );
-        results.push({ gameKey: gInfo.gameKey, name, fetched, inserted, channels });
-      } catch (err) {
-        console.warn(`[wx-feedback] ⚠️ ${name}(${gInfo.gameKey}) 同步异常: ${err.message}`);
-      }
-    }
-    return { gamesScanned: results.length, totalFetched, totalInserted, results };
-  } finally {
-    wxFeedbackPolling = false;
   }
+  wxFeedbackPolling = true;
+  const runPromise = (async () => {
+    const results = [];
+    let totalFetched = 0;
+    let totalInserted = 0;
+    let gatewayError = '';
+    try {
+      const activeStudioGames = STUDIO_WX_GAMES.filter((g) => g.gameKey !== 'train' && Boolean(g.appId));
+      const targetGames = targetGameKey
+        ? activeStudioGames.filter((g) => g.gameKey === targetGameKey)
+        : activeStudioGames;
+
+      if (!targetGames.length) {
+        return { targetGameKey, gamesScanned: 0, totalFetched: 0, totalInserted: 0, results, gatewayError: '未匹配到可同步的微信游戏' };
+      }
+
+      const allSaved = listSavedMpSessions();
+      const aliveSaved = allSaved.filter((s) => s.alive !== false && s.token);
+      let gateway = null;
+      let lastGwMsg = '';
+      if (!aliveSaved.length) {
+        gatewayError = '微信 MP 会话已全部过期，请前往「版本中心 → 微信扫码」续期任意 1 款游戏即可恢复全游游戏圈同步';
+        if (verbose) console.warn(`[wx-feedback] ⚠️ ${gatewayError}`);
+      } else {
+        // 使用任意 1 个存活 MP 会话建立全局 gamemp 网关（可跨全工作室全部微信小游戏拉取游戏圈！）
+        for (const candidate of aliveSaved) {
+          const savedFull = loadMpSession(candidate.gameKey);
+          if (!savedFull) continue;
+          const g = await initGamempGateway(savedFull);
+          if (g.ok) {
+            gateway = g;
+            break;
+          }
+          lastGwMsg = g.message || 'gamemp 网关初始化失败';
+        }
+        if (!gateway?.ok) {
+          gatewayError = lastGwMsg || '微信 MP 游戏圈网关初始化失败，请扫码续期任意 1 款微信 MP 会话';
+          if (verbose) console.warn(`[wx-feedback] ⚠️ ${gatewayError}`);
+        }
+      }
+
+      const maxPages = fastInteractive ? 2 : 4;
+      const maxDetailPosts = fastInteractive ? 6 : 10;
+
+      for (let i = 0; i < targetGames.length; i++) {
+        const gInfo = targetGames[i];
+        const name = gInfo.displayName || gInfo.gameKey;
+        if (typeof onProgress === 'function') {
+          await onProgress(i + 1, targetGames.length, name).catch(() => {});
+        }
+        try {
+          const items = [];
+          const channels = [];
+
+          // 1) 微信游戏圈（跨全游统一网关；网关失效时如实写入 cookie_expired/error 避免库中残留陈旧绿灯）
+          if (gateway?.ok) {
+            const gc = await collectGameCircleForApp({
+              gateway,
+              appId: gInfo.appId,
+              displayName: name,
+              maxPages,
+              pageSize: 25,
+              maxDetailPosts,
+            });
+            items.push(...gc.items);
+            channels.push(gc.channel);
+          } else {
+            channels.push({
+              source: 'wechat_game_circle',
+              status: !aliveSaved.length || /过期/.test(gatewayError) ? 'cookie_expired' : 'error',
+              fetched_count: 0,
+              total_remote: 0,
+              message: gatewayError,
+            });
+          }
+
+          // 2) TapTap 公网玩家评价（本机直采，零登录，规避云主机 IP 限流；微信官方用户反馈已由云端 wxaapi 官方接口直拉）
+          const tapAppId = TAPTAP_APP_IDS[gInfo.gameKey];
+          if (tapAppId) {
+            const tap = await collectTapTapReviewsForApp(tapAppId, 40);
+            items.push(...tap.items);
+            channels.push(tap.channel);
+          }
+
+          if (!channels.length) continue;
+
+          const ingestRes = await apiReq('POST', '/api/manage/feedback/ingest', {
+            game_key: gInfo.gameKey,
+            items,
+            channels,
+            auto_ai_triage: true,
+          });
+          const fetched = items.length;
+          const inserted = Number(ingestRes?.inserted || 0);
+          totalFetched += fetched;
+          totalInserted += inserted;
+          const chSummary = channels
+            .map((c) => {
+              const label =
+                c.source === 'wechat_game_circle'
+                  ? '游戏圈'
+                  : c.source === 'taptap_review'
+                    ? 'TapTap'
+                    : '用户反馈';
+              return `${label}:${c.status}(${c.fetched_count})`;
+            })
+            .join(' | ');
+          const icon = channels.some((c) => c.status === 'error' || c.status === 'cookie_expired') ? '⚠️' : '✅';
+          console.log(
+            `[wx-feedback] ${icon} ${name}(${gInfo.gameKey}) 同步完成 | ${chSummary} | 新增=${inserted} 更新=${ingestRes?.updated || 0}`,
+          );
+          results.push({ gameKey: gInfo.gameKey, name, fetched, inserted, channels });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(`[wx-feedback] ⚠️ ${name}(${gInfo.gameKey}) 同步异常: ${msg}`);
+          results.push({
+            gameKey: gInfo.gameKey,
+            name,
+            fetched: 0,
+            inserted: 0,
+            channels: [{ source: 'wechat_game_circle', status: 'error', fetched_count: 0, total_remote: 0, message: msg }],
+          });
+        }
+      }
+      return { targetGameKey, gamesScanned: results.length, totalFetched, totalInserted, results, gatewayError };
+    } finally {
+      wxFeedbackPolling = false;
+      wxFeedbackPollingPromise = null;
+    }
+  })();
+  wxFeedbackPollingPromise = runPromise;
+  return runPromise;
 }
 
 async function pushWxChannelsAccountSync(accountKeyOrPayload, maybePayload) {
