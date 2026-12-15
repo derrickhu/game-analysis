@@ -147,6 +147,17 @@ let wxMpPolling = false;
 let wxHelperSyncing = false;
 let wxFeedbackPolling = false;
 let wxFeedbackPollingPromise = null;
+let gamempMutex = Promise.resolve();
+
+/** 串行化共享 gamemp.weixin.qq.com (plugin_uin=1029) 会话的任务，杜绝反馈拉取与 CPS 采集并发互踢触发 40042 */
+function withGamempLock(fn) {
+  const next = gamempMutex.then(fn, fn);
+  gamempMutex = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
 let wxChannelsPolling = false;
 let lastWakeWatchAt = Date.now();
 let sharedContext = null;
@@ -2354,7 +2365,7 @@ async function syncFeedbackForSavedWechatGames({
     }
   }
   wxFeedbackPolling = true;
-  const runPromise = (async () => {
+  const runPromise = withGamempLock(async () => {
     const results = [];
     let totalFetched = 0;
     let totalInserted = 0;
@@ -2373,21 +2384,22 @@ async function syncFeedbackForSavedWechatGames({
       const aliveSaved = allSaved.filter((s) => s.alive !== false && s.token);
       let gateway = null;
       let lastGwMsg = '';
+      const initGatewayOnce = async () => {
+        for (const candidate of aliveSaved) {
+          const savedFull = loadMpSession(candidate.gameKey);
+          if (!savedFull) continue;
+          const g = await initGamempGateway(savedFull);
+          if (g.ok) return g;
+          lastGwMsg = g.message || 'gamemp 网关初始化失败';
+        }
+        return null;
+      };
       if (!aliveSaved.length) {
         gatewayError = '微信 MP 会话已全部过期，请前往「版本中心 → 微信扫码」续期任意 1 款游戏即可恢复全游游戏圈同步';
         if (verbose) console.warn(`[wx-feedback] ⚠️ ${gatewayError}`);
       } else {
         // 使用任意 1 个存活 MP 会话建立全局 gamemp 网关（可跨全工作室全部微信小游戏拉取游戏圈！）
-        for (const candidate of aliveSaved) {
-          const savedFull = loadMpSession(candidate.gameKey);
-          if (!savedFull) continue;
-          const g = await initGamempGateway(savedFull);
-          if (g.ok) {
-            gateway = g;
-            break;
-          }
-          lastGwMsg = g.message || 'gamemp 网关初始化失败';
-        }
+        gateway = await initGatewayOnce();
         if (!gateway?.ok) {
           gatewayError = lastGwMsg || '微信 MP 游戏圈网关初始化失败，请扫码续期任意 1 款微信 MP 会话';
           if (verbose) console.warn(`[wx-feedback] ⚠️ ${gatewayError}`);
@@ -2407,9 +2419,9 @@ async function syncFeedbackForSavedWechatGames({
           const items = [];
           const channels = [];
 
-          // 1) 微信游戏圈（跨全游统一网关；网关失效时如实写入 cookie_expired/error 避免库中残留陈旧绿灯）
+          // 1) 微信游戏圈（跨全游统一网关；遇 40042/会话被互踢自动重签一次；网关彻底失效时如实写入 cookie_expired/error）
           if (gateway?.ok) {
-            const gc = await collectGameCircleForApp({
+            let gc = await collectGameCircleForApp({
               gateway,
               appId: gInfo.appId,
               displayName: name,
@@ -2417,6 +2429,21 @@ async function syncFeedbackForSavedWechatGames({
               pageSize: 25,
               maxDetailPosts,
             });
+            if (gc.sessionInvalid) {
+              console.warn(`[wx-feedback] ↻ ${name}(${gInfo.gameKey}) 遇到 gamemp 会话失效(40042)，自动重签网关并重试...`);
+              const refreshed = await initGatewayOnce();
+              if (refreshed?.ok) {
+                gateway = refreshed;
+                gc = await collectGameCircleForApp({
+                  gateway,
+                  appId: gInfo.appId,
+                  displayName: name,
+                  maxPages,
+                  pageSize: 25,
+                  maxDetailPosts,
+                });
+              }
+            }
             items.push(...gc.items);
             channels.push(gc.channel);
           } else {
@@ -2482,7 +2509,7 @@ async function syncFeedbackForSavedWechatGames({
       wxFeedbackPolling = false;
       wxFeedbackPollingPromise = null;
     }
-  })();
+  });
   wxFeedbackPollingPromise = runPromise;
   return runPromise;
 }
@@ -2684,23 +2711,25 @@ async function syncCreatorInboxesBackground({ forceDouyin = false } = {}) {
 async function syncWxCpsForAllGames({ days = 30, verbose = false } = {}) {
   if (wxCpsPolling) return null;
   wxCpsPolling = true;
-  try {
-    const res = await collectAllGamesWxCps({ days, verbose });
-    if (!res.ok || !res.games?.length) {
-      if (verbose) console.warn(`[wx-cps] ⚠️ 采集未成功: ${res.error || 'empty'}`);
-      return res;
+  return withGamempLock(async () => {
+    try {
+      const res = await collectAllGamesWxCps({ days, verbose });
+      if (!res.ok || !res.games?.length) {
+        if (verbose) console.warn(`[wx-cps] ⚠️ 采集未成功: ${res.error || 'empty'}`);
+        return res;
+      }
+      const pushed = await apiReq('POST', '/api/publishing/cps/sync', { games: res.games });
+      console.log(
+        `[wx-cps] ✅ 已同步 ${pushed.games_upserted || res.games.length} 款游戏 CPS 数据（日级 ${pushed.daily_rows_upserted || 0} 条 · 合作方 ${pushed.partners_upserted || 0} 条 · 锚点=${res.master_game}）`,
+      );
+      return { ...res, pushed };
+    } catch (err) {
+      console.warn(`[wx-cps] ⚠️ 同步全游 CPS 数据异常: ${err.message}`);
+      return null;
+    } finally {
+      wxCpsPolling = false;
     }
-    const pushed = await apiReq('POST', '/api/publishing/cps/sync', { games: res.games });
-    console.log(
-      `[wx-cps] ✅ 已同步 ${pushed.games_upserted || res.games.length} 款游戏 CPS 数据（日级 ${pushed.daily_rows_upserted || 0} 条 · 合作方 ${pushed.partners_upserted || 0} 条 · 锚点=${res.master_game}）`,
-    );
-    return { ...res, pushed };
-  } catch (err) {
-    console.warn(`[wx-cps] ⚠️ 同步全游 CPS 数据异常: ${err.message}`);
-    return null;
-  } finally {
-    wxCpsPolling = false;
-  }
+  });
 }
 
 async function processWxChannelsJob(job, laneKey) {
@@ -3094,10 +3123,10 @@ async function main() {
   setTimeout(() => {
     void syncFeedbackForSavedWechatGames().catch(() => {});
   }, 55_000);
-  // 启动 75 秒后首轮静默同步全 16 游微信 CPS 表现数据，之后每 60 分钟自动刷新
+  // 启动 180 秒后首轮静默同步全 16 游微信 CPS 表现数据（与游戏圈采集错峰并共享 gamempMutex，避免互踢 40042），之后每 60 分钟自动刷新
   setTimeout(() => {
     void syncWxCpsForAllGames().catch(() => {});
-  }, 75_000);
+  }, 180_000);
   setInterval(() => {
     void sendHeartbeat();
   }, 10_000);

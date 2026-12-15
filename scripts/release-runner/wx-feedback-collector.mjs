@@ -168,6 +168,15 @@ export async function initGamempGateway(masterSession) {
   };
 }
 
+export function isGamempSessionInvalidError(errcode, errmsg = '') {
+  const code = Number(errcode);
+  return (
+    code === 40042 ||
+    code === -10184001 ||
+    /invalid plugin session|无效token/i.test(String(errmsg || ''))
+  );
+}
+
 /**
  * 复用已认证的 `gamemp` 网关，为任意一款工作室微信小游戏 AppID 拉取微信游戏圈全部最新主帖、评论与老玩家时长标签。
  */
@@ -213,8 +222,10 @@ export async function collectGameCircleForApp({
 
     const gToken = rBind.json?.data?.token || '';
     if (!gToken) {
+      const sessionInvalid = isGamempSessionInvalidError(rBind.json?.errcode, rBind.json?.errmsg);
       return {
         items,
+        sessionInvalid,
         channel: {
           source: 'wechat_game_circle',
           status: 'error',
@@ -266,10 +277,12 @@ export async function collectGameCircleForApp({
 
     if (circleErr && allPosts.length === 0) {
       const errMsg = String(circleErr.errmsg || '');
+      const sessionInvalid = isGamempSessionInvalidError(circleErr.errcode, errMsg);
       const needsBind = circleErr.errcode === 2024040001 || /绑定官方账号/.test(errMsg);
       const circleNotOpened = circleErr.errcode === -10000400 && officialOpenids.size === 0;
       return {
         items,
+        sessionInvalid,
         channel: {
           source: 'wechat_game_circle',
           status: needsBind || circleNotOpened ? 'needs_bind' : 'error',

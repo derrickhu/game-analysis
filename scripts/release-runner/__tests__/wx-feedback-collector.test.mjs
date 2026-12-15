@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  isGamempSessionInvalidError,
   isLowSignalPostText,
   parseMpFeedbackDevice,
   stripHtmlToText,
@@ -97,4 +98,10 @@ test('summarizeFeedbackSyncOutcome fails loudly when gateway expired or all game
   assert.equal(ok.status, 'succeeded');
   assert.equal(ok.partial, false);
   assert.match(ok.step_text, /已同步至最新/);
+});
+
+test('isGamempSessionInvalidError detects 40042 / -10184001 plugin session eviction', () => {
+  assert.equal(isGamempSessionInvalidError(40042, 'invalid plugin session'), true);
+  assert.equal(isGamempSessionInvalidError(-10184001, '无效token'), true);
+  assert.equal(isGamempSessionInvalidError(-10000400, '参数错误，请刷新页面重试'), false);
 });
