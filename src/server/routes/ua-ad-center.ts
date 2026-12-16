@@ -9,6 +9,8 @@ import type {
   UaPoolType,
   UaPostbackEventType,
 } from '../../shared/ua-ad-center';
+import { ingestTencentAdsBusinessInputs } from '../jobs/ingest-tencent-ads';
+import { toShanghaiDateKey } from '../time';
 import {
   buildUaOauthAuthorizeUrl,
   cleanUaPlatform,
@@ -361,11 +363,17 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
     }
   });
 
-  // 11) 一键打通实时数据：同步腾讯广告原始日报 + 巨量引擎 OpenAPI 日报 + 真实归因次留/D1·D7 收入回填
+  // 11) 一键打通实时数据：拉取腾讯广告最新日报 -> 写入台账 + 拉取巨量引擎 OpenAPI v3.0 日报 + 真实归因次留/收入回填
   app.post('/api/ua/metrics/sync-live', async (request, reply) => {
     try {
       const body = (request.body || {}) as { days?: number };
-      const days = body.days ? Number(body.days) : 14;
+      const days = Math.max(1, Math.min(90, Number(body.days) || 14));
+      const toDate = toShanghaiDateKey(Date.now());
+      const fromDate = toShanghaiDateKey(Date.now() - (days - 1) * 86_400_000);
+      const tencentIngest = await ingestTencentAdsBusinessInputs({ fromDate, toDate }).catch((err) => ({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      }));
       const [tencentSync, oceanSync] = await Promise.all([
         syncTencentAdsRawToUaMetrics(days),
         syncOceanEngineLiveMetrics(days),
@@ -373,6 +381,7 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
       const attrEnrich = await enrichUaMetricsWithAttribution(days);
       return {
         ok: true,
+        tencent_ingest: tencentIngest,
         tencent_sync: tencentSync,
         ocean_sync: oceanSync,
         attribution_enrich: attrEnrich,

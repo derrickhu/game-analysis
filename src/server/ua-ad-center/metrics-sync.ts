@@ -48,7 +48,9 @@ export async function importUaCsvMetrics(input: {
 
   const pool = await getMysqlPool();
   const platform = cleanUaPlatform(input.platform);
-  const gameKey = resolveCanonicalGameKey(input.game_key || 'songjiang');
+  const rawGameKey = cleanStr(input.game_key, 64);
+  if (!rawGameKey) throw new Error('导入 CSV 必须明确指定所属游戏 game_key');
+  const gameKey = resolveCanonicalGameKey(rawGameKey);
   const now = Date.now();
 
   const [campRows] = await pool.query<mysql.RowDataPacket[]>(
@@ -74,7 +76,7 @@ export async function importUaCsvMetrics(input: {
          spend_cny, cash_spend_cny, incentive_spend_cny, impressions, clicks,
          platform_conversions, attributed_new_users, d1_retained_users,
          d1_revenue_cny, d7_revenue_cny, source, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'csv_import', ?)
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, 'csv_import', ?)
        ON DUPLICATE KEY UPDATE
          account_id = COALESCE(VALUES(account_id), account_id),
          campaign_id = COALESCE(VALUES(campaign_id), campaign_id),
@@ -84,7 +86,6 @@ export async function importUaCsvMetrics(input: {
          impressions = VALUES(impressions),
          clicks = VALUES(clicks),
          platform_conversions = VALUES(platform_conversions),
-         attributed_new_users = GREATEST(attributed_new_users, VALUES(platform_conversions)),
          d1_revenue_cny = GREATEST(d1_revenue_cny, VALUES(d1_revenue_cny)),
          d7_revenue_cny = GREATEST(d7_revenue_cny, VALUES(d7_revenue_cny)),
          updated_at = VALUES(updated_at)`,
@@ -101,7 +102,6 @@ export async function importUaCsvMetrics(input: {
         row.incentive_spend_cny,
         row.impressions,
         row.clicks,
-        row.platform_conversions,
         row.platform_conversions,
         row.d1_revenue_cny,
         row.d7_revenue_cny,
@@ -208,7 +208,9 @@ export async function syncTencentAdsRawToUaMetrics(days = 14): Promise<{
 
   for (const r of rawRows) {
     const dateKey = cleanStr(r.date_key, 16);
-    const gameKey = resolveCanonicalGameKey(cleanStr(r.game_key, 64) || 'huahua');
+    const rawGame = cleanStr(r.game_key, 64);
+    if (!rawGame) continue;
+    const gameKey = resolveCanonicalGameKey(rawGame);
     const adgroupId = cleanStr(r.adgroup_id, 128);
     const campName = cleanStr(r.adgroup_name, 191) || (adgroupId && adgroupId !== 'account' ? `腾讯计划_${adgroupId}` : `腾讯广告账户_${r.account_id}`);
     const matched = remoteToCamp.get(adgroupId) || nameToCamp.get(campName) || null;
@@ -228,7 +230,7 @@ export async function syncTencentAdsRawToUaMetrics(days = 14): Promise<{
          spend_cny, cash_spend_cny, incentive_spend_cny, impressions, clicks,
          platform_conversions, attributed_new_users, d1_retained_users,
          d1_revenue_cny, d7_revenue_cny, source, updated_at
-       ) VALUES (?, 'tencent_ads', ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 'api_sync', ?)
+       ) VALUES (?, 'tencent_ads', ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 'api_sync', ?)
        ON DUPLICATE KEY UPDATE
          account_id = COALESCE(VALUES(account_id), account_id),
          campaign_id = COALESCE(VALUES(campaign_id), campaign_id),
@@ -238,10 +240,9 @@ export async function syncTencentAdsRawToUaMetrics(days = 14): Promise<{
          impressions = VALUES(impressions),
          clicks = VALUES(clicks),
          platform_conversions = VALUES(platform_conversions),
-         attributed_new_users = GREATEST(attributed_new_users, VALUES(platform_conversions)),
          source = 'api_sync',
          updated_at = VALUES(updated_at)`,
-      [dateKey, accId, matched?.id || null, campName, gameKey, spend, cashSpend, incSpend, imp, clk, conv, conv, now],
+      [dateKey, accId, matched?.id || null, campName, gameKey, spend, cashSpend, incSpend, imp, clk, conv, now],
     );
     synced += 1;
   }
@@ -330,7 +331,8 @@ export async function syncOceanEngineLiveMetrics(days = 14): Promise<{
     }
 
     const linkedCamp = campByAcc.get(accId);
-    const gameKey = linkedCamp?.game_key || 'petTower';
+    // 严禁将未绑定计划的巨量消耗误挂到某个特定游戏（避免污染其他游戏 CPI/ROAS）
+    const gameKey = linkedCamp?.game_key || 'unmapped';
     const campName = linkedCamp?.campaign_name || `巨量引擎 AD-${advId}`;
     for (const r of report.rows) {
       totalSpend += r.spend_cny;
@@ -340,7 +342,7 @@ export async function syncOceanEngineLiveMetrics(days = 14): Promise<{
            spend_cny, cash_spend_cny, incentive_spend_cny, impressions, clicks,
            platform_conversions, attributed_new_users, d1_retained_users, d1_revenue_cny, d7_revenue_cny,
            source, updated_at
-         ) VALUES (?, 'ocean_engine', ?, ?, ?, ?, '', ?, ?, 0, ?, ?, ?, ?, 0, 0, 0, 'api_sync', ?)
+         ) VALUES (?, 'ocean_engine', ?, ?, ?, ?, '', ?, ?, 0, ?, ?, ?, 0, 0, 0, 0, 'api_sync', ?)
          ON DUPLICATE KEY UPDATE
            account_id = COALESCE(VALUES(account_id), account_id),
            campaign_id = COALESCE(VALUES(campaign_id), campaign_id),
@@ -349,7 +351,6 @@ export async function syncOceanEngineLiveMetrics(days = 14): Promise<{
            impressions = VALUES(impressions),
            clicks = VALUES(clicks),
            platform_conversions = VALUES(platform_conversions),
-           attributed_new_users = GREATEST(attributed_new_users, VALUES(platform_conversions)),
            source = 'api_sync',
            updated_at = VALUES(updated_at)`,
         [
@@ -362,7 +363,6 @@ export async function syncOceanEngineLiveMetrics(days = 14): Promise<{
           r.spend_cny,
           r.impressions,
           r.clicks,
-          r.conversions,
           r.conversions,
           now,
         ],
@@ -524,20 +524,20 @@ export function aggregateCampaignMetrics(
     imp += r.impressions;
     clk += r.clicks;
     platConv += r.platform_conversions;
-    attrNew += r.attributed_new_users || r.platform_conversions;
+    attrNew += r.attributed_new_users;
     d1Ret += r.d1_retained_users;
     d1Rev += r.d1_revenue_cny;
     d7Rev += r.d7_revenue_cny;
     if (r.spend_cny > 0) activeDates.add(r.metric_date);
   }
 
-  const effectiveUsers = attrNew > 0 ? attrNew : platConv;
+  // 严格区分 GameOS 真实归因新增与平台自报转化，不虚标归因新增
   const ctr = imp > 0 ? round4(clk / imp) : null;
-  const cpi = effectiveUsers > 0 && spend > 0 ? round2(spend / effectiveUsers) : null;
+  const cpi = attrNew > 0 && spend > 0 ? round2(spend / attrNew) : null;
   const nakedD1 = spend > 0 ? round4(d1Rev / spend) : null;
   const nakedD7 = spend > 0 ? round4(d7Rev / spend) : null;
-  const incMult = campaign.platform === 'tencent_ads' || campaign.platform === 'wx_mp_boost' ? 1.5 : 1.0;
-  const blendedD7 = spend > 0 ? round4((d7Rev * incMult) / spend) : null;
+  // 真实现金回报：仅当实际使用了激励广告金冲抵部分消耗（cashSpend < spend）时高于总消耗 ROAS，绝不虚构 1.5x 乘数
+  const blendedD7 = cashSpend > 0 ? round4(d7Rev / cashSpend) : null;
 
   const hoursLive = campaign.launched_at
     ? Math.max(0, round2((nowMs - campaign.launched_at) / 3600_000))
@@ -586,10 +586,10 @@ export function aggregateCampaignMetrics(
     clicks: clk,
     ctr,
     platform_conversions: platConv,
-    attributed_new_users: effectiveUsers,
+    attributed_new_users: attrNew,
     cpi_cny: cpi,
     d1_retained_users: d1Ret,
-    d1_retention_rate: effectiveUsers > 0 && d1Ret > 0 ? round4(d1Ret / effectiveUsers) : null,
+    d1_retention_rate: attrNew > 0 && d1Ret > 0 ? round4(d1Ret / attrNew) : null,
     d1_revenue_cny: round2(d1Rev),
     d7_revenue_cny: round2(d7Rev),
     naked_d1_roas: nakedD1,

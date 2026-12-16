@@ -10,7 +10,6 @@ import { useNavigate } from 'react-router-dom';
 import {
   UA_PLATFORM_META,
   type UaAccountRecord,
-  type UaChannelOnboardingSpec,
   type UaPlatform,
 } from '../../../shared/ua-ad-center';
 import { fmtCny } from './format';
@@ -19,31 +18,16 @@ const { Text } = Typography;
 
 interface Props {
   accounts: UaAccountRecord[];
-  onboardingSpecs: UaChannelOnboardingSpec[];
-  onCopyChecklist: () => void;
-  onAddAccount: (presetPlatform?: UaPlatform) => void;
-  onEditAccount: (acc: UaAccountRecord) => void;
-  onDeleteAccount: (id: number) => void;
   onSyncAccountLive: (acc: UaAccountRecord) => void;
   onStartOauth: (platform: UaPlatform, accountId?: number) => void;
 }
 
 export function UaAccountsTab({
   accounts,
-  onboardingSpecs,
-  onCopyChecklist,
-  onAddAccount,
-  onEditAccount,
-  onDeleteAccount,
   onSyncAccountLive,
   onStartOauth,
 }: Props) {
   const navigate = useNavigate();
-  void onboardingSpecs;
-  void onCopyChecklist;
-  void onAddAccount;
-  void onEditAccount;
-  void onDeleteAccount;
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
@@ -96,13 +80,13 @@ export function UaAccountsTab({
                             }
                             style={{ margin: 0 }}
                           >
-                            {acc.status === 'token_expired'
-                              ? 'Token 过期'
-                              : acc.credentials_configured
-                                ? 'API 已接通'
+                            {acc.status === 'connected'
+                              ? 'API 实测已连通'
+                              : acc.status === 'token_expired'
+                                ? 'Token 过期'
                                 : acc.auth_mode === 'csv_import'
-                                  ? 'CSV 过渡态'
-                                  : '待授权'}
+                                  ? '仅 CSV 台账'
+                                  : '待授权验活'}
                           </Tag>
                         </Space>
                         <Space size={4}>
@@ -131,7 +115,7 @@ export function UaAccountsTab({
                         超速自动熔断：{acc.auto_emergency_pause ? '✅ 开启' : '仅告警'}
                       </Text>
                       <Text style={{ fontSize: 12 }}>
-                        现金余 <b>{fmtCny(acc.cash_balance_cny)}</b> ｜ 微信 180 天激励广告金余{' '}
+                        现金余 <b>{fmtCny(acc.cash_balance_cny)}</b> ｜ 赠款/微信激励广告金余{' '}
                         <b style={{ color: '#10b981' }}>{fmtCny(acc.incentive_credit_cny)}</b>
                       </Text>
                     </Space>

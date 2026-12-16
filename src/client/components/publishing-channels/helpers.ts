@@ -225,16 +225,18 @@ export async function buildTier0PlatformDraft(
   if (!tags.length) {
     tags =
       platform === 'xiaohongshu'
-        ? ['微信小游戏', '午休放松', '解压', gameName]
+        ? ['解压小游戏', '午休放松', '休闲游戏', gameName]
         : platform === 'bilibili'
-          ? ['肉鸽', '塔防', '整活', gameName]
-          : ['解压瞬间', '水浒', '微信小游戏', gameName];
+          ? ['休闲游戏', '实机演示', '游戏分享', gameName]
+          : ['解压瞬间', '休闲小游戏', gameName];
   }
   if (!pinnedComment && giftCode) {
     pinnedComment =
       platform === 'wx_channels'
         ? `点左下角直接开局，进游戏左上角头像 → 口令兑换输【${giftCode}】领开局补给。`
-        : `微信搜《${gameName}》即点即玩，左上角头像 → 口令兑换输【${giftCode}】领开局补给。`;
+        : platform === 'xiaohongshu'
+          ? `进游戏左上角头像 → 口令兑换输【${giftCode}】领开局补给。`
+          : `搜《${gameName}》即点即玩，左上角头像 → 口令兑换输【${giftCode}】领开局补给。`;
   }
 
   return {

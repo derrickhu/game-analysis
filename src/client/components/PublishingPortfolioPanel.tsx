@@ -463,7 +463,7 @@ export function PublishingPortfolioPanel({
     },
     {
       title: (
-        <Tooltip title="窗口内微信+抖音真实结算广告收入；下方显示每拉来 100 名新客的平均创收，越高的游戏越值得放大流量">
+        <Tooltip title="优先展示微信+抖音真实结算广告收入（绿色）；尚无结算数据时以灰字「估」标示基于广告曝光的估算参考值">
           <span>
             实结收入 / 百人产值 <QuestionCircleOutlined />
           </span>
@@ -929,7 +929,7 @@ export function PublishingPortfolioPanel({
           <Space wrap size={8}>
             <FireOutlined style={{ color: '#f97316' }} />
             <Title level={5} style={{ margin: 0 }}>
-              全公司 15 游发行优先级名单
+              全公司 {games.length} 游发行优先级名单
             </Title>
             <Badge
               count={`主力 ${s?.scale_now_count ?? 0}`}

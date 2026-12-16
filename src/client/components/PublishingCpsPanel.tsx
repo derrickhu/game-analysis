@@ -520,13 +520,13 @@ export function PublishingCpsPanel({ cps, loading, selectedGameKey, onSelectGame
   };
 
   const handleCopyMpTaskSheet = () => {
-    const targetPct = activeKitGameKey === 'biehuang' ? '50%–60%（新游冷启高返阶梯）' : '45%–55%（T1高变现激励）';
+    const targetPct = '45% 注册 + 45% 30天回流（微信官方顶格纯 CPS）';
     const sheet = [
       `【微信/抖音游戏发行人计划 · 0 前置纯 CPS 上架配置单】`,
       `• 目标游戏：《${activeKitDisplayName}》（${activeKitGameKey}）`,
       `• 结算模式：纯 CPS 分成（0 押金 / 0 坑位费，按有效新增后付）`,
       `• 建议短视频达人分佣：${targetPct}`,
-      `• 达人自助领料站（直接贴进任务说明，含无水印30fps实机+防查重脚本+口令）：${publicKitFullUrl}`,
+      `• 达人自助领料站（直接贴进任务说明，含无水印30fps实机+防查重脚本）：${publicKitFullUrl}`,
       `• 审核底线：视频 ≥10 秒挂载官方小游戏组件；开启防搬运查重；严禁虚假红包诱导。`,
     ].join('\n');
     void copyTextWithToast(sheet, `已复制《${activeKitDisplayName}》发行人计划上架配置单`);
@@ -563,7 +563,7 @@ export function PublishingCpsPanel({ cps, loading, selectedGameKey, onSelectGame
             onClick={() =>
               void copyTextWithToast(
                 'https://www.luckygua.cn/game-analysis/creator-kit',
-                '已复制 8 游公开合作总站链接',
+                '已复制公开合作总站链接',
               )
             }
           >
@@ -630,7 +630,7 @@ export function PublishingCpsPanel({ cps, loading, selectedGameKey, onSelectGame
                     style={{ cursor: 'pointer' }}
                     onClick={() => onSelectGame(g.game_key)}
                   >
-                    {g.display_name}（急需开 50–60%）
+                    {g.display_name}（建议开最高 45% + 45% 回流）
                   </Tag>
                 ))}
               </>
@@ -645,7 +645,7 @@ export function PublishingCpsPanel({ cps, loading, selectedGameKey, onSelectGame
                     style={{ cursor: 'pointer' }}
                     onClick={() => onSelectGame(g.game_key)}
                   >
-                    {g.display_name} ({g.scenes.shortvideo.reg_pct}%→建议45–55%)
+                    {g.display_name} ({g.scenes.shortvideo.reg_pct}%→建议拉满 45%)
                   </Tag>
                 ))}
               </>

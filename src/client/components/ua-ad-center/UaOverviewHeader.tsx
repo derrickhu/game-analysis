@@ -29,7 +29,6 @@ interface Props {
   onRunScan: () => void;
   onSyncLiveMetrics: () => void;
   onOpenCsvModal: () => void;
-  onOpenAccountModal: () => void;
   onReload: () => void;
 }
 
@@ -47,12 +46,10 @@ export function UaOverviewHeader({
   onRunScan,
   onSyncLiveMetrics,
   onOpenCsvModal,
-  onOpenAccountModal,
   onReload,
 }: Props) {
   const navigate = useNavigate();
   const sum = overview?.summary;
-  void onOpenAccountModal;
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
@@ -137,7 +134,7 @@ export function UaOverviewHeader({
         <Col xs={12} lg={6}>
           <Card size="small">
             <Statistic
-              title="双口径 D7 ROAS（裸现金 / 含激励）"
+              title="双口径 D7 ROAS（全消耗 / 实付现金）"
               value={
                 sum?.naked_cash_d7_roas !== null && sum?.naked_cash_d7_roas !== undefined
                   ? `${(sum.naked_cash_d7_roas * 100).toFixed(1)}%`
@@ -149,7 +146,7 @@ export function UaOverviewHeader({
               }}
             />
             <Text type="secondary" style={{ fontSize: 11 }}>
-              含微信180天激励综合 ROAS：{fmtPct(sum?.blended_d7_roas_with_incentive)}（实收 {fmtCny(sum?.d7_revenue_cny)}）
+              实付现金 D7 ROAS：{fmtPct(sum?.blended_d7_roas_with_incentive)}（归因估算 D7 变现 {fmtCny(sum?.d7_revenue_cny)}）
             </Text>
           </Card>
         </Col>

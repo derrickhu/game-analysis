@@ -62,52 +62,46 @@ async function buildPromotableCreatives(campaigns: UaCampaignRecord[]): Promise<
     }
   }
 
-  const DOUYIN_LIVE_GAMES = new Set(['petTower', 'huahua']);
+  // 动态读取已配置抖音小游戏 AppID 的游戏列表，严禁硬编码 2 款
+  const DOUYIN_LIVE_GAMES = new Set(ALL_GAMES.filter((g) => Boolean(g.douyinAppId)).map((g) => g.gameKey));
   const items: UaPromotableCreativeItem[] = [];
 
   for (const cr of creatives) {
     if (!cr.preview_url || !/^https?:\/\//.test(cr.preview_url)) continue;
     const st = statsByCreative.get(cr.creative_id) || { plays: 0, engagements: 0 };
     const engRate = st.plays > 0 ? round4(st.engagements / st.plays) : null;
-    const isV11 = /v11/i.test(cr.creative_id) || /v11/i.test(cr.visual_style || '');
-    const isV10 = /v10/i.test(cr.creative_id) || /v10/i.test(cr.visual_style || '');
     const isWinning = cr.status === 'winning';
 
-    let score = 45;
+    // 评分严格基于真实自然播放、真实互动率与人工/数据标记，绝不凭文件名 v10/v11 虚加分数
+    let score = 0;
     const reasons: string[] = [];
-    if (isV11) {
+    if (st.plays >= 3000) {
+      score += 45;
+      reasons.push(`自然流已验证 ${st.plays.toLocaleString()} 播`);
+    } else if (st.plays >= 1000) {
       score += 35;
-      reasons.push('V11 实拍喜剧强钩子反转版');
-    } else if (isV10) {
-      score += 22;
-      reasons.push('V10 零站外词 1080p 30fps 标杆片');
+      reasons.push(`自然流已验证 ${st.plays.toLocaleString()} 播`);
+    } else if (st.plays >= 200) {
+      score += 20;
+      reasons.push(`自然流 ${st.plays} 播`);
+    } else if (st.plays > 0) {
+      score += 8;
+      reasons.push(`自然流 ${st.plays} 播（待放量验证）`);
+    }
+    if (engRate !== null && engRate >= 0.03) {
+      score += 25;
+      reasons.push(`高互动 ${(engRate * 100).toFixed(1)}%`);
+    } else if (engRate !== null && engRate >= 0.015) {
+      score += 15;
+      reasons.push(`互动 ${(engRate * 100).toFixed(1)}%`);
     }
     if (isWinning) {
-      score += 18;
+      score += 20;
       reasons.push('已标为赢家基因');
     }
     if (cr.distribute_paid_ua) {
-      score += 12;
-      reasons.push('素材母库已标记可投');
-    }
-    if (cr.distribute_creator_kit) {
-      score += 5;
-      reasons.push('已同步达人领料站');
-    }
-    if (cr.parent_creative_id) {
-      score += 6;
-      reasons.push(`演化自 ${cr.parent_creative_id}`);
-    }
-    if (st.plays >= 1000) {
-      score += 15;
-      reasons.push(`自然流已验证 ${st.plays.toLocaleString()} 播`);
-    } else if (st.plays >= 200) {
-      score += 6;
-      reasons.push(`自然流 ${st.plays} 播`);
-    }
-    if (engRate !== null && engRate >= 0.015) {
       score += 10;
-      reasons.push(`高互动 ${(engRate * 100).toFixed(1)}%`);
+      reasons.push('素材母库已标记可投');
     }
 
     const recommendedPlatform: UaPlatform = DOUYIN_LIVE_GAMES.has(cr.game_key) ? 'ocean_engine' : 'tencent_ads';
@@ -128,7 +122,7 @@ async function buildPromotableCreatives(campaigns: UaCampaignRecord[]): Promise<
       already_in_ua: inUaCreativeIds.has(cr.creative_id),
       recommended_platform: recommendedPlatform,
       promotion_score: Math.min(100, score),
-      promotion_reason: reasons.length ? reasons.join(' · ') : '高清实机母片，可直接进测款池验证 CTR',
+      promotion_reason: reasons.length ? reasons.join(' · ') : '尚未产生真实自然流播放数据，待实测验证',
     });
   }
 
@@ -203,7 +197,7 @@ export async function getUaCenterOverview(options?: {
     if (!slot) continue;
     slot.cash_spend_cny = round2(slot.cash_spend_cny + m.cash_spend_cny);
     slot.incentive_spend_cny = round2(slot.incentive_spend_cny + m.incentive_spend_cny);
-    slot.attributed_new_users += m.attributed_new_users || m.platform_conversions;
+    slot.attributed_new_users += m.attributed_new_users;
     slot.d1_revenue_cny = round2(slot.d1_revenue_cny + m.d1_revenue_cny);
     slot.d7_revenue_cny = round2(slot.d7_revenue_cny + m.d7_revenue_cny);
   }
@@ -295,7 +289,10 @@ export async function runUaAutopilotScan(): Promise<{
     }
   }
 
-  const topPromo = ov.promotable_creatives.find((p) => !p.already_in_ua && p.promotion_score >= 70);
+  // 仅当素材在真实自然流验证达到 >= 500 播且高分时才生成晋升建议，绝不凭 0 播素材发建议卡
+  const topPromo = ov.promotable_creatives.find(
+    (p) => !p.already_in_ua && p.organic_plays >= 500 && p.promotion_score >= 55,
+  );
   if (topPromo) {
     const key = `0:${topPromo.game_key}:promote_creative`;
     if (!existingPendingKeys.has(key)) {

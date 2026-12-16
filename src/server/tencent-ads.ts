@@ -7,7 +7,9 @@ import type {
   TencentAdsGameMapping,
   TencentAdsTargetingTagType,
 } from './config/tencent-ads';
+import { getMysqlPool, isMysqlMode } from './db';
 import { getExternalApiToken, upsertExternalApiToken } from './external-token-store';
+import { decryptCredentialsPayload } from './ua-ad-center/crypto';
 
 export interface TencentAdsDailyReportRow {
   date: string;
@@ -175,37 +177,98 @@ async function refreshTencentAccessToken(mapping: TencentAdsGameMapping, refresh
   }
 
   const expiresIn = Number(data.access_token_expires_in || data.expires_in || 86_400);
-  await upsertExternalApiToken({
-    provider: 'tencent_ads',
-    gameKey: mapping.gameKey,
-    subjectId: mapping.accountId,
-    accessToken,
-    refreshToken: nextRefreshToken,
-    expiresAt: Date.now() + Math.max(300, expiresIn - 300) * 1000,
-    metadata: { accountId: mapping.accountId },
-  });
+  const expiresAt = Date.now() + Math.max(300, expiresIn - 300) * 1000;
+  await Promise.all([
+    upsertExternalApiToken({
+      provider: 'tencent_ads',
+      gameKey: mapping.gameKey,
+      subjectId: mapping.accountId,
+      accessToken,
+      refreshToken: nextRefreshToken,
+      expiresAt,
+      metadata: { accountId: mapping.accountId },
+    }),
+    upsertExternalApiToken({
+      provider: 'tencent_ads',
+      gameKey: 'global',
+      subjectId: mapping.accountId,
+      accessToken,
+      refreshToken: nextRefreshToken,
+      expiresAt,
+      metadata: { accountId: mapping.accountId, synced_from: 'tencent_ads_refresh' },
+    }).catch(() => undefined),
+  ]);
   return accessToken;
 }
 
+async function loadUaAccountFallbackToken(accountId: string): Promise<{
+  accessToken?: string;
+  refreshToken?: string;
+  expiresAt?: number;
+} | null> {
+  if (!accountId || !isMysqlMode()) return null;
+  try {
+    const pool = await getMysqlPool();
+    const [rows] = await pool.query(
+      `SELECT credentials_json FROM ua_ad_accounts
+        WHERE platform = 'tencent_ads' AND advertiser_id = ?
+        ORDER BY updated_at DESC LIMIT 1`,
+      [accountId],
+    );
+    const list = rows as Array<{ credentials_json?: unknown }>;
+    if (!list[0]?.credentials_json) return null;
+    const creds = decryptCredentialsPayload(list[0].credentials_json);
+    if (!creds.access_token && !creds.refresh_token) return null;
+    return {
+      accessToken: creds.access_token,
+      refreshToken: creds.refresh_token,
+      expiresAt: creds.token_expires_at,
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function resolveAccessToken(mapping: TencentAdsGameMapping): Promise<string> {
-  const stored = await getExternalApiToken({
-    provider: 'tencent_ads',
-    gameKey: mapping.gameKey,
-    subjectId: mapping.accountId,
-  });
+  const [storedByGame, storedGlobal, uaFallback] = await Promise.all([
+    getExternalApiToken({
+      provider: 'tencent_ads',
+      gameKey: mapping.gameKey,
+      subjectId: mapping.accountId,
+    }),
+    getExternalApiToken({
+      provider: 'tencent_ads',
+      gameKey: 'global',
+      subjectId: mapping.accountId,
+    }).catch(() => null),
+    loadUaAccountFallbackToken(mapping.accountId),
+  ]);
+
+  // 择优读取最新的有效 access_token（按 updated_at / expires_at 判断，彻底打通统一密钥中心与旧拉数管线）
+  const stored =
+    storedGlobal && (!storedByGame || (storedGlobal.updated_at || 0) >= (storedByGame.updated_at || 0))
+      ? storedGlobal
+      : storedByGame;
+
   if (stored?.access_token && stored.expires_at > Date.now() + 300_000) {
     return stored.access_token;
   }
+  if (uaFallback?.accessToken && (uaFallback.expiresAt || 0) > Date.now() + 300_000) {
+    return uaFallback.accessToken;
+  }
 
   const seed = getSeedToken(mapping);
-  const refreshToken = stored?.refresh_token || seed.refreshToken;
-  if (stored?.access_token && refreshToken) {
+  const refreshToken = stored?.refresh_token || uaFallback?.refreshToken || seed.refreshToken;
+  if ((stored?.access_token || uaFallback?.accessToken) && refreshToken) {
     return refreshTencentAccessToken(mapping, refreshToken);
   }
 
   // 环境变量里的 access_token 先直接用，不提前写入数据库。
   // 腾讯广告的 access_token 只有一天左右，写进去会把已经失效的种子缓存 23 小时，
   // 后面即使换了新 token，也会继续拿这条失效记录。刷新成功的结果仍由 refresh 分支落库。
+  if (uaFallback?.accessToken) {
+    return uaFallback.accessToken;
+  }
   if (seed.accessToken) {
     return seed.accessToken;
   }

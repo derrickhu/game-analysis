@@ -7,6 +7,7 @@
  *   3) `studio_vault_audit_logs`    不可篡改密钥与主体安全操作审计日志
  */
 import type mysql from 'mysql2/promise';
+import { ALL_GAMES } from '../../shared/games';
 import {
   maskBankAccount,
   maskGenericSecret,
@@ -116,6 +117,8 @@ export async function ensureAccountsVaultTables(): Promise<void> {
 
   // 幂等预置主公司主体档案（深圳幸运呱科技有限公司 · 已验证营业执照与开户申请书信息，敏感号脱敏存储）
   const now = Date.now();
+  const wxGamesCount = ALL_GAMES.filter((g) => Boolean(g.wechatAppId)).length;
+  const dyGamesCount = ALL_GAMES.filter((g) => Boolean(g.douyinAppId)).length;
   await pool.query(
     `INSERT IGNORE INTO studio_company_entities (
        company_name, unified_social_credit_code, legal_rep_name, legal_rep_id_masked,
@@ -143,7 +146,7 @@ export async function ensureAccountsVaultTables(): Promise<void> {
       '1875412337822811',
       'rosaxu',
       cleanStr(process.env.WECHAT_OPEN_COMPONENT_APPID, 64),
-      '主运营公司主体 · 巨量引擎开放平台自研应用 AppID 1884735816124472 / 巨量AD 1875957370022019 / 微信小游戏17款 / 抖音小游戏8款',
+      `主运营公司主体 · 巨量开放平台应用 AppID 1884735816124472 / 巨量AD 1875957370022019 / 已登记微信小游戏 ${wxGamesCount} 款、抖音小游戏 ${dyGamesCount} 款`,
       now,
       now,
     ],
@@ -286,7 +289,7 @@ export function collectRuntimeEnvCredentialInventory(): VaultCredentialRecord[] 
     display_name: '巨量商业开放平台 · 幸运呱GameOS投放中心',
     public_identifier: cleanStr(process.env.OCEAN_ENGINE_APP_ID, 64),
     callback_url: `${publicBase}/api/ua/oauth/ocean_engine/callback`,
-    scopes_summary: '37 项已上线权限（账号资金 / 投放读写 / 日报 / 小游戏资产 / 事件回传）',
+    scopes_summary: '账号资金 / 投放读写 / v3.0 自定义报表 / 小游戏资产 / 事件回传',
     secrets: { OCEAN_ENGINE_APP_SECRET: process.env.OCEAN_ENGINE_APP_SECRET },
     notes: '云托管 EnvParams 加密托管 · OAuth2 授权与自动续期核心应用密钥',
   });
@@ -340,7 +343,7 @@ export function collectRuntimeEnvCredentialInventory(): VaultCredentialRecord[] 
       public_identifier: `${wxMappingsCount} 款小游戏 AppID 映射`,
       scopes_summary: '每小时自动拉取微信小游戏广告曝光、点击、eCPM 与实结收入',
       secrets: { WECHAT_PUBLISHER_GAME_MAPPINGS_JSON: process.env.WECHAT_PUBLISHER_GAME_MAPPINGS_JSON },
-      notes: '云托管 EnvParams 托管 · 定时调度 5 8-22 * * *',
+      notes: `云托管 EnvParams 托管 · 定时调度 ${cleanStr(process.env.WECHAT_PUBLISHER_INGEST_CRON, 64) || '5 0,2,8-23 * * *'}`,
     });
   }
 
@@ -361,7 +364,7 @@ export function collectRuntimeEnvCredentialInventory(): VaultCredentialRecord[] 
       public_identifier: `${dyMappingsCount} 款字节小游戏 AppID 映射`,
       scopes_summary: '每小时自动拉取抖音小游戏 IAA 广告变现与活跃数据',
       secrets: { DOUYIN_PUBLISHER_GAME_MAPPINGS_JSON: process.env.DOUYIN_PUBLISHER_GAME_MAPPINGS_JSON },
-      notes: '云托管 EnvParams 托管 · 定时调度 20 8-22 * * *',
+      notes: `云托管 EnvParams 托管 · 定时调度 ${cleanStr(process.env.DOUYIN_PUBLISHER_INGEST_CRON, 64) || '20 0,8-23 * * *'}`,
     });
   }
 
@@ -383,7 +386,7 @@ export function collectRuntimeEnvCredentialInventory(): VaultCredentialRecord[] 
     id: 'env_deepseek_llm',
     category: 'ai_media',
     provider_key: 'deepseek_llm',
-    display_name: `DeepSeek 大模型 API（${process.env.DEEPSEEK_MODEL || 'deepseek-v4-pro'}）`,
+    display_name: `DeepSeek 大模型 API（${process.env.DEEPSEEK_MODEL || 'deepseek-chat'}）`,
     public_identifier: cleanStr(process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com', 128),
     scopes_summary: 'AI 达人私信回复分析 / S 级爆款文案生成 / 舆情意图分类',
     secrets: { DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY },

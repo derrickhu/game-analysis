@@ -104,12 +104,13 @@ export async function generateAiCampaignDraft(input: {
   ]);
 
   const gameRow = (portfolio?.games || []).find((g) => g.game_key === gameKey);
-  const revPerNew = gameRow && gameRow.new_users > 0 ? gameRow.total_revenue_cny / gameRow.new_users : null;
-  const d7LtvCash = revPerNew !== null ? round2(revPerNew * 1.25) : null;
-  const breakevenInc =
-    d7LtvCash !== null
-      ? round2(platform === 'tencent_ads' || platform === 'wx_mp_boost' ? d7LtvCash * 1.5 : d7LtvCash)
+  // 仅使用真实实测单新变现均值（样本 >= 10 且有真实收入），绝不拍脑袋乘 1.25x / 1.5x 虚估 LTV
+  const revPerNew =
+    gameRow && gameRow.new_users >= 10 && gameRow.total_revenue_cny > 0
+      ? round2(gameRow.total_revenue_cny / gameRow.new_users)
       : null;
+  const d7LtvCash = revPerNew;
+  const breakevenInc = revPerNew;
 
   const blockingReasons = (ocpx?.checks || [])
     .filter((c) => !c.passed)
@@ -305,6 +306,12 @@ export async function transitionUaCampaign(params: {
     dailyBudgetCny: nextBudget,
     credentials: accInfo.credentials,
   });
+
+  // 未真正推送至远端广告平台激活时，严禁虚假标记为「投放中 active」，改标为 approved_paused（已审批待远端开启）
+  if (params.action === 'approve_launch' && !remoteSync.synced_remote) {
+    nextStatus = 'approved_paused';
+    nextLaunched = existing.launched_at;
+  }
 
   const mergedNote = [existing.notes, cleanStr(params.note, 300), `[${actor} ${params.action}] ${remoteSync.note}`]
     .filter(Boolean)

@@ -25,7 +25,6 @@ import {
   markCreativesDistributedToTrack,
   reviewPublishingDecisionCard,
   runGiftCodeBackfillForGame,
-  seedPilotMatrixRules,
   syncCreativeHubFromUpstreamTracks,
   upsertGiftCodeMaps,
   upsertMatrixCrossPromoRule,
@@ -672,20 +671,6 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
     const deleted = await deleteMatrixCrossPromoRule(Number(id));
     if (!deleted) return reply.code(404).send({ ok: false, error: '矩阵互推规则不存在' });
     return { ok: true, deleted: true };
-  });
-
-  app.post('/api/publishing/matrix/seed-pilot', async (request, reply) => {
-    try {
-      const body = (request.body || {}) as { target_game_key?: string; game_key?: string };
-      const target = body.target_game_key || body.game_key || 'biehuang';
-      const res = await seedPilotMatrixRules(target);
-      return { ok: true, ...res };
-    } catch (error) {
-      return reply.code(400).send({
-        ok: false,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
   });
 
   // 8) AI 48h 作战决策卡（Agent 自动写入 + 负责人一键拍板）

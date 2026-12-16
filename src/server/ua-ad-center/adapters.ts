@@ -473,9 +473,36 @@ async function probeBalanceOnce(
       for (const item of list) {
         const ft = String(item.fund_type || '').toUpperCase();
         const bal = Number(item.balance || 0);
-        if (ft.includes('CASH') || ft.includes('BANK') || ft.includes('GENERAL')) cashFen += bal;
-        else if (ft.includes('GIFT') || ft.includes('CREDIT') || ft.includes('SPECIAL') || ft.includes('SHARE')) {
+        if (ft.includes('GIFT') || ft.includes('CREDIT') || ft.includes('SPECIAL') || ft.includes('SHARE') || ft.includes('MINIGAME')) {
           giftFen += bal;
+        } else if (ft.includes('CASH') || ft.includes('BANK') || ft.includes('GENERAL')) {
+          cashFen += bal;
+        }
+      }
+      // 同步探测微信小游戏/激励专用资金池（若该户存在独立 wechat_funds 余额则补充统计，无权或不存在则静默跳过）
+      if (giftFen === 0) {
+        try {
+          const ts2 = Math.floor(Date.now() / 1000);
+          const nonce2 = crypto.randomBytes(8).toString('hex');
+          const wxUrl = `https://api.e.qq.com/v3.0/wechat_funds/get?account_id=${encodeURIComponent(
+            advId,
+          )}&access_token=${encodeURIComponent(token)}&timestamp=${ts2}&nonce=${nonce2}`;
+          const wxRes = await fetch(wxUrl, { signal: AbortSignal.timeout(8_000) });
+          const wxData = (await wxRes.json()) as {
+            code?: number;
+            data?: { list?: Array<{ fund_type?: string; balance?: number }> };
+          };
+          if (wxData.code === 0 && Array.isArray(wxData.data?.list)) {
+            for (const item of wxData.data.list) {
+              const ft = String(item.fund_type || '').toUpperCase();
+              const bal = Number(item.balance || 0);
+              if (ft.includes('GIFT') || ft.includes('CREDIT') || ft.includes('MINIGAME') || ft.includes('SPECIAL')) {
+                giftFen += bal;
+              }
+            }
+          }
+        } catch {
+          // non-fatal
         }
       }
       return {
@@ -540,11 +567,11 @@ async function probeBalanceOnce(
   }
 
   return {
-    ok: true,
-    status: 'connected',
+    ok: false,
+    status: 'pending_auth',
     cash_balance_cny: null,
     incentive_credit_cny: null,
-    message: '已确认本地台账在线',
+    message: `渠道 ${platform} 暂未接入开放平台实时余额 API（仅支持手工/CSV 台账核对）`,
   };
 }
 

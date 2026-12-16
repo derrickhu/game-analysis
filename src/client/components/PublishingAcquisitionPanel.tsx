@@ -12,13 +12,10 @@ import {
   Statistic,
   Table,
   Tag,
-  Tooltip,
   Typography,
 } from 'antd';
 import {
   ArrowRightOutlined,
-  CheckCircleFilled,
-  CloseCircleFilled,
   CloudUploadOutlined,
   CompassOutlined,
   DeleteOutlined,
@@ -34,14 +31,12 @@ import {
   type ChannelCostRecord,
   type ChannelGroup,
   type GiftCodeAttributionRecord,
-  type OcpxPaybackDraft,
   type PublishingCodeBackfillRow,
   type PublishingDigestResponse,
   type PublishingGamePulse48hRow,
   type PublishingGranularSourceRow,
   type PublishingPortfolioChannelRow,
   type PublishingPortfolioResponse,
-  type StudioAutopilotBriefResponse,
   type WxCpsOverviewResponse,
 } from '../../shared/publishing';
 import {
@@ -82,7 +77,6 @@ interface Props {
   onSelectGame: (gk: string) => void;
   windowDays: number;
   portfolio: PublishingPortfolioResponse | null;
-  brief: StudioAutopilotBriefResponse | null;
   digest: PublishingDigestResponse | null;
   cpsOverview: WxCpsOverviewResponse | null;
   costs: ChannelCostRecord[];
@@ -112,7 +106,6 @@ export function PublishingAcquisitionPanel({
   onSelectGame,
   windowDays,
   portfolio,
-  brief,
   digest,
   cpsOverview,
   costs,
@@ -129,122 +122,9 @@ export function PublishingAcquisitionPanel({
   onNavigatePillar,
 }: Props) {
   const [sourceTableMode, setSourceTableMode] = useState<'group' | 'granular'>('group');
-  const ua = useMemo(() => evaluatePaidUaReadiness(portfolio, brief), [portfolio, brief]);
+  const ua = useMemo(() => evaluatePaidUaReadiness(portfolio, null), [portfolio]);
   const pulse = portfolio?.realtime_pulse;
   const gameName = ALL_GAMES.find((g) => g.gameKey === gameKey)?.displayName || gameKey;
-
-  const ocpxCols: ColumnsType<OcpxPaybackDraft> = [
-    {
-      title: '游戏',
-      key: 'game',
-      width: 160,
-      render: (_, r) => (
-        <Space size={8}>
-          <GameIcon gameKey={r.game_key} name={r.display_name} className="pub-game-icon" />
-          <Space direction="vertical" size={0}>
-            <Text strong>{r.display_name}</Text>
-            <Text type="secondary" style={{ fontSize: 11 }}>
-              7日新客 {r.sample_new_users_7d} 人
-            </Text>
-          </Space>
-        </Space>
-      ),
-    },
-    {
-      title: 'oCPX 三绿门禁',
-      key: 'gates',
-      width: 245,
-      render: (_, r) => (
-        <Space direction="vertical" size={4}>
-          <Space size={4} wrap>
-            <Tag color={r.ready_for_live ? 'success' : 'error'} style={{ margin: 0 }}>
-              {r.passed_gate_count}/{r.total_gate_count} 绿
-            </Tag>
-            {r.checks.map((ck) => (
-              <Tooltip key={ck.key} title={`${ck.label}：${ck.detail}（门槛 ${ck.threshold_label}）`}>
-                <Tag
-                  color={ck.passed ? 'success' : 'default'}
-                  icon={ck.passed ? <CheckCircleFilled /> : <CloseCircleFilled />}
-                  style={{ margin: 0, fontSize: 11, cursor: 'help' }}
-                >
-                  {ck.key === 'click_id_coverage' ? '回传' : ck.key === 'level1_clear_rate' ? '首关' : '曝光'}
-                </Tag>
-              </Tooltip>
-            ))}
-          </Space>
-          {r.blocking_reasons.length > 0 && (
-            <Text type="secondary" style={{ fontSize: 11 }}>
-              卡点：{r.blocking_reasons[0]}
-            </Text>
-          )}
-        </Space>
-      ),
-    },
-    {
-      title: 'D1 / eCPM',
-      key: 'd1',
-      align: 'right',
-      width: 110,
-      render: (_, r) => (
-        <Space direction="vertical" size={0}>
-          <Text strong>{fmtPct(r.d1_retention_rate)}</Text>
-          <Text type="secondary" style={{ fontSize: 11 }}>
-            eCPM ¥{r.est_ecpm_cny.toFixed(0)}
-          </Text>
-        </Space>
-      ),
-    },
-    {
-      title: '估算 D7 LTV (纯现金)',
-      dataIndex: 'est_d7_ltv_cash_cny',
-      align: 'right',
-      width: 130,
-      render: (v: number | null) => fmtCny(v),
-    },
-    {
-      title: '含 180 天激励回本 CPI',
-      dataIndex: 'breakeven_cpi_incentive_cny',
-      align: 'right',
-      width: 155,
-      render: (v: number | null) => (
-        <Text strong style={{ color: v !== null && v > 0 ? '#10b981' : undefined }}>
-          {v !== null ? `≤ ¥${v.toFixed(2)}` : '—'}
-        </Text>
-      ),
-    },
-    {
-      title: '买量结论（Draft-Only）',
-      key: 'verdict',
-      width: 230,
-      render: (_, r) => (
-        <Space direction="vertical" size={2}>
-          <Tag color={r.verdict === 'ready_draft_only' ? 'gold' : 'default'} style={{ margin: 0 }}>
-            {r.verdict === 'ready_draft_only'
-              ? '✅ 可测投 ¥300/天（需老板手开）'
-              : '🔒 暂不建议盲目买量'}
-          </Tag>
-          <Text type="secondary" style={{ fontSize: 11 }}>
-            {r.stop_loss_48h_rule}
-          </Text>
-        </Space>
-      ),
-    },
-    {
-      title: '操作',
-      key: 'act',
-      width: 90,
-      render: (_, r) => (
-        <Button
-          type="link"
-          size="small"
-          style={{ padding: 0 }}
-          onClick={() => onDrillGame(r.game_key, 'traffic_ledger')}
-        >
-          单游账 <ArrowRightOutlined />
-        </Button>
-      ),
-    },
-  ];
 
   const studioChannelCols: ColumnsType<PublishingPortfolioChannelRow> = [
     {
@@ -567,7 +447,7 @@ export function PublishingAcquisitionPanel({
                   label: `🤝 达人分销 CPS (${cpsOverview?.studio_totals?.total_reg_new ?? 0}人)`,
                   value: 'cps',
                 },
-                { label: '🌐 15 游矩阵互推', value: 'matrix' },
+                { label: `🌐 ${ALL_GAMES.length} 游矩阵互推`, value: 'matrix' },
               ]}
             />
           </Col>
@@ -631,71 +511,30 @@ export function PublishingAcquisitionPanel({
             </Row>
 
             <Row gutter={[12, 12]} style={{ marginTop: 14 }}>
-              <Col xs={12} md={6}>
+              <Col xs={12} md={8}>
                 <Card size="small" style={{ background: 'rgba(10, 16, 30, 0.72)' }}>
                   <Statistic title="窗口推广总花费" value={ua.totalSpendCny} precision={2} prefix="¥" />
                 </Card>
               </Col>
-              <Col xs={12} md={6}>
+              <Col xs={12} md={8}>
                 <Card size="small" style={{ background: 'rgba(10, 16, 30, 0.72)' }}>
                   <Statistic
-                    title="综合 ROAS（现金 / 含激励）"
-                    value={
-                      ua.blendedRoas !== null
-                        ? `${(ua.blendedRoas * 100).toFixed(0)}% / ${ua.blendedRoasWithIncentive !== null ? `${(ua.blendedRoasWithIncentive * 100).toFixed(0)}%` : '—'}`
-                        : '0 花费阶段'
-                    }
+                    title="综合 ROAS（全渠道实耗口径）"
+                    value={ua.blendedRoas !== null ? `${(ua.blendedRoas * 100).toFixed(0)}%` : '0 花费阶段'}
                   />
                 </Card>
               </Col>
-              <Col xs={12} md={6}>
+              <Col xs={12} md={8}>
                 <Card size="small" style={{ background: 'rgba(10, 16, 30, 0.72)' }}>
                   <Statistic
-                    title="已过 oCPX 三绿门禁游戏"
-                    value={ua.readyGamesCount}
-                    suffix={`/ ${ua.totalEvaluatedGames} 款`}
-                    valueStyle={{ color: ua.readyGamesCount > 0 ? '#10b981' : '#94a3b8' }}
-                  />
-                </Card>
-              </Col>
-              <Col xs={12} md={6}>
-                <Card size="small" style={{ background: 'rgba(10, 16, 30, 0.72)' }}>
-                  <Statistic
-                    title="主力最高回本 CPI 红线"
-                    value={ua.bestBreakevenCpi !== null ? `≤ ¥${ua.bestBreakevenCpi.toFixed(2)}` : '待测算'}
+                    title="当前登记费用条数"
+                    value={costs.length}
+                    suffix="笔"
                     valueStyle={{ color: '#38bdf8' }}
                   />
                 </Card>
               </Col>
             </Row>
-          </Card>
-
-          <Card
-            size="small"
-            title={
-              <Space wrap>
-                <Title level={5} style={{ margin: 0 }}>
-                  全工作室 oCPX 三绿门禁 & ¥300/天 测投回本测算
-                </Title>
-                <Tag color="purple">严格 Draft-Only · 永不自动花钱</Tag>
-              </Space>
-            }
-          >
-            <Alert
-              type="info"
-              showIcon
-              style={{ marginBottom: 12 }}
-              message="只有同时满足「click_id 覆盖率 ≥90%」「首关通关率 ≥75%」「广告曝光率 ≥85%」才允许出小额测投草稿；未达标游戏优先走内容管线免费验证。"
-            />
-            <Table
-              rowKey="game_key"
-              size="small"
-              columns={ocpxCols}
-              dataSource={brief?.ocpx_drafts || []}
-              loading={loading && !brief}
-              pagination={false}
-              scroll={{ x: 1020 }}
-            />
           </Card>
 
           <Card

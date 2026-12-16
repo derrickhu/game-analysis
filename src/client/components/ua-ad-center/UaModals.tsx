@@ -27,12 +27,6 @@ interface Props {
   onCloseDraftModal: () => void;
   onPreviewAiDraft: () => void;
   onSaveCampaignDraft: () => void;
-  // Account modal
-  accountModalOpen: boolean;
-  editingAccount: UaAccountRecord | null;
-  accountForm: FormInstance;
-  onCloseAccountModal: () => void;
-  onSaveAccount: () => void;
   // CSV modal
   csvModalOpen: boolean;
   csvForm: FormInstance;
@@ -44,11 +38,6 @@ interface Props {
   onChangeScaleBudget: (v: number) => void;
   onCloseScaleModal: () => void;
   onConfirmScale: () => void;
-  // Postback modal
-  postbackModalOpen: boolean;
-  postbackForm: FormInstance;
-  onClosePostbackModal: () => void;
-  onDispatchTestPostback: () => void;
 }
 
 export function UaModals({
@@ -63,11 +52,6 @@ export function UaModals({
   onCloseDraftModal,
   onPreviewAiDraft,
   onSaveCampaignDraft,
-  accountModalOpen,
-  editingAccount,
-  accountForm,
-  onCloseAccountModal,
-  onSaveAccount,
   csvModalOpen,
   csvForm,
   onCloseCsvModal,
@@ -77,10 +61,6 @@ export function UaModals({
   onChangeScaleBudget,
   onCloseScaleModal,
   onConfirmScale,
-  postbackModalOpen,
-  postbackForm,
-  onClosePostbackModal,
-  onDispatchTestPostback,
 }: Props) {
   return (
     <>
@@ -215,114 +195,6 @@ export function UaModals({
       </Modal>
 
       <Modal
-        title={editingAccount ? `编辑投放账户 · ${editingAccount.account_name}` : '🔑 绑定投放账户（服务端 AES-256-GCM 加密存储）'}
-        open={accountModalOpen}
-        width={640}
-        onCancel={onCloseAccountModal}
-        onOk={onSaveAccount}
-        confirmLoading={submitting}
-        okText="加密保存账户配置"
-      >
-        <Form form={accountForm} layout="vertical" size="small">
-          <Row gutter={12}>
-            <Col span={12}>
-              <Form.Item name="platform" label="广告平台" rules={[{ required: true }]}>
-                <Select options={UA_PLATFORM_ORDER.map((k) => ({ value: k, label: UA_PLATFORM_META[k].label }))} />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item name="account_name" label="账户备注名" rules={[{ required: true }]}>
-                <Input placeholder="例如：腾讯广告-幸运呱主账户" />
-              </Form.Item>
-            </Col>
-          </Row>
-          <Row gutter={12}>
-            <Col span={12}>
-              <Form.Item name="advertiser_id" label="广告主 ID (account_id / advertiser_id)">
-                <Input placeholder="腾讯广告 account_id 或巨量 advertiser_id" />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item name="auth_mode" label="接入方式">
-                <Select
-                  options={[
-                    { value: 'api_oauth', label: '官方 Marketing API 直连' },
-                    { value: 'csv_import', label: 'CSV 报表导入过渡态（Day 1 可用）' },
-                    { value: 'runner_bridge', label: '微信 MP 广告金台账联动' },
-                  ]}
-                />
-              </Form.Item>
-            </Col>
-          </Row>
-          <Row gutter={12}>
-            <Col span={8}>
-              <Form.Item name="cash_balance_cny" label="现金余额 (¥)">
-                <InputNumber min={0} style={{ width: '100%' }} />
-              </Form.Item>
-            </Col>
-            <Col span={8}>
-              <Form.Item name="incentive_credit_cny" label="微信180天广告金余额 (¥)">
-                <InputNumber min={0} style={{ width: '100%' }} />
-              </Form.Item>
-            </Col>
-            <Col span={8}>
-              <Form.Item name="daily_budget_cap_cny" label="单账户累计日预算硬顶 (¥)" rules={[{ required: true }]}>
-                <InputNumber min={50} style={{ width: '100%' }} />
-              </Form.Item>
-            </Col>
-          </Row>
-          <Form.Item
-            name="auto_emergency_pause"
-            label="异常超速消耗自动熔断暂停（1h 消耗 > 40% 日预算或回传率 < 80% 先暂停保本金）"
-            valuePropName="checked"
-          >
-            <Switch checkedChildren="自动熔断" unCheckedChildren="仅发告警" />
-          </Form.Item>
-          <Divider style={{ margin: '8px 0' }}>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              官方 API 凭证（AES-256-GCM 密文存储；也可直接用 OAuth 一键授权）
-            </Text>
-          </Divider>
-          <Row gutter={12}>
-            <Col span={12}>
-              <Form.Item name="client_id" label="腾讯 Client ID / 巨量 App ID">
-                <Input placeholder="开放平台应用 ID" />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item name="client_secret" label="Client Secret / App Secret">
-                <Input.Password placeholder="留空表示保持原有密钥不变" />
-              </Form.Item>
-            </Col>
-          </Row>
-          <Row gutter={12}>
-            <Col span={12}>
-              <Form.Item name="access_token" label="OAuth Access Token">
-                <Input.Password placeholder="授权后填入（密文存储）" />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item name="refresh_token" label="OAuth Refresh Token（用于自动续期）">
-                <Input.Password placeholder="可选，配置后过期自动刷新" />
-              </Form.Item>
-            </Col>
-          </Row>
-          <Row gutter={12}>
-            <Col span={12}>
-              <Form.Item name="user_action_set_id" label="oCPX 数据源 ID / 资产 ID">
-                <Input placeholder="腾讯 user_action_set_id 或巨量 asset_id" />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item name="notes" label="备注">
-                <Input placeholder="例如：仅用于《灵宠消消塔》《花花妙屋》测款" />
-              </Form.Item>
-            </Col>
-          </Row>
-        </Form>
-      </Modal>
-
-      <Modal
         title="📥 一键导入腾讯广告 / 巨量引擎 CSV 报表"
         open={csvModalOpen}
         width={660}
@@ -397,57 +269,6 @@ export function UaModals({
             </div>
           </Space>
         )}
-      </Modal>
-
-      <Modal
-        title="📡 发送一次 oCPX 转化回传自检"
-        open={postbackModalOpen}
-        onCancel={onClosePostbackModal}
-        onOk={onDispatchTestPostback}
-        confirmLoading={submitting}
-        okText="发送回传"
-      >
-        <Form form={postbackForm} layout="vertical" size="small">
-          <Row gutter={12}>
-            <Col span={12}>
-              <Form.Item name="platform" label="目标广告平台" rules={[{ required: true }]}>
-                <Select
-                  options={[
-                    { value: 'tencent_ads', label: '腾讯广告 (gdt_vid)' },
-                    { value: 'ocean_engine', label: '巨量引擎 (click_id)' },
-                  ]}
-                />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item name="game_key" label="游戏" rules={[{ required: true }]}>
-                <Select options={ALL_GAMES.map((g) => ({ value: g.gameKey, label: g.displayName }))} />
-              </Form.Item>
-            </Col>
-          </Row>
-          <Row gutter={12}>
-            <Col span={12}>
-              <Form.Item name="event_type" label="回传价值事件" rules={[{ required: true }]}>
-                <Select
-                  options={[
-                    { value: 'register', label: '注册激活 (REGISTER)' },
-                    { value: 'level1_clear', label: '首关通关 (过滤垃圾量)' },
-                    { value: 'ad_view_3', label: '核心看广告行为 (≥3次)' },
-                    { value: 'ad_revenue', label: '广告变现价值金额 (AD_REVENUE)' },
-                  ]}
-                />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item name="event_value_cny" label="价值金额 (¥，变现事件填)">
-                <InputNumber min={0} step={0.05} style={{ width: '100%' }} />
-              </Form.Item>
-            </Col>
-          </Row>
-          <Form.Item name="force_dry_run" label="Dry-Run 安全验签模式（不打真实远端接口）" valuePropName="checked">
-            <Switch />
-          </Form.Item>
-        </Form>
       </Modal>
     </>
   );

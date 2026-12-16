@@ -41,6 +41,54 @@ export async function ensureUaAdCenterTables(): Promise<void> {
   }
 }
 
+function resolveMappedGameKeysForTencentAccount(accountId: string): string[] {
+  const keys = new Set<string>(['global']);
+  const rawJson = String(process.env.TENCENT_ADS_GAME_MAPPINGS_JSON || '').trim();
+  if (!rawJson || !accountId) return Array.from(keys);
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (Array.isArray(parsed)) {
+      for (const item of parsed as Array<{ gameKey?: string; accountId?: string }>) {
+        if (String(item.accountId || '').trim() === accountId && item.gameKey) {
+          keys.add(String(item.gameKey).trim());
+          keys.add(resolveCanonicalGameKey(String(item.gameKey).trim()));
+        }
+      }
+    }
+  } catch {
+    // ignore invalid json
+  }
+  return Array.from(keys);
+}
+
+async function syncPlatformTokenToExternalStore(params: {
+  platform: UaPlatform;
+  advertiserId: string;
+  accessToken: string;
+  refreshToken?: string;
+  expiresAt?: number;
+  metadata?: Record<string, unknown>;
+}): Promise<void> {
+  if (!params.advertiserId || !params.accessToken) return;
+  const gameKeys =
+    params.platform === 'tencent_ads'
+      ? resolveMappedGameKeysForTencentAccount(params.advertiserId)
+      : ['global'];
+  await Promise.all(
+    gameKeys.map((gk) =>
+      upsertExternalApiToken({
+        provider: params.platform,
+        gameKey: gk,
+        subjectId: params.advertiserId,
+        accessToken: params.accessToken,
+        refreshToken: params.refreshToken || '',
+        expiresAt: params.expiresAt || Date.now() + 86_400_000,
+        metadata: params.metadata || { synced_from: 'ua_ad_center' },
+      }).catch(() => undefined),
+    ),
+  );
+}
+
 export async function seedEnvTencentAdsAccounts(): Promise<void> {
   const rawJson = String(process.env.TENCENT_ADS_GAME_MAPPINGS_JSON || '').trim();
   if (!rawJson) return;
@@ -65,7 +113,9 @@ export async function seedEnvTencentAdsAccounts(): Promise<void> {
     const advId = cleanStr(m.accountId, 64);
     if (!advId || existingIds.has(advId)) continue;
     existingIds.add(advId);
-    const canonicalGame = resolveCanonicalGameKey(cleanStr(m.gameKey, 64) || 'huahua');
+    const rawGame = cleanStr(m.gameKey, 64);
+    if (!rawGame) continue;
+    const canonicalGame = resolveCanonicalGameKey(rawGame);
     const desc = getGameDescriptor(canonicalGame);
 
     // 优先尝试读取 external_api_tokens 里已续期过的最新 Token
@@ -90,12 +140,12 @@ export async function seedEnvTencentAdsAccounts(): Promise<void> {
          platform, account_name, advertiser_id, auth_mode, status,
          cash_balance_cny, incentive_credit_cny, daily_budget_cap_cny,
          auto_emergency_pause, credentials_json, notes, last_synced_at, created_at, updated_at
-       ) VALUES ('tencent_ads', ?, ?, 'api_oauth', 'connected', 0, 0, 300, 1, ?, ?, ?, ?, ?)`,
+       ) VALUES ('tencent_ads', ?, ?, 'api_oauth', 'pending_auth', 0, 0, 300, 1, ?, ?, ?, ?, ?)`,
       [
         `腾讯广告 · ${desc?.displayName || canonicalGame}`,
         advId,
         encryptCredentialsPayload(creds),
-        `自动同步自云端 TENCENT_ADS 配置（关联游戏 ${canonicalGame}；建议点「验活同步余额」校验 Token 与广告金）`,
+        `关联游戏 ${canonicalGame}（来自云端 TENCENT_ADS 配置，需验活通过后方标记为已连通）`,
         null,
         now,
         now,
@@ -173,9 +223,10 @@ export async function upsertUaAccount(input: UpsertUaAccountInput): Promise<UaAc
         }
       }
     }
+    // 严禁把未验活或纯 CSV 过渡态账户虚假标为 connected；未显式传入 status 时沿用原状态或落回 pending_auth
     const inferredStatus: UaAccountStatus = VALID_ACCOUNT_STATUS.has(input.status as UaAccountStatus)
       ? (input.status as UaAccountStatus)
-      : hasLiveApiCredentials(platform, mergedCreds) || authMode === 'csv_import' || advertiserId
+      : beforeAcc.status === 'connected' && hasLiveApiCredentials(platform, mergedCreds)
         ? 'connected'
         : 'pending_auth';
 
@@ -217,11 +268,10 @@ export async function upsertUaAccount(input: UpsertUaAccountInput): Promise<UaAc
   }
 
   const creds = input.credentials || {};
+  // 新增账户未通过真实 API 验活前一律标记为 pending_auth（只有 OAuth 回调或实测验活成功才可置为 connected）
   const status: UaAccountStatus = VALID_ACCOUNT_STATUS.has(input.status as UaAccountStatus)
     ? (input.status as UaAccountStatus)
-    : hasLiveApiCredentials(platform, creds) || advertiserId || authMode === 'csv_import'
-      ? 'connected'
-      : 'pending_auth';
+    : 'pending_auth';
 
   const [res] = await pool.query<mysql.ResultSetHeader>(
     `INSERT INTO ua_ad_accounts (
@@ -321,17 +371,16 @@ export async function syncUaAccountLive(id: number): Promise<{
     ],
   );
 
-  // 自动回写 external_api_tokens，保持老腾讯拉数管线与新投放中心 Token 单一真相源
+  // 自动回写 external_api_tokens（含关联游戏 key 与 global），保持旧腾讯拉数管线与投放中心 Token 单一真相源
   if (probe.refreshed_credentials?.access_token && existing.advertiser_id) {
-    await upsertExternalApiToken({
-      provider: existing.platform,
-      gameKey: 'global',
-      subjectId: existing.advertiser_id,
+    await syncPlatformTokenToExternalStore({
+      platform: existing.platform,
+      advertiserId: existing.advertiser_id,
       accessToken: probe.refreshed_credentials.access_token,
-      refreshToken: probe.refreshed_credentials.refresh_token || '',
+      refreshToken: probe.refreshed_credentials.refresh_token,
       expiresAt: probe.refreshed_credentials.token_expires_at || now + 86_400_000,
       metadata: { synced_from: 'ua_ad_center', account_id: id },
-    }).catch(() => undefined);
+    });
   }
 
   const [after] = await pool.query<mysql.RowDataPacket[]>(`SELECT * FROM ua_ad_accounts WHERE id = ?`, [id]);
@@ -447,47 +496,85 @@ export async function completeUaOauthCallback(params: {
       advId = discovered.advertisers[0]?.advertiser_id || exchanged.advertiser_ids?.[0] || advId;
     }
   } else {
-    advId = exchanged.advertiser_ids?.[0] || advId;
+    const returnedAdvId = exchanged.advertiser_ids?.[0] || '';
+    if (returnedAdvId) {
+      advId = returnedAdvId;
+      // 腾讯广告按返回的真实 advertiser_id 自动匹配已有记录，防止多户授权串户或生成重复账户
+      if (!existingRow || cleanStr(existingRow.advertiser_id, 64) !== returnedAdvId) {
+        const [matchedRows] = await pool.query<mysql.RowDataPacket[]>(
+          `SELECT * FROM ua_ad_accounts WHERE platform = ? AND advertiser_id = ? LIMIT 1`,
+          [platform, returnedAdvId],
+        );
+        if (matchedRows[0]) {
+          existingRow = matchedRows[0];
+        } else if (existingRow && cleanStr(existingRow.advertiser_id, 64) && cleanStr(existingRow.advertiser_id, 64) !== returnedAdvId) {
+          existingRow = null;
+        }
+      }
+    }
   }
 
+  const targetExistingCreds = existingRow ? decryptCredentialsPayload(existingRow.credentials_json) : {};
   const nextCreds: UaCredentialsPayload = {
-    ...existingCreds,
+    ...targetExistingCreds,
     ...(platform === 'tencent_ads'
       ? { client_id: clientId, client_secret: clientSecret }
       : { app_id: clientId, app_secret: clientSecret, ...(orgId ? { organization_id: orgId } : {}) }),
     access_token: exchanged.access_token,
-    refresh_token: exchanged.refresh_token || existingCreds.refresh_token,
+    refresh_token: exchanged.refresh_token || targetExistingCreds.refresh_token,
     token_expires_at: exchanged.expires_at,
   };
+
+  // OAuth 换取 Token 后立即执行一次真实余额探测，落盘真实状态与现金/激励广告金
+  const liveProbe = advId
+    ? await probeAdAccountLiveBalance({
+        platform,
+        advertiserId: advId,
+        credentials: nextCreds,
+      }).catch(() => null)
+    : null;
 
   const account = await upsertUaAccount({
     id: existingRow ? Number(existingRow.id) : undefined,
     platform,
     account_name: existingRow
       ? cleanStr(existingRow.account_name, 128)
-      : `${platform === 'tencent_ads' ? '腾讯广告' : '巨量引擎'} OAuth 账户 ${advId || ''}`.trim(),
+      : `${platform === 'tencent_ads' ? '腾讯广告' : '巨量引擎'} 账户 ${advId || ''}`.trim(),
     advertiser_id: advId,
     auth_mode: 'api_oauth',
-    status: 'connected',
-    cash_balance_cny: existingRow ? Number(existingRow.cash_balance_cny || 0) : 0,
-    incentive_credit_cny: existingRow ? Number(existingRow.incentive_credit_cny || 0) : 0,
+    status: liveProbe ? liveProbe.status : 'connected',
+    cash_balance_cny:
+      liveProbe && liveProbe.cash_balance_cny !== null
+        ? liveProbe.cash_balance_cny
+        : existingRow
+          ? Number(existingRow.cash_balance_cny || 0)
+          : 0,
+    incentive_credit_cny:
+      liveProbe && liveProbe.incentive_credit_cny !== null
+        ? liveProbe.incentive_credit_cny
+        : existingRow
+          ? Number(existingRow.incentive_credit_cny || 0)
+          : 0,
     daily_budget_cap_cny: existingRow ? Number(existingRow.daily_budget_cap_cny || 300) : 300,
-    credentials: nextCreds,
+    credentials: liveProbe?.refreshed_credentials || nextCreds,
     notes: existingRow ? cleanStr(existingRow.notes, 1000) : '通过 GameOS OAuth2 授权完成接入',
     actor: 'OAuth 授权',
   });
 
   if (advId) {
-    await upsertExternalApiToken({
-      provider: platform,
-      gameKey: 'global',
-      subjectId: advId,
-      accessToken: exchanged.access_token,
-      refreshToken: exchanged.refresh_token || '',
-      expiresAt: exchanged.expires_at || Date.now() + 86_400_000,
+    await syncPlatformTokenToExternalStore({
+      platform,
+      advertiserId: advId,
+      accessToken: (liveProbe?.refreshed_credentials || nextCreds).access_token || exchanged.access_token,
+      refreshToken: (liveProbe?.refreshed_credentials || nextCreds).refresh_token || exchanged.refresh_token,
+      expiresAt: (liveProbe?.refreshed_credentials || nextCreds).token_expires_at || exchanged.expires_at,
       metadata: { source: 'ua_oauth_callback', account_id: account.id },
-    }).catch(() => undefined);
+    });
   }
 
-  return { ok: true, account, message: exchanged.message };
+  return {
+    ok: true,
+    account,
+    message: liveProbe?.ok ? `${exchanged.message} · ${liveProbe.message}` : exchanged.message,
+  };
 }

@@ -523,17 +523,18 @@ export function buildAiCampaignDraftSpec(input: AiCampaignDraftInput): AiCampaig
   const poolLabel = input.pool_type === 'test_pool' ? '测款池30%' : '放量池70%';
   const rawBudget = Math.max(50, Number(input.daily_budget_cny) || 200);
 
-  const ltvCash = input.est_d7_ltv_cash_cny !== null && input.est_d7_ltv_cash_cny > 0
-    ? input.est_d7_ltv_cash_cny
-    : 0.35;
-  const breakevenCpi = input.breakeven_cpi_incentive_cny !== null && input.breakeven_cpi_incentive_cny > 0
-    ? input.breakeven_cpi_incentive_cny
-    : input.funding_source === 'incentive_credit' && platMeta.supports180dIncentive
-      ? round2(ltvCash * 1.5)
-      : round2(ltvCash);
+  const hasRealLtv = input.est_d7_ltv_cash_cny !== null && input.est_d7_ltv_cash_cny > 0;
+  const ltvCash = hasRealLtv ? input.est_d7_ltv_cash_cny! : null;
+  const breakevenCpi =
+    input.breakeven_cpi_incentive_cny !== null && input.breakeven_cpi_incentive_cny > 0
+      ? input.breakeven_cpi_incentive_cny
+      : ltvCash !== null
+        ? round2(ltvCash)
+        : null;
 
-  // 目标 CPI 锚定在回本线的 85%（留足安全垫），下限 ¥0.30、上限 ¥4.50
-  const targetCpi = round2(Math.min(4.5, Math.max(0.3, breakevenCpi * 0.85)));
+  // 有真实样本时锚定回本线的 85%（下限 ¥0.30、上限 ¥4.50）；无真实样本时采用保守试投上限 ¥0.80 并明确标注待实测
+  const targetCpi =
+    breakevenCpi !== null ? round2(Math.min(4.5, Math.max(0.3, breakevenCpi * 0.85))) : 0.8;
   // 目标 D1 ROAS：纯现金测试 ≥ 35%，使用微信 180 天广告金滚动可放宽至 ≥ 25%
   const targetD1Roas = input.funding_source === 'incentive_credit' ? 0.25 : 0.35;
 
@@ -566,9 +567,13 @@ export function buildAiCampaignDraftSpec(input: AiCampaignDraftInput): AiCampaig
     safetyWarnings.push('当前尚无三绿归因护航，建议先从「测款池（单创意独立组）」起步验证真 CTR/CPI，切勿直接进放量池。');
   }
 
-  if (ltvCash < 0.5 && input.funding_source !== 'incentive_credit') {
+  if (ltvCash === null && input.funding_source !== 'incentive_credit') {
     safetyWarnings.push(
-      `当前估算 D7 裸现金 LTV 约 ¥${ltvCash.toFixed(2)}，低于国内常规买量价（¥0.80–¥2.50）；建议仅用免费广告金小额测素材 CTR，待 D1/LTV 提上来再开现金放量。`,
+      '当前尚无足够真实变现样本测算 D7 LTV，目标 CPI 仅设保守试投上限 ¥0.80；建议先用广告金或小额预算实测 CTR/CPI，切勿直接放量。',
+    );
+  } else if (ltvCash !== null && ltvCash < 0.5 && input.funding_source !== 'incentive_credit') {
+    safetyWarnings.push(
+      `当前实测单新变现约 ¥${ltvCash.toFixed(2)}，低于国内常规买量价（¥0.80–¥2.50）；建议仅用免费广告金小额测素材 CTR，待留存/变现提上来再开现金放量。`,
     );
   }
 
@@ -618,7 +623,10 @@ export function buildAiCampaignDraftSpec(input: AiCampaignDraftInput): AiCampaig
     safety_warnings: safetyWarnings,
     stop_loss_rule: `上线满 48h 后若真实 CPI > ¥${(targetCpi * 1.35).toFixed(2)}（1.35×）或 D1 ROAS < ${(targetD1Roas * 70).toFixed(0)}% 自动生成 [KILL 止损关停] 审批单`,
     scale_rule: `连续 48h 达成 CPI ≤ ¥${targetCpi.toFixed(2)} 且 D1 ROAS ≥ ${(targetD1Roas * 100).toFixed(0)}% 后，单次加预算严格锁定 +20%~+30% 且间隔 ≥ 24h`,
-    rationale: `基于 ${input.display_name} 当前估算 D7 LTV ¥${ltvCash.toFixed(2)}（回本 CPI 线 ¥${breakevenCpi.toFixed(2)}），按 ${poolLabel} 出价 ${bidStrategy} 建草稿；状态强制锁定 PAUSED 待负责人确认。`,
+    rationale:
+      ltvCash !== null && breakevenCpi !== null
+        ? `基于 ${input.display_name} 当前实测单新变现 ¥${ltvCash.toFixed(2)}（回本 CPI 线 ¥${breakevenCpi.toFixed(2)}），按 ${poolLabel} 出价 ${bidStrategy} 建草稿；状态强制锁定 PAUSED 待负责人确认。`
+        : `${input.display_name} 尚无足够真实变现样本测算 LTV，先按保守试投目标 CPI ¥${targetCpi.toFixed(2)}、${poolLabel} 出价 ${bidStrategy} 建草稿验证 CTR/CPI；状态强制锁定 PAUSED 待负责人确认。`,
   };
 }
 
@@ -827,7 +835,7 @@ export function evaluateCampaignForDecisions(ctx: CampaignAuditContext): Generat
       }
       if (roasBad && metrics.naked_d1_roas !== null) {
         reasons.push(
-          `真实 D1 ROAS ${(metrics.naked_d1_roas * 100).toFixed(1)}% 低于 0.70× 底线（${(d1RoasFloor * 100).toFixed(1)}%）`,
+          `归因估算 D1 ROAS ${(metrics.naked_d1_roas * 100).toFixed(1)}% 低于 0.70× 底线（${(d1RoasFloor * 100).toFixed(1)}%）`,
         );
       }
       out.push({
@@ -927,7 +935,6 @@ export function computeUaDualLedgerSummary(params: {
   let newUsers = 0;
   let d1Rev = 0;
   let d7Rev = 0;
-  let wxEligibleD7Rev = 0;
 
   for (const m of params.metrics) {
     totalSpend += Number(m.spend_cny) || 0;
@@ -938,13 +945,9 @@ export function computeUaDualLedgerSummary(params: {
     newUsers += Number(m.attributed_new_users) || 0;
     d1Rev += Number(m.d1_revenue_cny) || 0;
     d7Rev += Number(m.d7_revenue_cny) || 0;
-    if (m.platform === 'tencent_ads' || m.platform === 'wx_mp_boost') {
-      wxEligibleD7Rev += Number(m.d7_revenue_cny) || 0;
-    }
   }
 
-  // 微信 180 天小游戏激励：流水 50% 等额返还广告金（仅统计在综合现金流 ROAS，裸现金 ROAS 绝不掺水）
-  const d7RevWithIncentive = d7Rev + wxEligibleD7Rev * 0.5;
+  // 严格按真实账本核算：全口径消耗回报 = d7Rev / effectiveSpend；实付现金回报 = d7Rev / cashSpend（仅当真实广告金冲抵了现金消耗时才高于全口径，绝不虚构 1.5x 收入乘数）
   const effectiveSpend = totalSpend > 0 ? totalSpend : cashSpend + incentiveSpend;
 
   const pendingDecisions = params.decisions.filter((d) => d.status === 'pending');
@@ -963,7 +966,7 @@ export function computeUaDualLedgerSummary(params: {
     d7_revenue_cny: round2(d7Rev),
     naked_cash_d1_roas: effectiveSpend > 0 ? round4(d1Rev / effectiveSpend) : null,
     naked_cash_d7_roas: effectiveSpend > 0 ? round4(d7Rev / effectiveSpend) : null,
-    blended_d7_roas_with_incentive: effectiveSpend > 0 ? round4(d7RevWithIncentive / effectiveSpend) : null,
+    blended_d7_roas_with_incentive: cashSpend > 0 ? round4(d7Rev / cashSpend) : null,
     active_campaigns_count: params.campaigns.filter((c) => c.status === 'active').length,
     draft_campaigns_count: params.campaigns.filter((c) => c.status === 'draft' || c.status === 'approved_paused').length,
     pending_decisions_count: pendingDecisions.length,

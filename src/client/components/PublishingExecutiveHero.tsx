@@ -63,9 +63,15 @@ export function PublishingExecutiveHero({
   const curCps = cps?.current_game;
   const studioCps = cps?.studio_totals;
 
-  // 官号视频总播放/互动汇总
+  // 仅统计当前游戏关联的官号视频播放/互动，绝不把全公司其他游戏视频混入单游 KPI
   const officialStats = useMemo(() => {
     const accounts = channels?.accounts || [];
+    const targetGameKey = digest?.game_key || '';
+    const relatedCreativeIds = new Set(
+      (channels?.jobs || [])
+        .filter((j) => (!targetGameKey || j.game_key === targetGameKey) && j.creative_id)
+        .map((j) => j.creative_id),
+    );
     let feeds = 0;
     let plays = 0;
     let likes = 0;
@@ -73,18 +79,26 @@ export function PublishingExecutiveHero({
     let alive = false;
     for (const a of accounts) {
       fans += a.fans_count || 0;
-      feeds += a.feeds_count || 0;
       if (a.session_alive) alive = true;
       for (const p of a.recent_posts || []) {
+        const matchesGame =
+          !targetGameKey ||
+          (p.linked_creative_id && relatedCreativeIds.has(p.linked_creative_id)) ||
+          (gameName && (p.title || '').includes(gameName));
+        if (!matchesGame) continue;
+        feeds += 1;
         plays += p.play_count || 0;
         likes += p.like_count || 0;
       }
     }
     const pendingJobs = (channels?.jobs || []).filter(
-      (j) => j.action === 'publish_video' && j.status === 'pending_review',
+      (j) =>
+        j.action === 'publish_video' &&
+        j.status === 'pending_review' &&
+        (!targetGameKey || j.game_key === targetGameKey),
     ).length;
     return { fans, feeds, plays, likes, alive, pendingJobs };
-  }, [channels]);
+  }, [channels, digest?.game_key, gameName]);
 
   const totalCost = summary?.total_cost_cny ?? 0;
   const isPureFree = totalCost <= 0;

@@ -396,60 +396,37 @@ export async function getCreativeAssetHubOverview(options?: {
     attrUsersByCreative.set(`${gk}::${cid}`, Math.max(0, Number(r.users_cnt || 0)));
   }
 
-  // 4) 聚合 AI 投放轨（ua_campaigns + ua_ad_daily_metrics）
-  const campMetricsByCampId = new Map<
-    number,
-    { spend: number; imp: number; clicks: number; conv: number; d1Rev: number; d7Rev: number }
-  >();
+  // 4) 聚合 AI 投放轨（仅按真实 creative_id 汇总单素材投放实耗与归因数据，不做 1/N 均摊）
   const directMetricsByCreative = new Map<
     string,
     { spend: number; imp: number; clicks: number; conv: number; d1Rev: number; d7Rev: number }
   >();
   for (const m of uaMetricRows) {
+    const cid = cleanStr(m.creative_id, 128);
+    if (!cid) continue;
     const spend = Number(m.spend_cny || 0);
     const imp = Number(m.impressions || 0);
     const clicks = Number(m.clicks || 0);
-    const conv = Number(m.attributed_new_users || m.platform_conversions || 0);
+    const conv = Number(m.attributed_new_users || 0);
     const d1Rev = Number(m.d1_revenue_cny || 0);
     const d7Rev = Number(m.d7_revenue_cny || 0);
-    const campId = Number(m.campaign_id || 0);
-    if (campId > 0) {
-      const prev = campMetricsByCampId.get(campId) || {
-        spend: 0,
-        imp: 0,
-        clicks: 0,
-        conv: 0,
-        d1Rev: 0,
-        d7Rev: 0,
-      };
-      prev.spend += spend;
-      prev.imp += imp;
-      prev.clicks += clicks;
-      prev.conv += conv;
-      prev.d1Rev += d1Rev;
-      prev.d7Rev += d7Rev;
-      campMetricsByCampId.set(campId, prev);
-    }
-    const cid = cleanStr(m.creative_id, 128);
-    if (cid) {
-      const gk = resolveCanonicalGameKey(cleanStr(m.game_key, 32));
-      const key = `${gk}::${cid}`;
-      const prev = directMetricsByCreative.get(key) || {
-        spend: 0,
-        imp: 0,
-        clicks: 0,
-        conv: 0,
-        d1Rev: 0,
-        d7Rev: 0,
-      };
-      prev.spend += spend;
-      prev.imp += imp;
-      prev.clicks += clicks;
-      prev.conv += conv;
-      prev.d1Rev += d1Rev;
-      prev.d7Rev += d7Rev;
-      directMetricsByCreative.set(key, prev);
-    }
+    const gk = resolveCanonicalGameKey(cleanStr(m.game_key, 32));
+    const key = `${gk}::${cid}`;
+    const prev = directMetricsByCreative.get(key) || {
+      spend: 0,
+      imp: 0,
+      clicks: 0,
+      conv: 0,
+      d1Rev: 0,
+      d7Rev: 0,
+    };
+    prev.spend += spend;
+    prev.imp += imp;
+    prev.clicks += clicks;
+    prev.conv += conv;
+    prev.d1Rev += d1Rev;
+    prev.d7Rev += d7Rev;
+    directMetricsByCreative.set(key, prev);
   }
 
   const uaByCreative = new Map<
@@ -458,12 +435,6 @@ export async function getCreativeAssetHubOverview(options?: {
       campaignIds: number[];
       campaignNames: string[];
       activeCount: number;
-      spend: number;
-      imp: number;
-      clicks: number;
-      conv: number;
-      d1Rev: number;
-      d7Rev: number;
     }
   >();
   for (const camp of uaCampRows) {
@@ -473,32 +444,16 @@ export async function getCreativeAssetHubOverview(options?: {
     const status = cleanStr(camp.status, 24);
     const cids = parseJsonStringArray(camp.creative_ids_json);
     if (cids.length === 0) continue;
-    const cm = campMetricsByCampId.get(campId);
-    const share = 1 / cids.length;
     for (const cid of cids) {
       const key = `${gk}::${cid}`;
       const entry = uaByCreative.get(key) || {
         campaignIds: [],
         campaignNames: [],
         activeCount: 0,
-        spend: 0,
-        imp: 0,
-        clicks: 0,
-        conv: 0,
-        d1Rev: 0,
-        d7Rev: 0,
       };
       entry.campaignIds.push(campId);
       entry.campaignNames.push(name);
       if (status === 'active') entry.activeCount += 1;
-      if (cm) {
-        entry.spend += cm.spend * share;
-        entry.imp += Math.round(cm.imp * share);
-        entry.clicks += Math.round(cm.clicks * share);
-        entry.conv += Math.round(cm.conv * share);
-        entry.d1Rev += cm.d1Rev * share;
-        entry.d7Rev += cm.d7Rev * share;
-      }
       uaByCreative.set(key, entry);
     }
   }
@@ -551,12 +506,13 @@ export async function getCreativeAssetHubOverview(options?: {
 
     const campUa = uaByCreative.get(key);
     const directUa = directMetricsByCreative.get(key);
-    const spendCny = round2(Math.max(campUa?.spend || 0, directUa?.spend || 0));
-    const impressions = Math.max(campUa?.imp || 0, directUa?.imp || 0);
-    const clicks = Math.max(campUa?.clicks || 0, directUa?.clicks || 0);
-    const conversions = Math.max(campUa?.conv || 0, directUa?.conv || 0);
-    const d1Rev = round2(Math.max(campUa?.d1Rev || 0, directUa?.d1Rev || 0));
-    const d7Rev = round2(Math.max(campUa?.d7Rev || 0, directUa?.d7Rev || 0));
+    // 严格仅统计真实按 creative_id 回传的消耗与转化数据，绝不把多创意计划花费按 1/N 均摊虚构单素材 CPI/ROAS
+    const spendCny = round2(directUa?.spend || 0);
+    const impressions = directUa?.imp || 0;
+    const clicks = directUa?.clicks || 0;
+    const conversions = directUa?.conv || 0;
+    const d1Rev = round2(directUa?.d1Rev || 0);
+    const d7Rev = round2(directUa?.d7Rev || 0);
     const ua = {
       enabled: Boolean(cr.distribute_paid_ua || (campUa && campUa.campaignIds.length > 0)),
       campaign_count: campUa?.campaignIds.length || 0,

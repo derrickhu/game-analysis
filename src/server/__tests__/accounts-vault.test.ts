@@ -109,3 +109,14 @@ test('accounts-vault/db.ts 源码静态防泄漏校验：不得硬编码未脱�
   assert.equal(/\b[1-9]\d{5}(19|20)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b/.test(src), false);
   assert.equal(/'\d{17,19}'/.test(src), false);
 });
+
+test('发行中心零假数据静态守卫：无假达人种子、无矩阵假规则、无合成测试回传、无僵尸晨报模块', () => {
+  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'src/server/publishing-autopilot.ts')), false);
+  const ecoSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/publishing-ecosystem.ts'), 'utf8');
+  assert.equal(ecoSrc.includes('COLD_START_CREATOR_SEEDS'), false);
+  const matrixSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/publishing/matrix-and-decisions.ts'), 'utf8');
+  assert.equal(matrixSrc.includes('seedPilotMatrixRules'), false);
+  const postbackSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/ua-ad-center/postbacks.ts'), 'utf8');
+  assert.equal(postbackSrc.includes('`test_openid_'), false);
+  assert.equal(postbackSrc.includes('`gdt_test_'), false);
+});

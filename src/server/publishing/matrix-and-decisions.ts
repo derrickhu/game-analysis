@@ -242,42 +242,8 @@ export async function getActiveClientCrossPromo(sourceGameKey: string): Promise<
     }));
 }
 
-/** 一键为指定目标游戏初始化 Top-5 高活兄弟游戏互推规则（默认仅开启已验证的 songjiang，其余就绪待负责人一键开启）。 */
-export async function seedPilotMatrixRules(targetGameKey: string): Promise<{ seeded: number; rules: MatrixCrossPromoRuleRecord[] }> {
-  const target = resolveCanonicalGameKey(targetGameKey || 'biehuang');
-  const targetDesc = getGameDescriptor(target);
-  const targetName = targetDesc?.displayName || target;
-  const seeds: Array<{ source: string; slot: string; code: string; enabled: boolean; weight: number; badge: string }> = [
-    { source: 'songjiang', slot: 'lobby_float', code: 'MAT01', enabled: true, weight: 120, badge: '梁山新作' },
-    { source: 'blackrosa', slot: 'settle_card', code: 'MAT02', enabled: false, weight: 110, badge: '同厂新作' },
-    { source: 'jiancai', slot: 'lobby_float', code: 'MAT03', enabled: false, weight: 100, badge: '同厂新作' },
-    { source: 'hotpot', slot: 'welfare_wall', code: 'MAT04', enabled: false, weight: 90, badge: '试玩领礼' },
-    { source: 'huahua', slot: 'welfare_wall', code: 'MAT05', enabled: false, weight: 80, badge: '试玩领礼' },
-  ];
-  const created: MatrixCrossPromoRuleRecord[] = [];
-  for (const s of seeds) {
-    if (s.source === target) continue;
-    const r = await upsertMatrixCrossPromoRule({
-      source_game_key: s.source,
-      target_game_key: target,
-      slot: s.slot,
-      title: `《${targetName}》· 水泊割草新作`,
-      subtitle: `输入专属口令 ${s.code} 立领招募令与元宝礼`,
-      badge_text: s.badge,
-      gift_code: s.code,
-      creative_id: `${target}_mat_${s.source}_01`,
-      campaign_id: `${target}_matrix_p1`,
-      weight: s.weight,
-      min_cleared_stage: 1,
-      enabled: s.enabled,
-    });
-    created.push(r);
-  }
-  return { seeded: created.length, rules: created };
-}
-
 /**
- * 评估跨游互推源游 D1 防自噬状态（确定性纯函数，供中控台与 09:00 晨报共用）：
+ * 评估跨游互推源游 D1 防自噬状态（确定性纯函数）：
  * - 近 7 日 D1（不含今天，保证次日已成熟）与前 7 日基线 D1 对比；
  * - 双方样本均 >= 10 且下滑 >= 2.0pp 触发红色 alert（建议立即降权或调高 min_cleared_stage）；
  * - 下滑 1.0–2.0pp 触发 watch 观察态；任一方样本 < 10 返回 no_data（严禁低样本误报）。

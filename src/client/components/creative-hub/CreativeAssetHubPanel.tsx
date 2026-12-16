@@ -43,7 +43,7 @@ export function CreativeAssetHubPanel({
   onNavigatePillar,
 }: Props) {
   const hub = useCreativeAssetHub({
-    initialGameKey: selectedGameKey && selectedGameKey !== 'all' ? 'all' : 'all',
+    initialGameKey: selectedGameKey && selectedGameKey !== 'all' ? selectedGameKey : 'all',
     windowDays,
     onRefreshParent,
   });

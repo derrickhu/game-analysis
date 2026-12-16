@@ -173,7 +173,7 @@ test('evaluateCampaignForDecisions respects 24h cold-start, triggers 48h KILL, +
   assert.equal(scaleCard?.proposed_action.next_budget_cny, 500);
 });
 
-test('computeUaDualLedgerSummary separates naked cash ROAS from WeChat 180d incentive ROAS', () => {
+test('computeUaDualLedgerSummary separates total-spend ROAS from real cash-spend ROAS without fabricated multipliers', () => {
   const sum = computeUaDualLedgerSummary({
     windowDays: 14,
     metrics: [
@@ -194,8 +194,8 @@ test('computeUaDualLedgerSummary separates naked cash ROAS from WeChat 180d ince
     decisions: [],
   });
   assert.equal(sum.avg_cpi_cny, 1.0);
-  assert.equal(sum.naked_cash_d7_roas, 0.8);
-  assert.equal(sum.blended_d7_roas_with_incentive, 1.2); // 800 + 800*0.5 = 1200 / 1000
+  assert.equal(sum.naked_cash_d7_roas, 0.8); // 800 / 1000 total spend
+  assert.equal(sum.blended_d7_roas_with_incentive, 2.0); // 800 / 400 real cash spend (after ¥600 incentive subsidy)
 });
 
 test('parseAdPlatformCsv parses Chinese Tencent Ads and OceanEngine CSV exports with quoted numbers', () => {

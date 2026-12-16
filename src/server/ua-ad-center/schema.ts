@@ -263,6 +263,25 @@ export async function ensureUaAdCenterSchemaOnly(): Promise<void> {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
   `);
 
+  // 幂等清理历史测试脏数据：移除 dry_run 合成假回传与 0 播虚假高分素材晋升建议
+  await pool
+    .query(
+      `DELETE FROM ua_conversion_postbacks
+        WHERE status = 'dry_run'
+           OR openid LIKE 'test_openid_%'
+           OR gdt_vid LIKE 'gdt_test_%'
+           OR click_id LIKE 'dy_click_%'`,
+    )
+    .catch(() => undefined);
+  await pool
+    .query(
+      `DELETE FROM ua_optimization_decisions
+        WHERE decision_type = 'promote_creative'
+          AND status = 'pending'
+          AND metrics_snapshot_json LIKE '%"organic_plays":0%'`,
+    )
+    .catch(() => undefined);
+
   uaTablesReady = true;
 }
 

@@ -1151,7 +1151,6 @@ export function PublishingPage() {
           windowDays={windowDays}
           selectedGameKey={gameKey}
           portfolio={portfolio}
-          brief={null}
           onRefreshParent={() => {
             void loadPortfolio();
             void loadAll();
@@ -1164,7 +1163,6 @@ export function PublishingPage() {
               onSelectGame={setGameKey}
               windowDays={windowDays}
               portfolio={portfolio}
-              brief={null}
               digest={digest}
               cpsOverview={cpsOverview}
               costs={costs}

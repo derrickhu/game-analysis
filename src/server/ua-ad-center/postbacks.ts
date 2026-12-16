@@ -33,13 +33,23 @@ export async function loadPostbackHealthAndRecent(): Promise<{
 }> {
   const pool = await getMysqlPool();
   const since = Date.now() - 24 * 3600_000;
+  // 仅统计真实归因回传记录，彻底排除历史 dry_run / 合成测试数据
   const [recentRows] = await pool.query<mysql.RowDataPacket[]>(
-    `SELECT * FROM ua_conversion_postbacks ORDER BY id DESC LIMIT 30`,
+    `SELECT * FROM ua_conversion_postbacks
+      WHERE status <> 'dry_run'
+        AND openid NOT LIKE 'test_openid_%'
+        AND gdt_vid NOT LIKE 'gdt_test_%'
+        AND click_id NOT LIKE 'dy_click_%'
+      ORDER BY id DESC LIMIT 30`,
   );
   const [aggRows] = await pool.query<mysql.RowDataPacket[]>(
     `SELECT event_type, status, COUNT(*) AS cnt
        FROM ua_conversion_postbacks
       WHERE created_at >= ?
+        AND status <> 'dry_run'
+        AND openid NOT LIKE 'test_openid_%'
+        AND gdt_vid NOT LIKE 'gdt_test_%'
+        AND click_id NOT LIKE 'dy_click_%'
       GROUP BY event_type, status`,
     [since],
   );
@@ -71,7 +81,8 @@ export async function loadPostbackHealthAndRecent(): Promise<{
       sent_24h: sent,
       dry_run_24h: dryRun,
       failed_24h: failed,
-      success_rate: attemptedLive > 0 ? round4(sent / attemptedLive) : total > 0 ? 1 : null,
+      // 严禁无实发记录时虚报 100% 成功率
+      success_rate: attemptedLive > 0 ? round4(sent / attemptedLive) : null,
       by_event: byEvent,
     },
     recent: recentRows.map(mapPostbackRow),
@@ -101,14 +112,19 @@ export async function recordAndDispatchPostback(input: {
   await ensureUaAdCenterTables();
   const pool = await getMysqlPool();
   const platform = cleanUaPlatform(input.platform);
-  const gameKey = resolveCanonicalGameKey(input.game_key || 'songjiang');
+  const rawGameKey = cleanStr(input.game_key, 64);
+  if (!rawGameKey) throw new Error('缺少真实游戏标识 game_key');
+  const gameKey = resolveCanonicalGameKey(rawGameKey);
   const eventType: UaPostbackEventType = VALID_POSTBACK_EVENTS.has(input.event_type)
     ? input.event_type
     : 'register';
   const eventVal = round4(Math.max(0, cleanNum(input.event_value_cny)));
-  const openid = cleanStr(input.openid || `test_openid_${Date.now().toString(36)}`, 128);
-  const gdtVid = cleanStr(input.gdt_vid || (platform === 'tencent_ads' ? `gdt_test_${Date.now().toString(36)}` : ''), 191);
-  const clickId = cleanStr(input.click_id || (platform === 'ocean_engine' ? `dy_click_${Date.now().toString(36)}` : ''), 191);
+  const openid = cleanStr(input.openid, 128);
+  const gdtVid = cleanStr(input.gdt_vid, 191);
+  const clickId = cleanStr(input.click_id, 191);
+  if (!gdtVid && !clickId) {
+    throw new Error('拒绝生成合成假回传：必须提供真实玩家的 gdt_vid 或 click_id');
+  }
   const dedupeKey = input.dedupe_key ? cleanStr(input.dedupe_key, 191) : null;
 
   const accId = input.account_id || (await resolveDefaultAccountForPlatform(pool, platform));
@@ -126,6 +142,30 @@ export async function recordAndDispatchPostback(input: {
     credentials: accInfo.credentials,
     forceDryRun: input.force_dry_run,
   });
+
+  // dry_run 仅作内存协议预览，绝不污染生产回传表
+  if (dispatched.status === 'dry_run') {
+    const now = Date.now();
+    return {
+      postback: {
+        id: 0,
+        platform,
+        game_key: gameKey,
+        openid,
+        click_id: clickId,
+        gdt_vid: gdtVid,
+        event_type: eventType,
+        event_value_cny: eventVal,
+        status: 'dry_run',
+        http_status: dispatched.http_status,
+        response_snippet: dispatched.response_snippet.slice(0, 512),
+        retry_count: 0,
+        created_at: now,
+        sent_at: null,
+      },
+      payload_preview: dispatched.payload_preview,
+    };
+  }
 
   const now = Date.now();
   const [res] = await pool.query<mysql.ResultSetHeader>(

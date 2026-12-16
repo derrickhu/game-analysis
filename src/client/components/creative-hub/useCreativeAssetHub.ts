@@ -161,7 +161,7 @@ export function useCreativeAssetHub({
       setBusyKey(key);
       try {
         const res = await fetchJson<{ ok: boolean; summary_text?: string; error?: string }>(
-          '/api/publishing/channels/publish-piece-all',
+          '/api/publishing/channels/pieces/publish-all',
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -408,7 +408,7 @@ export function useCreativeAssetHub({
           creative_id: asset.creative_id,
         });
         const res = await fetchJson<{ ok: boolean; deleted_jobs?: number; error?: string }>(
-          `/api/publishing/channels/piece?${params.toString()}`,
+          `/api/publishing/channels/pieces?${params.toString()}`,
           { method: 'DELETE' },
         );
         if (!res.ok) throw new Error(res.error || '删除失败');

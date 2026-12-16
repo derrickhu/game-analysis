@@ -629,7 +629,7 @@ export function ChannelReviewDrawer({ ctx }: { ctx: PublishingChannelsController
                   </Popconfirm>
                   <Popconfirm
                     title={`删除发片单 #${drawerJob.id} 记录？`}
-                    description="仅删除经分系统中的这条发片记录，不会撤回平台后台已发布作品。"
+                    description="仅删除 GameOS 系统中的这条发片记录，不会撤回平台后台已发布作品。"
                     okText="确认删除"
                     cancelText="取消"
                     okButtonProps={{ danger: true }}

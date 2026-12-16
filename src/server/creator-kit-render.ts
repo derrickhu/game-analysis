@@ -7,6 +7,7 @@
  * - 真实游戏美术与实机画面为主角，内置灯箱看图、视频分类筛选、一键复制、商务对接表单
  */
 
+import { getGameDescriptor } from '../shared/games';
 import type { CreatorPartnerContact, WxCpsGameScenesStatus } from '../shared/publishing';
 import type {
   CreatorKitImageAsset,
@@ -1579,17 +1580,18 @@ export function renderSingleGameCreatorKitHtml(
     payload.commission.live_shortvideo_open && (payload.commission.live_shortvideo_reg_pct || 0) > 0,
   );
   const liveBackflow = Number(payload.commission.live_shortvideo_backflow_pct || 0);
-  const commSplit = splitCommissionDisplay(payload.commission.recommended_shortvideo_pct);
+  // 严格展示线上真实 CPS 分成；未开通时诚实展示「暂未开通 / 商务洽谈」，绝不用建议值伪装线上实设
   const commissionMain = hasLiveSv
     ? liveBackflow > 0
       ? `${payload.commission.live_shortvideo_reg_pct}% + ${liveBackflow}%`
       : `${payload.commission.live_shortvideo_reg_pct}%`
-    : commSplit.main;
+    : '暂未开通';
   const commissionSub = hasLiveSv
     ? liveBackflow > 0
       ? `微信视频号线上实设：注册 ${payload.commission.live_shortvideo_reg_pct}% + 30天回流 ${liveBackflow}%`
       : `微信视频号线上实设：注册分成 ${payload.commission.live_shortvideo_reg_pct}%`
-    : commSplit.sub;
+    : '微信视频号 CPS 暂未开启（可联系商务定向开通或走达人合作）';
+  const hasDouyinSupport = Boolean(getGameDescriptor(payload.game_key)?.douyinAppId);
 
   const switcherHtml = catalog
     .map((item) => {
@@ -1859,8 +1861,8 @@ export function renderSingleGameCreatorKitHtml(
         </div>
         <div class="spec-cell">
           <div class="spec-k">支持挂载平台</div>
-          <div class="spec-v">微信视频号 · 抖音</div>
-          <div class="spec-sub">同时支持小红书、B 站及快手内容合作</div>
+          <div class="spec-v">${hasDouyinSupport ? '微信视频号 · 抖音' : '微信视频号'}</div>
+          <div class="spec-sub">${hasDouyinSupport ? '双端小游戏已上线，同时支持小红书、B 站及快手内容合作' : '当前为微信小游戏端，同时支持小红书、B 站及快手内容合作'}</div>
         </div>
         <div class="spec-cell">
           <div class="spec-k">核心受众画像</div>
@@ -2170,19 +2172,43 @@ export function renderStudioCreatorKitIndexHtml(
   const partnerNote = formatPartnerNote(contact?.cooperate_note);
 
   const totalVideos = catalog.reduce((sum, item) => sum + (item.video_count || 0), 0);
+  let liveOpenCount = 0;
+  let maxLiveRegPct = 0;
+  let maxLiveBfPct = 0;
+  for (const item of catalog) {
+    const scenes = scenesMap.get(item.game_key);
+    if (scenes?.shortvideo?.open && Number(scenes.shortvideo.reg_pct || 0) > 0) {
+      liveOpenCount += 1;
+      const rp = Number(scenes.shortvideo.reg_pct || 0);
+      const bp = Number(scenes.shortvideo.backflow_pct || 0);
+      if (rp > maxLiveRegPct || (rp === maxLiveRegPct && bp > maxLiveBfPct)) {
+        maxLiveRegPct = rp;
+        maxLiveBfPct = bp;
+      }
+    }
+  }
+  const heroRateLabel =
+    maxLiveRegPct > 0
+      ? maxLiveBfPct > 0
+        ? `最高 ${maxLiveRegPct}% + ${maxLiveBfPct}% 回流`
+        : `最高 ${maxLiveRegPct}% 注册分成`
+      : '商务直联定制分成';
+  const heroSummaryText =
+    liveOpenCount > 0
+      ? `我们是深圳幸运呱自研小游戏团队，主做休闲解压和国风策略竖屏小游戏。当前已有 ${liveOpenCount} 款产品在微信视频号开放纯 CPS 挂载（线上实设${heroRateLabel}），下方可直接下载无水印实机录屏，欢迎达人和 MCN 机构直联合作。`
+      : '我们是深圳幸运呱自研小游戏团队，主做休闲解压和国风策略竖屏小游戏。下方可直接下载各产品无水印实机录屏，欢迎达人和 MCN 机构直联商务合作。';
 
   const cardsHtml = catalog
     .map((item) => {
       const scenes = scenesMap.get(item.game_key);
       const livePct = scenes?.shortvideo?.open ? Number(scenes.shortvideo.reg_pct || 0) : 0;
       const liveBf = scenes?.shortvideo?.open ? Number(scenes.shortvideo.backflow_pct || 0) : 0;
-      const commSplit = splitCommissionDisplay(item.recommended_shortvideo_pct);
       const rateChipText =
-        livePct >= 35
+        livePct > 0
           ? liveBf > 0
             ? `线上短视频 CPS ${livePct}% + ${liveBf}%回流`
             : `线上短视频 CPS ${livePct}%`
-          : `分成 ${commSplit.main}`;
+          : '短视频 CPS 暂未开启';
       const coverSrc = item.cover_image_url || `${prefix}${item.icon_path}`;
       const imgCount = item.image_count || 0;
       return `
@@ -2191,7 +2217,7 @@ export function renderStudioCreatorKitIndexHtml(
           <img class="portfolio-cover-img" src="${escapeHtml(coverSrc)}" alt="${escapeHtml(item.display_name)}" loading="lazy" />
           <div class="portfolio-cover-scrim"></div>
           <img class="portfolio-icon-badge" src="${escapeHtml(prefix + item.icon_path)}" alt="" onerror="this.style.display='none'" />
-          <span class="portfolio-rate-chip${livePct >= 35 ? ' live' : ''}">${escapeHtml(rateChipText)}</span>
+          <span class="portfolio-rate-chip${livePct > 0 ? ' live' : ''}">${escapeHtml(rateChipText)}</span>
         </div>
         <div class="portfolio-body">
           <div class="portfolio-head">
@@ -2247,7 +2273,7 @@ export function renderStudioCreatorKitIndexHtml(
   <main class="page-wrap">
     <section class="hub-hero">
       <h1>幸运呱自研小游戏 · 达人与 MCN 官方合作中心</h1>
-      <p>我们是深圳幸运呱自研小游戏团队，主做休闲解压和国风策略竖屏小游戏。旗下 6 款主力游戏已把微信视频号 CPS 拉满官方顶格（45% 注册 + 45% 30天回流），下方可直接下载无水印实机录屏，欢迎达人和 MCN 机构直联合作。</p>
+      <p>${escapeHtml(heroSummaryText)}</p>
       ${renderTopDirectBarHtml(contact)}
       <div class="hub-stats">
         <div>
@@ -2255,8 +2281,8 @@ export function renderStudioCreatorKitIndexHtml(
           <div class="hub-stat-label">覆盖水浒塔防、汉字策略、治愈花房、换装整理与休闲消除</div>
         </div>
         <div>
-          <div class="hub-stat-num">最高 45% + 45% 回流</div>
-          <div class="hub-stat-label">微信官方顶格纯 CPS 自动结算，0 押金直挂，同步开放抖音发行人计划</div>
+          <div class="hub-stat-num">${escapeHtml(heroRateLabel)}</div>
+          <div class="hub-stat-label">按微信后台实设纯 CPS 自动结算，0 押金直挂</div>
         </div>
         <div>
           <div class="hub-stat-num">${totalVideos} 支实机素材</div>

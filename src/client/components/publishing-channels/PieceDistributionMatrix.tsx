@@ -988,7 +988,7 @@ export function PieceDistributionMatrix({ ctx }: { ctx: PublishingChannelsContro
                               title="确认彻底删除该条内容？"
                               description={
                                 doneCnt > 0
-                                  ? `将移除素材登记与全部 ${piece.all_job_ids.length} 条平台任务。注意：其中 ${doneCnt} 个平台已发布，删除仅清理经分管线记录，不会撤回平台已发作品。`
+                                  ? `将移除素材登记与全部 ${piece.all_job_ids.length} 条平台任务。注意：其中 ${doneCnt} 个平台已发布，删除仅清理 GameOS 管线记录，不会撤回平台已发作品。`
                                   : `审核不通过可直接删除，将同步移除素材登记与关联的 ${piece.all_job_ids.length} 条平台任务。`
                               }
                               okText="确认删除"

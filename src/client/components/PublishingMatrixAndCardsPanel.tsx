@@ -83,7 +83,6 @@ export function StudioMatrixConsolePanel({
   days: number;
 }) {
   const [loading, setLoading] = useState(false);
-  const [seeding, setSeeding] = useState(false);
   const [data, setData] = useState<StudioMatrixOverviewResponse | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -135,27 +134,6 @@ export function StudioMatrixConsolePanel({
       await load();
     } catch (err) {
       message.error(err instanceof Error ? err.message : '更新规则失败');
-    }
-  };
-
-  const handleSeedPilot = async () => {
-    setSeeding(true);
-    try {
-      const res = await fetchJson<{ ok: boolean; seeded?: number; error?: string }>(
-        '/api/publishing/matrix/seed-pilot',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ target_game_key: targetGameKey }),
-        },
-      );
-      if (!res.ok) throw new Error(res.error || '初始化失败');
-      message.success(`已初始化 Top ${res.seeded ?? 5} 兄弟游戏互推规则（默认先开营救宋江，其余可随时一键开启）`);
-      await load();
-    } catch (err) {
-      message.error(err instanceof Error ? err.message : '初始化矩阵规则失败');
-    } finally {
-      setSeeding(false);
     }
   };
 
@@ -354,14 +332,14 @@ export function StudioMatrixConsolePanel({
         type="info"
         showIcon
         icon={<ApartmentOutlined />}
-        message="工作室 15 游共享 UnionID 跨游矩阵中控台（远程热配 · 零现金获客引擎）"
+        message={`工作室 ${ALL_GAMES.length} 游共享 UnionID 跨游矩阵中控台（远程热配 · 零现金获客引擎）`}
         description="开启后的规则会实时通过 /api/client/v1/game-config 的 cross_promo 字段下发至源游戏，无需重新发版即可一键切换导流目标、权重与口令码。"
       />
 
       <Row gutter={[12, 12]}>
         <Col xs={24} md={8}>
           <Card size="small">
-            <Statistic title={`工作室 15 游近 ${days} 日总 WAU`} value={data?.total_studio_wau ?? 0} />
+            <Statistic title={`工作室 ${ALL_GAMES.length} 游近 ${days} 日总 WAU`} value={data?.total_studio_wau ?? 0} />
           </Card>
         </Col>
         <Col xs={24} md={8}>
@@ -470,9 +448,6 @@ export function StudioMatrixConsolePanel({
           <Space>
             <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
               刷新
-            </Button>
-            <Button icon={<ThunderboltOutlined />} onClick={() => void handleSeedPilot()} loading={seeding}>
-              一键初始化 Top 5 矩阵规则
             </Button>
             <Button
               type="primary"
@@ -632,21 +607,15 @@ export function PublishingDecisionCardsPanel({ gameKey }: { gameKey: string }) {
       </Row>
 
       {cards.length === 0 ? (
-        <Empty
-          description={
-            <span>
-              暂无 48h 作战决策卡，请运行 <code>evolve_publishing_loop.mjs --game {gameKey} --push-gameos</code> 自动生成并推送。
-            </span>
-          }
-        />
+        <Empty description="暂无真实 48h 作战决策卡记录" />
       ) : (
         cards.map((card) => {
           const statusMeta =
             card.approval_status === 'approved'
-              ? { color: 'success', text: '已批准执行' }
+              ? { color: 'success', text: '已确认记录' }
               : card.approval_status === 'rejected'
                 ? { color: 'default', text: '已暂缓' }
-                : { color: 'processing', text: '待负责人拍板' };
+                : { color: 'processing', text: '待负责人审阅' };
           const levelTag =
             card.verdict_level === 'scale_ready'
               ? { color: 'green', text: '可放量' }
@@ -677,7 +646,7 @@ export function PublishingDecisionCardsPanel({ gameKey }: { gameKey: string }) {
                     disabled={card.approval_status === 'approved'}
                     onClick={() => void handleReview(card.id, 'approved')}
                   >
-                    批准执行
+                    标记确认
                   </Button>
                   <Button
                     size="small"

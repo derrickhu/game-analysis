@@ -7,7 +7,6 @@ import type {
   UaCenterOverviewResponse,
   UaDecisionRecord,
   UaPlatform,
-  UaPostbackRecord,
   UaPromotableCreativeItem,
 } from '../../../shared/ua-ad-center';
 import { fetchJson } from '../../fetchJson';
@@ -34,18 +33,11 @@ export function useUaAdCenter(params: {
   const [aiPreviewLoading, setAiPreviewLoading] = useState(false);
   const [draftForm] = Form.useForm();
 
-  const [accountModalOpen, setAccountModalOpen] = useState(false);
-  const [editingAccount, setEditingAccount] = useState<UaAccountRecord | null>(null);
-  const [accountForm] = Form.useForm();
-
   const [csvModalOpen, setCsvModalOpen] = useState(false);
   const [csvForm] = Form.useForm();
 
   const [scaleModalCamp, setScaleModalCamp] = useState<UaCampaignRecord | null>(null);
   const [scaleNextBudget, setScaleNextBudget] = useState<number>(250);
-
-  const [postbackModalOpen, setPostbackModalOpen] = useState(false);
-  const [postbackForm] = Form.useForm();
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
@@ -89,13 +81,17 @@ export function useUaAdCenter(params: {
       const res = await fetchJson<{
         ok: boolean;
         tencent_sync: { synced_rows: number; total_spend_cny: number };
+        ocean_sync?: { synced_rows: number; total_spend_cny: number; errors?: string[] };
         attribution_enrich: { updated_rows: number; cohorts_matched: number };
       }>('/api/ua/metrics/sync-live', {
         method: 'POST',
         body: JSON.stringify({ days: windowDays }),
       });
+      const oceanPart = res.ocean_sync
+        ? `；巨量消耗 ${res.ocean_sync.synced_rows} 行（¥${res.ocean_sync.total_spend_cny.toFixed(2)}）`
+        : '';
       message.success(
-        `实时数据同步完成：腾讯消耗 ${res.tencent_sync.synced_rows} 行（¥${res.tencent_sync.total_spend_cny.toFixed(2)}），真实归因次留/收入回填 ${res.attribution_enrich.updated_rows} 行`,
+        `实时数据同步完成：腾讯消耗 ${res.tencent_sync.synced_rows} 行（¥${res.tencent_sync.total_spend_cny.toFixed(2)}）${oceanPart}；真实归因次留/收入回填 ${res.attribution_enrich.updated_rows} 行`,
       );
       await loadOverview();
     } catch (err) {
@@ -253,52 +249,6 @@ export function useUaAdCenter(params: {
     }
   };
 
-  const handleSaveAccount = async () => {
-    try {
-      const vals = await accountForm.validateFields();
-      setSubmitting(true);
-      const credentials: Record<string, string> = {};
-      for (const k of ['client_id', 'client_secret', 'app_id', 'app_secret', 'access_token', 'refresh_token', 'user_action_set_id', 'asset_id']) {
-        if (vals[k]) credentials[k] = String(vals[k]).trim();
-      }
-      await fetchJson('/api/ua/accounts', {
-        method: 'POST',
-        body: JSON.stringify({
-          id: editingAccount?.id,
-          platform: vals.platform,
-          account_name: vals.account_name,
-          advertiser_id: vals.advertiser_id,
-          auth_mode: vals.auth_mode,
-          cash_balance_cny: vals.cash_balance_cny,
-          incentive_credit_cny: vals.incentive_credit_cny,
-          daily_budget_cap_cny: vals.daily_budget_cap_cny,
-          auto_emergency_pause: vals.auto_emergency_pause,
-          notes: vals.notes,
-          credentials,
-        }),
-      });
-      message.success(editingAccount ? '投放账户配置已加密更新' : '投放账户已加密绑定入库');
-      setAccountModalOpen(false);
-      setEditingAccount(null);
-      await loadOverview();
-    } catch (err) {
-      if (err && typeof err === 'object' && 'errorFields' in err) return;
-      message.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleDeleteAccount = async (id: number) => {
-    try {
-      await fetchJson(`/api/ua/accounts/${id}`, { method: 'DELETE' });
-      message.success('已删除投放账户');
-      await loadOverview();
-    } catch (err) {
-      message.error(err instanceof Error ? err.message : String(err));
-    }
-  };
-
   const handleSyncAccountLive = async (acc: UaAccountRecord) => {
     try {
       const res = await fetchJson<{ ok: boolean; probe?: { ok: boolean; message: string } }>(
@@ -353,50 +303,6 @@ export function useUaAdCenter(params: {
     }
   };
 
-  const handleDispatchTestPostback = async () => {
-    try {
-      const vals = await postbackForm.validateFields();
-      setSubmitting(true);
-      const res = await fetchJson<{ ok: boolean; postback: UaPostbackRecord }>('/api/ua/postbacks/dispatch', {
-        method: 'POST',
-        body: JSON.stringify({
-          platform: vals.platform,
-          game_key: vals.game_key,
-          event_type: vals.event_type,
-          event_value_cny: vals.event_value_cny || 0,
-          gdt_vid: vals.gdt_vid,
-          click_id: vals.click_id,
-          force_dry_run: vals.force_dry_run !== false,
-        }),
-      });
-      message.success(`oCPX 回传已记录（状态：${res.postback.status}）`);
-      setPostbackModalOpen(false);
-      await loadOverview();
-    } catch (err) {
-      if (err && typeof err === 'object' && 'errorFields' in err) return;
-      message.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleCopyAccountChecklist = () => {
-    const specs = overview?.onboarding_specs || [];
-    const lines = [
-      '【GameOS 原生 AI 投放中心 · 所需广告账户与授权清单】',
-      '',
-      ...specs.flatMap((s) => [
-        `[${s.priority}] ${s.title}`,
-        `入口：${s.portalUrl}`,
-        ...s.fields.map((f) => `  - ${f.label}${f.requiredForApi ? '（API直连必填）' : '（可选/推荐）'}：${f.whereToFind}`),
-        `  过渡说明：${s.readyWithoutApiNote}`,
-        '',
-      ]),
-    ];
-    void navigator.clipboard.writeText(lines.join('\n'));
-    message.success('已复制完整投放账户准备清单到剪贴板');
-  };
-
   const pendingDecisions = useMemo(
     () => (overview?.decisions || []).filter((d) => d.status === 'pending'),
     [overview?.decisions],
@@ -420,11 +326,6 @@ export function useUaAdCenter(params: {
     setAiPreview,
     aiPreviewLoading,
     draftForm,
-    accountModalOpen,
-    setAccountModalOpen,
-    editingAccount,
-    setEditingAccount,
-    accountForm,
     csvModalOpen,
     setCsvModalOpen,
     csvForm,
@@ -432,9 +333,6 @@ export function useUaAdCenter(params: {
     setScaleModalCamp,
     scaleNextBudget,
     setScaleNextBudget,
-    postbackModalOpen,
-    setPostbackModalOpen,
-    postbackForm,
     loadOverview,
     handleRunScan,
     handleSyncLiveMetrics,
@@ -445,11 +343,7 @@ export function useUaAdCenter(params: {
     handleTransitionCampaign,
     handleReviewDecision,
     handlePromoteCreative,
-    handleSaveAccount,
-    handleDeleteAccount,
     handleSyncAccountLive,
     handleImportCsv,
-    handleDispatchTestPostback,
-    handleCopyAccountChecklist,
   };
 }
