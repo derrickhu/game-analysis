@@ -1,0 +1,1031 @@
+/**
+ * GameOS 原生 AI 投放中心（AI UA Hub）共享领域模型、确定性 48h 盯盘裁决引擎、
+ * 腾讯广告/巨量引擎 CSV 报表智能解析器与 Draft-Only 财务安全护栏。
+ *
+ * 最高财务铁律：
+ * 1. 所有新建计划 / 加预算 / 调出价一律 Draft-Only（PAUSED / pending），严禁绕过人工审批直接花钱；
+ * 2. 单次加预算增幅严格限制 ≤ +30% 且距上次扩量 ≥ 24 小时，防止打崩平台算法模型；
+ * 3. 双账本口径严格分离：「裸现金 ROAS」与「含微信 180 天激励广告金 ROAS」并列呈现，绝不虚报利润。
+ */
+
+export type UaPlatform = 'tencent_ads' | 'ocean_engine' | 'wx_mp_boost' | 'kuaishou_ads';
+
+export type UaAccountAuthMode = 'api_oauth' | 'runner_bridge' | 'csv_import';
+export type UaAccountStatus = 'pending_auth' | 'connected' | 'token_expired' | 'paused';
+export type UaPoolType = 'test_pool' | 'scale_pool';
+export type UaFundingSource = 'incentive_credit' | 'cash' | 'mixed';
+export type UaCampaignStatus = 'draft' | 'approved_paused' | 'active' | 'paused' | 'killed';
+
+export type UaBidStrategy =
+  | 'IAA_D1_ROI'
+  | 'IAA_D7_ROI'
+  | 'KEY_ACTION_AD_VIEW'
+  | 'FIRST_LEVEL_CLEAR'
+  | 'DIRECT_PLAY_REGISTER';
+
+export type UaDecisionType =
+  | 'kill'
+  | 'scale_budget'
+  | 'refresh_creative'
+  | 'emergency_pause'
+  | 'promote_creative';
+
+export type UaDecisionSeverity = 'p0' | 'p1' | 'p2';
+export type UaDecisionStatus = 'pending' | 'approved' | 'rejected' | 'executed';
+
+export type UaPostbackEventType = 'register' | 'level1_clear' | 'ad_view_3' | 'ad_revenue';
+export type UaPostbackStatus = 'dry_run' | 'queued' | 'sent' | 'failed';
+
+export interface UaPlatformMeta {
+  key: UaPlatform;
+  label: string;
+  shortLabel: string;
+  color: string;
+  supportedGamesHint: string;
+  primaryBidLabel: string;
+  ocpxClickParam: string;
+  supports180dIncentive: boolean;
+}
+
+export const UA_PLATFORM_ORDER: UaPlatform[] = [
+  'tencent_ads',
+  'ocean_engine',
+  'wx_mp_boost',
+  'kuaishou_ads',
+];
+
+export const UA_PLATFORM_META: Record<UaPlatform, UaPlatformMeta> = {
+  tencent_ads: {
+    key: 'tencent_ads',
+    label: '腾讯广告（广点通 / 微信小游戏）',
+    shortLabel: '腾讯广告',
+    color: '#10b981',
+    supportedGamesHint: '全线微信小游戏（优先 营救宋江 / 墨字防线 / 花花妙屋 / 灵宠消消塔）',
+    primaryBidLabel: 'IAA 首日/7日变现 ROI（支持微信 180 天激励广告金）',
+    ocpxClickParam: 'gdt_vid',
+    supports180dIncentive: true,
+  },
+  ocean_engine: {
+    key: 'ocean_engine',
+    label: '巨量引擎（抖音小游戏推广）',
+    shortLabel: '巨量引擎',
+    color: '#38bdf8',
+    supportedGamesHint: '抖音已上线且已开 CPS 游戏（灵宠消消塔 / 花花妙屋）',
+    primaryBidLabel: '抖音直玩注册 + IAA 首日变现 ROI',
+    ocpxClickParam: 'click_id',
+    supports180dIncentive: false,
+  },
+  wx_mp_boost: {
+    key: 'wx_mp_boost',
+    label: '微信 MP 推广 / 视频号加热',
+    shortLabel: '微信广告金/加热',
+    color: '#22c55e',
+    supportedGamesHint: '微信小游戏 180 天返还广告金复投 + 视频号爆款助推',
+    primaryBidLabel: '免现金优先消耗微信激励广告金测款',
+    ocpxClickParam: 'gdt_vid',
+    supports180dIncentive: true,
+  },
+  kuaishou_ads: {
+    key: 'kuaishou_ads',
+    label: '快手磁力引擎（小游戏投放）',
+    shortLabel: '磁力引擎',
+    color: '#f97316',
+    supportedGamesHint: '后续拓展通道（快手小游戏/短视频加热）',
+    primaryBidLabel: '关键行为 / IAA 变现 ROI',
+    ocpxClickParam: 'callback',
+    supports180dIncentive: false,
+  },
+};
+
+export interface UaOnboardingFieldSpec {
+  key: string;
+  label: string;
+  requiredForApi: boolean;
+  secret?: boolean;
+  placeholder: string;
+  whereToFind: string;
+}
+
+export interface UaChannelOnboardingSpec {
+  platform: UaPlatform;
+  priority: 'P0' | 'P1' | 'P2';
+  title: string;
+  readyWithoutApiNote: string;
+  portalUrl: string;
+  fields: UaOnboardingFieldSpec[];
+}
+
+export const UA_CHANNEL_ONBOARDING_SPECS: UaChannelOnboardingSpec[] = [
+  {
+    platform: 'tencent_ads',
+    priority: 'P0',
+    title: '腾讯广告（微信小游戏主力买量 + 180天激励广告金）',
+    readyWithoutApiNote: '未拿到官方 API 前，可直接用「报表 CSV 导入」+「微信 MP 广告金台账」跑通 48h 止损与 ROAS 核算。',
+    portalUrl: 'https://e.qq.com / https://developers.e.qq.com',
+    fields: [
+      {
+        key: 'advertiser_id',
+        label: '腾讯广告主账号 ID (account_id)',
+        requiredForApi: true,
+        placeholder: '例如 38291045',
+        whereToFind: '腾讯广告投放端右上角 / 微信小游戏 MP「推广→广告投放」账户编号',
+      },
+      {
+        key: 'client_id',
+        label: '开放平台应用 Client ID',
+        requiredForApi: true,
+        placeholder: '例如 1112233445',
+        whereToFind: '腾讯广告开发者平台 (developers.e.qq.com) → 应用管理（需开通 Marketing API v3.0 读写权限）',
+      },
+      {
+        key: 'client_secret',
+        label: '开放平台应用 Client Secret',
+        requiredForApi: true,
+        secret: true,
+        placeholder: '仅服务端加密脱敏存储',
+        whereToFind: '腾讯广告开发者平台 → 应用详情',
+      },
+      {
+        key: 'access_token',
+        label: 'OAuth Access Token（或 Refresh Token）',
+        requiredForApi: true,
+        secret: true,
+        placeholder: 'OAuth 授权后获得，支持自动刷新',
+        whereToFind: '通过 OAuth2 授权广告主账号后获取（支持写入 .env 或此处加密入库）',
+      },
+      {
+        key: 'user_action_set_id',
+        label: '数据源 ID (user_action_set_id，用于 oCPX 回传)',
+        requiredForApi: false,
+        placeholder: '例如 1200987654',
+        whereToFind: '腾讯广告 → 工具箱 → 转化归因 / 数据源管理（每款小游戏对应 1 个数据源 ID）',
+      },
+    ],
+  },
+  {
+    platform: 'ocean_engine',
+    priority: 'P0',
+    title: '巨量引擎（抖音小游戏直玩买量 + 灵宠/花花 CPS 放量）',
+    readyWithoutApiNote: '未拿到官方 API 前，可用巨量后台导出 CSV 一键入库，与抖音官方号爆款素材无缝联动。',
+    portalUrl: 'https://ad.oceanengine.com / https://open.oceanengine.com',
+    fields: [
+      {
+        key: 'advertiser_id',
+        label: '巨量广告主 ID (advertiser_id)',
+        requiredForApi: true,
+        placeholder: '例如 1798234567890123',
+        whereToFind: '巨量引擎广告投放平台左上角账户 ID（与抖音小游戏主体绑定）',
+      },
+      {
+        key: 'app_id',
+        label: '巨量开放平台 App ID',
+        requiredForApi: true,
+        placeholder: '例如 1800123456789',
+        whereToFind: '巨量开放平台 (open.oceanengine.com) → 创建应用 → 勾选「广告投放 + 数据报表 + 转化回传」权限',
+      },
+      {
+        key: 'app_secret',
+        label: '巨量开放平台 Secret',
+        requiredForApi: true,
+        secret: true,
+        placeholder: '仅服务端脱敏存储',
+        whereToFind: '巨量开放平台 → 应用管理 → Secret',
+      },
+      {
+        key: 'access_token',
+        label: 'OAuth Access Token / Refresh Token',
+        requiredForApi: true,
+        secret: true,
+        placeholder: '授权广告主后自动续期',
+        whereToFind: '巨量开放平台 OAuth 授权回调获得',
+      },
+      {
+        key: 'asset_id',
+        label: '事件资产 ID (用于 click_id oCPX 回传)',
+        requiredForApi: false,
+        placeholder: '抖音小游戏资产 ID',
+        whereToFind: '巨量引擎 → 资产 → 事件管理 → 小游戏资产详情',
+      },
+    ],
+  },
+  {
+    platform: 'wx_mp_boost',
+    priority: 'P1',
+    title: '微信小游戏 MP 推广（180天免费激励广告金优先消耗）',
+    readyWithoutApiNote: '无需单独开发 API，直接复用 GameOS 现有微信 MP 管理员登录态即可同步激励广告金余额。',
+    portalUrl: 'https://mp.weixin.qq.com',
+    fields: [
+      {
+        key: 'advertiser_id',
+        label: '关联微信小游戏 AppID / 广告账户号',
+        requiredForApi: false,
+        placeholder: '例如 wxe1acde0de051578b',
+        whereToFind: '微信小游戏 MP 后台 → 推广 → 激励广告金账户',
+      },
+      {
+        key: 'incentive_credit_cny',
+        label: '当前可用 180 天激励广告金余额 (¥)',
+        requiredForApi: false,
+        placeholder: '例如 5000',
+        whereToFind: '微信小游戏 MP 后台 → 变现/推广 → 广告金账户余额',
+      },
+    ],
+  },
+  {
+    platform: 'kuaishou_ads',
+    priority: 'P2',
+    title: '快手磁力引擎（可选 · 后续拓展通道）',
+    readyWithoutApiNote: '现阶段快手主攻免费自然流（树三号已能自然进 3,000+ 池），暂不需要充现金开磁力账户。',
+    portalUrl: 'https://ad.e.kuaishou.com',
+    fields: [
+      {
+        key: 'advertiser_id',
+        label: '磁力引擎广告主 ID',
+        requiredForApi: true,
+        placeholder: '暂缓，待微信/抖音跑通后再接入',
+        whereToFind: '快手磁力引擎投放后台右上角',
+      },
+    ],
+  },
+];
+
+export interface UaAccountRecord {
+  id: number;
+  platform: UaPlatform;
+  account_name: string;
+  advertiser_id: string;
+  auth_mode: UaAccountAuthMode;
+  status: UaAccountStatus;
+  cash_balance_cny: number;
+  incentive_credit_cny: number;
+  daily_budget_cap_cny: number;
+  auto_emergency_pause: boolean;
+  credentials_configured: boolean;
+  credentials_masked: Record<string, string>;
+  notes: string;
+  last_synced_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface UaCampaignRecord {
+  id: number;
+  account_id: number | null;
+  platform: UaPlatform;
+  game_key: string;
+  campaign_name: string;
+  remote_campaign_id: string;
+  pool_type: UaPoolType;
+  funding_source: UaFundingSource;
+  bid_strategy: UaBidStrategy;
+  target_cpi_cny: number;
+  target_d1_roas: number;
+  daily_budget_cny: number;
+  creative_ids: string[];
+  targeting: Record<string, unknown>;
+  status: UaCampaignStatus;
+  ocpx_gate_snapshot: Record<string, unknown> | null;
+  notes: string;
+  last_scaled_at: number | null;
+  launched_at: number | null;
+  created_by: string;
+  approved_by: string;
+  approved_at: number | null;
+  created_at: number;
+  updated_at: number;
+  // 聚合实时表现（由 overview 自动关联）
+  metrics?: UaCampaignMetricsSummary;
+}
+
+export interface UaCampaignMetricsSummary {
+  spend_cny: number;
+  cash_spend_cny: number;
+  incentive_spend_cny: number;
+  impressions: number;
+  clicks: number;
+  ctr: number | null;
+  platform_conversions: number;
+  attributed_new_users: number;
+  cpi_cny: number | null;
+  d1_retained_users: number;
+  d1_retention_rate: number | null;
+  d1_revenue_cny: number;
+  d7_revenue_cny: number;
+  naked_d1_roas: number | null;
+  naked_d7_roas: number | null;
+  blended_d7_roas_with_incentive: number | null;
+  days_with_spend: number;
+  hours_live: number;
+  recent_ctr: number | null;
+  early_ctr: number | null;
+  health_tag: 'cold_start' | 'scaling' | 'healthy' | 'watch' | 'kill_alert' | 'fatigue';
+}
+
+export interface UaDailyMetricRecord {
+  id: number;
+  metric_date: string;
+  platform: UaPlatform;
+  account_id: number | null;
+  campaign_id: number | null;
+  campaign_name: string;
+  game_key: string;
+  creative_id: string;
+  spend_cny: number;
+  cash_spend_cny: number;
+  incentive_spend_cny: number;
+  impressions: number;
+  clicks: number;
+  platform_conversions: number;
+  attributed_new_users: number;
+  d1_retained_users: number;
+  d1_revenue_cny: number;
+  d7_revenue_cny: number;
+  source: 'api_sync' | 'csv_import' | 'manual';
+  updated_at: number;
+}
+
+export interface UaDecisionRecord {
+  id: number;
+  campaign_id: number | null;
+  game_key: string;
+  platform: UaPlatform;
+  decision_type: UaDecisionType;
+  severity: UaDecisionSeverity;
+  title: string;
+  reason: string;
+  metrics_snapshot: Record<string, unknown>;
+  proposed_action: Record<string, unknown>;
+  status: UaDecisionStatus;
+  reviewed_by: string;
+  reviewed_at: number | null;
+  execution_note: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface UaPostbackRecord {
+  id: number;
+  platform: UaPlatform;
+  game_key: string;
+  openid: string;
+  click_id: string;
+  gdt_vid: string;
+  event_type: UaPostbackEventType;
+  event_value_cny: number;
+  status: UaPostbackStatus;
+  http_status: number | null;
+  response_snippet: string;
+  retry_count: number;
+  created_at: number;
+  sent_at: number | null;
+}
+
+export interface UaPromotableCreativeItem {
+  game_key: string;
+  display_name: string;
+  creative_id: string;
+  title: string;
+  hook_type: string;
+  visual_style: string;
+  preview_url: string;
+  cover_url: string;
+  organic_plays: number;
+  organic_engagements: number;
+  organic_engagement_rate: number | null;
+  already_in_ua: boolean;
+  recommended_platform: UaPlatform;
+  promotion_score: number;
+  promotion_reason: string;
+}
+
+export interface UaDualLedgerSummary {
+  window_days: number;
+  total_spend_cny: number;
+  cash_spend_cny: number;
+  incentive_spend_cny: number;
+  total_impressions: number;
+  total_clicks: number;
+  avg_ctr: number | null;
+  attributed_new_users: number;
+  avg_cpi_cny: number | null;
+  d1_revenue_cny: number;
+  d7_revenue_cny: number;
+  naked_cash_d1_roas: number | null;
+  naked_cash_d7_roas: number | null;
+  blended_d7_roas_with_incentive: number | null;
+  active_campaigns_count: number;
+  draft_campaigns_count: number;
+  pending_decisions_count: number;
+  p0_alerts_count: number;
+  connected_accounts_count: number;
+  total_incentive_balance_cny: number;
+  total_cash_balance_cny: number;
+}
+
+export interface UaPostbackHealthSummary {
+  total_24h: number;
+  sent_24h: number;
+  dry_run_24h: number;
+  failed_24h: number;
+  success_rate: number | null;
+  by_event: Record<UaPostbackEventType, number>;
+}
+
+export interface UaCenterOverviewResponse {
+  ok: true;
+  generated_at: number;
+  window_days: number;
+  summary: UaDualLedgerSummary;
+  accounts: UaAccountRecord[];
+  campaigns: UaCampaignRecord[];
+  daily_series: Array<{
+    date: string;
+    cash_spend_cny: number;
+    incentive_spend_cny: number;
+    attributed_new_users: number;
+    d1_revenue_cny: number;
+    d7_revenue_cny: number;
+  }>;
+  decisions: UaDecisionRecord[];
+  promotable_creatives: UaPromotableCreativeItem[];
+  postback_health: UaPostbackHealthSummary;
+  recent_postbacks: UaPostbackRecord[];
+  onboarding_specs: UaChannelOnboardingSpec[];
+}
+
+export interface AiCampaignDraftInput {
+  game_key: string;
+  display_name: string;
+  platform: UaPlatform;
+  pool_type: UaPoolType;
+  funding_source: UaFundingSource;
+  daily_budget_cny: number;
+  creative_ids: string[];
+  d1_retention_rate: number | null;
+  est_ecpm_cny: number | null;
+  est_d7_ltv_cash_cny: number | null;
+  breakeven_cpi_incentive_cny: number | null;
+  ocpx_ready: boolean;
+  ocpx_blocking_reasons: string[];
+}
+
+export interface AiCampaignDraftSpec {
+  campaign_name: string;
+  platform: UaPlatform;
+  game_key: string;
+  pool_type: UaPoolType;
+  funding_source: UaFundingSource;
+  bid_strategy: UaBidStrategy;
+  target_cpi_cny: number;
+  target_d1_roas: number;
+  daily_budget_cny: number;
+  recommended_max_budget_cny: number;
+  creative_ids: string[];
+  targeting: Record<string, unknown>;
+  status: 'draft';
+  gate_blocked: boolean;
+  safety_warnings: string[];
+  stop_loss_rule: string;
+  scale_rule: string;
+  rationale: string;
+}
+
+const MAX_SAFE_SCALE_RATIO = 0.3;
+const MIN_SCALE_INTERVAL_HOURS = 24;
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function round4(n: number): number {
+  return Math.round(n * 10000) / 10000;
+}
+
+/**
+ * 确定性 AI 投放草案生成器（严格 Draft-Only，内置 oCPX 三绿门禁与 180 天激励财务护栏）。
+ */
+export function buildAiCampaignDraftSpec(input: AiCampaignDraftInput): AiCampaignDraftSpec {
+  const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const platMeta = UA_PLATFORM_META[input.platform] || UA_PLATFORM_META.tencent_ads;
+  const poolLabel = input.pool_type === 'test_pool' ? '测款池30%' : '放量池70%';
+  const rawBudget = Math.max(50, Number(input.daily_budget_cny) || 200);
+
+  const ltvCash = input.est_d7_ltv_cash_cny !== null && input.est_d7_ltv_cash_cny > 0
+    ? input.est_d7_ltv_cash_cny
+    : 0.35;
+  const breakevenCpi = input.breakeven_cpi_incentive_cny !== null && input.breakeven_cpi_incentive_cny > 0
+    ? input.breakeven_cpi_incentive_cny
+    : input.funding_source === 'incentive_credit' && platMeta.supports180dIncentive
+      ? round2(ltvCash * 1.5)
+      : round2(ltvCash);
+
+  // 目标 CPI 锚定在回本线的 85%（留足安全垫），下限 ¥0.30、上限 ¥4.50
+  const targetCpi = round2(Math.min(4.5, Math.max(0.3, breakevenCpi * 0.85)));
+  // 目标 D1 ROAS：纯现金测试 ≥ 35%，使用微信 180 天广告金滚动可放宽至 ≥ 25%
+  const targetD1Roas = input.funding_source === 'incentive_credit' ? 0.25 : 0.35;
+
+  const bidStrategy: UaBidStrategy =
+    input.pool_type === 'test_pool'
+      ? input.platform === 'ocean_engine'
+        ? 'DIRECT_PLAY_REGISTER'
+        : 'KEY_ACTION_AD_VIEW'
+      : input.platform === 'tencent_ads'
+        ? 'IAA_D7_ROI'
+        : 'IAA_D1_ROI';
+
+  const safetyWarnings: string[] = [];
+  let gateBlocked = false;
+
+  if (!input.ocpx_ready) {
+    const reasons = input.ocpx_blocking_reasons.length
+      ? input.ocpx_blocking_reasons.join('；')
+      : 'oCPX 三绿门禁尚未全绿';
+    safetyWarnings.push(`oCPX 门禁未全绿：${reasons}`);
+    if (input.funding_source === 'cash' && rawBudget > 300) {
+      gateBlocked = true;
+      safetyWarnings.push(
+        '硬风控拦截：未通过 oCPX 三绿门禁前，严禁纯现金日预算 > ¥300！建议改用「微信 180 天激励广告金」或先将测试日预算降至 ≤ ¥300。',
+      );
+    }
+  }
+
+  if (input.pool_type === 'scale_pool' && !input.ocpx_ready) {
+    safetyWarnings.push('当前尚无三绿归因护航，建议先从「测款池（单创意独立组）」起步验证真 CTR/CPI，切勿直接进放量池。');
+  }
+
+  if (ltvCash < 0.5 && input.funding_source !== 'incentive_credit') {
+    safetyWarnings.push(
+      `当前估算 D7 裸现金 LTV 约 ¥${ltvCash.toFixed(2)}，低于国内常规买量价（¥0.80–¥2.50）；建议仅用免费广告金小额测素材 CTR，待 D1/LTV 提上来再开现金放量。`,
+    );
+  }
+
+  if (input.creative_ids.length === 0) {
+    safetyWarnings.push('尚未绑定投放创意 ID，建议从「素材晋升池」一键带入 V10/V11 赢家视频。');
+  }
+
+  const recommendedMaxBudget = !input.ocpx_ready
+    ? 300
+    : input.pool_type === 'test_pool'
+      ? 500
+      : 2000;
+
+  const finalBudget = gateBlocked ? Math.min(rawBudget, 300) : round2(rawBudget);
+
+  const targeting: Record<string, unknown> = {
+    os: input.platform === 'tencent_ads' ? ['Android', 'iOS'] : ['Android', 'iOS'],
+    age_range: '18-45',
+    optimization_goal: bidStrategy,
+    exclude_existing_players: true,
+    isolation_mode: input.pool_type === 'test_pool' ? '1_creative_per_adgroup' : 'winner_bundle_stable',
+    placements:
+      input.platform === 'tencent_ads'
+        ? ['微信朋友圈', '微信视频号', '优量汇激励视频', '微信公众号底部']
+        : input.platform === 'ocean_engine'
+          ? ['抖音信息流', '抖音小游戏推荐流', '穿山甲激励视频']
+          : ['微信视频号加热', '微信小游戏官方推荐'],
+  };
+
+  const campaignName = `${input.display_name}_${platMeta.shortLabel}_${poolLabel}_${today}`;
+
+  return {
+    campaign_name: campaignName,
+    platform: input.platform,
+    game_key: input.game_key,
+    pool_type: input.pool_type,
+    funding_source: input.funding_source,
+    bid_strategy: bidStrategy,
+    target_cpi_cny: targetCpi,
+    target_d1_roas: targetD1Roas,
+    daily_budget_cny: finalBudget,
+    recommended_max_budget_cny: recommendedMaxBudget,
+    creative_ids: input.creative_ids,
+    targeting,
+    status: 'draft',
+    gate_blocked: gateBlocked,
+    safety_warnings: safetyWarnings,
+    stop_loss_rule: `上线满 48h 后若真实 CPI > ¥${(targetCpi * 1.35).toFixed(2)}（1.35×）或 D1 ROAS < ${(targetD1Roas * 70).toFixed(0)}% 自动生成 [KILL 止损关停] 审批单`,
+    scale_rule: `连续 48h 达成 CPI ≤ ¥${targetCpi.toFixed(2)} 且 D1 ROAS ≥ ${(targetD1Roas * 100).toFixed(0)}% 后，单次加预算严格锁定 +20%~+30% 且间隔 ≥ 24h`,
+    rationale: `基于 ${input.display_name} 当前估算 D7 LTV ¥${ltvCash.toFixed(2)}（回本 CPI 线 ¥${breakevenCpi.toFixed(2)}），按 ${poolLabel} 出价 ${bidStrategy} 建草稿；状态强制锁定 PAUSED 待负责人确认。`,
+  };
+}
+
+/**
+ * 强校验预算放量护栏：严禁单次加预算 > +30%，严禁 24 小时内连续扩量打崩算法模型。
+ */
+export function validateBudgetScaleGuardrail(params: {
+  currentBudgetCny: number;
+  nextBudgetCny: number;
+  lastScaledAtMs: number | null;
+  nowMs?: number;
+}): { ok: true; deltaPct: number } | { ok: false; error: string; maxAllowedBudgetCny: number } {
+  const now = params.nowMs ?? Date.now();
+  const cur = Number(params.currentBudgetCny);
+  const next = Number(params.nextBudgetCny);
+  if (!Number.isFinite(next) || next < 50) {
+    return {
+      ok: false,
+      error: '日预算必须为 ≥ ¥50 的有效数字',
+      maxAllowedBudgetCny: Math.max(50, round2(cur * (1 + MAX_SAFE_SCALE_RATIO))),
+    };
+  }
+  // 降预算永远允许（止损保护）
+  if (next <= cur) {
+    return { ok: true, deltaPct: cur > 0 ? round4((next - cur) / cur) : 0 };
+  }
+  const maxAllowed = round2(cur * (1 + MAX_SAFE_SCALE_RATIO));
+  const deltaPct = cur > 0 ? (next - cur) / cur : 1;
+  if (deltaPct > MAX_SAFE_SCALE_RATIO + 0.0001) {
+    return {
+      ok: false,
+      error: `触发财务防崩盘护栏：单次加预算增幅 +${(deltaPct * 100).toFixed(1)}% 超过上限 +30%（当前 ¥${cur.toFixed(0)}，本次最高允许上调至 ¥${maxAllowed.toFixed(0)}）`,
+      maxAllowedBudgetCny: maxAllowed,
+    };
+  }
+  if (params.lastScaledAtMs && now - params.lastScaledAtMs < MIN_SCALE_INTERVAL_HOURS * 3600_000) {
+    const remainHours = Math.ceil((MIN_SCALE_INTERVAL_HOURS * 3600_000 - (now - params.lastScaledAtMs)) / 3600_000);
+    return {
+      ok: false,
+      error: `触发冷却期护栏：距上次扩量未满 24 小时（还需等待约 ${remainHours}h），频繁调预算会重置广告算法学习期`,
+      maxAllowedBudgetCny: cur,
+    };
+  }
+  return { ok: true, deltaPct: round4(deltaPct) };
+}
+
+export interface CampaignAuditContext {
+  campaign: UaCampaignRecord;
+  metrics: UaCampaignMetricsSummary;
+  hourlyBurnRatio?: number | null; // 最近 1h 消耗 / 日预算
+  postbackSuccessRate?: number | null;
+  nowMs?: number;
+}
+
+export interface GeneratedUaDecision {
+  campaign_id: number;
+  game_key: string;
+  platform: UaPlatform;
+  decision_type: UaDecisionType;
+  severity: UaDecisionSeverity;
+  title: string;
+  reason: string;
+  metrics_snapshot: Record<string, unknown>;
+  proposed_action: Record<string, unknown>;
+}
+
+/**
+ * 确定性 24h / 48h AI 盯盘裁决引擎：
+ * 严格遵循冷启保护（0-24h 不误杀）、异常熔断、48h 止损（KILL）、安全放量（+25% SCALE）、5天素材疲劳换新（REFRESH）。
+ */
+export function evaluateCampaignForDecisions(ctx: CampaignAuditContext): GeneratedUaDecision[] {
+  const { campaign, metrics } = ctx;
+  if (campaign.status !== 'active') return [];
+  const now = ctx.nowMs ?? Date.now();
+  const out: GeneratedUaDecision[] = [];
+
+  const snapshot = {
+    spend_cny: metrics.spend_cny,
+    attributed_new_users: metrics.attributed_new_users,
+    cpi_cny: metrics.cpi_cny,
+    target_cpi_cny: campaign.target_cpi_cny,
+    naked_d1_roas: metrics.naked_d1_roas,
+    target_d1_roas: campaign.target_d1_roas,
+    ctr: metrics.ctr,
+    hours_live: metrics.hours_live,
+    days_with_spend: metrics.days_with_spend,
+  };
+
+  // 1) P0 异常超速消耗或回传突断熔断（任何时刻都触发，不受 24h 冷启限制）
+  if (ctx.hourlyBurnRatio !== null && ctx.hourlyBurnRatio !== undefined && ctx.hourlyBurnRatio > 0.4) {
+    out.push({
+      campaign_id: campaign.id,
+      game_key: campaign.game_key,
+      platform: campaign.platform,
+      decision_type: 'emergency_pause',
+      severity: 'p0',
+      title: `🚨 [异常熔断] ${campaign.campaign_name} 单小时烧掉 ${(ctx.hourlyBurnRatio * 100).toFixed(0)}% 日预算`,
+      reason: `过去 1 小时消耗已超日预算 ¥${campaign.daily_budget_cny} 的 40%，存在跑飞风险，建议立即暂停止血并排查出价/定向。`,
+      metrics_snapshot: { ...snapshot, hourly_burn_ratio: round4(ctx.hourlyBurnRatio) },
+      proposed_action: { action: 'pause_campaign', campaign_id: campaign.id },
+    });
+    return out;
+  }
+
+  if (
+    ctx.postbackSuccessRate !== null &&
+    ctx.postbackSuccessRate !== undefined &&
+    ctx.postbackSuccessRate < 0.8 &&
+    metrics.spend_cny >= 50
+  ) {
+    out.push({
+      campaign_id: campaign.id,
+      game_key: campaign.game_key,
+      platform: campaign.platform,
+      decision_type: 'emergency_pause',
+      severity: 'p0',
+      title: `🚨 [回传告警] ${campaign.campaign_name} oCPX 回传率跌破 ${(ctx.postbackSuccessRate * 100).toFixed(0)}%`,
+      reason: `已消耗 ¥${metrics.spend_cny.toFixed(0)} 但服务端转化回传成功率仅 ${(ctx.postbackSuccessRate * 100).toFixed(1)}%（红线 ≥ 80%），继续投放将导致模型买进大量垃圾流量，建议先暂停排查。`,
+      metrics_snapshot: { ...snapshot, postback_success_rate: round4(ctx.postbackSuccessRate) },
+      proposed_action: { action: 'pause_campaign', campaign_id: campaign.id },
+    });
+    return out;
+  }
+
+  // 2) 冷启保护（0-24h 或消耗未满 10×目标CPI 时不误杀慢热模型）
+  const coldStartMinSpend = Math.max(20, campaign.target_cpi_cny * 10);
+  if (metrics.hours_live < 24 || metrics.spend_cny < coldStartMinSpend) {
+    return out;
+  }
+
+  // 3) 48h 止损规则（KILL）
+  if (metrics.hours_live >= 48) {
+    const cpiLimit = round2(campaign.target_cpi_cny * 1.35);
+    const d1RoasFloor = round4(campaign.target_d1_roas * 0.7);
+    const cpiBad =
+      (metrics.cpi_cny !== null && metrics.cpi_cny > cpiLimit) ||
+      (metrics.attributed_new_users === 0 && metrics.spend_cny >= cpiLimit * 5);
+    const roasBad = metrics.naked_d1_roas !== null && metrics.naked_d1_roas < d1RoasFloor;
+
+    if (cpiBad || roasBad) {
+      const reasons: string[] = [];
+      if (cpiBad) {
+        reasons.push(
+          metrics.cpi_cny !== null
+            ? `真实 CPI ¥${metrics.cpi_cny.toFixed(2)} 超过 1.35× 止损线（¥${cpiLimit.toFixed(2)}）`
+            : `已耗 ¥${metrics.spend_cny.toFixed(0)} 但归因新增为 0`,
+        );
+      }
+      if (roasBad && metrics.naked_d1_roas !== null) {
+        reasons.push(
+          `真实 D1 ROAS ${(metrics.naked_d1_roas * 100).toFixed(1)}% 低于 0.70× 底线（${(d1RoasFloor * 100).toFixed(1)}%）`,
+        );
+      }
+      out.push({
+        campaign_id: campaign.id,
+        game_key: campaign.game_key,
+        platform: campaign.platform,
+        decision_type: 'kill',
+        severity: 'p0',
+        title: `🔴 [KILL 48h 止损] 建议关停 ${campaign.campaign_name}`,
+        reason: `上线已满 ${Math.round(metrics.hours_live)}h，${reasons.join('；')}。建议果断止损并将预算让渡给跑赢计划或重换前 3 秒钩子。`,
+        metrics_snapshot: snapshot,
+        proposed_action: { action: 'kill_campaign', campaign_id: campaign.id },
+      });
+      return out;
+    }
+
+    // 4) 48h 稳步放量规则（SCALE：+25%，严格受 24h 冷却保护）
+    const cpiGood = metrics.cpi_cny !== null && metrics.cpi_cny <= campaign.target_cpi_cny;
+    const roasGood = metrics.naked_d1_roas === null || metrics.naked_d1_roas >= campaign.target_d1_roas;
+    const scaleCooldownOk =
+      !campaign.last_scaled_at || now - campaign.last_scaled_at >= MIN_SCALE_INTERVAL_HOURS * 3600_000;
+
+    if (cpiGood && roasGood && scaleCooldownOk) {
+      const nextBudget = round2(campaign.daily_budget_cny * 1.25);
+      out.push({
+        campaign_id: campaign.id,
+        game_key: campaign.game_key,
+        platform: campaign.platform,
+        decision_type: 'scale_budget',
+        severity: 'p1',
+        title: `🟢 [SCALE +25%] 建议扩量 ${campaign.campaign_name}（¥${campaign.daily_budget_cny} → ¥${nextBudget}）`,
+        reason: `上线 ${Math.round(metrics.hours_live)}h 持续跑赢目标：真实 CPI ¥${metrics.cpi_cny?.toFixed(2)}（≤ ¥${campaign.target_cpi_cny.toFixed(2)}）${metrics.naked_d1_roas !== null ? `，D1 ROAS ${(metrics.naked_d1_roas * 100).toFixed(1)}%` : ''}。按安全步长上调 +25% 稳步扩量。`,
+        metrics_snapshot: snapshot,
+        proposed_action: {
+          action: 'scale_budget',
+          campaign_id: campaign.id,
+          current_budget_cny: campaign.daily_budget_cny,
+          next_budget_cny: nextBudget,
+          delta_pct: 0.25,
+        },
+      });
+    }
+  }
+
+  // 5) 5 天素材疲劳衰减检测（REFRESH）
+  if (
+    metrics.days_with_spend >= 5 &&
+    metrics.early_ctr !== null &&
+    metrics.recent_ctr !== null &&
+    metrics.early_ctr > 0
+  ) {
+    const dropPct = (metrics.early_ctr - metrics.recent_ctr) / metrics.early_ctr;
+    if (dropPct >= 0.25) {
+      out.push({
+        campaign_id: campaign.id,
+        game_key: campaign.game_key,
+        platform: campaign.platform,
+        decision_type: 'refresh_creative',
+        severity: 'p1',
+        title: `🟠 [素材疲劳] ${campaign.campaign_name} CTR 衰减 ${(dropPct * 100).toFixed(0)}%，建议换前 3 秒钩子`,
+        reason: `该计划已连续投放 ${metrics.days_with_spend} 天，点击率从前期 ${(metrics.early_ctr * 100).toFixed(2)}% 跌至近期 ${(metrics.recent_ctr * 100).toFixed(2)}%（跌幅 ≥ 25%）。建议保留高转化实机后半段，仅用 Vidu 重做 3 个新开场钩子进测试池接力。`,
+        metrics_snapshot: { ...snapshot, early_ctr: metrics.early_ctr, recent_ctr: metrics.recent_ctr, ctr_drop_pct: round4(dropPct) },
+        proposed_action: { action: 'refresh_creative_hook', campaign_id: campaign.id, creative_ids: campaign.creative_ids },
+      });
+    }
+  }
+
+  return out;
+}
+
+/**
+ * 双账本汇总计算（明确区分裸现金 ROAS 与含微信 180 天激励广告金 ROAS）。
+ */
+export function computeUaDualLedgerSummary(params: {
+  windowDays: number;
+  metrics: Array<Pick<
+    UaDailyMetricRecord,
+    | 'platform'
+    | 'spend_cny'
+    | 'cash_spend_cny'
+    | 'incentive_spend_cny'
+    | 'impressions'
+    | 'clicks'
+    | 'attributed_new_users'
+    | 'd1_revenue_cny'
+    | 'd7_revenue_cny'
+  >>;
+  accounts: UaAccountRecord[];
+  campaigns: UaCampaignRecord[];
+  decisions: UaDecisionRecord[];
+}): UaDualLedgerSummary {
+  let totalSpend = 0;
+  let cashSpend = 0;
+  let incentiveSpend = 0;
+  let impressions = 0;
+  let clicks = 0;
+  let newUsers = 0;
+  let d1Rev = 0;
+  let d7Rev = 0;
+  let wxEligibleD7Rev = 0;
+
+  for (const m of params.metrics) {
+    totalSpend += Number(m.spend_cny) || 0;
+    cashSpend += Number(m.cash_spend_cny) || 0;
+    incentiveSpend += Number(m.incentive_spend_cny) || 0;
+    impressions += Number(m.impressions) || 0;
+    clicks += Number(m.clicks) || 0;
+    newUsers += Number(m.attributed_new_users) || 0;
+    d1Rev += Number(m.d1_revenue_cny) || 0;
+    d7Rev += Number(m.d7_revenue_cny) || 0;
+    if (m.platform === 'tencent_ads' || m.platform === 'wx_mp_boost') {
+      wxEligibleD7Rev += Number(m.d7_revenue_cny) || 0;
+    }
+  }
+
+  // 微信 180 天小游戏激励：流水 50% 等额返还广告金（仅统计在综合现金流 ROAS，裸现金 ROAS 绝不掺水）
+  const d7RevWithIncentive = d7Rev + wxEligibleD7Rev * 0.5;
+  const effectiveSpend = totalSpend > 0 ? totalSpend : cashSpend + incentiveSpend;
+
+  const pendingDecisions = params.decisions.filter((d) => d.status === 'pending');
+
+  return {
+    window_days: params.windowDays,
+    total_spend_cny: round2(effectiveSpend),
+    cash_spend_cny: round2(cashSpend),
+    incentive_spend_cny: round2(incentiveSpend),
+    total_impressions: Math.round(impressions),
+    total_clicks: Math.round(clicks),
+    avg_ctr: impressions > 0 ? round4(clicks / impressions) : null,
+    attributed_new_users: Math.round(newUsers),
+    avg_cpi_cny: newUsers > 0 && effectiveSpend > 0 ? round2(effectiveSpend / newUsers) : null,
+    d1_revenue_cny: round2(d1Rev),
+    d7_revenue_cny: round2(d7Rev),
+    naked_cash_d1_roas: effectiveSpend > 0 ? round4(d1Rev / effectiveSpend) : null,
+    naked_cash_d7_roas: effectiveSpend > 0 ? round4(d7Rev / effectiveSpend) : null,
+    blended_d7_roas_with_incentive: effectiveSpend > 0 ? round4(d7RevWithIncentive / effectiveSpend) : null,
+    active_campaigns_count: params.campaigns.filter((c) => c.status === 'active').length,
+    draft_campaigns_count: params.campaigns.filter((c) => c.status === 'draft' || c.status === 'approved_paused').length,
+    pending_decisions_count: pendingDecisions.length,
+    p0_alerts_count: pendingDecisions.filter((d) => d.severity === 'p0').length,
+    connected_accounts_count: params.accounts.filter((a) => a.status === 'connected').length,
+    total_incentive_balance_cny: round2(params.accounts.reduce((s, a) => s + (Number(a.incentive_credit_cny) || 0), 0)),
+    total_cash_balance_cny: round2(params.accounts.reduce((s, a) => s + (Number(a.cash_balance_cny) || 0), 0)),
+  };
+}
+
+export interface ParsedAdCsvRow {
+  metric_date: string;
+  campaign_name: string;
+  creative_id: string;
+  spend_cny: number;
+  cash_spend_cny: number;
+  incentive_spend_cny: number;
+  impressions: number;
+  clicks: number;
+  platform_conversions: number;
+  d1_revenue_cny: number;
+  d7_revenue_cny: number;
+}
+
+export interface ParseAdCsvResult {
+  rows: ParsedAdCsvRow[];
+  skipped: number;
+  errors: string[];
+}
+
+function splitCsvLine(line: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      out.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur.trim());
+  return out;
+}
+
+function parseNum(raw: string | undefined): number {
+  if (!raw) return 0;
+  const cleaned = raw.replace(/[¥￥,\s%]/g, '');
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function normalizeDateCell(raw: string | undefined): string {
+  const s = String(raw || '').trim();
+  const m = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
+  if (!m) return '';
+  return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+}
+
+/**
+ * 智能解析腾讯广告（广点通）与巨量引擎（抖音推广）导出的中英文 CSV 报表。
+ */
+export function parseAdPlatformCsv(csvText: string): ParseAdCsvResult {
+  const cleaned = String(csvText || '').replace(/^\uFEFF/, '').trim();
+  if (!cleaned) return { rows: [], skipped: 0, errors: ['CSV 内容为空'] };
+  const lines = cleaned
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length < 2) {
+    return { rows: [], skipped: 0, errors: ['CSV 至少需要包含表头与 1 行数据'] };
+  }
+
+  const headers = splitCsvLine(lines[0]).map((h) => h.toLowerCase());
+  const findCol = (patterns: RegExp[]): number =>
+    headers.findIndex((h) => patterns.some((re) => re.test(h)));
+
+  const idxDate = findCol([/^date$/, /日期/, /时间/, /stat_datetime/]);
+  const idxCamp = findCol([/campaign/, /计划名称/, /广告计划/, /推广计划/, /广告名称/, /adgroup/]);
+  const idxCreative = findCol([/creative/, /创意/, /素材id/, /素材名/]);
+  const idxSpend = findCol([/^spend/, /^cost/, /总消耗/, /^消耗/, /^花费/, /广告花费/]);
+  const idxCash = findCol([/现金消耗/, /cash_spend/]);
+  const idxIncentive = findCol([/广告金/, /激励金/, /赠款/, /incentive_spend/]);
+  const idxImp = findCol([/impression/, /曝光/, /展示/]);
+  const idxClicks = findCol([/click/, /点击/]);
+  const idxConv = findCol([/conversion/, /激活/, /注册/, /新增/, /小游戏注册/, /转化数/]);
+  const idxD1Rev = findCol([/d1_rev/, /首日.*变现/, /首日.*收入/, /首日广告/, /ad_revenue_d1/]);
+  const idxD7Rev = findCol([/d7_rev/, /7日.*变现/, /7日.*收入/, /累计.*变现/, /ad_revenue_d7/]);
+
+  const errors: string[] = [];
+  if (idxDate < 0) errors.push('未识别到「日期 / date」列');
+  if (idxSpend < 0 && idxCash < 0 && idxIncentive < 0) errors.push('未识别到「消耗 / 花费 / spend / cost」列');
+  if (errors.length > 0) return { rows: [], skipped: lines.length - 1, errors };
+
+  const rows: ParsedAdCsvRow[] = [];
+  let skipped = 0;
+
+  for (let i = 1; i < lines.length; i += 1) {
+    const cells = splitCsvLine(lines[i]);
+    const dateKey = normalizeDateCell(cells[idxDate]);
+    if (!dateKey) {
+      skipped += 1;
+      continue;
+    }
+    const rawSpend = idxSpend >= 0 ? parseNum(cells[idxSpend]) : 0;
+    const rawIncentive = idxIncentive >= 0 ? parseNum(cells[idxIncentive]) : 0;
+    const rawCash =
+      idxCash >= 0 ? parseNum(cells[idxCash]) : Math.max(0, round2(rawSpend - rawIncentive));
+    const totalSpend = rawSpend > 0 ? round2(rawSpend) : round2(rawCash + rawIncentive);
+
+    rows.push({
+      metric_date: dateKey,
+      campaign_name: idxCamp >= 0 && cells[idxCamp] ? cells[idxCamp] : '未命名导入计划',
+      creative_id: idxCreative >= 0 && cells[idxCreative] ? cells[idxCreative] : '',
+      spend_cny: totalSpend,
+      cash_spend_cny: round2(rawCash),
+      incentive_spend_cny: round2(rawIncentive),
+      impressions: Math.max(0, Math.round(idxImp >= 0 ? parseNum(cells[idxImp]) : 0)),
+      clicks: Math.max(0, Math.round(idxClicks >= 0 ? parseNum(cells[idxClicks]) : 0)),
+      platform_conversions: Math.max(0, Math.round(idxConv >= 0 ? parseNum(cells[idxConv]) : 0)),
+      d1_revenue_cny: round2(Math.max(0, idxD1Rev >= 0 ? parseNum(cells[idxD1Rev]) : 0)),
+      d7_revenue_cny: round2(Math.max(0, idxD7Rev >= 0 ? parseNum(cells[idxD7Rev]) : 0)),
+    });
+  }
+
+  return { rows, skipped, errors };
+}

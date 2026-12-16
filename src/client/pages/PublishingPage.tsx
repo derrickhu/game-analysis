@@ -63,6 +63,7 @@ import {
 import type { PublishingPillarKey } from '../../shared/publishing-executive-summary';
 import { GameIcon } from '../components/GameIcon';
 import { PublishingAcquisitionPanel, type AcquisitionSubTab } from '../components/PublishingAcquisitionPanel';
+import { PublishingUaAdCenterPanel } from '../components/PublishingUaAdCenterPanel';
 import { PublishingChannelsAutoPanel } from '../components/PublishingChannelsAutoPanel';
 import { PublishingQueuePanel } from '../components/PublishingQueuePanel';
 import { PublishingCpsPanel } from '../components/PublishingCpsPanel';
@@ -926,7 +927,7 @@ export function PublishingPage() {
                       { label: '📊 发行指挥舱', value: 'overview' },
                       { label: '🎬 官号内容工厂', value: 'content' },
                       { label: '🤝 达人与 CPS 放量', value: 'creators' },
-                      { label: '💰 渠道与买量门禁', value: 'acquisition' },
+                      { label: '🎯 AI 投放中心', value: 'acquisition' },
                       { label: '🧭 AI 晨报与体检', value: 'strategy' },
                     ]}
                   />
@@ -1131,46 +1132,58 @@ export function PublishingPage() {
         />
       )}
 
-      {/* 支柱 2：渠道与买量（买量门禁与回本 / 各渠道来源与实时转化 / 达人 CPS / 跨游矩阵） */}
+      {/* 支柱 2：原生 AI 投放中心（AI 建单/48h盯盘/素材晋升/oCPX回传/账户护栏 + 平滑衔接旧渠道总账） */}
       {pillar === 'acquisition' && (
-        <PublishingAcquisitionPanel
-          activeSubTab={acquisitionSubTab}
-          onChangeSubTab={setAcquisitionSubTab}
-          gameKey={gameKey}
-          onSelectGame={setGameKey}
+        <PublishingUaAdCenterPanel
           windowDays={windowDays}
+          selectedGameKey={gameKey}
           portfolio={portfolio}
           brief={autopilotBrief}
-          digest={digest}
-          cpsOverview={cpsOverview}
-          costs={costs}
-          giftCodes={giftCodes}
-          loading={loading || portfolioLoading}
-          backfilling={backfilling}
-          onRunBackfill={(recompute) => void handleRunBackfill(recompute)}
-          onOpenCostModal={() => {
-            costForm.setFieldsValue({
-              date: dayjs(),
-              channel_group: 'creator_content',
-              cost_type: 'kol_fee',
-              cost_cny: 0,
-            });
-            setCostModalOpen(true);
+          onRefreshParent={() => {
+            void loadPortfolio();
+            void loadAll();
           }}
-          onDeleteCost={(id) => void handleDeleteCost(id)}
-          onOpenCodeModal={() => {
-            codeForm.setFieldsValue({
-              channel_group: 'creator_content',
-              provider: 'xiaohongshu',
-              channel: 'xhs_koc',
-              cost_cny: 0,
-            });
-            setCodeModalOpen(true);
-          }}
-          onOpenCodeImport={() => setCodeImportOpen(true)}
-          onDeleteGiftCode={(code) => void handleDeleteGiftCode(code)}
-          onDrillGame={handleDrillGame}
-          onNavigatePillar={handleNavigatePillar}
+          legacyAcquisitionNode={
+            <PublishingAcquisitionPanel
+              activeSubTab={acquisitionSubTab}
+              onChangeSubTab={setAcquisitionSubTab}
+              gameKey={gameKey}
+              onSelectGame={setGameKey}
+              windowDays={windowDays}
+              portfolio={portfolio}
+              brief={autopilotBrief}
+              digest={digest}
+              cpsOverview={cpsOverview}
+              costs={costs}
+              giftCodes={giftCodes}
+              loading={loading || portfolioLoading}
+              backfilling={backfilling}
+              onRunBackfill={(recompute) => void handleRunBackfill(recompute)}
+              onOpenCostModal={() => {
+                costForm.setFieldsValue({
+                  date: dayjs(),
+                  channel_group: 'creator_content',
+                  cost_type: 'kol_fee',
+                  cost_cny: 0,
+                });
+                setCostModalOpen(true);
+              }}
+              onDeleteCost={(id) => void handleDeleteCost(id)}
+              onOpenCodeModal={() => {
+                codeForm.setFieldsValue({
+                  channel_group: 'creator_content',
+                  provider: 'xiaohongshu',
+                  channel: 'xhs_koc',
+                  cost_cny: 0,
+                });
+                setCodeModalOpen(true);
+              }}
+              onOpenCodeImport={() => setCodeImportOpen(true)}
+              onDeleteGiftCode={(code) => void handleDeleteGiftCode(code)}
+              onDrillGame={handleDrillGame}
+              onNavigatePillar={handleNavigatePillar}
+            />
+          }
         />
       )}
 
