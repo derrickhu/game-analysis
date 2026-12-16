@@ -17,7 +17,7 @@ import {
   type UaPoolType,
 } from '../../shared/ua-ad-center';
 import { getMysqlPool } from '../db';
-import { getOcpxGateStatus, getPublishingPortfolioOverview } from '../publishing-db';
+import { getOcpxGateStatus, getPublishingPortfolioOverview, markCreativesDistributedToTrack } from '../publishing-db';
 import { toShanghaiDateKey } from '../time';
 import { ensureUaAdCenterTables, loadAccountCredentials } from './accounts';
 import { syncApprovedCampaignToRemote } from './adapters';
@@ -219,6 +219,13 @@ export async function createUaCampaignDraft(input: CreateUaCampaignInput): Promi
   );
   const [rows] = await pool.query<mysql.RowDataPacket[]>(`SELECT * FROM ua_campaigns WHERE id = ?`, [res.insertId]);
   const created = mapCampaignRow(rows[0]);
+  if (creativeIds.length > 0) {
+    await markCreativesDistributedToTrack({
+      game_key: gameKey,
+      creative_ids: creativeIds,
+      distribute_paid_ua: true,
+    }).catch(() => {});
+  }
   await recordUaAuditLog({
     entity_type: 'campaign',
     entity_id: created.id,

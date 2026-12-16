@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_MAC_CHROME_UA, normalizeChromeUserAgent } from '../wx-mp-session.mjs';
+export { DEFAULT_MAC_CHROME_UA };
 
 export const SOCIAL_SESSION_DIR = path.join(
   os.homedir(),

@@ -3,6 +3,7 @@
  */
 import { tryWithSocialProfileLock, withSocialProfileLock } from '../social-profile-lock.mjs';
 import {
+  DEFAULT_MAC_CHROME_UA,
   HUMAN_CONFIRM_TIMEOUT_MS,
   SOCIAL_PLATFORMS,
   capturePlatformQrDataUrl,
@@ -10,6 +11,7 @@ import {
   cleanSocialAccountKey,
   clickFirstVisible,
   createSocialContext,
+  dedupeStorageCookies,
   findFirstVisibleLocator,
   listSavedSocialSessions,
   loadSocialSession,

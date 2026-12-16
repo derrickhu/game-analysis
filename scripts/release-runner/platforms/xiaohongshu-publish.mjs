@@ -12,9 +12,11 @@ import {
   resolveXhsPostStatus,
 } from './platform-parsers.mjs';
 import { waitIfSecurityPrompt } from './security-verify.mjs';
+import { fetchXhsPostedNotesViaManager, findMatchingXhsNote } from './auto-first-comment.mjs';
 
 export async function publishXiaohongshuContent(ctx) {
   const {
+    platform = 'xiaohongshu',
     saved,
     accountKey,
     job,

@@ -610,6 +610,16 @@ export function PublishingCreatorOutreachCard({ selectedGameKey }: { selectedGam
             </Space>
             <Space size={8} wrap style={{ fontSize: 11 }}>
               <Tag color="geekblue" style={{ margin: 0, fontSize: 10 }}>{r.target_display_name}</Tag>
+              {(r.linked_creative_ids || []).slice(0, 2).map((cid) => (
+                <Tag key={cid} color="purple" style={{ margin: 0, fontSize: 10 }}>
+                  🧱 {cid}
+                </Tag>
+              ))}
+              {(r.linked_creative_ids || []).length > 2 && (
+                <Tag color="purple" style={{ margin: 0, fontSize: 10 }}>
+                  +{(r.linked_creative_ids || []).length - 2}素材
+                </Tag>
+              )}
               {r.profile_url && (
                 <a href={r.profile_url} target="_blank" rel="noopener noreferrer">
                   <LinkOutlined /> 主页

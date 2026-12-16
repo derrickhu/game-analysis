@@ -68,6 +68,7 @@ import { PublishingChannelsAutoPanel } from '../components/PublishingChannelsAut
 import { PublishingQueuePanel } from '../components/PublishingQueuePanel';
 import { PublishingCpsPanel } from '../components/PublishingCpsPanel';
 import { PublishingCreativeReviewPanel } from '../components/PublishingCreativeReviewPanel';
+import { CreativeAssetHubPanel } from '../components/creative-hub/CreativeAssetHubPanel';
 import { PublishingExecutiveHero } from '../components/PublishingExecutiveHero';
 import { PublishingPortfolioPanel } from '../components/PublishingPortfolioPanel';
 import { PublishingAutopilotAndAuditPanel } from '../components/PublishingAutopilotAndAuditPanel';
@@ -275,6 +276,10 @@ export function PublishingPage() {
       if (opts?.gameKey) setGameKey(opts.gameKey);
       if (target === 'acquisition' && opts?.subTab === 'cps') {
         setPillar('creators');
+        return;
+      }
+      if (target === 'content' && opts?.subTab === 'assets') {
+        setPillar('creatives');
         return;
       }
       if (target === 'acquisition' && opts?.subTab) {
@@ -876,7 +881,8 @@ export function PublishingPage() {
     },
   ];
 
-  const showDateFilter = pillar === 'overview' || pillar === 'acquisition' || pillar === 'single';
+  const showDateFilter =
+    pillar === 'overview' || pillar === 'creatives' || pillar === 'acquisition' || pillar === 'single';
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
@@ -925,10 +931,11 @@ export function PublishingPage() {
                     onChange={(val) => setPillar(val as PublishingPillarKey)}
                     options={[
                       { label: '📊 发行指挥舱', value: 'overview' },
-                      { label: '🎬 官号内容工厂', value: 'content' },
-                      { label: '🤝 达人与 CPS 放量', value: 'creators' },
-                      { label: '🎯 AI 投放中心', value: 'acquisition' },
-                      { label: '🧭 AI 晨报与体检', value: 'strategy' },
+                      { label: '🧱 素材母库', value: 'creatives' },
+                      { label: '🎬 官号分发', value: 'content' },
+                      { label: '🤝 达人/CPS', value: 'creators' },
+                      { label: '🎯 AI 投放', value: 'acquisition' },
+                      { label: '🧭 AI 晨报', value: 'strategy' },
                     ]}
                   />
                 </>
@@ -1122,6 +1129,20 @@ export function PublishingPage() {
         />
       )}
 
+      {/* 支柱 2：🧱 统一素材资产母库（底层唯一事实源 SSOT：驱动官号 × 达人领料站 × AI 投放演化） */}
+      {pillar === 'creatives' && (
+        <CreativeAssetHubPanel
+          windowDays={windowDays}
+          selectedGameKey={gameKey}
+          onRefreshParent={() => {
+            void loadPortfolio();
+            void loadAll();
+            void loadGlobalChannelsStatus();
+          }}
+          onNavigatePillar={handleNavigatePillar}
+        />
+      )}
+
       {/* 支柱 3：达人与 CPS 放量（一级主航道：高佣调价雷达 + 商务直联配置 + 公开总站 + 双平台实结 + 实名建联 CRM） */}
       {pillar === 'creators' && (
         <PublishingCpsPanel
@@ -1217,9 +1238,19 @@ export function PublishingPage() {
                 />
               </Col>
               <Col>
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  一份内容母片统一驱动：社媒自然传播 · 达人素材库 · 赢家转付费买量
-                </Text>
+                <Space size={8}>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    本页为「素材母库」的上层官号分发轨
+                  </Text>
+                  <Button
+                    size="small"
+                    type="link"
+                    style={{ padding: 0, fontSize: 12 }}
+                    onClick={() => setPillar('creatives')}
+                  >
+                    进入 🧱 统一素材母库 →
+                  </Button>
+                </Space>
               </Col>
             </Row>
           </Card>

@@ -421,6 +421,26 @@ export interface PromoCreativeRecord {
   asset_source_path: string;
   script_summary: string;
   status: CreativeStatus;
+  /** 资产分层角色（干净实机 / 官方成片 / 钩子演化变体 / 达人示范 / 买量专版） */
+  asset_role?: 'raw_gameplay' | 'finished_master' | 'hook_variant' | 'creator_kit_ref' | 'ad_cut';
+  /** 演化血统：上一代父素材 creative_id */
+  parent_creative_id?: string;
+  /** 演化版本标签（如 RAW / V10 / V11） */
+  version_tag?: string;
+  /** 封面图直链 */
+  cover_url?: string;
+  /** 视频时长（秒） */
+  duration_sec?: number;
+  /** 是否无水印无字幕干净素材（达人二创/买量剪辑关键属性） */
+  watermark_free?: boolean;
+  /** 三轨分发资格：是否允许官号矩阵分发 */
+  distribute_official?: boolean;
+  /** 三轨分发资格：是否实时上架公开达人领料站 */
+  distribute_creator_kit?: boolean;
+  /** 三轨分发资格：是否已晋升 AI 付费投放池 */
+  distribute_paid_ua?: boolean;
+  /** 演化改动说明（对比父版本改了什么钩子/节奏） */
+  evolution_note?: string;
   created_at: number;
   updated_at: number;
 }
@@ -1358,6 +1378,8 @@ export interface CreatorOutreachRecord {
   status: CreatorOutreachStatus;
   published_url: string;
   notes: string;
+  /** 关联母库素材 creative_id 列表（推给达人参考/领料/二创的母片） */
+  linked_creative_ids?: string[];
   last_contacted_at: number | null;
   created_at: number;
   updated_at: number;

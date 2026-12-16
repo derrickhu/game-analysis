@@ -386,6 +386,7 @@ export async function ensureEcosystemTables(): Promise<void> {
     ['ai_intent_reason', `VARCHAR(128) NOT NULL DEFAULT ''`],
     ['ai_draft_reply', `TEXT NULL`],
     ['ai_analyzed_at', `BIGINT NULL`],
+    ['linked_creative_ids_json', `TEXT NULL`],
   ];
   for (const [col, def] of alterSpecs) {
     if (!existingCols.has(col)) {
@@ -664,6 +665,17 @@ function mapOutreachRow(r: Record<string, unknown>): CreatorOutreachRecord {
     status,
     published_url: String(r.published_url || ''),
     notes: String(r.notes || ''),
+    linked_creative_ids: (() => {
+      if (!r.linked_creative_ids_json) return [];
+      try {
+        const parsed = JSON.parse(String(r.linked_creative_ids_json));
+        return Array.isArray(parsed)
+          ? parsed.map((x) => cleanStr(x, 128)).filter(Boolean)
+          : [];
+      } catch {
+        return [];
+      }
+    })(),
     last_contacted_at: r.last_contacted_at != null ? Number(r.last_contacted_at) : null,
     created_at: Number(r.created_at || 0),
     updated_at: Number(r.updated_at || 0),
@@ -695,6 +707,7 @@ export interface UpsertCreatorOutreachInput {
   status?: CreatorOutreachStatus;
   published_url?: string;
   notes?: string;
+  linked_creative_ids?: string[];
 }
 
 export async function upsertCreatorOutreach(
@@ -763,6 +776,7 @@ export async function upsertCreatorOutreach(
               status = ?,
               published_url = ?,
               notes = ?,
+              linked_creative_ids_json = ?,
               last_contacted_at = ?,
               updated_at = ?
         WHERE id = ?`,
@@ -790,6 +804,11 @@ export async function upsertCreatorOutreach(
         nextStatus,
         nextPublishedUrl,
         input.notes !== undefined ? cleanStr(input.notes, 255) : existing.notes,
+        JSON.stringify(
+          input.linked_creative_ids !== undefined
+            ? Array.from(new Set(input.linked_creative_ids.map((x) => cleanStr(x, 128)).filter(Boolean)))
+            : existing.linked_creative_ids || [],
+        ),
         nextLastContacted,
         now,
         id,

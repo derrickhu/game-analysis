@@ -2,6 +2,7 @@
  * 多平台发布后自动补发引导首评与置顶模块（B 站 / 抖音 / 小红书）。
  */
 import {
+  SOCIAL_PLATFORMS,
   clickFirstVisible,
   findFirstVisibleLocator,
   sleep,
@@ -143,7 +144,7 @@ export function evaluatePlatformCommentApiResult(platform, payload) {
 /**
  * 打开小红书笔记管理页并拦截官方 /api/galaxy/v2/creator/note/user/posted 返回完整笔记列表（含 xsec_token）。
  */
-async function fetchXhsPostedNotesViaManager(page, { waitMs = 4200 } = {}) {
+export async function fetchXhsPostedNotesViaManager(page, { waitMs = 4200 } = {}) {
   let notes = [];
   const onResp = async (res) => {
     const u = res.url();

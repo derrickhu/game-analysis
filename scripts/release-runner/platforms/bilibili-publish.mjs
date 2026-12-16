@@ -15,7 +15,7 @@ import {
 import {
   evaluateBilibiliPostSubmit,
 } from './platform-parsers.mjs';
-import { waitIfSecurityPrompt } from './security-verify.mjs';
+import { detectSecurityAcrossFrames, waitIfSecurityPrompt } from './security-verify.mjs';
 
 /**
  * 为 B 站准备符合官方最低分辨率要求（>= 960x600）的本地封面图：
@@ -98,6 +98,7 @@ export async function prepareBilibiliCoverFile(coverUrl, localVideoFile, tmpDir)
 
 export async function publishBilibiliVideo(ctx) {
   const {
+    platform = 'bilibili',
     saved,
     accountKey,
     job,

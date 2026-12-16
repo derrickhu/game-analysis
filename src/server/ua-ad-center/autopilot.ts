@@ -86,6 +86,18 @@ async function buildPromotableCreatives(campaigns: UaCampaignRecord[]): Promise<
       score += 18;
       reasons.push('已标为赢家基因');
     }
+    if (cr.distribute_paid_ua) {
+      score += 12;
+      reasons.push('素材母库已标记可投');
+    }
+    if (cr.distribute_creator_kit) {
+      score += 5;
+      reasons.push('已同步达人领料站');
+    }
+    if (cr.parent_creative_id) {
+      score += 6;
+      reasons.push(`演化自 ${cr.parent_creative_id}`);
+    }
     if (st.plays >= 1000) {
       score += 15;
       reasons.push(`自然流已验证 ${st.plays.toLocaleString()} 播`);

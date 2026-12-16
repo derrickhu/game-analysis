@@ -913,3 +913,35 @@ test('extractKuaishouPhotoIdFromPayload and matchLatestKuaishouWork capture feed
   });
   assert.equal(miss.feedId, '');
 });
+
+test('multi-platform-publisher & platforms/*.mjs have zero undeclared identifiers (prevents split-module ReferenceError)', async () => {
+  const tsMod = await import('typescript');
+  const ts = tsMod.default || tsMod;
+  const fsMod = await import('node:fs');
+  const pathMod = await import('node:path');
+  const runnerDir = pathMod.resolve(pathMod.dirname(new URL(import.meta.url).pathname), '..');
+  const platDir = pathMod.join(runnerDir, 'platforms');
+  const files = [
+    pathMod.join(runnerDir, 'multi-platform-publisher.mjs'),
+    ...fsMod.readdirSync(platDir).filter((f) => f.endsWith('.mjs')).map((f) => pathMod.join(platDir, f)),
+  ];
+  const program = ts.createProgram(files, {
+    allowJs: true,
+    checkJs: true,
+    noEmit: true,
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.NodeNext,
+    moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    skipLibCheck: true,
+    lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'],
+  });
+  const diags = ts
+    .getPreEmitDiagnostics(program)
+    .filter((d) => [2304, 2552, 2305, 2662, 2663].includes(d.code))
+    .map((d) => {
+      const f = d.file ? pathMod.relative(runnerDir, d.file.fileName) : '';
+      const line = d.file && d.start !== undefined ? d.file.getLineAndCharacterOfPosition(d.start).line + 1 : 0;
+      return `${f}:${line} TS${d.code}: ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`;
+    });
+  assert.deepEqual(diags, []);
+});

@@ -17,7 +17,7 @@ import {
 } from '../../shared/publishing-copy-lint';
 import { getMysqlPool } from '../db';
 import { generateTier0PlatformCopy } from '../publishing-copywriter';
-import { deletePromoCreative } from '../publishing-db';
+import { deletePromoCreative, ensureCreativeHubRecordForMedia } from '../publishing-db';
 import { recordPublishedJobReceipt } from '../social-post-ledger';
 import { checkServerPublishDuplicateGuard } from './recovery';
 import {
@@ -247,6 +247,20 @@ export async function createWxChannelsJob(
   );
   const created = await getWxChannelsJob(res.insertId);
   if (!created) throw new Error(`创建${pLabel}发布任务失败`);
+  // SSOT 反向自登记：凡官号新建发片任务，自动确保素材母库中存在该 creative_id 资产底座
+  if (action === 'publish_video' && created.creative_id) {
+    await ensureCreativeHubRecordForMedia({
+      game_key: created.game_key,
+      creative_id: created.creative_id,
+      title: created.short_title || created.creative_id,
+      preview_url: created.video_url || created.image_urls?.[0] || '',
+      cover_url: created.cover_url || '',
+      format: created.media_type === 'images' ? 'image_card' : 'video_9x16',
+      script_summary: created.description || '',
+      channel_group: 'creator_content',
+      distribute_official: true,
+    }).catch(() => {});
+  }
   return created;
 }
 

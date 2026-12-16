@@ -1,3 +1,4 @@
+import type mysql from 'mysql2/promise';
 import { getMysqlPool, isMysqlMode } from '../db';
 import { toShanghaiDateKey } from '../time';
 
@@ -76,6 +77,16 @@ export async function ensurePublishingTables(): Promise<void> {
       asset_source_path VARCHAR(512) NOT NULL DEFAULT '',
       script_summary TEXT NOT NULL,
       status VARCHAR(24) NOT NULL DEFAULT 'fresh',
+      asset_role VARCHAR(32) NOT NULL DEFAULT 'finished_master',
+      parent_creative_id VARCHAR(128) NOT NULL DEFAULT '',
+      version_tag VARCHAR(32) NOT NULL DEFAULT '',
+      cover_url VARCHAR(512) NOT NULL DEFAULT '',
+      duration_sec DOUBLE NOT NULL DEFAULT 0,
+      watermark_free TINYINT(1) NOT NULL DEFAULT 0,
+      distribute_official TINYINT(1) NOT NULL DEFAULT 1,
+      distribute_creator_kit TINYINT(1) NOT NULL DEFAULT 0,
+      distribute_paid_ua TINYINT(1) NOT NULL DEFAULT 0,
+      evolution_note VARCHAR(512) NOT NULL DEFAULT '',
       created_at BIGINT NOT NULL,
       updated_at BIGINT NOT NULL,
       PRIMARY KEY (game_key, creative_id),
@@ -83,6 +94,34 @@ export async function ensurePublishingTables(): Promise<void> {
       INDEX idx_pc_hook (game_key, hook_type)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
+
+  // 向后兼容迁移：为既有 promo_creatives 补齐素材母库血统谱系与三轨分发资格列
+  try {
+    const [colRows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'promo_creatives'`,
+    );
+    const existingCols = new Set(colRows.map((c) => String(c.COLUMN_NAME || '').toLowerCase()));
+    const alterSpecs: Array<[string, string]> = [
+      ['asset_role', `VARCHAR(32) NOT NULL DEFAULT 'finished_master'`],
+      ['parent_creative_id', `VARCHAR(128) NOT NULL DEFAULT ''`],
+      ['version_tag', `VARCHAR(32) NOT NULL DEFAULT ''`],
+      ['cover_url', `VARCHAR(512) NOT NULL DEFAULT ''`],
+      ['duration_sec', `DOUBLE NOT NULL DEFAULT 0`],
+      ['watermark_free', `TINYINT(1) NOT NULL DEFAULT 0`],
+      ['distribute_official', `TINYINT(1) NOT NULL DEFAULT 1`],
+      ['distribute_creator_kit', `TINYINT(1) NOT NULL DEFAULT 0`],
+      ['distribute_paid_ua', `TINYINT(1) NOT NULL DEFAULT 0`],
+      ['evolution_note', `VARCHAR(512) NOT NULL DEFAULT ''`],
+    ];
+    for (const [col, def] of alterSpecs) {
+      if (!existingCols.has(col)) {
+        await pool.query(`ALTER TABLE promo_creatives ADD COLUMN ${col} ${def}`);
+      }
+    }
+  } catch {
+    // 兼容并发或低权限环境
+  }
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS channel_cost_ledger (

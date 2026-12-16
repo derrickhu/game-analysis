@@ -3,24 +3,30 @@ import type { FastifyInstance } from 'fastify';
 import { ALL_GAMES, resolveCanonicalGameKey } from '../../shared/games';
 import { CHANNEL_GROUP_META, WECHAT_SCENE_MAP } from '../../shared/publishing';
 import {
+  bindCreativeToCreators,
   deleteChannelCost,
   deleteGiftCodeMap,
   deleteMatrixCrossPromoRule,
   deletePromoCreative,
+  evolveCreativeVariant,
   getActiveClientCrossPromo,
+  getCreativeAssetHubOverview,
   getOcpxGateStatus,
   getPublishingDigest,
   getPublishingPortfolioOverview,
   getStudioMatrixOverview,
   insertChannelCosts,
   listChannelCosts,
+  listCreatorKitHubCreativesByGame,
   listGiftCodeMaps,
   listMatrixCrossPromoRules,
   listPromoCreatives,
   listPublishingDecisionCards,
+  markCreativesDistributedToTrack,
   reviewPublishingDecisionCard,
   runGiftCodeBackfillForGame,
   seedPilotMatrixRules,
+  syncCreativeHubFromUpstreamTracks,
   upsertGiftCodeMaps,
   upsertMatrixCrossPromoRule,
   upsertPromoCreatives,
@@ -31,6 +37,9 @@ import {
   type UpsertMatrixRuleInput,
   type UpsertPromoCreativeInput,
 } from '../publishing-db';
+import { createUaCampaignDraft, generateAiCampaignDraft } from '../ua-ad-center-db';
+import type { CreativeAssetRole } from '../../shared/creative-hub';
+import type { UaPlatform } from '../../shared/ua-ad-center';
 import { recomputeAttribution } from '../metrics/attribution';
 import {
   batchApproveWxChannelsJobs,
@@ -230,6 +239,206 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
       return reply.code(404).send({ ok: false, error: '创意记录不存在' });
     }
     return { ok: true, deleted: true };
+  });
+
+  // 2.5) 🧱 统一素材资产母库（Creative-First Foundational Asset Hub：官号 × 达人 × 投放三轨全景 + 演化）
+  app.get('/api/publishing/creative-hub/overview', async (request, reply) => {
+    const q = (request.query || {}) as {
+      game_key?: string;
+      game?: string;
+      status?: string;
+      asset_role?: string;
+      track?: string;
+      search?: string;
+      days?: string;
+      auto_sync?: string;
+    };
+    try {
+      const trackVal =
+        q.track === 'official' || q.track === 'creator' || q.track === 'ua' || q.track === 'gap'
+          ? q.track
+          : 'all';
+      return await getCreativeAssetHubOverview({
+        gameKey: q.game_key || q.game,
+        status: q.status,
+        assetRole: q.asset_role,
+        track: trackVal,
+        search: q.search,
+        days: q.days ? Number(q.days) : undefined,
+        autoSync: q.auto_sync === '1' || q.auto_sync === 'true',
+      });
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/creative-hub/toggle-tracks', async (request, reply) => {
+    const body = (request.body || {}) as {
+      game_key?: string;
+      creative_id?: string;
+      creative_ids?: string[];
+      distribute_official?: boolean;
+      distribute_creator_kit?: boolean;
+      distribute_paid_ua?: boolean;
+    };
+    try {
+      const ids = Array.isArray(body.creative_ids)
+        ? body.creative_ids
+        : body.creative_id
+          ? [body.creative_id]
+          : [];
+      if (ids.length === 0) {
+        return reply.code(400).send({ ok: false, error: '请提供 creative_id 或 creative_ids' });
+      }
+      const updated = await markCreativesDistributedToTrack({
+        game_key: body.game_key,
+        creative_ids: ids,
+        distribute_official: body.distribute_official,
+        distribute_creator_kit: body.distribute_creator_kit,
+        distribute_paid_ua: body.distribute_paid_ua,
+      });
+      return { ok: true, updated };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/creative-hub/evolve', async (request, reply) => {
+    const body = (request.body || {}) as {
+      game_key?: string;
+      parent_creative_id?: string;
+      new_creative_id?: string;
+      title?: string;
+      hook_type?: string;
+      visual_style?: string;
+      evolution_note?: string;
+      preview_url?: string;
+      cover_url?: string;
+      script_summary?: string;
+      asset_role?: CreativeAssetRole;
+      distribute_official?: boolean;
+      distribute_creator_kit?: boolean;
+      distribute_paid_ua?: boolean;
+    };
+    try {
+      if (!body.game_key || !body.parent_creative_id) {
+        return reply.code(400).send({ ok: false, error: '请提供 game_key 与 parent_creative_id' });
+      }
+      const creative = await evolveCreativeVariant({
+        game_key: body.game_key,
+        parent_creative_id: body.parent_creative_id,
+        new_creative_id: body.new_creative_id,
+        title: body.title,
+        hook_type: body.hook_type,
+        visual_style: body.visual_style,
+        evolution_note: body.evolution_note,
+        preview_url: body.preview_url,
+        cover_url: body.cover_url,
+        script_summary: body.script_summary,
+        asset_role: body.asset_role,
+        distribute_official: body.distribute_official,
+        distribute_creator_kit: body.distribute_creator_kit,
+        distribute_paid_ua: body.distribute_paid_ua,
+      });
+      return { ok: true, creative };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/creative-hub/sync-from-channels', async (_request, reply) => {
+    try {
+      const res = await syncCreativeHubFromUpstreamTracks();
+      return { ok: true, ...res };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/creative-hub/bind-creators', async (request, reply) => {
+    const body = (request.body || {}) as {
+      game_key?: string;
+      creative_id?: string;
+      creator_ids?: number[];
+      also_open_creator_kit?: boolean;
+    };
+    try {
+      if (!body.game_key || !body.creative_id || !Array.isArray(body.creator_ids) || body.creator_ids.length === 0) {
+        return reply.code(400).send({ ok: false, error: '请提供 game_key、creative_id 与至少 1 位达人 ID' });
+      }
+      const res = await bindCreativeToCreators({
+        game_key: body.game_key,
+        creative_id: body.creative_id,
+        creator_ids: body.creator_ids,
+        also_open_creator_kit: body.also_open_creator_kit,
+      });
+      return { ok: true, ...res };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/publishing/creative-hub/dispatch-ua', async (request, reply) => {
+    const body = (request.body || {}) as {
+      game_key?: string;
+      creative_id?: string;
+      platform?: UaPlatform;
+      daily_budget_cny?: number;
+      actor?: string;
+    };
+    try {
+      if (!body.game_key || !body.creative_id) {
+        return reply.code(400).send({ ok: false, error: '请提供 game_key 与 creative_id' });
+      }
+      const canonical = resolveCanonicalGameKey(body.game_key);
+      const platform: UaPlatform =
+        body.platform || (canonical === 'petTower' || canonical === 'huahua' ? 'ocean_engine' : 'tencent_ads');
+      const generated = await generateAiCampaignDraft({
+        game_key: canonical,
+        platform,
+        creative_ids: [body.creative_id],
+        daily_budget_cny:
+          body.daily_budget_cny && Number(body.daily_budget_cny) > 0
+            ? Number(body.daily_budget_cny)
+            : undefined,
+      });
+      const draft = generated.draft;
+      const campaign = await createUaCampaignDraft({
+        game_key: canonical,
+        platform,
+        campaign_name: draft.campaign_name,
+        pool_type: draft.pool_type,
+        funding_source: draft.funding_source,
+        bid_strategy: draft.bid_strategy,
+        daily_budget_cny: draft.daily_budget_cny,
+        creative_ids: [body.creative_id],
+        targeting: draft.targeting,
+        ocpx_gate_snapshot: generated.ocpx_gate,
+        notes: `由素材母库一键送入测款池（Draft-Only）· ${draft.rationale}`,
+        created_by: body.actor || '素材母库一键晋升',
+      });
+      return { ok: true, campaign, spec: draft };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   });
 
   // 3) 全渠道成本总账（channel_cost_ledger）
@@ -926,22 +1135,30 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
     }
   });
 
-  // ── 公开免登录：CPS 达人自助领料站（零内网 BI 数据，专供微信/抖音发行人计划）──
+  // ── 公开免登录：CPS 达人自助领料站（零内网 BI 数据，实时融合素材母库开放给达人的最新资产）──
   app.get('/api/public/creator-kit', async (_request, reply) => {
+    const hubMap = await listCreatorKitHubCreativesByGame().catch(() => new Map());
     reply.header('Cache-Control', 'public, max-age=120');
     reply.header('Access-Control-Allow-Origin', '*');
     return {
       ok: true,
       studio: '幸运呱科技',
-      games: listPublicCreatorKitCatalog(),
+      games: listPublicCreatorKitCatalog(hubMap),
     };
   });
 
   app.get('/api/public/creator-kit/:gameKey', async (request, reply) => {
     const { gameKey } = request.params as { gameKey: string };
     const canonical = resolveCanonicalGameKey(gameKey || 'biehuang');
-    const scenesMap = await listWxCpsSceneConfigsMap();
-    const payload = buildPublicCreatorKitPayload(canonical, scenesMap.get(canonical) || null);
+    const [scenesMap, hubMap] = await Promise.all([
+      listWxCpsSceneConfigsMap().catch(() => new Map()),
+      listCreatorKitHubCreativesByGame(canonical).catch(() => new Map()),
+    ]);
+    const payload = buildPublicCreatorKitPayload(
+      canonical,
+      scenesMap.get(canonical) || null,
+      hubMap.get(canonical) || [],
+    );
     reply.header('Cache-Control', 'public, max-age=120');
     reply.header('Access-Control-Allow-Origin', '*');
     return { ok: true, kit: payload };
@@ -952,11 +1169,12 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
     reply: { header: (k: string, v: string) => unknown; type: (t: string) => { send: (body: string) => unknown } },
   ) => {
     const rawGameKey = request.params?.gameKey;
-    const [scenesMap, partnerContact] = await Promise.all([
+    const [scenesMap, partnerContact, hubMap] = await Promise.all([
       listWxCpsSceneConfigsMap().catch(() => new Map()),
       getCreatorPartnerContact().catch(() => null),
+      listCreatorKitHubCreativesByGame().catch(() => new Map()),
     ]);
-    const catalog = listPublicCreatorKitCatalog();
+    const catalog = listPublicCreatorKitCatalog(hubMap);
     const rawUrl = String(request.raw?.url || '');
     const host = String(request.headers?.host || '');
     const basePrefix =
@@ -971,7 +1189,11 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
     }
 
     const canonical = resolveCanonicalGameKey(rawGameKey);
-    const payload = buildPublicCreatorKitPayload(canonical, scenesMap.get(canonical) || null);
+    const payload = buildPublicCreatorKitPayload(
+      canonical,
+      scenesMap.get(canonical) || null,
+      hubMap.get(canonical) || [],
+    );
     const html = renderPublicCreatorKitHtml(payload, catalog, basePrefix, partnerContact);
     reply.header('Cache-Control', 'public, max-age=120');
     return reply.type('text/html; charset=utf-8').send(html);

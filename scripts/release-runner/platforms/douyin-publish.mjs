@@ -2,6 +2,7 @@
  * 抖音创作者平台（creator.douyin.com）全自动视频发布器。
  */
 import {
+  SOCIAL_PLATFORMS,
   clickFirstVisible,
   findFirstVisibleLocator,
   screenshotDataUrl,
@@ -17,6 +18,7 @@ import { waitIfSecurityPrompt } from './security-verify.mjs';
 
 export async function publishDouyinVideo(ctx) {
   const {
+    platform = 'douyin',
     saved,
     accountKey,
     job,

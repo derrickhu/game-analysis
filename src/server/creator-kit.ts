@@ -9,7 +9,8 @@
  */
 
 import { getGameDescriptor, resolveCanonicalGameKey } from '../shared/games';
-import type { CreatorPartnerContact, WxCpsGameScenesStatus } from '../shared/publishing';
+import { CREATIVE_ASSET_ROLE_META } from '../shared/creative-hub';
+import type { CreatorPartnerContact, PromoCreativeRecord, WxCpsGameScenesStatus } from '../shared/publishing';
 import { renderSingleGameCreatorKitHtml, renderStudioCreatorKitIndexHtml } from './creator-kit-render';
 
 export interface CreatorKitVideoAsset {
@@ -1047,22 +1048,77 @@ const SEED_MAP = new Map<string, CreatorKitSeedEntry>(
   CREATOR_KIT_SEEDS.map((entry) => [entry.game_key, entry]),
 );
 
-export function listPublicCreatorKitCatalog(): PublicCreatorKitIndexItem[] {
+function buildDynamicHubMediaForKit(hubCreatives?: PromoCreativeRecord[]): {
+  videos: CreatorKitVideoAsset[];
+  images: CreatorKitImageAsset[];
+} {
+  const videos: CreatorKitVideoAsset[] = [];
+  const images: CreatorKitImageAsset[] = [];
+  if (!Array.isArray(hubCreatives) || hubCreatives.length === 0) return { videos, images };
+
+  for (const cr of hubCreatives) {
+    if (!cr.distribute_creator_kit) continue;
+    const url = String(cr.preview_url || '').trim();
+    if (!/^https?:\/\//.test(url)) continue;
+    const isImage =
+      cr.format === 'image_card' || /\.(png|jpe?g|webp)(\?.*)?$/i.test(url);
+    if (isImage) {
+      images.push({
+        id: `hub_${cr.creative_id}`,
+        label: `${cr.title || cr.creative_id}${cr.version_tag ? ` (${cr.version_tag})` : ''}`,
+        aspect: '3:4 / 竖版图',
+        url,
+      });
+    } else {
+      const roleMeta = cr.asset_role ? CREATIVE_ASSET_ROLE_META[cr.asset_role] : null;
+      const badge = cr.watermark_free
+        ? '干净实机'
+        : cr.status === 'winning'
+          ? '官方爆款参考'
+          : roleMeta?.shortLabel || '母库精选';
+      videos.push({
+        id: `hub_${cr.creative_id}`,
+        label: `${cr.title || cr.creative_id}${cr.version_tag ? ` · ${cr.version_tag}` : ''}`,
+        badge,
+        resolution: cr.format === 'video_16x9' ? '1920×1080' : '1080×1920',
+        duration_hint: cr.duration_sec && cr.duration_sec > 0 ? `${cr.duration_sec.toFixed(1)}s` : '高清直链',
+        watermark_free: Boolean(cr.watermark_free || cr.asset_role === 'raw_gameplay'),
+        usage_tip:
+          cr.evolution_note ||
+          cr.script_summary ||
+          (cr.watermark_free
+            ? '素材母库无水印干净实机，可直接二次配音剪辑并挂载官方小游戏组件。'
+            : '素材母库开放给达人的参考成片，建议借鉴前 3 秒钩子与节奏进行二次创作。'),
+        url,
+      });
+    }
+  }
+  return { videos, images };
+}
+
+export function listPublicCreatorKitCatalog(
+  hubCreativesByGame?: Map<string, PromoCreativeRecord[]>,
+): PublicCreatorKitIndexItem[] {
   return CREATOR_KIT_SEEDS.map((seed) => {
     const desc = getGameDescriptor(seed.game_key);
+    const dynamicMedia = buildDynamicHubMediaForKit(hubCreativesByGame?.get(seed.game_key));
+    const mergedVideoUrls = new Set(seed.videos.map((v) => v.url));
+    const extraVideos = dynamicMedia.videos.filter((v) => !mergedVideoUrls.has(v.url)).length;
+    const mergedImageUrls = new Set(seed.images.map((i) => i.url));
+    const extraImages = dynamicMedia.images.filter((i) => !mergedImageUrls.has(i.url)).length;
     const horizontalCover = seed.images.find((img) => {
       const m = img.aspect.match(/(\d+)\s*[×x]\s*(\d+)/i);
       return m ? Number(m[1]) > Number(m[2]) : false;
     });
-    const coverUrl = horizontalCover?.url || seed.images[0]?.url || '';
+    const coverUrl = horizontalCover?.url || seed.images[0]?.url || dynamicMedia.images[0]?.url || '';
     return {
       game_key: seed.game_key,
       display_name: desc?.displayName || seed.game_key,
       genre_tag: seed.genre_tag,
       tier_badge: seed.tier_badge,
       recommended_shortvideo_pct: seed.recommended_shortvideo_pct,
-      video_count: seed.videos.length,
-      image_count: seed.images.length,
+      video_count: seed.videos.length + extraVideos,
+      image_count: seed.images.length + extraImages,
       script_count: seed.scripts.length,
       icon_path: `/game-icons/${seed.game_key}.png`,
       cover_image_url: coverUrl,
@@ -1074,6 +1130,7 @@ export function listPublicCreatorKitCatalog(): PublicCreatorKitIndexItem[] {
 export function buildPublicCreatorKitPayload(
   rawGameKey: string,
   liveScenes?: Partial<WxCpsGameScenesStatus> | null,
+  hubCreatives?: PromoCreativeRecord[],
 ): PublicCreatorKitPayload {
   const canonical = resolveCanonicalGameKey(rawGameKey || 'biehuang');
   const seed = SEED_MAP.get(canonical) || SEED_MAP.get('biehuang')!;
@@ -1086,6 +1143,23 @@ export function buildPublicCreatorKitPayload(
   const pa = liveScenes?.public_account;
 
   const publicUrl = `https://www.luckygua.cn/game-analysis/creator-kit/${seed.game_key}`;
+
+  // 合并来自「素材母库（promo_creatives）」开放给达人的最新视频/图文，自动按 URL 去重并置顶展示
+  const dynamicMedia = buildDynamicHubMediaForKit(hubCreatives);
+  const seenVideoUrls = new Set<string>();
+  const mergedVideos: CreatorKitVideoAsset[] = [];
+  for (const v of [...dynamicMedia.videos, ...seed.videos.map((x) => ({ ...x }))]) {
+    if (seenVideoUrls.has(v.url)) continue;
+    seenVideoUrls.add(v.url);
+    mergedVideos.push(v);
+  }
+  const seenImageUrls = new Set<string>();
+  const mergedImages: CreatorKitImageAsset[] = [];
+  for (const img of [...dynamicMedia.images, ...seed.images.map((x) => ({ ...x }))]) {
+    if (seenImageUrls.has(img.url)) continue;
+    seenImageUrls.add(img.url);
+    mergedImages.push(img);
+  }
 
   return {
     game_key: seed.game_key,
@@ -1110,8 +1184,8 @@ export function buildPublicCreatorKitPayload(
       live_public_account_reg_pct: pa ? Number(pa.reg_pct || 0) : null,
       incentive_note: seed.incentive_note,
     },
-    videos: seed.videos.map((v) => ({ ...v })),
-    images: seed.images.map((img) => ({ ...img })),
+    videos: mergedVideos,
+    images: mergedImages,
     gift_codes: seed.gift_codes.map((gc) => ({ ...gc })),
     scripts: seed.scripts.map((s) => ({ ...s, tags: [...s.tags] })),
     compliance_rules: [...DEFAULT_COMPLIANCE_RULES],

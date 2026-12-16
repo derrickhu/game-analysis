@@ -7,6 +7,7 @@ import type { PiecePerfSummary } from './publishing-content-analytics';
 
 export type PublishingPillarKey =
   | 'overview'
+  | 'creatives'
   | 'content'
   | 'creators'
   | 'acquisition'

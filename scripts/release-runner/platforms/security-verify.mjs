@@ -5,6 +5,7 @@ import {
   HUMAN_CONFIRM_TIMEOUT_MS,
   SOCIAL_PLATFORMS,
   capturePlatformQrDataUrl,
+  capturePlatformQrDetail,
   clickFirstVisible,
   screenshotDataUrl,
   sleep,
@@ -129,7 +130,7 @@ async function getFrameViewportOffset(frame, page) {
   }
 }
 
-async function detectSecurityAcrossFrames(page) {
+export async function detectSecurityAcrossFrames(page) {
   const frames = [page.mainFrame(), ...page.frames()];
   const seen = new Set();
   for (const frame of frames) {

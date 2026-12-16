@@ -2,6 +2,8 @@
  * 快手创作者服务平台（cp.kuaishou.com）全自动视频发布器。
  */
 import {
+  SOCIAL_PLATFORMS,
+  clickFirstVisible,
   screenshotDataUrl,
   sleep,
 } from './session-and-browser.mjs';
@@ -14,7 +16,7 @@ import {
   matchLatestKuaishouWork,
   pickKuaishouActionButtonCandidate,
 } from './platform-parsers.mjs';
-import { waitIfSecurityPrompt } from './security-verify.mjs';
+import { detectSecurityAcrossFrames, waitIfSecurityPrompt } from './security-verify.mjs';
 
 export async function dismissKuaishouOverlays(page) {
   for (let step = 0; step < 5; step += 1) {
@@ -50,6 +52,7 @@ export async function dismissKuaishouOverlays(page) {
 
 export async function publishKuaishouVideo(ctx) {
   const {
+    platform = 'kuaishou',
     saved,
     accountKey,
     helpers,
