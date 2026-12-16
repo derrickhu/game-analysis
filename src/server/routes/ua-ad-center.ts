@@ -18,6 +18,7 @@ import {
   recordAndDispatchPostback,
   reviewUaDecision,
   runUaAutopilotScan,
+  syncUaAccountLive,
   transitionUaCampaign,
   upsertUaAccount,
 } from '../ua-ad-center-db';
@@ -93,6 +94,19 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
     const deleted = await deleteUaAccount(Number(id));
     if (!deleted) return reply.code(404).send({ ok: false, error: '投放账户不存在' });
     return { ok: true, deleted: true };
+  });
+
+  app.post('/api/ua/accounts/:id/sync', async (request, reply) => {
+    try {
+      const { id } = request.params as { id: string };
+      const res = await syncUaAccountLive(Number(id));
+      return { ok: true, ...res };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   });
 
   // 3) AI 智能建单预览（读取实时 LTV / eCPM / oCPX 三绿门禁输出结构化 PAUSED 草案）

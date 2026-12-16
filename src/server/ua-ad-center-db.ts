@@ -54,6 +54,7 @@ import {
   dispatchOcpxPostback,
   hasLiveApiCredentials,
   maskCredentialsForClient,
+  probeAdAccountLiveBalance,
   syncApprovedCampaignToRemote,
   type UaCredentialsPayload,
 } from './ua-channel-adapters';
@@ -243,6 +244,89 @@ export async function ensureUaAdCenterTables(): Promise<void> {
   `);
 
   uaTablesReady = true;
+  // 幂等自动导入云端环境变量里已配置的腾讯广告账户（不覆盖用户手工修改，仅补齐未入库的 advertiser_id）
+  await seedEnvTencentAdsAccounts().catch(() => {});
+}
+
+async function seedEnvTencentAdsAccounts(): Promise<void> {
+  const rawJson = String(process.env.TENCENT_ADS_GAME_MAPPINGS_JSON || '').trim();
+  if (!rawJson) return;
+  let mappings: Array<{ gameKey?: string; accountId?: string; accessToken?: string; refreshToken?: string }> = [];
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (Array.isArray(parsed)) mappings = parsed;
+  } catch {
+    return;
+  }
+  if (!mappings.length) return;
+  const pool = await getMysqlPool();
+  const [existingRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT advertiser_id FROM ua_ad_accounts WHERE platform = 'tencent_ads'`,
+  );
+  const existingIds = new Set(existingRows.map((r) => cleanStr(r.advertiser_id, 64)));
+  const clientId = cleanStr(process.env.TENCENT_ADS_CLIENT_ID, 64);
+  const clientSecret = cleanStr(process.env.TENCENT_ADS_CLIENT_SECRET, 128);
+  const now = Date.now();
+
+  for (const m of mappings) {
+    const advId = cleanStr(m.accountId, 64);
+    if (!advId || existingIds.has(advId)) continue;
+    existingIds.add(advId);
+    const canonicalGame = resolveCanonicalGameKey(cleanStr(m.gameKey, 64) || 'huahua');
+    const desc = getGameDescriptor(canonicalGame);
+    const creds: UaCredentialsPayload = {
+      client_id: clientId || undefined,
+      client_secret: clientSecret || undefined,
+      access_token: cleanStr(m.accessToken || process.env.TENCENT_ADS_ACCESS_TOKEN, 256) || undefined,
+      refresh_token: cleanStr(m.refreshToken || process.env.TENCENT_ADS_REFRESH_TOKEN, 256) || undefined,
+    };
+    await pool.query(
+      `INSERT INTO ua_ad_accounts (
+         platform, account_name, advertiser_id, auth_mode, status,
+         cash_balance_cny, incentive_credit_cny, daily_budget_cap_cny,
+         auto_emergency_pause, credentials_json, notes, last_synced_at, created_at, updated_at
+       ) VALUES ('tencent_ads', ?, ?, 'api_oauth', 'connected', 0, 0, 300, 1, ?, ?, ?, ?, ?)`,
+      [
+        `腾讯广告 · ${desc?.displayName || canonicalGame}`,
+        advId,
+        JSON.stringify(creds),
+        `自动同步自云端 TENCENT_ADS 配置（关联游戏 ${canonicalGame}；建议点「验活同步余额」校验 Token 与广告金）`,
+        null,
+        now,
+        now,
+      ],
+    );
+  }
+}
+
+export async function syncUaAccountLive(id: number): Promise<{
+  account: UaAccountRecord;
+  probe: { ok: boolean; status: string; message: string };
+}> {
+  await ensureUaAdCenterTables();
+  const pool = await getMysqlPool();
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(`SELECT * FROM ua_ad_accounts WHERE id = ? LIMIT 1`, [id]);
+  if (!rows[0]) throw new Error('投放账户不存在');
+  const existing = mapAccountRow(rows[0]);
+  const creds = parseJsonSafe<UaCredentialsPayload>(rows[0].credentials_json, {});
+  const probe = await probeAdAccountLiveBalance({
+    platform: existing.platform,
+    advertiserId: existing.advertiser_id,
+    credentials: creds,
+  });
+  const now = Date.now();
+  await pool.query(
+    `UPDATE ua_ad_accounts
+        SET status = ?,
+            cash_balance_cny = COALESCE(?, cash_balance_cny),
+            incentive_credit_cny = COALESCE(?, incentive_credit_cny),
+            last_synced_at = ?,
+            updated_at = ?
+      WHERE id = ?`,
+    [probe.status, probe.cash_balance_cny, probe.incentive_credit_cny, now, now, id],
+  );
+  const [after] = await pool.query<mysql.RowDataPacket[]>(`SELECT * FROM ua_ad_accounts WHERE id = ?`, [id]);
+  return { account: mapAccountRow(after[0]), probe: { ok: probe.ok, status: probe.status, message: probe.message } };
 }
 
 function mapAccountRow(row: mysql.RowDataPacket): UaAccountRecord {

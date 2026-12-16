@@ -340,6 +340,20 @@ export function PublishingUaAdCenterPanel({
     }
   };
 
+  const handleSyncAccountLive = async (acc: UaAccountRecord) => {
+    try {
+      const res = await fetchJson<{ ok: boolean; probe?: { ok: boolean; message: string } }>(
+        `/api/ua/accounts/${acc.id}/sync`,
+        { method: 'POST', body: JSON.stringify({}) },
+      );
+      if (res.probe?.ok) message.success(res.probe.message);
+      else message.warning(res.probe?.message || '同步完成（请检查 Token 有效性）');
+      await loadOverview();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleImportCsv = async () => {
     try {
       const vals = await csvForm.validateFields();
@@ -1185,6 +1199,14 @@ export function PublishingUaAdCenterPanel({
                               </Tag>
                             </Space>
                             <Space size={4}>
+                              <Tooltip title="调用平台接口实时校验 Token 并同步现金/激励广告金余额">
+                                <Button
+                                  size="small"
+                                  type="text"
+                                  icon={<ReloadOutlined />}
+                                  onClick={() => void handleSyncAccountLive(acc)}
+                                />
+                              </Tooltip>
                               <Button
                                 size="small"
                                 type="text"
