@@ -1,7 +1,7 @@
 /**
  * AI 投放中心 — 消耗与真实归因融合层：
  *  1) 兼容腾讯广告/巨量引擎 CSV 报表导入，并自动同步全局 `channel_cost_ledger`；
- *  2) 自动接通既有 `tencent_ads_daily_report_raw` -> `ua_ad_daily_metrics`（告别双轨割裂）；
+ *  2) 自动接通既有 `tencent_ads_daily_reports_raw` -> `ua_ad_daily_metrics`（告别双轨割裂）；
  *  3) 自动用真实归因表 `attributed_user_daily` + `user_attribution` 回填每条计划的真新增、真次留（D1）、真 D1/D7 变现收入；
  *  4) 聚合单计划双口径 ROAS、CTR 衰减（5 天素材疲劳）与健康分。
  */
@@ -153,11 +153,13 @@ export async function importUaCsvMetrics(input: {
 }
 
 /**
- * 自动将老拉数管线落盘的 `tencent_ads_daily_report_raw` 实时同步进 `ua_ad_daily_metrics`（彻底打通双轨）。
+ * 自动将老拉数管线落盘的 `tencent_ads_daily_reports_raw` 实时同步进 `ua_ad_daily_metrics`（彻底打通双轨）。
+ * 同日同账户若同时存在多种 `report_level`（例如旧的 ADGROUP 与新的 ADVERTISER），仅采纳最新 `updated_at` 对应的层级以防重复计费。
  */
 export async function syncTencentAdsRawToUaMetrics(days = 14): Promise<{
   synced_rows: number;
   total_spend_cny: number;
+  error?: string;
 }> {
   if (!isMysqlMode()) return { synced_rows: 0, total_spend_cny: 0 };
   await ensureUaAdCenterTables();
@@ -168,17 +170,40 @@ export async function syncTencentAdsRawToUaMetrics(days = 14): Promise<{
   let rawRows: mysql.RowDataPacket[] = [];
   try {
     const [rows] = await pool.query<mysql.RowDataPacket[]>(
-      `SELECT game_key, account_id, date_key, adgroup_id, adgroup_name,
-              cost_cny, impression, click, activation
-         FROM tencent_ads_daily_report_raw
+      `SELECT game_key, account_id, report_level, date_key, adgroup_id, adgroup_name,
+              cost_cny, impression, click, activation, updated_at
+         FROM tencent_ads_daily_reports_raw
         WHERE date_key >= ?`,
       [fromDate],
     );
     rawRows = rows;
-  } catch {
-    return { synced_rows: 0, total_spend_cny: 0 };
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code;
+    if (code === 'ER_NO_SUCH_TABLE') {
+      return { synced_rows: 0, total_spend_cny: 0 };
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    console.error('[ua-ad-center] syncTencentAdsRawToUaMetrics failed:', message);
+    return { synced_rows: 0, total_spend_cny: 0, error: message };
   }
   if (!rawRows.length) return { synced_rows: 0, total_spend_cny: 0 };
+
+  // 同一 (game_key, account_id, date_key) 若历史混存多个 report_level，仅保留最新写入层级防重复汇总
+  const latestLevelBySlot = new Map<string, { reportLevel: string; updatedAt: number }>();
+  for (const r of rawRows) {
+    const slot = `${cleanStr(r.game_key, 64)}|${cleanStr(r.account_id, 64)}|${cleanStr(r.date_key, 16)}`;
+    const lvl = cleanStr(r.report_level, 64) || 'REPORT_LEVEL_ADVERTISER';
+    const ts = cleanNum(r.updated_at);
+    const prev = latestLevelBySlot.get(slot);
+    if (!prev || ts > prev.updatedAt || (ts === prev.updatedAt && lvl === 'REPORT_LEVEL_ADGROUP')) {
+      latestLevelBySlot.set(slot, { reportLevel: lvl, updatedAt: ts });
+    }
+  }
+  const dedupedRows = rawRows.filter((r) => {
+    const slot = `${cleanStr(r.game_key, 64)}|${cleanStr(r.account_id, 64)}|${cleanStr(r.date_key, 16)}`;
+    const lvl = cleanStr(r.report_level, 64) || 'REPORT_LEVEL_ADVERTISER';
+    return latestLevelBySlot.get(slot)?.reportLevel === lvl;
+  });
 
   const [accRows] = await pool.query<mysql.RowDataPacket[]>(
     `SELECT id, advertiser_id FROM ua_ad_accounts WHERE platform = 'tencent_ads'`,
@@ -206,7 +231,7 @@ export async function syncTencentAdsRawToUaMetrics(days = 14): Promise<{
   let synced = 0;
   let totalSpend = 0;
 
-  for (const r of rawRows) {
+  for (const r of dedupedRows) {
     const dateKey = cleanStr(r.date_key, 16);
     const rawGame = cleanStr(r.game_key, 64);
     if (!rawGame) continue;

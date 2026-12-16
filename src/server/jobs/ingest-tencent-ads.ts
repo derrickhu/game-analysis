@@ -93,7 +93,17 @@ function aggregateDailyRows(rows: TencentAdsDailyReportRow[]): AggregatedTencent
       current.impressions += Math.trunc(impressions);
       current.hasImpressions = true;
     }
-    const activations = readReportMetric(record, ['activated_count', 'activation', 'conversion_count', 'conversion', 'download_count', 'download', 'install_count']);
+    const activations = readReportMetric(record, [
+      'mini_game_register_users',
+      'conversions_count',
+      'activated_count',
+      'activation',
+      'conversion_count',
+      'conversion',
+      'download_count',
+      'download',
+      'install_count',
+    ]);
     if (activations !== null) {
       current.activations += Math.trunc(activations);
       current.hasActivations = true;
@@ -116,7 +126,17 @@ function buildRawRows(mapping: TencentAdsGameMapping, rows: TencentAdsDailyRepor
       const record = row as unknown as Record<string, unknown>;
       const impression = readReportMetric(record, ['view_count', 'impression']);
       const click = readReportMetric(record, ['valid_click_count', 'click']);
-      const activation = readReportMetric(record, ['activated_count', 'activation', 'conversion_count', 'conversion', 'download_count', 'download', 'install_count']);
+      const activation = readReportMetric(record, [
+        'mini_game_register_users',
+        'conversions_count',
+        'activated_count',
+        'activation',
+        'conversion_count',
+        'conversion',
+        'download_count',
+        'download',
+        'install_count',
+      ]);
       const missingFields = [
         ...(impression === null ? ['impression'] : []),
         ...(click === null ? ['click'] : []),

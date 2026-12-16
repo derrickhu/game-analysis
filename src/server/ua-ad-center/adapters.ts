@@ -444,18 +444,26 @@ async function probeBalanceOnce(
 }> {
   if (platform === 'tencent_ads') {
     try {
-      const ts = Math.floor(Date.now() / 1000);
-      const nonce = crypto.randomBytes(8).toString('hex');
-      const url = `https://api.e.qq.com/v3.0/funds/get?account_id=${encodeURIComponent(
-        advId,
-      )}&access_token=${encodeURIComponent(token)}&timestamp=${ts}&nonce=${nonce}`;
-      const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
-      const data = (await res.json()) as {
-        code?: number;
-        message?: string;
-        message_cn?: string;
-        data?: { list?: Array<{ fund_type?: string; balance?: number }> };
+      const fetchFunds = async (endpoint: string) => {
+        const ts = Math.floor(Date.now() / 1000);
+        const nonce = crypto.randomBytes(8).toString('hex');
+        const url = `https://api.e.qq.com/v3.0/${endpoint}?account_id=${encodeURIComponent(
+          advId,
+        )}&access_token=${encodeURIComponent(token)}&timestamp=${ts}&nonce=${nonce}`;
+        const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+        return (await res.json()) as {
+          code?: number;
+          message?: string;
+          message_cn?: string;
+          data?: { list?: Array<{ fund_type?: string; balance?: number }> };
+        };
       };
+
+      // 新版投放（v3.0）优先调用 merge_fund_type_funds/get，可同时拿到现金（FUND_TYPE_AD_RECHARGE）与流量主/激励广告金（FUND_TYPE_FLOW_SOURCE_AD_FUND）
+      let data = await fetchFunds('merge_fund_type_funds/get');
+      if (data.code !== 0) {
+        data = await fetchFunds('funds/get');
+      }
       if (data.code !== 0) {
         const msg = data.message_cn || data.message || `code=${data.code}`;
         const expired = /token|auth|expire|失效|过期|11000|11017/i.test(String(msg) + String(data.code));
@@ -473,36 +481,23 @@ async function probeBalanceOnce(
       for (const item of list) {
         const ft = String(item.fund_type || '').toUpperCase();
         const bal = Number(item.balance || 0);
-        if (ft.includes('GIFT') || ft.includes('CREDIT') || ft.includes('SPECIAL') || ft.includes('SHARE') || ft.includes('MINIGAME')) {
+        if (
+          ft.includes('FLOW_SOURCE') ||
+          ft.includes('GIFT') ||
+          ft.includes('CREDIT') ||
+          ft.includes('SPECIAL') ||
+          ft.includes('SHARE') ||
+          ft.includes('MINIGAME') ||
+          ft.includes('INCENTIVE')
+        ) {
           giftFen += bal;
-        } else if (ft.includes('CASH') || ft.includes('BANK') || ft.includes('GENERAL')) {
+        } else if (
+          ft.includes('AD_RECHARGE') ||
+          ft.includes('CASH') ||
+          ft.includes('BANK') ||
+          ft.includes('GENERAL')
+        ) {
           cashFen += bal;
-        }
-      }
-      // 同步探测微信小游戏/激励专用资金池（若该户存在独立 wechat_funds 余额则补充统计，无权或不存在则静默跳过）
-      if (giftFen === 0) {
-        try {
-          const ts2 = Math.floor(Date.now() / 1000);
-          const nonce2 = crypto.randomBytes(8).toString('hex');
-          const wxUrl = `https://api.e.qq.com/v3.0/wechat_funds/get?account_id=${encodeURIComponent(
-            advId,
-          )}&access_token=${encodeURIComponent(token)}&timestamp=${ts2}&nonce=${nonce2}`;
-          const wxRes = await fetch(wxUrl, { signal: AbortSignal.timeout(8_000) });
-          const wxData = (await wxRes.json()) as {
-            code?: number;
-            data?: { list?: Array<{ fund_type?: string; balance?: number }> };
-          };
-          if (wxData.code === 0 && Array.isArray(wxData.data?.list)) {
-            for (const item of wxData.data.list) {
-              const ft = String(item.fund_type || '').toUpperCase();
-              const bal = Number(item.balance || 0);
-              if (ft.includes('GIFT') || ft.includes('CREDIT') || ft.includes('MINIGAME') || ft.includes('SPECIAL')) {
-                giftFen += bal;
-              }
-            }
-          }
-        } catch {
-          // non-fatal
         }
       }
       return {
@@ -510,7 +505,7 @@ async function probeBalanceOnce(
         status: 'connected',
         cash_balance_cny: Math.round(cashFen) / 100,
         incentive_credit_cny: Math.round(giftFen) / 100,
-        message: `腾讯广告实时同步成功（现金 ¥${(cashFen / 100).toFixed(2)}，赠款/激励广告金 ¥${(giftFen / 100).toFixed(2)}）`,
+        message: `腾讯广告实时同步成功（现金 ¥${(cashFen / 100).toFixed(2)}，赠款/流量主广告金 ¥${(giftFen / 100).toFixed(2)}）`,
       };
     } catch (err) {
       return {

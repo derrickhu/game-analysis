@@ -120,3 +120,16 @@ test('发行中心零假数据静态守卫：无假达人种子、无矩阵假�
   assert.equal(postbackSrc.includes('`test_openid_'), false);
   assert.equal(postbackSrc.includes('`gdt_test_'), false);
 });
+
+test('腾讯广告 v3.0 双轨同步与小游戏指标静态守卫', () => {
+  const metricsSyncSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/ua-ad-center/metrics-sync.ts'), 'utf8');
+  assert.equal(metricsSyncSrc.includes('FROM tencent_ads_daily_reports_raw'), true);
+  assert.equal(/\btencent_ads_daily_report_raw\b/.test(metricsSyncSrc), false);
+
+  const tencentAdsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/tencent-ads.ts'), 'utf8');
+  assert.equal(tencentAdsSrc.includes('mini_game_register_users'), true);
+
+  const adaptersSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/ua-ad-center/adapters.ts'), 'utf8');
+  assert.equal(adaptersSrc.includes('merge_fund_type_funds/get'), true);
+  assert.equal(adaptersSrc.includes('FUND_TYPE_FLOW_SOURCE_AD_FUND'), true);
+});

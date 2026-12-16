@@ -385,10 +385,9 @@ export async function getTencentAdsDailyReport(input: {
     'valid_click_count',
     'click_user_count',
     'cost',
-    'download_count',
-    'conversion_count',
+    'conversions_count',
+    'mini_game_register_users',
     'activated_count',
-    'install_count',
   ];
   const fields = useAdgroupLevel ? ['date', 'adgroup_id', 'adgroup_name', ...metricFields] : ['date', ...metricFields];
   const groupBy = useAdgroupLevel ? ['date', 'adgroup_id'] : ['date'];
