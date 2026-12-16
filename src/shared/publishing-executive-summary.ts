@@ -11,7 +11,6 @@ export type PublishingPillarKey =
   | 'content'
   | 'creators'
   | 'acquisition'
-  | 'strategy'
   | 'single';
 
 export type PaidUaHealthStatus =
@@ -283,7 +282,7 @@ export function buildPublishingNextSteps(
     });
   }
 
-  // 3) 补齐第 3 张：从后端 executive_actions 或 AI 晨报挑最不重复的一项核心战略动作
+  // 3) 补齐第 3 张：从后端 executive_actions 挑最不重复的一项核心动作
   const existingPillars = new Set(steps.map((st) => st.targetPillar));
   for (const act of portfolio?.executive_actions || []) {
     if (steps.length >= 3) break;
@@ -296,7 +295,7 @@ export function buildPublishingNextSteps(
             ? 'acquisition'
             : act.target_game_key
               ? 'single'
-              : 'strategy';
+              : 'creatives';
     // 避免与前两张完全撞车
     if (mappedPillar === 'content' && existingPillars.has('content') && steps.length < 3) {
       continue;
@@ -322,20 +321,17 @@ export function buildPublishingNextSteps(
     existingPillars.add(mappedPillar);
   }
 
-  // 若仍不足 3 张，补「每日 AI 晨报与 15 游体检」
+  // 若仍不足 3 张，补「素材母库三轨复用与演化」
   if (steps.length < 3) {
-    const pendingCard = brief?.card && brief.card.approval_status === 'pending';
     steps.push({
-      id: 'daily_strategy_review',
-      priority: pendingCard ? 'P1' : 'P2',
-      tag: '决策与体检',
-      tone: pendingCard ? 'warning' : 'processing',
-      title: pendingCard ? '拍板今日 09:00 AI 发行晨报' : '复盘 15 游发行就绪度短板',
-      detail: pendingCard
-        ? brief?.card?.headline || '今日 AI 发行行动建议待确认，一键批准后进入执行。'
-        : '按 6 维实数检查哪些游戏缺内容、缺 CPS 或缺互推配置，集中精力打爆主力 Top 3。',
-      ctaLabel: '进入决策与体检',
-      targetPillar: 'strategy',
+      id: 'creative_hub_evolution',
+      priority: 'P2',
+      tag: '素材母库',
+      tone: 'processing',
+      title: '巡检素材母库三轨覆盖与 V+1 演化',
+      detail: '检查哪些官号跑赢素材尚未上架达人领料站或送入 AI 投放池，一键打通三轨并派生新钩子变体。',
+      ctaLabel: '进入素材母库',
+      targetPillar: 'creatives',
     });
   }
 

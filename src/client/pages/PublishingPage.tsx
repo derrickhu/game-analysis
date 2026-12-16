@@ -56,7 +56,6 @@ import {
   type PublishingDigestResponse,
   type PublishingPortfolioResponse,
   type PublishingRecentPostRow,
-  type StudioAutopilotBriefResponse,
   type WxChannelsOverviewResponse,
   type WxCpsOverviewResponse,
 } from '../../shared/publishing';
@@ -71,7 +70,6 @@ import { PublishingCreativeReviewPanel } from '../components/PublishingCreativeR
 import { CreativeAssetHubPanel } from '../components/creative-hub/CreativeAssetHubPanel';
 import { PublishingExecutiveHero } from '../components/PublishingExecutiveHero';
 import { PublishingPortfolioPanel } from '../components/PublishingPortfolioPanel';
-import { PublishingAutopilotAndAuditPanel } from '../components/PublishingAutopilotAndAuditPanel';
 import {
   PublishingDecisionCardsPanel,
   StudioMatrixConsolePanel,
@@ -141,7 +139,6 @@ export function PublishingPage() {
   const [backfilling, setBackfilling] = useState(false);
 
   const [portfolio, setPortfolio] = useState<PublishingPortfolioResponse | null>(null);
-  const [autopilotBrief, setAutopilotBrief] = useState<StudioAutopilotBriefResponse | null>(null);
   const [digest, setDigest] = useState<PublishingDigestResponse | null>(null);
   const [cpsOverview, setCpsOverview] = useState<WxCpsOverviewResponse | null>(null);
   const [channelsOverview, setChannelsOverview] = useState<WxChannelsOverviewResponse | null>(null);
@@ -195,14 +192,10 @@ export function PublishingPage() {
   const loadPortfolio = useCallback(async () => {
     setPortfolioLoading(true);
     try {
-      const [res, briefRes] = await Promise.all([
-        fetchJson<PublishingPortfolioResponse>(
-          `/api/publishing/portfolio?from=${dateQuery.from}&to=${dateQuery.to}`,
-        ),
-        fetchJson<StudioAutopilotBriefResponse>('/api/publishing/autopilot/latest').catch(() => null),
-      ]);
+      const res = await fetchJson<PublishingPortfolioResponse>(
+        `/api/publishing/portfolio?from=${dateQuery.from}&to=${dateQuery.to}`,
+      );
       setPortfolio(res);
-      if (briefRes?.ok) setAutopilotBrief(briefRes);
     } catch (err) {
       message.error(err instanceof Error ? err.message : '加载全公司发行总览失败');
     } finally {
@@ -935,7 +928,6 @@ export function PublishingPage() {
                       { label: '🎬 官号分发', value: 'content' },
                       { label: '🤝 达人/CPS', value: 'creators' },
                       { label: '🎯 AI 投放', value: 'acquisition' },
-                      { label: '🧭 AI 晨报', value: 'strategy' },
                     ]}
                   />
                 </>
@@ -1122,7 +1114,7 @@ export function PublishingPage() {
       {pillar === 'overview' && (
         <PublishingPortfolioPanel
           portfolio={portfolio}
-          brief={autopilotBrief}
+          brief={null}
           loading={portfolioLoading}
           onDrillGame={handleDrillGame}
           onNavigatePillar={handleNavigatePillar}
@@ -1159,7 +1151,7 @@ export function PublishingPage() {
           windowDays={windowDays}
           selectedGameKey={gameKey}
           portfolio={portfolio}
-          brief={autopilotBrief}
+          brief={null}
           onRefreshParent={() => {
             void loadPortfolio();
             void loadAll();
@@ -1172,7 +1164,7 @@ export function PublishingPage() {
               onSelectGame={setGameKey}
               windowDays={windowDays}
               portfolio={portfolio}
-              brief={autopilotBrief}
+              brief={null}
               digest={digest}
               cpsOverview={cpsOverview}
               costs={costs}
@@ -1371,11 +1363,6 @@ export function PublishingPage() {
             </Card>
           )}
         </Space>
-      )}
-
-      {/* 支柱 4：决策与体检（每日 09:00 AI 晨报拍板 + 15 游发行就绪度体检；oCPX 买量评估已移至「渠道与买量」） */}
-      {pillar === 'strategy' && (
-        <PublishingAutopilotAndAuditPanel onDrillGame={handleDrillGame} hideOcpxSection />
       )}
 
       {/* 上下文单游深挖视图（点击任意游戏行进入，仅 3 个清晰标签，零嵌套套娃） */}

@@ -109,10 +109,6 @@ import {
   type SyncInboxThreadInput,
   type UpsertCreatorOutreachInput,
 } from '../publishing-ecosystem';
-import {
-  getLatestStudioAutopilotBrief,
-  runDailyStudioAutopilotBrief,
-} from '../publishing-autopilot';
 import { getMobilePublishingBrief } from '../publishing-mobile-brief';
 
 function pickGameKey(queryOrBody: { game_key?: string; game?: string } | undefined): string {
@@ -1665,33 +1661,6 @@ export async function registerPublishingRoutes(app: FastifyInstance): Promise<vo
     const q = (request.query || {}) as { days?: string };
     try {
       return await getPublishingExposureFunnel(q.days ? Number(q.days) : 14);
-    } catch (error) {
-      return reply.code(400).send({
-        ok: false,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  });
-
-  // ── M4.1 + M4.2 每日 09:00 无人值守 AI 发行晨报 + 48h 进化 + oCPX Draft-Only ──
-  app.get('/api/publishing/autopilot/latest', async (_request, reply) => {
-    try {
-      return await getLatestStudioAutopilotBrief();
-    } catch (error) {
-      return reply.code(400).send({
-        ok: false,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  });
-
-  app.post('/api/publishing/autopilot/run', async (request, reply) => {
-    const body = (request.body || {}) as { send_webhook?: boolean };
-    try {
-      return await runDailyStudioAutopilotBrief({
-        trigger: 'manual',
-        sendWebhook: Boolean(body.send_webhook),
-      });
     } catch (error) {
       return reply.code(400).send({
         ok: false,
