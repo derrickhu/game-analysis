@@ -1227,7 +1227,14 @@ export function FeedbackPage() {
 
                         {/* 作者与老玩家/星级/设备标签行 */}
                         <div className="fb-item-author-row">
-                          <Avatar size={22} src={item.author_avatar || undefined}>
+                          <Avatar
+                            size={22}
+                            src={
+                              item.author_avatar ? (
+                                <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" />
+                              ) : undefined
+                            }
+                          >
                             {(item.author_name || '玩').slice(0, 1)}
                           </Avatar>
                           <span className="fb-item-author">{item.author_name || '匿名玩家'}</span>
@@ -1257,10 +1264,11 @@ export function FeedbackPage() {
                           <div style={{ marginBottom: 10 }}>
                             <Image.PreviewGroup>
                               <Space size={8} wrap>
-                                {item.media_urls.slice(0, 4).map((u, idx) => (
+                                {item.media_urls.slice(0, 9).map((u, idx) => (
                                   <Image
                                     key={`${item.id}-img-${idx}`}
                                     src={u}
+                                    referrerPolicy="no-referrer"
                                     width={76}
                                     height={76}
                                     style={{ objectFit: 'cover', borderRadius: 8, border: '1px solid var(--ga-border)' }}
