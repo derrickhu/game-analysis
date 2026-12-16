@@ -36,6 +36,7 @@ import {
   retryFailedUaPostbacks,
   runUaAutopilotScan,
   syncAllConnectedUaAccounts,
+  syncOceanEngineLiveMetrics,
   syncTencentAdsRawToUaMetrics,
 } from './ua-ad-center';
 
@@ -469,16 +470,19 @@ export function startScheduler(): void {
     runLoggedTask('scheduler/taptap-feedback-startup', () => runTapTapFeedbackSync('startup'));
   }, 40_000);
 
-  // 14) AI 投放中心每日 09:25 闭环同步（紧随 09:10 腾讯日报拉数：同步原始消耗 → 真实归因次留/收入回填 → 48h 盯盘哨兵）
+  // 14) AI 投放中心每日 09:25 闭环同步（紧随 09:10 腾讯日报拉数：同步腾讯+巨量消耗 → 真实归因次留/收入回填 → 48h 盯盘哨兵）
   const uaDailyCron = process.env.UA_AUTOPILOT_DAILY_CRON || '25 9 * * *';
   cron.schedule(uaDailyCron, () => {
     runLoggedTask('scheduler/ua-daily-sync', async () => {
-      const tencentSync = await syncTencentAdsRawToUaMetrics(14);
+      const [tencentSync, oceanSync] = await Promise.all([
+        syncTencentAdsRawToUaMetrics(14),
+        syncOceanEngineLiveMetrics(14),
+      ]);
       const attrEnrich = await enrichUaMetricsWithAttribution(14);
       const scan = await runUaAutopilotScan();
       console.log(
-        `[scheduler] ua_daily_sync: tencent_rows=${tencentSync.synced_rows}, attr_enriched=${attrEnrich.updated_rows}, ` +
-          `autopilot(scanned=${scan.scanned_campaigns}, created=${scan.created_decisions})`,
+        `[scheduler] ua_daily_sync: tencent_rows=${tencentSync.synced_rows}, ocean_rows=${oceanSync.synced_rows}, ` +
+          `attr_enriched=${attrEnrich.updated_rows}, autopilot(scanned=${scan.scanned_campaigns}, created=${scan.created_decisions})`,
       );
     });
   }, { timezone: 'Asia/Shanghai' });

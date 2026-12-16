@@ -1,12 +1,12 @@
-import { Alert, Button, Card, Col, Empty, Popconfirm, Row, Space, Tag, Tooltip, Typography } from 'antd';
+import { Alert, Button, Card, Col, Empty, Row, Space, Tag, Tooltip, Typography } from 'antd';
 import {
-  CopyOutlined,
-  DeleteOutlined,
-  EditOutlined,
+  ArrowRightOutlined,
+  KeyOutlined,
   LinkOutlined,
-  PlusOutlined,
   ReloadOutlined,
+  SafetyCertificateOutlined,
 } from '@ant-design/icons';
+import { useNavigate } from 'react-router-dom';
 import {
   UA_PLATFORM_META,
   type UaAccountRecord,
@@ -38,24 +38,39 @@ export function UaAccountsTab({
   onSyncAccountLive,
   onStartOauth,
 }: Props) {
+  const navigate = useNavigate();
+  void onboardingSpecs;
+  void onCopyChecklist;
+  void onAddAccount;
+  void onEditAccount;
+  void onDeleteAccount;
+
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      <Alert
+        type="info"
+        showIcon
+        icon={<SafetyCertificateOutlined />}
+        message="投放账户、开放平台 App Secret、OAuth Token、5 平台官号与企业资质已全部收口至全站「账号与密钥中心」"
+        description="投放中心仅保留当前投放账户的余额与授权连通态速览（支持一键刷新余额 / 重走 OAuth），不再在投放台重复配置密钥。新增/编辑账户、托管 API 密钥、管理主体银行与社媒续期请统一前往顶栏「账号与密钥」操作。"
+        action={
+          <Button type="primary" icon={<KeyOutlined />} onClick={() => navigate('/accounts')}>
+            前往账号与密钥中心 <ArrowRightOutlined />
+          </Button>
+        }
+      />
+
       <Card
         size="small"
-        title="已配置投放账户与单账户累计日预算硬顶（AES-256-GCM 静态加密存储 · 每 6h 自动验活续期）"
+        title="投放账户实时连通态与余额速览（AES-256-GCM 加密 · 每 6h 自动验活续期）"
         extra={
-          <Space>
-            <Button size="small" icon={<CopyOutlined />} onClick={onCopyChecklist}>
-              复制所需账号清单
-            </Button>
-            <Button size="small" type="primary" icon={<PlusOutlined />} onClick={() => onAddAccount()}>
-              新增/绑定账户
-            </Button>
-          </Space>
+          <Button size="small" type="primary" ghost icon={<KeyOutlined />} onClick={() => navigate('/accounts')}>
+            去密钥中心新增 / 编辑账户
+          </Button>
         }
       >
         {accounts.length === 0 ? (
-          <Empty description="尚未绑定任何广告投放账户：拿到下表所需账号信息后点「新增/绑定账户」填入即可（未拿 API 前也可先建 CSV 过渡账户）" />
+          <Empty description="尚未绑定任何广告投放账户，请前往顶栏「账号与密钥」完成统一配置与 OAuth 授权" />
         ) : (
           <Row gutter={[12, 12]}>
             {accounts.map((acc) => {
@@ -92,7 +107,7 @@ export function UaAccountsTab({
                         </Space>
                         <Space size={4}>
                           {supportsOauth && (
-                            <Tooltip title="打开官方 OAuth2 授权页一键换取并加密保存 Token">
+                            <Tooltip title="快速发起官方 OAuth2 授权 / 续期">
                               <Button
                                 size="small"
                                 type="text"
@@ -101,7 +116,7 @@ export function UaAccountsTab({
                               />
                             </Tooltip>
                           )}
-                          <Tooltip title="调用平台接口实时校验 Token（过期自动续期）并同步现金/激励广告金余额">
+                          <Tooltip title="立即同步账户现金/赠款/激励金余额并校验 Token">
                             <Button
                               size="small"
                               type="text"
@@ -109,10 +124,6 @@ export function UaAccountsTab({
                               onClick={() => onSyncAccountLive(acc)}
                             />
                           </Tooltip>
-                          <Button size="small" type="text" icon={<EditOutlined />} onClick={() => onEditAccount(acc)} />
-                          <Popconfirm title="删除该投放账户？" onConfirm={() => onDeleteAccount(acc.id)}>
-                            <Button size="small" type="text" danger icon={<DeleteOutlined />} />
-                          </Popconfirm>
                         </Space>
                       </Row>
                       <Text type="secondary" style={{ fontSize: 12 }}>
@@ -130,64 +141,6 @@ export function UaAccountsTab({
             })}
           </Row>
         )}
-      </Card>
-
-      <Card
-        size="small"
-        title="📋 接入全平台所需广告账号与权限清单（发给账号管理员按项准备）"
-        extra={
-          <Button size="small" icon={<CopyOutlined />} onClick={onCopyChecklist}>
-            一键复制纯文本清单
-          </Button>
-        }
-      >
-        <Row gutter={[12, 12]}>
-          {onboardingSpecs.map((spec) => (
-            <Col xs={24} md={12} key={spec.platform}>
-              <Card
-                size="small"
-                title={
-                  <Space>
-                    <Tag color={spec.priority === 'P0' ? 'error' : spec.priority === 'P1' ? 'gold' : 'default'}>
-                      {spec.priority}
-                    </Tag>
-                    <Text strong style={{ fontSize: 13 }}>
-                      {spec.title}
-                    </Text>
-                  </Space>
-                }
-                extra={
-                  <Space size={4}>
-                    {(spec.platform === 'tencent_ads' || spec.platform === 'ocean_engine') && (
-                      <Button size="small" type="link" onClick={() => onStartOauth(spec.platform)}>
-                        OAuth授权
-                      </Button>
-                    )}
-                    <Button size="small" type="link" onClick={() => onAddAccount(spec.platform)}>
-                      立即填入
-                    </Button>
-                  </Space>
-                }
-              >
-                <Space direction="vertical" size={6} style={{ width: '100%' }}>
-                  <Text type="secondary" style={{ fontSize: 11 }}>
-                    官方入口：{spec.portalUrl}
-                  </Text>
-                  {spec.fields.map((f) => (
-                    <div key={f.key} style={{ fontSize: 12 }}>
-                      <Text strong>{f.label}</Text>{' '}
-                      <Tag color={f.requiredForApi ? 'red' : 'blue'} style={{ fontSize: 10, margin: 0 }}>
-                        {f.requiredForApi ? 'API 直连必填' : '推荐/回传用'}
-                      </Tag>
-                      <div style={{ color: '#94a3b8', fontSize: 11 }}>{f.whereToFind}</div>
-                    </div>
-                  ))}
-                  <Alert type="info" showIcon message={spec.readyWithoutApiNote} style={{ marginTop: 4 }} />
-                </Space>
-              </Card>
-            </Col>
-          ))}
-        </Row>
       </Card>
     </Space>
   );

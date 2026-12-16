@@ -5,12 +5,14 @@ import zhCN from 'antd/locale/zh_CN';
 import 'antd/dist/reset.css';
 import { Navigate, RouterProvider, createBrowserRouter, useLocation } from 'react-router-dom';
 
+import { AccountsLayout } from './layouts/AccountsLayout';
 import { BusinessLayout } from './layouts/BusinessLayout';
 import { FeedbackLayout } from './layouts/FeedbackLayout';
 import { HomeLayout } from './layouts/HomeLayout';
 import { ManageLayout } from './layouts/ManageLayout';
 import { OpsLayout } from './layouts/OpsLayout';
 import { PublishingLayout } from './layouts/PublishingLayout';
+import { AccountsVaultPage } from './pages/AccountsVaultPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { FeedbackPage } from './pages/FeedbackPage';
 import { HomePage } from './pages/HomePage';
@@ -38,6 +40,7 @@ function KeepSearchRedirect({ to }: { to: string }) {
  *   /business/dashboard?game=&platform=&window=  业务核心大盘（唯一页：发行 + 运营核心指标）
  *   /business/*                               旧子页签全部平滑重定向至核心大盘，后端明细 API 全部保留供 AI 直接分析
  *   /manage                                   游戏管理（发版流水线、GM 与体验成员）
+ *   /accounts                                 账号与密钥中心（全站广告账户、API 密钥保险库、企业主体与社媒登录态）
  *   /ops                                      系统运维（数据质量雷达与采集调度）
  */
 const router = createBrowserRouter([
@@ -69,6 +72,11 @@ const router = createBrowserRouter([
     path: '/manage',
     element: <ManageLayout />,
     children: [{ index: true, element: <ManagePage /> }],
+  },
+  {
+    path: '/accounts',
+    element: <AccountsLayout />,
+    children: [{ index: true, element: <AccountsVaultPage /> }],
   },
   {
     path: '/ops',

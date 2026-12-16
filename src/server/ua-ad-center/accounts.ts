@@ -12,6 +12,7 @@ import type {
 import { getMysqlPool, isMysqlMode } from '../db';
 import { getExternalApiToken, upsertExternalApiToken } from '../external-token-store';
 import {
+  discoverOceanEngineChildAdvertisers,
   exchangeUaOauthCode,
   hasLiveApiCredentials,
   probeAdAccountLiveBalance,
@@ -429,12 +430,31 @@ export async function completeUaOauthCallback(params: {
     return { ok: false, message: exchanged.message };
   }
 
-  const advId = exchanged.advertiser_ids?.[0] || (existingRow ? cleanStr(existingRow.advertiser_id, 64) : '');
+  // 巨量引擎工作台 OAuth 回调：优先保留已有精确广告主 ID，或通过 OpenAPI 自动发现组织下真实 AD 广告主，避免被工作台组织 ID 覆盖
+  let advId = existingRow ? cleanStr(existingRow.advertiser_id, 64) : '';
+  let orgId = cleanStr(existingCreds.organization_id, 64);
+  if (platform === 'ocean_engine') {
+    const discovered = await discoverOceanEngineChildAdvertisers({
+      accessToken: exchanged.access_token,
+      appId: clientId,
+      appSecret: clientSecret,
+      organizationId: orgId || exchanged.advertiser_ids?.[0],
+    });
+    if (discovered.organization_ids[0]) {
+      orgId = discovered.organization_ids[0];
+    }
+    if (!advId || (orgId && advId === orgId)) {
+      advId = discovered.advertisers[0]?.advertiser_id || exchanged.advertiser_ids?.[0] || advId;
+    }
+  } else {
+    advId = exchanged.advertiser_ids?.[0] || advId;
+  }
+
   const nextCreds: UaCredentialsPayload = {
     ...existingCreds,
     ...(platform === 'tencent_ads'
       ? { client_id: clientId, client_secret: clientSecret }
-      : { app_id: clientId, app_secret: clientSecret }),
+      : { app_id: clientId, app_secret: clientSecret, ...(orgId ? { organization_id: orgId } : {}) }),
     access_token: exchanged.access_token,
     refresh_token: exchanged.refresh_token || existingCreds.refresh_token,
     token_expires_at: exchanged.expires_at,

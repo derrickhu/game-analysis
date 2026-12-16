@@ -16,6 +16,7 @@ export interface UaCredentialsPayload {
   refresh_token?: string;
   user_action_set_id?: string;
   asset_id?: string;
+  organization_id?: string;
   token_expires_at?: number;
 }
 

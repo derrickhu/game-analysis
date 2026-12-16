@@ -19,6 +19,8 @@ import { getMysqlPool, isMysqlMode } from '../db';
 import { insertChannelCosts } from '../publishing-db';
 import { toShanghaiDateKey } from '../time';
 import { ensureUaAdCenterTables } from './accounts';
+import { fetchOceanEngineDailyAdvertiserReport, refreshPlatformAccessToken } from './adapters';
+import { decryptCredentialsPayload, encryptCredentialsPayload } from './crypto';
 import { addDays, cleanNum, cleanStr, cleanUaPlatform, recordUaAuditLog, round2, round4 } from './schema';
 
 /**
@@ -245,6 +247,136 @@ export async function syncTencentAdsRawToUaMetrics(days = 14): Promise<{
   }
 
   return { synced_rows: synced, total_spend_cny: round2(totalSpend) };
+}
+
+/**
+ * 自动通过巨量引擎 OpenAPI 拉取所有已连接巨量广告主近 N 天分日消耗报表并落库 `ua_ad_daily_metrics`。
+ * 遇 Token 过期自动尝试 `refresh_token` 续期并写回加密凭证。
+ */
+export async function syncOceanEngineLiveMetrics(days = 14): Promise<{
+  accounts_scanned: number;
+  synced_rows: number;
+  total_spend_cny: number;
+  errors: string[];
+}> {
+  if (!isMysqlMode()) return { accounts_scanned: 0, synced_rows: 0, total_spend_cny: 0, errors: [] };
+  await ensureUaAdCenterTables();
+  const pool = await getMysqlPool();
+  const windowDays = Math.max(1, Math.min(90, Math.trunc(days) || 14));
+  const endDate = toShanghaiDateKey(Date.now());
+  const startDate = addDays(endDate, -(windowDays - 1));
+  const now = Date.now();
+
+  const [accRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM ua_ad_accounts WHERE platform = 'ocean_engine' AND advertiser_id <> ''`,
+  );
+  const [campRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT id, game_key, account_id, campaign_name FROM ua_campaigns WHERE platform = 'ocean_engine'`,
+  );
+  const campByAcc = new Map<number, { id: number; game_key: string; campaign_name: string }>();
+  for (const c of campRows) {
+    const aid = Number(c.account_id || 0);
+    if (aid > 0 && !campByAcc.has(aid)) {
+      campByAcc.set(aid, {
+        id: Number(c.id),
+        game_key: resolveCanonicalGameKey(cleanStr(c.game_key, 32)),
+        campaign_name: cleanStr(c.campaign_name, 128),
+      });
+    }
+  }
+
+  let syncedRows = 0;
+  let totalSpend = 0;
+  const errors: string[] = [];
+
+  for (const row of accRows) {
+    const accId = Number(row.id);
+    const advId = cleanStr(row.advertiser_id, 64);
+    const creds = decryptCredentialsPayload(row.credentials_json);
+    let accessToken = String(creds.access_token || '').trim();
+    if (!accessToken) continue;
+
+    let report = await fetchOceanEngineDailyAdvertiserReport({
+      accessToken,
+      advertiserId: advId,
+      startDate,
+      endDate,
+    });
+    if (!report.ok && report.token_expired && creds.refresh_token) {
+      const refreshed = await refreshPlatformAccessToken({ platform: 'ocean_engine', credentials: creds });
+      if (refreshed.ok && refreshed.access_token) {
+        accessToken = refreshed.access_token;
+        const nextCreds = {
+          ...creds,
+          access_token: refreshed.access_token,
+          refresh_token: refreshed.refresh_token || creds.refresh_token,
+          token_expires_at: refreshed.expires_at,
+        };
+        await pool.query(
+          `UPDATE ua_ad_accounts SET credentials_json = ?, status = 'connected', updated_at = ? WHERE id = ?`,
+          [encryptCredentialsPayload(nextCreds), now, accId],
+        );
+        report = await fetchOceanEngineDailyAdvertiserReport({
+          accessToken,
+          advertiserId: advId,
+          startDate,
+          endDate,
+        });
+      }
+    }
+    if (!report.ok) {
+      errors.push(`AD-${advId}: ${report.message}`);
+      continue;
+    }
+
+    const linkedCamp = campByAcc.get(accId);
+    const gameKey = linkedCamp?.game_key || 'petTower';
+    const campName = linkedCamp?.campaign_name || `巨量引擎 AD-${advId}`;
+    for (const r of report.rows) {
+      totalSpend += r.spend_cny;
+      await pool.query(
+        `INSERT INTO ua_ad_daily_metrics (
+           metric_date, platform, account_id, campaign_id, campaign_name, game_key, creative_id,
+           spend_cny, cash_spend_cny, incentive_spend_cny, impressions, clicks,
+           platform_conversions, attributed_new_users, d1_retained_users, d1_revenue_cny, d7_revenue_cny,
+           source, updated_at
+         ) VALUES (?, 'ocean_engine', ?, ?, ?, ?, '', ?, ?, 0, ?, ?, ?, ?, 0, 0, 0, 'api_sync', ?)
+         ON DUPLICATE KEY UPDATE
+           account_id = COALESCE(VALUES(account_id), account_id),
+           campaign_id = COALESCE(VALUES(campaign_id), campaign_id),
+           spend_cny = VALUES(spend_cny),
+           cash_spend_cny = VALUES(cash_spend_cny),
+           impressions = VALUES(impressions),
+           clicks = VALUES(clicks),
+           platform_conversions = VALUES(platform_conversions),
+           attributed_new_users = GREATEST(attributed_new_users, VALUES(platform_conversions)),
+           source = 'api_sync',
+           updated_at = VALUES(updated_at)`,
+        [
+          r.metric_date,
+          accId,
+          linkedCamp?.id || null,
+          campName,
+          gameKey,
+          r.spend_cny,
+          r.spend_cny,
+          r.impressions,
+          r.clicks,
+          r.conversions,
+          r.conversions,
+          now,
+        ],
+      );
+      syncedRows += 1;
+    }
+  }
+
+  return {
+    accounts_scanned: accRows.length,
+    synced_rows: syncedRows,
+    total_spend_cny: round2(totalSpend),
+    errors,
+  };
 }
 
 /**

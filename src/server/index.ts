@@ -27,6 +27,7 @@ import { registerGameReleaseRoutes } from './routes/game-release';
 import { registerAiSemanticRoutes } from './routes/ai-semantic';
 import { registerPublishingRoutes } from './routes/publishing';
 import { registerUaAdCenterRoutes } from './routes/ua-ad-center';
+import { registerAccountsVaultRoutes } from './routes/accounts-vault';
 import { registerPlayerFeedbackRoutes } from './routes/player-feedback';
 import { ensureAnalyticsSchema } from './analytics-db';
 import { ensureLtvTables } from './ltv-db';
@@ -36,6 +37,7 @@ import { ensureFactTables } from './fact-tables';
 import { ensureGovernanceTables } from './data-governance';
 import { ensurePublishingTables } from './publishing-db';
 import { ensureUaAdCenterTables } from './ua-ad-center-db';
+import { ensureAccountsVaultTables } from './accounts-vault';
 import { ensureWxChannelsTables } from './wx-channels-db';
 import { ensureWxMpMemberTables } from './wx-mp-members';
 import { ensureWxCpsTables } from './wx-cps-db';
@@ -202,6 +204,7 @@ async function start(): Promise<void> {
   await registerAiSemanticRoutes(app);
   await registerPublishingRoutes(app);
   await registerUaAdCenterRoutes(app);
+  await registerAccountsVaultRoutes(app);
   await registerPlayerFeedbackRoutes(app);
 
   const distDir = path.join(config.rootDir, 'dist');
@@ -231,6 +234,7 @@ async function start(): Promise<void> {
     await ensureGovernanceTables();
     await ensurePublishingTables();
     await ensureUaAdCenterTables();
+    await ensureAccountsVaultTables();
     await ensureWxChannelsTables();
     await ensureWxMpMemberTables();
     await ensureWxCpsTables();

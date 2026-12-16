@@ -25,6 +25,7 @@ import {
   retryFailedUaPostbacks,
   reviewUaDecision,
   runUaAutopilotScan,
+  syncOceanEngineLiveMetrics,
   syncTencentAdsRawToUaMetrics,
   syncUaAccountLive,
   transitionUaCampaign,
@@ -360,18 +361,20 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
     }
   });
 
-  // 11) 一键打通实时数据：同步腾讯广告原始日报 + 真实归因次留/D1·D7 收入回填
+  // 11) 一键打通实时数据：同步腾讯广告原始日报 + 巨量引擎 OpenAPI 日报 + 真实归因次留/D1·D7 收入回填
   app.post('/api/ua/metrics/sync-live', async (request, reply) => {
     try {
       const body = (request.body || {}) as { days?: number };
       const days = body.days ? Number(body.days) : 14;
-      const [tencentSync, attrEnrich] = await Promise.all([
+      const [tencentSync, oceanSync] = await Promise.all([
         syncTencentAdsRawToUaMetrics(days),
-        enrichUaMetricsWithAttribution(days),
+        syncOceanEngineLiveMetrics(days),
       ]);
+      const attrEnrich = await enrichUaMetricsWithAttribution(days);
       return {
         ok: true,
         tencent_sync: tencentSync,
+        ocean_sync: oceanSync,
         attribution_enrich: attrEnrich,
       };
     } catch (error) {

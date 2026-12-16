@@ -1,13 +1,14 @@
 import { Badge, Button, Card, Col, Row, Segmented, Select, Space, Statistic, Tag, Typography } from 'antd';
 import {
-  ApiOutlined,
   CloudUploadOutlined,
+  KeyOutlined,
   PlusOutlined,
   ReloadOutlined,
   RobotOutlined,
   SafetyCertificateOutlined,
   SyncOutlined,
 } from '@ant-design/icons';
+import { useNavigate } from 'react-router-dom';
 import { ALL_GAMES } from '../../../shared/games';
 import type { UaCenterOverviewResponse } from '../../../shared/ua-ad-center';
 import { fmtCny, fmtPct, type UaCenterTabKey } from './format';
@@ -49,7 +50,9 @@ export function UaOverviewHeader({
   onOpenAccountModal,
   onReload,
 }: Props) {
+  const navigate = useNavigate();
   const sum = overview?.summary;
+  void onOpenAccountModal;
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
@@ -76,7 +79,7 @@ export function UaOverviewHeader({
                 </Tag>
               </Space>
               <Text type="secondary" style={{ fontSize: 12 }}>
-                已打通腾讯日报消耗同步 + 真实归因次留/收入回填 + oCPX 自动队列消费 + 每日 09:25 无人值守 48h 盯盘审批（单次扩量 ≤ +30% / 账户累计日预算硬顶强锁）。
+                已打通巨量引擎 / 腾讯广告日报消耗同步 + 真实归因次留/收入回填 + oCPX 自动队列消费 + 每日 09:25 无人值守 48h 盯盘审批（单次扩量 ≤ +30% / 账户累计日预算硬顶强锁）。
               </Text>
             </Space>
           </Col>
@@ -94,8 +97,8 @@ export function UaOverviewHeader({
               <Button icon={<CloudUploadOutlined />} onClick={onOpenCsvModal}>
                 导入 CSV
               </Button>
-              <Button icon={<ApiOutlined />} onClick={onOpenAccountModal}>
-                绑定账户
+              <Button icon={<KeyOutlined />} onClick={() => navigate('/accounts')}>
+                账号与密钥中心
               </Button>
               <Button icon={<ReloadOutlined />} loading={loading} onClick={onReload} />
             </Space>
@@ -192,7 +195,7 @@ export function UaOverviewHeader({
                   value: 'ocpx',
                 },
                 {
-                  label: `🔑 投放账户与清单 (${overview?.accounts?.length ?? 0})`,
+                  label: `🔑 投放账户概览 (${overview?.accounts?.length ?? 0})`,
                   value: 'accounts',
                 },
                 {

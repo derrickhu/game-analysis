@@ -94,6 +94,7 @@ export function buildUaOauthAuthorizeUrl(params: {
     u.searchParams.set('app_id', clientId);
     u.searchParams.set('redirect_uri', redirectUri);
     u.searchParams.set('state', state);
+    u.searchParams.set('material_auth', '1');
     return { ok: true, authorize_url: u.toString(), platform: 'ocean_engine' };
   }
   return { ok: false, error: `平台 ${params.platform} 当前无需独立 OAuth2 跳转` };
@@ -545,6 +546,270 @@ async function probeBalanceOnce(
     incentive_credit_cny: null,
     message: '已确认本地台账在线',
   };
+}
+
+/**
+ * 巨量引擎工作台组织自动发现子广告主列表：
+ * 解决 OAuth 授权工作台时返回的 advertiser_ids 为组织 ID 而非真实 AD 广告主 ID 的经典坑点。
+ */
+export async function discoverOceanEngineChildAdvertisers(params: {
+  accessToken: string;
+  appId: string;
+  appSecret: string;
+  organizationId?: string;
+}): Promise<{
+  organization_ids: string[];
+  advertisers: Array<{ advertiser_id: string; advertiser_name: string; account_role: string }>;
+}> {
+  const organizationIds = new Set<string>();
+  const advertisers: Array<{ advertiser_id: string; advertiser_name: string; account_role: string }> = [];
+  const seenAdv = new Set<string>();
+  if (params.organizationId) organizationIds.add(params.organizationId);
+
+  try {
+    const u = new URL('https://ad.oceanengine.com/open_api/oauth2/advertiser/get/');
+    u.searchParams.set('app_id', params.appId);
+    u.searchParams.set('secret', params.appSecret);
+    u.searchParams.set('access_token', params.accessToken);
+    const res = await fetch(u, { signal: AbortSignal.timeout(10_000) });
+    const json = (await res.json()) as {
+      code?: number;
+      data?: {
+        list?: Array<{
+          advertiser_id?: number | string;
+          advertiser_name?: string;
+          account_role?: string;
+        }>;
+      };
+    };
+    if (json.code === 0 && Array.isArray(json.data?.list)) {
+      for (const item of json.data.list) {
+        const id = String(item.advertiser_id || '').trim();
+        const role = String(item.account_role || '').trim();
+        if (!id) continue;
+        if (/CUSTOMER_ADMIN|AGENT|PLATFORM_ROLE|EBP|ORGANIZATION/i.test(role)) {
+          organizationIds.add(id);
+        } else if (!seenAdv.has(id)) {
+          seenAdv.add(id);
+          advertisers.push({
+            advertiser_id: id,
+            advertiser_name: String(item.advertiser_name || `AD-${id}`),
+            account_role: role || 'ADVERTISER',
+          });
+        }
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
+  // 对工作台组织 ID 拉取名下投放子广告主列表
+  for (const ccId of Array.from(organizationIds).slice(0, 3)) {
+    try {
+      const u = new URL('https://ad.oceanengine.com/open_api/2/customer_center/advertiser/list/');
+      u.searchParams.set('cc_account_id', ccId);
+      u.searchParams.set('page', '1');
+      u.searchParams.set('page_size', '50');
+      const res = await fetch(u, {
+        headers: { 'Access-Token': params.accessToken },
+        signal: AbortSignal.timeout(10_000),
+      });
+      const json = (await res.json()) as {
+        code?: number;
+        data?: { list?: Array<{ advertiser_id?: number | string; advertiser_name?: string; account_role?: string }> };
+      };
+      if (json.code === 0 && Array.isArray(json.data?.list)) {
+        for (const item of json.data.list) {
+          const id = String(item.advertiser_id || '').trim();
+          if (!id || seenAdv.has(id)) continue;
+          seenAdv.add(id);
+          advertisers.push({
+            advertiser_id: id,
+            advertiser_name: String(item.advertiser_name || `AD-${id}`),
+            account_role: String(item.account_role || 'ADVERTISER'),
+          });
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  return {
+    organization_ids: Array.from(organizationIds),
+    advertisers,
+  };
+}
+
+/**
+ * 拉取巨量引擎广告主分日消耗/曝光/点击/转化报表：
+ * 优先调用巨量广告升级版 OpenAPI v3.0 自定义报表（`GET /open_api/v3.0/report/custom/get/`），
+ * 自动兼容 `YYYY-MM-DD HH:mm:ss` / `YYYY-MM-DD` 时间格式与 `rows`/`list` 返回结构，
+ * 若遇历史老账户仅开通 v2 报表权限则自动降级 `/open_api/2/report/advertiser/get/`。
+ */
+export async function fetchOceanEngineDailyAdvertiserReport(params: {
+  accessToken: string;
+  advertiserId: string;
+  startDate: string;
+  endDate: string;
+}): Promise<{
+  ok: boolean;
+  rows: Array<{
+    metric_date: string;
+    spend_cny: number;
+    impressions: number;
+    clicks: number;
+    conversions: number;
+  }>;
+  token_expired?: boolean;
+  message: string;
+}> {
+  const callV3 = async (useDatetimeSuffix: boolean) => {
+    const u = new URL('https://api.oceanengine.com/open_api/v3.0/report/custom/get/');
+    u.searchParams.set('advertiser_id', params.advertiserId);
+    u.searchParams.set('data_topic', 'BASIC_DATA');
+    u.searchParams.set('dimensions', JSON.stringify(['stat_time_day']));
+    u.searchParams.set('metrics', JSON.stringify(['stat_cost', 'show_cnt', 'click_cnt', 'convert_cnt']));
+    u.searchParams.set('filters', '[]');
+    u.searchParams.set(
+      'start_time',
+      useDatetimeSuffix ? `${params.startDate} 00:00:00` : params.startDate,
+    );
+    u.searchParams.set(
+      'end_time',
+      useDatetimeSuffix ? `${params.endDate} 23:59:59` : params.endDate,
+    );
+    u.searchParams.set('order_by', JSON.stringify([{ field: 'stat_cost', type: 'DESC' }]));
+    u.searchParams.set('page', '1');
+    u.searchParams.set('page_size', '100');
+    const res = await fetch(u, {
+      headers: { 'Access-Token': params.accessToken },
+      signal: AbortSignal.timeout(12_000),
+    });
+    return (await res.json()) as {
+      code?: number;
+      message?: string;
+      data?: {
+        rows?: Array<{
+          dimensions?: Record<string, unknown>;
+          metrics?: Record<string, unknown>;
+        }>;
+        list?: Array<{
+          dimensions?: Record<string, unknown>;
+          metrics?: Record<string, unknown>;
+          stat_time_day?: string;
+          stat_datetime?: string;
+          stat_cost?: number | string;
+          show_cnt?: number | string;
+          click_cnt?: number | string;
+          convert_cnt?: number | string;
+        }>;
+      };
+    };
+  };
+
+  try {
+    let v3 = await callV3(false);
+    if (v3.code !== 0 && /time|format|date|40002/i.test(`${v3.message || ''} ${v3.code ?? ''}`)) {
+      v3 = await callV3(true);
+    }
+
+    if (v3.code === 0) {
+      const rawItems = v3.data?.rows || v3.data?.list || [];
+      const rows = rawItems
+        .map((item) => {
+          const dims = item.dimensions || {};
+          const mets = item.metrics || {};
+          const rawDate = String(
+            dims.stat_time_day ||
+              (item as { stat_time_day?: string }).stat_time_day ||
+              (item as { stat_datetime?: string }).stat_datetime ||
+              '',
+          ).trim();
+          // 兼容 "2026-12-16"、"2026-12-16 00:00:00" 与 "20261216"
+          const normalized = /^\d{8}$/.test(rawDate)
+            ? `${rawDate.slice(0, 4)}-${rawDate.slice(4, 6)}-${rawDate.slice(6, 8)}`
+            : rawDate.slice(0, 10);
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(normalized)) return null;
+          const cost = Number(mets.stat_cost ?? (item as { stat_cost?: number | string }).stat_cost ?? 0);
+          const show = Number(mets.show_cnt ?? (item as { show_cnt?: number | string }).show_cnt ?? 0);
+          const click = Number(mets.click_cnt ?? (item as { click_cnt?: number | string }).click_cnt ?? 0);
+          const convert = Number(
+            mets.convert_cnt ?? (item as { convert_cnt?: number | string }).convert_cnt ?? 0,
+          );
+          return {
+            metric_date: normalized,
+            spend_cny: Math.round((Number.isFinite(cost) ? cost : 0) * 100) / 100,
+            impressions: Math.max(0, Math.round(Number.isFinite(show) ? show : 0)),
+            clicks: Math.max(0, Math.round(Number.isFinite(click) ? click : 0)),
+            conversions: Math.max(0, Math.round(Number.isFinite(convert) ? convert : 0)),
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x));
+      return { ok: true, rows, message: `成功拉取 ${rows.length} 天巨量 v3.0 分日消耗数据` };
+    }
+
+    const v3Msg = v3.message || `code=${v3.code}`;
+    if (/token|auth|expire|40105|40102/i.test(`${v3Msg} ${v3.code ?? ''}`)) {
+      return { ok: false, rows: [], token_expired: true, message: `巨量 v3.0 日报接口鉴权失效：${v3Msg}` };
+    }
+
+    // 仅当 v3.0 返回权限/白名单差异时降级尝试历史 v2 报表接口
+    const u2 = new URL('https://ad.oceanengine.com/open_api/2/report/advertiser/get/');
+    u2.searchParams.set('advertiser_id', params.advertiserId);
+    u2.searchParams.set('start_date', params.startDate);
+    u2.searchParams.set('end_date', params.endDate);
+    u2.searchParams.set('time_granularity', 'STAT_TIME_GRANULARITY_DAILY');
+    u2.searchParams.set('page', '1');
+    u2.searchParams.set('page_size', '100');
+    const res2 = await fetch(u2, {
+      headers: { 'Access-Token': params.accessToken },
+      signal: AbortSignal.timeout(12_000),
+    });
+    const json2 = (await res2.json()) as {
+      code?: number;
+      message?: string;
+      data?: {
+        list?: Array<{
+          stat_datetime?: string;
+          cost?: number;
+          show?: number;
+          click?: number;
+          convert?: number;
+        }>;
+      };
+    };
+    if (json2.code !== 0) {
+      const msg2 = json2.message || `code=${json2.code}`;
+      const expired = /token|auth|expire|40105|40102/i.test(`${msg2} ${json2.code}`);
+      return {
+        ok: false,
+        rows: [],
+        token_expired: expired,
+        message: `巨量日报接口异常（v3: ${v3Msg}；v2: ${msg2}）`,
+      };
+    }
+    const rows = (json2.data?.list || [])
+      .map((item) => {
+        const dt = String(item.stat_datetime || '').slice(0, 10);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dt)) return null;
+        return {
+          metric_date: dt,
+          spend_cny: Math.round(Number(item.cost || 0) * 100) / 100,
+          impressions: Math.max(0, Math.round(Number(item.show || 0))),
+          clicks: Math.max(0, Math.round(Number(item.click || 0))),
+          conversions: Math.max(0, Math.round(Number(item.convert || 0))),
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+    return { ok: true, rows, message: `成功拉取 ${rows.length} 天巨量 v2 分日消耗数据` };
+  } catch (err) {
+    return {
+      ok: false,
+      rows: [],
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 /**
