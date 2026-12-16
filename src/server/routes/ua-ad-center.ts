@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import type {
   UaAccountAuthMode,
@@ -9,20 +10,62 @@ import type {
   UaPostbackEventType,
 } from '../../shared/ua-ad-center';
 import {
+  buildUaOauthAuthorizeUrl,
   cleanUaPlatform,
+  completeUaOauthCallback,
   createUaCampaignDraft,
   deleteUaAccount,
+  drainAttributionPostbackQueueToUa,
+  enrichUaMetricsWithAttribution,
   generateAiCampaignDraft,
   getUaCenterOverview,
   importUaCsvMetrics,
+  listUaAuditLogs,
   recordAndDispatchPostback,
+  retryFailedUaPostbacks,
   reviewUaDecision,
   runUaAutopilotScan,
+  syncTencentAdsRawToUaMetrics,
   syncUaAccountLive,
   transitionUaCampaign,
   upsertUaAccount,
-} from '../ua-ad-center-db';
-import type { UaCredentialsPayload } from '../ua-channel-adapters';
+  type UaCredentialsPayload,
+} from '../ua-ad-center';
+
+function signOauthState(payload: { platform: UaPlatform; accountId?: number | null; ts: number }): string {
+  const secret =
+    process.env.UA_CREDENTIALS_SECRET ||
+    process.env.GA_BASIC_AUTH_PASSWORD ||
+    process.env.GA_ACCESS_PASSWORD ||
+    'gameos-ua-oauth-state-v1';
+  const raw = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', secret).update(raw).digest('base64url').slice(0, 24);
+  return `${raw}.${sig}`;
+}
+
+function verifyOauthState(state: string): { platform: UaPlatform; accountId?: number | null; ts: number } | null {
+  const [raw, sig] = String(state || '').split('.');
+  if (!raw || !sig) return null;
+  const secret =
+    process.env.UA_CREDENTIALS_SECRET ||
+    process.env.GA_BASIC_AUTH_PASSWORD ||
+    process.env.GA_ACCESS_PASSWORD ||
+    'gameos-ua-oauth-state-v1';
+  const expected = crypto.createHmac('sha256', secret).update(raw).digest('base64url').slice(0, 24);
+  if (sig !== expected) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as {
+      platform: UaPlatform;
+      accountId?: number | null;
+      ts: number;
+    };
+    // 30 分钟有效期防重放
+    if (!parsed.ts || Math.abs(Date.now() - parsed.ts) > 30 * 60_000) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * GameOS 原生 AI 投放中心（AI UA Hub）REST API 路由（/api/ua/*）。
@@ -315,5 +358,109 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
         error: error instanceof Error ? error.message : String(error),
       });
     }
+  });
+
+  // 11) 一键打通实时数据：同步腾讯广告原始日报 + 真实归因次留/D1·D7 收入回填
+  app.post('/api/ua/metrics/sync-live', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as { days?: number };
+      const days = body.days ? Number(body.days) : 14;
+      const [tencentSync, attrEnrich] = await Promise.all([
+        syncTencentAdsRawToUaMetrics(days),
+        enrichUaMetricsWithAttribution(days),
+      ]);
+      return {
+        ok: true,
+        tencent_sync: tencentSync,
+        attribution_enrich: attrEnrich,
+      };
+    } catch (error) {
+      return reply.code(500).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // 12) 消费真实归因 postback_queue 并执行失败回传指数退避重试
+  app.post('/api/ua/postbacks/drain-queue', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as { limit?: number };
+      const [drained, retried] = await Promise.all([
+        drainAttributionPostbackQueueToUa(body.limit || 50),
+        retryFailedUaPostbacks(30),
+      ]);
+      return { ok: true, drained, retried };
+    } catch (error) {
+      return reply.code(500).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // 13) 财务与审批审计流水查询
+  app.get('/api/ua/audit-logs', async (request, reply) => {
+    try {
+      const q = (request.query || {}) as { limit?: string };
+      const logs = await listUaAuditLogs(q.limit ? Number(q.limit) : 40);
+      return { ok: true, logs };
+    } catch (error) {
+      return reply.code(500).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // 14) 腾讯广告 / 巨量引擎 OAuth2 一键授权链接与回调换 Token
+  app.get('/api/ua/oauth/:platform/url', async (request, reply) => {
+    const { platform: rawPlat } = request.params as { platform: string };
+    const q = (request.query || {}) as { account_id?: string };
+    const platform = cleanUaPlatform(rawPlat);
+    const publicBase = String(process.env.GA_PUBLIC_BASE_URL || 'https://www.luckygua.cn/game-analysis').replace(/\/$/, '');
+    const redirectUri = `${publicBase}/api/ua/oauth/${platform}/callback`;
+    const clientId =
+      platform === 'tencent_ads'
+        ? String(process.env.TENCENT_ADS_CLIENT_ID || '').trim()
+        : String(process.env.OCEAN_ENGINE_APP_ID || '').trim();
+    const state = signOauthState({
+      platform,
+      accountId: q.account_id ? Number(q.account_id) : null,
+      ts: Date.now(),
+    });
+    const built = buildUaOauthAuthorizeUrl({ platform, clientId, redirectUri, state });
+    if (!built.ok) {
+      return reply.code(400).send({ ok: false, error: built.error, redirect_uri: redirectUri });
+    }
+    return { ok: true, authorize_url: built.authorize_url, redirect_uri: redirectUri };
+  });
+
+  app.get('/api/ua/oauth/:platform/callback', async (request, reply) => {
+    const { platform: rawPlat } = request.params as { platform: string };
+    const q = (request.query || {}) as { authorization_code?: string; auth_code?: string; code?: string; state?: string };
+    const platform = cleanUaPlatform(rawPlat);
+    const verified = verifyOauthState(q.state || '');
+    if (!verified || verified.platform !== platform) {
+      return reply.code(400).send({ ok: false, error: 'OAuth state 校验失败或已过期，请从 GameOS 重新发起授权' });
+    }
+    const authCode = String(q.authorization_code || q.auth_code || q.code || '').trim();
+    if (!authCode) {
+      return reply.code(400).send({ ok: false, error: '回调缺少授权码 authorization_code / auth_code' });
+    }
+    const publicBase = String(process.env.GA_PUBLIC_BASE_URL || 'https://www.luckygua.cn/game-analysis').replace(/\/$/, '');
+    const redirectUri = `${publicBase}/api/ua/oauth/${platform}/callback`;
+    const result = await completeUaOauthCallback({
+      platform,
+      authCode,
+      redirectUri,
+      accountId: verified.accountId || null,
+    });
+    if (!result.ok) {
+      return reply.code(400).send(result);
+    }
+    return reply.type('text/html; charset=utf-8').send(
+      `<!doctype html><meta charset="utf-8"><title>GameOS 投放授权成功</title><body style="font-family:system-ui;background:#0b1220;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0"><div style="background:#111c30;border:1px solid #1e3a5f;border-radius:14px;padding:28px 36px;max-width:460px;text-align:center"><h2 style="color:#34d399;margin-top:0">✅ 投放账户授权成功</h2><p>${result.message}</p><p style="font-size:13px;color:#94a3b8">凭证已采用 AES-256-GCM 加密写入 GameOS，可直接关闭本页并返回「🎯 AI 投放中心」刷新查看。</p></div></body>`,
+    );
   });
 }

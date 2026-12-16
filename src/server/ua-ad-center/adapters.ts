@@ -1,0 +1,723 @@
+/**
+ * 多渠道广告平台统一适配器层（腾讯广告 Marketing API v3.0 / 巨量引擎 OpenAPI / 微信 MP / 快手磁力）。
+ *
+ * 能力覆盖：
+ *  1) OAuth2 授权跳转链接生成 + 回调换取 Access/Refresh Token；
+ *  2) Token 自动续期（遇到过期自动触发 refresh_token 重试，并回写主库与 external_api_tokens）；
+ *  3) 账户余额实时验活（现金余额 + 微信 180 天激励广告金）；
+ *  4) oCPX 转化事件回传（腾讯 v3.0 user_actions/add & 巨量 analytics v2/conversion）；
+ *  5) 人工审批后远端计划启停/调预算下发（默认双锁安全护栏：必须已人工审批 + 显式开启 UA_ENABLE_REMOTE_API_WRITE=1）。
+ */
+import crypto from 'node:crypto';
+import type { UaPlatform, UaPostbackEventType } from '../../shared/ua-ad-center';
+import {
+  hasLiveApiCredentials,
+  maskCredentialsForClient,
+  maskSecretValue,
+  type UaCredentialsPayload,
+} from './crypto';
+
+export {
+  hasLiveApiCredentials,
+  maskCredentialsForClient,
+  maskSecretValue,
+  type UaCredentialsPayload,
+};
+
+export interface OcpxPostbackDispatchInput {
+  platform: UaPlatform;
+  advertiser_id: string;
+  game_key: string;
+  openid: string;
+  click_id: string;
+  gdt_vid: string;
+  event_type: UaPostbackEventType;
+  event_value_cny: number;
+  credentials: UaCredentialsPayload | null;
+  forceDryRun?: boolean;
+}
+
+export interface OcpxPostbackDispatchResult {
+  status: 'dry_run' | 'sent' | 'failed';
+  http_status: number | null;
+  response_snippet: string;
+  payload_preview: Record<string, unknown>;
+}
+
+export interface UaTokenRefreshResult {
+  ok: boolean;
+  access_token?: string;
+  refresh_token?: string;
+  expires_at?: number;
+  message: string;
+}
+
+const TENCENT_EVENT_MAP: Record<UaPostbackEventType, string> = {
+  register: 'REGISTER',
+  level1_clear: 'CREATE_ROLE',
+  ad_view_3: 'VIEW_CONTENT',
+  ad_revenue: 'AD_REVENUE',
+};
+
+const OCEAN_EVENT_MAP: Record<UaPostbackEventType, string> = {
+  register: 'active_register',
+  level1_clear: 'game_addiction',
+  ad_view_3: 'active_pay',
+  ad_revenue: 'in_app_ad_impr',
+};
+
+/**
+ * 生成腾讯广告 / 巨量引擎一键 OAuth2 授权跳转链接。
+ */
+export function buildUaOauthAuthorizeUrl(params: {
+  platform: UaPlatform;
+  clientId: string;
+  redirectUri: string;
+  state: string;
+}): { ok: true; authorize_url: string; platform: UaPlatform } | { ok: false; error: string } {
+  const clientId = String(params.clientId || '').trim();
+  const redirectUri = String(params.redirectUri || '').trim();
+  const state = String(params.state || '').trim();
+  if (!clientId || !redirectUri) {
+    return { ok: false, error: '请先配置平台应用 Client ID / App ID 与回调地址' };
+  }
+  if (params.platform === 'tencent_ads') {
+    const u = new URL('https://developers.e.qq.com/oauth/authorize');
+    u.searchParams.set('client_id', clientId);
+    u.searchParams.set('redirect_uri', redirectUri);
+    u.searchParams.set('state', state);
+    u.searchParams.set('scope', 'ads_management,ads_insights,user_actions,account_management');
+    return { ok: true, authorize_url: u.toString(), platform: 'tencent_ads' };
+  }
+  if (params.platform === 'ocean_engine') {
+    const u = new URL('https://open.oceanengine.com/audit/oauth.html');
+    u.searchParams.set('app_id', clientId);
+    u.searchParams.set('redirect_uri', redirectUri);
+    u.searchParams.set('state', state);
+    return { ok: true, authorize_url: u.toString(), platform: 'ocean_engine' };
+  }
+  return { ok: false, error: `平台 ${params.platform} 当前无需独立 OAuth2 跳转` };
+}
+
+/**
+ * 用 OAuth 回调授权码换取正式 Access Token + Refresh Token。
+ */
+export async function exchangeUaOauthCode(params: {
+  platform: UaPlatform;
+  authCode: string;
+  clientId: string;
+  clientSecret: string;
+  redirectUri: string;
+}): Promise<UaTokenRefreshResult & { advertiser_ids?: string[] }> {
+  if (params.platform === 'tencent_ads') {
+    try {
+      const url = new URL('https://api.e.qq.com/oauth/token');
+      url.searchParams.set('client_id', params.clientId);
+      url.searchParams.set('client_secret', params.clientSecret);
+      url.searchParams.set('grant_type', 'authorization_code');
+      url.searchParams.set('authorization_code', params.authCode);
+      url.searchParams.set('redirect_uri', params.redirectUri);
+      const res = await fetch(url, { signal: AbortSignal.timeout(12_000) });
+      const json = (await res.json()) as {
+        code?: number;
+        message?: string;
+        message_cn?: string;
+        data?: {
+          access_token?: string;
+          refresh_token?: string;
+          access_token_expires_in?: number;
+          authorizer_info?: { account_id?: number | string };
+        };
+      };
+      const token = json.data?.access_token;
+      if (!res.ok || !token) {
+        return { ok: false, message: json.message_cn || json.message || `HTTP ${res.status}` };
+      }
+      const expiresIn = Number(json.data?.access_token_expires_in || 86_400);
+      const advId = json.data?.authorizer_info?.account_id ? String(json.data.authorizer_info.account_id) : '';
+      return {
+        ok: true,
+        access_token: token,
+        refresh_token: json.data?.refresh_token || '',
+        expires_at: Date.now() + expiresIn * 1000,
+        advertiser_ids: advId ? [advId] : [],
+        message: '腾讯广告 OAuth 授权换取 Token 成功',
+      };
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  if (params.platform === 'ocean_engine') {
+    try {
+      const res = await fetch('https://ad.oceanengine.com/open_api/oauth2/access_token/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          app_id: Number(params.clientId) || params.clientId,
+          secret: params.clientSecret,
+          grant_type: 'auth_code',
+          auth_code: params.authCode,
+        }),
+        signal: AbortSignal.timeout(12_000),
+      });
+      const json = (await res.json()) as {
+        code?: number;
+        message?: string;
+        data?: {
+          access_token?: string;
+          refresh_token?: string;
+          expires_in?: number;
+          advertiser_ids?: Array<number | string>;
+        };
+      };
+      const token = json.data?.access_token;
+      if (json.code !== 0 || !token) {
+        return { ok: false, message: json.message || `code=${json.code}` };
+      }
+      const expiresIn = Number(json.data?.expires_in || 86_400);
+      return {
+        ok: true,
+        access_token: token,
+        refresh_token: json.data?.refresh_token || '',
+        expires_at: Date.now() + expiresIn * 1000,
+        advertiser_ids: (json.data?.advertiser_ids || []).map(String),
+        message: '巨量引擎 OAuth 授权换取 Token 成功',
+      };
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  return { ok: false, message: `不支持的 OAuth 平台: ${params.platform}` };
+}
+
+/**
+ * 统一自动续期 Access Token（腾讯广告 & 巨量引擎）。
+ */
+export async function refreshPlatformAccessToken(params: {
+  platform: UaPlatform;
+  credentials: UaCredentialsPayload;
+}): Promise<UaTokenRefreshResult> {
+  const c = params.credentials || {};
+  const refreshToken = String(c.refresh_token || '').trim();
+  if (!refreshToken) {
+    return { ok: false, message: '缺少 refresh_token，无法自动续期' };
+  }
+
+  if (params.platform === 'tencent_ads') {
+    const clientId = String(c.client_id || process.env.TENCENT_ADS_CLIENT_ID || '').trim();
+    const clientSecret = String(c.client_secret || process.env.TENCENT_ADS_CLIENT_SECRET || '').trim();
+    if (!clientId || !clientSecret) {
+      return { ok: false, message: '腾讯广告自动续期缺少 client_id / client_secret' };
+    }
+    try {
+      const url = new URL('https://api.e.qq.com/oauth/token');
+      url.searchParams.set('client_id', clientId);
+      url.searchParams.set('client_secret', clientSecret);
+      url.searchParams.set('grant_type', 'refresh_token');
+      url.searchParams.set('refresh_token', refreshToken);
+      const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+      const json = (await res.json()) as {
+        code?: number;
+        message?: string;
+        message_cn?: string;
+        data?: { access_token?: string; refresh_token?: string; access_token_expires_in?: number };
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+      };
+      const data = json.data || json;
+      const accessToken = data.access_token;
+      if (!res.ok || !accessToken) {
+        return { ok: false, message: json.message_cn || json.message || `HTTP ${res.status}` };
+      }
+      const expiresIn = Number(json.data?.access_token_expires_in || json.expires_in || 86_400);
+      return {
+        ok: true,
+        access_token: accessToken,
+        refresh_token: data.refresh_token || refreshToken,
+        expires_at: Date.now() + expiresIn * 1000,
+        message: '腾讯广告 Access Token 自动续期成功',
+      };
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  if (params.platform === 'ocean_engine') {
+    const appId = String(c.app_id || process.env.OCEAN_ENGINE_APP_ID || '').trim();
+    const appSecret = String(c.app_secret || process.env.OCEAN_ENGINE_APP_SECRET || '').trim();
+    if (!appId || !appSecret) {
+      return { ok: false, message: '巨量引擎自动续期缺少 app_id / app_secret' };
+    }
+    try {
+      const res = await fetch('https://ad.oceanengine.com/open_api/oauth2/refresh_token/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          app_id: Number(appId) || appId,
+          secret: appSecret,
+          grant_type: 'refresh_token',
+          refresh_token: refreshToken,
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      const json = (await res.json()) as {
+        code?: number;
+        message?: string;
+        data?: { access_token?: string; refresh_token?: string; expires_in?: number };
+      };
+      if (json.code !== 0 || !json.data?.access_token) {
+        return { ok: false, message: json.message || `code=${json.code}` };
+      }
+      return {
+        ok: true,
+        access_token: json.data.access_token,
+        refresh_token: json.data.refresh_token || refreshToken,
+        expires_at: Date.now() + Number(json.data.expires_in || 86_400) * 1000,
+        message: '巨量引擎 Access Token 自动续期成功',
+      };
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  return { ok: false, message: `平台 ${params.platform} 不需要自动续期` };
+}
+
+/**
+ * 统一 oCPX 转化回传分发器（支持 Dry-Run 验签与真实上报）。
+ */
+export async function dispatchOcpxPostback(
+  input: OcpxPostbackDispatchInput,
+): Promise<OcpxPostbackDispatchResult> {
+  const tsSec = Math.floor(Date.now() / 1000);
+  const valueFen = Math.max(0, Math.round((Number(input.event_value_cny) || 0) * 100));
+
+  if (input.platform === 'tencent_ads' || input.platform === 'wx_mp_boost') {
+    const actionSetId = String(input.credentials?.user_action_set_id || '').trim();
+    const payload = {
+      account_id: Number(input.advertiser_id) || 0,
+      user_action_set_id: Number(actionSetId) || 0,
+      actions: [
+        {
+          action_time: tsSec,
+          action_type: TENCENT_EVENT_MAP[input.event_type] || 'REGISTER',
+          trace: { click_id: input.gdt_vid || input.click_id },
+          user_id: { wechat_openid: input.openid },
+          action_param: {
+            value: valueFen,
+            game_key: input.game_key,
+          },
+        },
+      ],
+    };
+
+    const canSendLive =
+      !input.forceDryRun &&
+      Boolean(input.credentials?.access_token) &&
+      Boolean(input.advertiser_id) &&
+      Boolean(actionSetId) &&
+      Boolean(input.gdt_vid || input.click_id);
+
+    if (!canSendLive) {
+      return {
+        status: 'dry_run',
+        http_status: null,
+        response_snippet:
+          'Dry-Run 校验通过（待绑定腾讯广告 access_token + user_action_set_id 后自动切为真实回传）',
+        payload_preview: payload,
+      };
+    }
+
+    try {
+      const nonce = crypto.randomBytes(8).toString('hex');
+      const url = `https://api.e.qq.com/v3.0/user_actions/add?access_token=${encodeURIComponent(
+        input.credentials!.access_token!,
+      )}&timestamp=${tsSec}&nonce=${nonce}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(10_000),
+      });
+      const text = await res.text();
+      let ok = res.ok;
+      try {
+        const j = JSON.parse(text) as { code?: number };
+        if (typeof j.code === 'number') ok = j.code === 0;
+      } catch {
+        // keep HTTP status
+      }
+      return {
+        status: ok ? 'sent' : 'failed',
+        http_status: res.status,
+        response_snippet: text.slice(0, 320),
+        payload_preview: payload,
+      };
+    } catch (err) {
+      return {
+        status: 'failed',
+        http_status: 0,
+        response_snippet: err instanceof Error ? err.message.slice(0, 320) : String(err).slice(0, 320),
+        payload_preview: payload,
+      };
+    }
+  }
+
+  // 巨量引擎 / 抖音小游戏 oCPX 回传协议
+  const payload = {
+    event_type: OCEAN_EVENT_MAP[input.event_type] || 'active_register',
+    context: {
+      ad: { callback: input.click_id || input.gdt_vid },
+      device: { open_id: input.openid },
+    },
+    properties: {
+      pay_amount: valueFen,
+      game_key: input.game_key,
+    },
+    timestamp: Date.now(),
+  };
+
+  const canSendLive =
+    !input.forceDryRun &&
+    input.platform === 'ocean_engine' &&
+    Boolean(input.credentials?.access_token) &&
+    Boolean(input.click_id);
+
+  if (!canSendLive) {
+    return {
+      status: 'dry_run',
+      http_status: null,
+      response_snippet:
+        'Dry-Run 校验通过（待绑定巨量引擎 access_token 与小游戏事件资产后自动切为真实回传）',
+      payload_preview: payload,
+    };
+  }
+
+  try {
+    const res = await fetch('https://analytics.oceanengine.com/api/v2/conversion', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Access-Token': input.credentials!.access_token!,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const text = await res.text();
+    let ok = res.ok;
+    try {
+      const j = JSON.parse(text) as { code?: number };
+      if (typeof j.code === 'number') ok = j.code === 0;
+    } catch {
+      // keep HTTP status
+    }
+    return {
+      status: ok ? 'sent' : 'failed',
+      http_status: res.status,
+      response_snippet: text.slice(0, 320),
+      payload_preview: payload,
+    };
+  } catch (err) {
+    return {
+      status: 'failed',
+      http_status: 0,
+      response_snippet: err instanceof Error ? err.message.slice(0, 320) : String(err).slice(0, 320),
+      payload_preview: payload,
+    };
+  }
+}
+
+async function probeBalanceOnce(
+  platform: UaPlatform,
+  advId: string,
+  token: string,
+): Promise<{
+  ok: boolean;
+  status: 'connected' | 'token_expired' | 'pending_auth';
+  cash_balance_cny: number | null;
+  incentive_credit_cny: number | null;
+  message: string;
+}> {
+  if (platform === 'tencent_ads') {
+    try {
+      const ts = Math.floor(Date.now() / 1000);
+      const nonce = crypto.randomBytes(8).toString('hex');
+      const url = `https://api.e.qq.com/v3.0/funds/get?account_id=${encodeURIComponent(
+        advId,
+      )}&access_token=${encodeURIComponent(token)}&timestamp=${ts}&nonce=${nonce}`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+      const data = (await res.json()) as {
+        code?: number;
+        message?: string;
+        message_cn?: string;
+        data?: { list?: Array<{ fund_type?: string; balance?: number }> };
+      };
+      if (data.code !== 0) {
+        const msg = data.message_cn || data.message || `code=${data.code}`;
+        const expired = /token|auth|expire|失效|过期|11000|11017/i.test(String(msg) + String(data.code));
+        return {
+          ok: false,
+          status: expired ? 'token_expired' : 'pending_auth',
+          cash_balance_cny: null,
+          incentive_credit_cny: null,
+          message: `腾讯广告接口返回异常：${msg}`,
+        };
+      }
+      const list = data.data?.list || [];
+      let cashFen = 0;
+      let giftFen = 0;
+      for (const item of list) {
+        const ft = String(item.fund_type || '').toUpperCase();
+        const bal = Number(item.balance || 0);
+        if (ft.includes('CASH') || ft.includes('BANK') || ft.includes('GENERAL')) cashFen += bal;
+        else if (ft.includes('GIFT') || ft.includes('CREDIT') || ft.includes('SPECIAL') || ft.includes('SHARE')) {
+          giftFen += bal;
+        }
+      }
+      return {
+        ok: true,
+        status: 'connected',
+        cash_balance_cny: Math.round(cashFen) / 100,
+        incentive_credit_cny: Math.round(giftFen) / 100,
+        message: `腾讯广告实时同步成功（现金 ¥${(cashFen / 100).toFixed(2)}，赠款/激励广告金 ¥${(giftFen / 100).toFixed(2)}）`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 'pending_auth',
+        cash_balance_cny: null,
+        incentive_credit_cny: null,
+        message: `请求腾讯广告接口失败：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  if (platform === 'ocean_engine') {
+    try {
+      const url = `https://ad.oceanengine.com/open_api/2/advertiser/fund/get/?advertiser_id=${encodeURIComponent(advId)}`;
+      const res = await fetch(url, {
+        headers: { 'Access-Token': token },
+        signal: AbortSignal.timeout(10_000),
+      });
+      const data = (await res.json()) as {
+        code?: number;
+        message?: string;
+        data?: { cash?: number; grant?: number; valid_cash?: number; valid_grant?: number };
+      };
+      if (data.code !== 0) {
+        const msg = data.message || `code=${data.code}`;
+        const expired = /token|auth|expire|40105|40102/i.test(String(msg) + String(data.code));
+        return {
+          ok: false,
+          status: expired ? 'token_expired' : 'pending_auth',
+          cash_balance_cny: null,
+          incentive_credit_cny: null,
+          message: `巨量引擎接口返回异常：${msg}`,
+        };
+      }
+      const cash = Number(data.data?.valid_cash ?? data.data?.cash ?? 0);
+      const grant = Number(data.data?.valid_grant ?? data.data?.grant ?? 0);
+      return {
+        ok: true,
+        status: 'connected',
+        cash_balance_cny: Math.round(cash * 100) / 100,
+        incentive_credit_cny: Math.round(grant * 100) / 100,
+        message: `巨量引擎实时同步成功（现金 ¥${cash.toFixed(2)}，赠款 ¥${grant.toFixed(2)}）`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 'pending_auth',
+        cash_balance_cny: null,
+        incentive_credit_cny: null,
+        message: `请求巨量引擎接口失败：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    status: 'connected',
+    cash_balance_cny: null,
+    incentive_credit_cny: null,
+    message: '已确认本地台账在线',
+  };
+}
+
+/**
+ * 实时验活并同步广告账户余额（遇到 Token 过期自动尝试 refresh_token 续期并重试一次）。
+ */
+export async function probeAdAccountLiveBalance(params: {
+  platform: UaPlatform;
+  advertiserId: string;
+  credentials: UaCredentialsPayload | null;
+}): Promise<{
+  ok: boolean;
+  status: 'connected' | 'token_expired' | 'pending_auth';
+  cash_balance_cny: number | null;
+  incentive_credit_cny: number | null;
+  message: string;
+  refreshed_credentials?: UaCredentialsPayload;
+}> {
+  const creds = params.credentials || {};
+  const token = String(creds.access_token || '').trim();
+  const advId = String(params.advertiserId || '').trim();
+  if (!token || !advId) {
+    return {
+      ok: false,
+      status: 'pending_auth',
+      cash_balance_cny: null,
+      incentive_credit_cny: null,
+      message: '尚未配置广告主 ID 或 Access Token，当前保持 CSV/过渡态',
+    };
+  }
+
+  const first = await probeBalanceOnce(params.platform, advId, token);
+  if (first.ok || first.status !== 'token_expired' || !creds.refresh_token) {
+    return first;
+  }
+
+  // 自动尝试 OAuth refresh_token 续期并二次探测
+  const refreshed = await refreshPlatformAccessToken({
+    platform: params.platform,
+    credentials: creds,
+  });
+  if (!refreshed.ok || !refreshed.access_token) {
+    return {
+      ...first,
+      message: `${first.message}（自动续期失败：${refreshed.message}）`,
+    };
+  }
+
+  const nextCreds: UaCredentialsPayload = {
+    ...creds,
+    access_token: refreshed.access_token,
+    refresh_token: refreshed.refresh_token || creds.refresh_token,
+    token_expires_at: refreshed.expires_at,
+  };
+  const second = await probeBalanceOnce(params.platform, advId, refreshed.access_token);
+  return {
+    ...second,
+    message: second.ok ? `[已自动续期 Token] ${second.message}` : second.message,
+    refreshed_credentials: nextCreds,
+  };
+}
+
+/**
+ * 人工审批通过后的远端执行钩子（双锁安全护栏）：
+ * - 锁 1：必须先经人工审批流转（由 campaigns.ts / autopilot.ts 调用）；
+ * - 锁 2：仅当账户拥有有效 API 凭证 + 已绑定 remoteCampaignId + 环境变量 `UA_ENABLE_REMOTE_API_WRITE=1` 开启时才发远端写请求，
+ *   否则保持台账同步并返回清晰说明，杜绝误写远端广告账户。
+ */
+export async function syncApprovedCampaignToRemote(params: {
+  platform: UaPlatform;
+  advertiserId?: string;
+  action: 'activate' | 'pause' | 'kill' | 'scale_budget';
+  remoteCampaignId: string;
+  dailyBudgetCny: number;
+  credentials: UaCredentialsPayload | null;
+}): Promise<{ synced_remote: boolean; note: string }> {
+  if (!hasLiveApiCredentials(params.platform, params.credentials) || !params.remoteCampaignId) {
+    return {
+      synced_remote: false,
+      note: '已更新 GameOS 投放台账状态（当前账户处于 CSV/过渡态或未关联远端计划 ID，绑定官方 API 后将自动同步远端启停与预算）。',
+    };
+  }
+
+  if (process.env.UA_ENABLE_REMOTE_API_WRITE !== '1') {
+    return {
+      synced_remote: false,
+      note: `已验证 ${params.platform} 凭证有效且记录审批指令（计划 ${params.remoteCampaignId} · 动作 ${params.action} · 日预算 ¥${params.dailyBudgetCny}；当前处于安全观察模式，在服务端开启 UA_ENABLE_REMOTE_API_WRITE=1 后将自动透传至广告平台）。`,
+    };
+  }
+
+  const token = params.credentials!.access_token!;
+  const advId = String(params.advertiserId || '').trim();
+
+  if (params.platform === 'tencent_ads' && advId) {
+    try {
+      const ts = Math.floor(Date.now() / 1000);
+      const nonce = crypto.randomBytes(8).toString('hex');
+      const url = `https://api.e.qq.com/v3.0/adgroups/update?access_token=${encodeURIComponent(token)}&timestamp=${ts}&nonce=${nonce}`;
+      const body: Record<string, unknown> = {
+        account_id: Number(advId) || advId,
+        adgroup_id: Number(params.remoteCampaignId) || params.remoteCampaignId,
+      };
+      if (params.action === 'activate') body.configured_status = 'AD_STATUS_NORMAL';
+      else if (params.action === 'pause' || params.action === 'kill') body.configured_status = 'AD_STATUS_SUSPEND';
+      if (params.action === 'scale_budget') body.daily_budget = Math.round(params.dailyBudgetCny * 100);
+
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(10_000),
+      });
+      const json = (await res.json()) as { code?: number; message_cn?: string; message?: string };
+      if (json.code === 0) {
+        return {
+          synced_remote: true,
+          note: `已实时下发腾讯广告计划 ${params.remoteCampaignId}（${params.action} · 日预算 ¥${params.dailyBudgetCny}）`,
+        };
+      }
+      return {
+        synced_remote: false,
+        note: `腾讯广告远端下发被拒：${json.message_cn || json.message || `code=${json.code}`}（台账状态已更新，请人工核查）`,
+      };
+    } catch (err) {
+      return {
+        synced_remote: false,
+        note: `腾讯广告远端下发网络异常：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  if (params.platform === 'ocean_engine' && advId) {
+    try {
+      const isStatus = params.action !== 'scale_budget';
+      const url = isStatus
+        ? 'https://ad.oceanengine.com/open_api/2/ad/update/status/'
+        : 'https://ad.oceanengine.com/open_api/2/ad/update/budget/';
+      const body = isStatus
+        ? {
+            advertiser_id: Number(advId) || advId,
+            ad_ids: [Number(params.remoteCampaignId) || params.remoteCampaignId],
+            opt_status: params.action === 'activate' ? 'enable' : 'disable',
+          }
+        : {
+            advertiser_id: Number(advId) || advId,
+            data: [{ ad_id: Number(params.remoteCampaignId) || params.remoteCampaignId, budget: params.dailyBudgetCny }],
+          };
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Access-Token': token },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(10_000),
+      });
+      const json = (await res.json()) as { code?: number; message?: string };
+      if (json.code === 0) {
+        return {
+          synced_remote: true,
+          note: `已实时下发巨量引擎计划 ${params.remoteCampaignId}（${params.action} · 日预算 ¥${params.dailyBudgetCny}）`,
+        };
+      }
+      return {
+        synced_remote: false,
+        note: `巨量引擎远端下发被拒：${json.message || `code=${json.code}`}`,
+      };
+    } catch (err) {
+      return {
+        synced_remote: false,
+        note: `巨量引擎远端下发网络异常：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  return {
+    synced_remote: false,
+    note: `已记录 ${params.platform} 计划 ${params.remoteCampaignId} 远端动作（${params.action}）`,
+  };
+}

@@ -81,9 +81,20 @@ test('summarizeSocialCookieTtl detects valid auth cookies per platform', () => {
   assert.equal(cleanSocialAccountKey('xiaohongshu', ''), SOCIAL_PLATFORMS.xiaohongshu.defaultAccountKey);
 });
 
+function readAllMultiPlatformSources(testFileUrl) {
+  const runnerDir = path.resolve(path.dirname(fileURLToPath(testFileUrl)), '..');
+  const files = [path.join(runnerDir, 'multi-platform-publisher.mjs')];
+  const platDir = path.join(runnerDir, 'platforms');
+  if (fs.existsSync(platDir)) {
+    for (const f of fs.readdirSync(platDir).sort()) {
+      if (f.endsWith('.mjs')) files.push(path.join(platDir, f));
+    }
+  }
+  return files.map((p) => fs.readFileSync(p, 'utf8')).join('\n\n');
+}
+
 test('multi-platform-publisher never mixes comma CSS selectors with text= engine', () => {
-  const dir = path.dirname(fileURLToPath(import.meta.url));
-  const src = fs.readFileSync(path.join(dir, '..', 'multi-platform-publisher.mjs'), 'utf-8');
+  const src = readAllMultiPlatformSources(import.meta.url);
   const locatorMatches = [...src.matchAll(/\.locator\(\s*(['"`])([^'"`]+)\1\s*\)/g)].map((m) => m[2]);
   for (const sel of locatorMatches) {
     if (sel.includes(',') && /\btext=/.test(sel)) {
@@ -646,8 +657,7 @@ test('M2.2 自动首评文本清洗与回执格式化：草稿跳过、超长截
 });
 
 test('快手创作者回归防线：禁止误贴重复鉴权块触发 url is not defined，且全链路登录/评论契约安全', () => {
-  const srcPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../multi-platform-publisher.mjs');
-  const src = fs.readFileSync(srcPath, 'utf8');
+  const src = readAllMultiPlatformSources(import.meta.url);
   const passportChecks = src.match(/url\.includes\('passport\.kuaishou\.com'\)/g) || [];
   assert.equal(passportChecks.length, 1, 'evaluatePlatformAuthTruth 之外不得重复出现 passport.kuaishou.com 未定义 url 鉴权块');
 
@@ -773,11 +783,10 @@ test('快手发布页上传完成门禁、DIV主发布键筛选与提交后验�
 });
 
 test('快手白屏防线（根治 Job #169）：禁止 el.remove() 撕裂 React Portal，纯 CSS 穿透屏蔽 + 白屏自愈判定', () => {
-  const srcPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../multi-platform-publisher.mjs');
-  const src = fs.readFileSync(srcPath, 'utf8');
+  const src = readAllMultiPlatformSources(import.meta.url);
 
   // 严禁在 dismissKuaishouOverlays 内对 React 管理的 Joyride Portal 调用 .remove()，避免 React unmount 抛 removeChild NotFoundError 引发右侧内容区白屏
-  const fnMatch = src.match(/async function dismissKuaishouOverlays\([\s\S]*?\n\}/);
+  const fnMatch = src.match(/(?:export\s+)?async function dismissKuaishouOverlays\([\s\S]*?\n\}/);
   assert.ok(fnMatch, '应存在 dismissKuaishouOverlays 实现');
   assert.doesNotMatch(fnMatch[0], /\.remove\s*\(/);
   assert.match(KUAISHOU_JOYRIDE_SHIELD_CSS, /#react-joyride-portal/);

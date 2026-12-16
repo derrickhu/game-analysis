@@ -31,6 +31,14 @@ import { runLoggedTask } from './process-lifecycle';
 import { ensureAllGameIcons } from './game-icons';
 import { syncTapTapFeedbackForStudio } from './taptap-feedback';
 import { runDailyStudioAutopilotBrief } from './publishing-autopilot';
+import {
+  drainAttributionPostbackQueueToUa,
+  enrichUaMetricsWithAttribution,
+  retryFailedUaPostbacks,
+  runUaAutopilotScan,
+  syncAllConnectedUaAccounts,
+  syncTencentAdsRawToUaMetrics,
+} from './ua-ad-center';
 
 let started = false;
 
@@ -480,6 +488,48 @@ export function startScheduler(): void {
   };
   cron.schedule(publishingAutopilotCron, () => {
     runLoggedTask('scheduler/publishing-autopilot', () => runPublishingAutopilot('cron'));
+  }, { timezone: 'Asia/Shanghai' });
+
+  // 15) AI 投放中心每日 09:25 闭环同步（紧随 09:10 腾讯日报拉数：同步原始消耗 → 真实归因次留/收入回填 → 48h 盯盘哨兵）
+  const uaDailyCron = process.env.UA_AUTOPILOT_DAILY_CRON || '25 9 * * *';
+  cron.schedule(uaDailyCron, () => {
+    runLoggedTask('scheduler/ua-daily-sync', async () => {
+      const tencentSync = await syncTencentAdsRawToUaMetrics(14);
+      const attrEnrich = await enrichUaMetricsWithAttribution(14);
+      const scan = await runUaAutopilotScan();
+      console.log(
+        `[scheduler] ua_daily_sync: tencent_rows=${tencentSync.synced_rows}, attr_enriched=${attrEnrich.updated_rows}, ` +
+          `autopilot(scanned=${scan.scanned_campaigns}, created=${scan.created_decisions})`,
+      );
+    });
+  }, { timezone: 'Asia/Shanghai' });
+
+  // 16) AI 投放中心 oCPX 转化队列消费 + 失败指数退避重试（每 30 分钟：12/42 分错峰运行）
+  const uaPostbackCron = process.env.UA_POSTBACK_DRAIN_CRON || '12,42 * * * *';
+  cron.schedule(uaPostbackCron, () => {
+    runLoggedTask('scheduler/ua-postback-drain', async () => {
+      const drained = await drainAttributionPostbackQueueToUa(50);
+      const retried = await retryFailedUaPostbacks(30);
+      if (drained.dispatched > 0 || retried.retried > 0) {
+        console.log(
+          `[scheduler] ua_postback_drain: scanned=${drained.scanned}, sent=${drained.sent}, dry_run=${drained.dry_run}, ` +
+            `failed=${drained.failed}, retried=${retried.retried}, recovered=${retried.recovered}`,
+        );
+      }
+    });
+  }, { timezone: 'Asia/Shanghai' });
+
+  // 17) AI 投放中心账户余额验活 + OAuth Token 自动续期（每 6 小时 50 分巡检）
+  const uaAccountSyncCron = process.env.UA_ACCOUNT_SYNC_CRON || '50 */6 * * *';
+  cron.schedule(uaAccountSyncCron, () => {
+    runLoggedTask('scheduler/ua-account-sync', async () => {
+      const res = await syncAllConnectedUaAccounts();
+      if (res.total > 0) {
+        console.log(
+          `[scheduler] ua_account_sync: total=${res.total}, ok=${res.ok_count}, refreshed=${res.refreshed_count}, expired=${res.expired_count}`,
+        );
+      }
+    });
   }, { timezone: 'Asia/Shanghai' });
 
   const enabledKeys = getEnabledAnalyticsGames().map((g) => g.gameKey);

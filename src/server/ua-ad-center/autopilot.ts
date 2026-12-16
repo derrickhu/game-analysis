@@ -1,0 +1,468 @@
+/**
+ * AI 投放中心 — 全景驾驶舱聚合、48h AI 盯盘哨兵、素材晋升池与原子化防重入决策审批。
+ */
+import type mysql from 'mysql2/promise';
+import { ALL_GAMES, getGameDescriptor, resolveCanonicalGameKey } from '../../shared/games';
+import {
+  UA_CHANNEL_ONBOARDING_SPECS,
+  computeUaDualLedgerSummary,
+  evaluateCampaignForDecisions,
+  type UaCampaignRecord,
+  type UaCenterOverviewResponse,
+  type UaDecisionRecord,
+  type UaPlatform,
+  type UaPromotableCreativeItem,
+} from '../../shared/ua-ad-center';
+import { getMysqlPool } from '../db';
+import { listPromoCreatives } from '../publishing-db';
+import { toShanghaiDateKey } from '../time';
+import { getWxChannelsOverview } from '../wx-channels-db';
+import { ensureUaAdCenterTables } from './accounts';
+import { createUaCampaignDraft, generateAiCampaignDraft, transitionUaCampaign } from './campaigns';
+import { aggregateCampaignMetrics } from './metrics-sync';
+import { loadPostbackHealthAndRecent } from './postbacks';
+import {
+  addDays,
+  cleanNum,
+  cleanStr,
+  listUaAuditLogs,
+  mapAccountRow,
+  mapCampaignRow,
+  mapDecisionRow,
+  mapMetricRow,
+  recordUaAuditLog,
+  round2,
+  round4,
+} from './schema';
+
+/**
+ * 构建「🔥 素材晋升池」：从 GameOS `promo_creatives` + 五平台实测播放中筛选最值得买量测款的爆款素材。
+ */
+async function buildPromotableCreatives(campaigns: UaCampaignRecord[]): Promise<UaPromotableCreativeItem[]> {
+  const [creatives, channelsOv] = await Promise.all([
+    listPromoCreatives({ limit: 80 }).catch(() => []),
+    getWxChannelsOverview().catch(() => null),
+  ]);
+
+  const inUaCreativeIds = new Set<string>();
+  for (const c of campaigns) {
+    for (const cid of c.creative_ids) inUaCreativeIds.add(cid);
+  }
+
+  const statsByCreative = new Map<string, { plays: number; engagements: number }>();
+  for (const acc of channelsOv?.accounts || []) {
+    for (const post of acc.recent_posts || []) {
+      const cid = cleanStr(post.linked_creative_id, 128);
+      if (!cid) continue;
+      const prev = statsByCreative.get(cid) || { plays: 0, engagements: 0 };
+      prev.plays += Number(post.play_count || 0);
+      prev.engagements +=
+        Number(post.like_count || 0) + Number(post.comment_count || 0) + Number(post.forward_count || 0);
+      statsByCreative.set(cid, prev);
+    }
+  }
+
+  const DOUYIN_LIVE_GAMES = new Set(['petTower', 'huahua']);
+  const items: UaPromotableCreativeItem[] = [];
+
+  for (const cr of creatives) {
+    if (!cr.preview_url || !/^https?:\/\//.test(cr.preview_url)) continue;
+    const st = statsByCreative.get(cr.creative_id) || { plays: 0, engagements: 0 };
+    const engRate = st.plays > 0 ? round4(st.engagements / st.plays) : null;
+    const isV11 = /v11/i.test(cr.creative_id) || /v11/i.test(cr.visual_style || '');
+    const isV10 = /v10/i.test(cr.creative_id) || /v10/i.test(cr.visual_style || '');
+    const isWinning = cr.status === 'winning';
+
+    let score = 45;
+    const reasons: string[] = [];
+    if (isV11) {
+      score += 35;
+      reasons.push('V11 实拍喜剧强钩子反转版');
+    } else if (isV10) {
+      score += 22;
+      reasons.push('V10 零站外词 1080p 30fps 标杆片');
+    }
+    if (isWinning) {
+      score += 18;
+      reasons.push('已标为赢家基因');
+    }
+    if (st.plays >= 1000) {
+      score += 15;
+      reasons.push(`自然流已验证 ${st.plays.toLocaleString()} 播`);
+    } else if (st.plays >= 200) {
+      score += 6;
+      reasons.push(`自然流 ${st.plays} 播`);
+    }
+    if (engRate !== null && engRate >= 0.015) {
+      score += 10;
+      reasons.push(`高互动 ${(engRate * 100).toFixed(1)}%`);
+    }
+
+    const recommendedPlatform: UaPlatform = DOUYIN_LIVE_GAMES.has(cr.game_key) ? 'ocean_engine' : 'tencent_ads';
+    const desc = getGameDescriptor(cr.game_key);
+
+    items.push({
+      game_key: cr.game_key,
+      display_name: desc?.displayName || cr.game_key,
+      creative_id: cr.creative_id,
+      title: cr.title || cr.creative_id,
+      hook_type: cr.hook_type || 'gameplay_hook',
+      visual_style: cr.visual_style || '',
+      preview_url: cr.preview_url,
+      cover_url: /^https?:\/\//.test(cr.asset_source_path || '') ? cr.asset_source_path : '',
+      organic_plays: st.plays,
+      organic_engagements: st.engagements,
+      organic_engagement_rate: engRate,
+      already_in_ua: inUaCreativeIds.has(cr.creative_id),
+      recommended_platform: recommendedPlatform,
+      promotion_score: Math.min(100, score),
+      promotion_reason: reasons.length ? reasons.join(' · ') : '高清实机母片，可直接进测款池验证 CTR',
+    });
+  }
+
+  return items
+    .sort((a, b) => b.promotion_score - a.promotion_score || b.organic_plays - a.organic_plays)
+    .slice(0, 24);
+}
+
+/**
+ * 获取原生 AI 投放中心全景驾驶舱数据。
+ */
+export async function getUaCenterOverview(options?: {
+  days?: number;
+  gameKey?: string;
+}): Promise<UaCenterOverviewResponse> {
+  await ensureUaAdCenterTables();
+  const pool = await getMysqlPool();
+  const windowDays = Math.max(1, Math.min(90, Number(options?.days) || 14));
+  const now = Date.now();
+  const toDate = toShanghaiDateKey(now);
+  const fromDate = addDays(toDate, -(windowDays - 1));
+  const filterGame = options?.gameKey ? resolveCanonicalGameKey(options.gameKey) : '';
+
+  const [accRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM ua_ad_accounts ORDER BY FIELD(platform,'tencent_ads','ocean_engine','wx_mp_boost','kuaishou_ads'), id DESC`,
+  );
+  const [campRows] = await pool.query<mysql.RowDataPacket[]>(
+    filterGame
+      ? `SELECT * FROM ua_campaigns WHERE game_key = ? ORDER BY FIELD(status,'active','draft','approved_paused','paused','killed'), id DESC`
+      : `SELECT * FROM ua_campaigns ORDER BY FIELD(status,'active','draft','approved_paused','paused','killed'), id DESC`,
+    filterGame ? [filterGame] : [],
+  );
+  const [metricRows] = await pool.query<mysql.RowDataPacket[]>(
+    filterGame
+      ? `SELECT * FROM ua_ad_daily_metrics WHERE metric_date >= ? AND game_key = ? ORDER BY metric_date ASC`
+      : `SELECT * FROM ua_ad_daily_metrics WHERE metric_date >= ? ORDER BY metric_date ASC`,
+    filterGame ? [fromDate, filterGame] : [fromDate],
+  );
+  const [decRows] = await pool.query<mysql.RowDataPacket[]>(
+    filterGame
+      ? `SELECT * FROM ua_optimization_decisions WHERE game_key = ? ORDER BY FIELD(status,'pending','approved','executed','rejected'), FIELD(severity,'p0','p1','p2'), id DESC LIMIT 60`
+      : `SELECT * FROM ua_optimization_decisions ORDER BY FIELD(status,'pending','approved','executed','rejected'), FIELD(severity,'p0','p1','p2'), id DESC LIMIT 60`,
+    filterGame ? [filterGame] : [],
+  );
+
+  const accounts = accRows.map(mapAccountRow);
+  const metrics = metricRows.map(mapMetricRow);
+  const decisions = decRows.map(mapDecisionRow);
+  const campaigns = campRows.map((row) => {
+    const camp = mapCampaignRow(row);
+    camp.metrics = aggregateCampaignMetrics(camp, metrics, now);
+    return camp;
+  });
+
+  const dayMap = new Map<
+    string,
+    { date: string; cash_spend_cny: number; incentive_spend_cny: number; attributed_new_users: number; d1_revenue_cny: number; d7_revenue_cny: number }
+  >();
+  for (let i = 0; i < windowDays; i += 1) {
+    const d = addDays(fromDate, i);
+    dayMap.set(d, {
+      date: d,
+      cash_spend_cny: 0,
+      incentive_spend_cny: 0,
+      attributed_new_users: 0,
+      d1_revenue_cny: 0,
+      d7_revenue_cny: 0,
+    });
+  }
+  for (const m of metrics) {
+    const slot = dayMap.get(m.metric_date);
+    if (!slot) continue;
+    slot.cash_spend_cny = round2(slot.cash_spend_cny + m.cash_spend_cny);
+    slot.incentive_spend_cny = round2(slot.incentive_spend_cny + m.incentive_spend_cny);
+    slot.attributed_new_users += m.attributed_new_users || m.platform_conversions;
+    slot.d1_revenue_cny = round2(slot.d1_revenue_cny + m.d1_revenue_cny);
+    slot.d7_revenue_cny = round2(slot.d7_revenue_cny + m.d7_revenue_cny);
+  }
+
+  const [promotableCreatives, postbackData, auditLogs] = await Promise.all([
+    buildPromotableCreatives(campaigns),
+    loadPostbackHealthAndRecent(),
+    listUaAuditLogs(25).catch(() => []),
+  ]);
+
+  const summary = computeUaDualLedgerSummary({
+    windowDays,
+    metrics,
+    accounts,
+    campaigns,
+    decisions,
+  });
+
+  return {
+    ok: true,
+    generated_at: now,
+    window_days: windowDays,
+    summary,
+    accounts,
+    campaigns,
+    daily_series: Array.from(dayMap.values()),
+    decisions,
+    promotable_creatives: promotableCreatives,
+    postback_health: postbackData.health,
+    recent_postbacks: postbackData.recent,
+    onboarding_specs: UA_CHANNEL_ONBOARDING_SPECS,
+    audit_logs: auditLogs,
+  };
+}
+
+/**
+ * 运行 48h AI 盯盘巡检：自动扫描所有在投计划 + 高分自然流素材，生成 Draft-Only 审批决策卡（去重不刷屏）。
+ */
+export async function runUaAutopilotScan(): Promise<{
+  scanned_campaigns: number;
+  created_decisions: number;
+  decisions: UaDecisionRecord[];
+}> {
+  await ensureUaAdCenterTables();
+  const pool = await getMysqlPool();
+  const ov = await getUaCenterOverview({ days: 14 });
+  const now = Date.now();
+
+  const existingPendingKeys = new Set(
+    ov.decisions
+      .filter((d) => d.status === 'pending')
+      .map((d) => `${d.campaign_id || 0}:${d.game_key}:${d.decision_type}`),
+  );
+
+  const createdIds: number[] = [];
+
+  for (const camp of ov.campaigns) {
+    if (camp.status !== 'active' || !camp.metrics) continue;
+    const generated = evaluateCampaignForDecisions({
+      campaign: camp,
+      metrics: camp.metrics,
+      postbackSuccessRate: ov.postback_health.success_rate,
+      nowMs: now,
+    });
+    for (const g of generated) {
+      const dedupKey = `${g.campaign_id}:${g.game_key}:${g.decision_type}`;
+      if (existingPendingKeys.has(dedupKey)) continue;
+      existingPendingKeys.add(dedupKey);
+      const [res] = await pool.query<mysql.ResultSetHeader>(
+        `INSERT INTO ua_optimization_decisions (
+           campaign_id, game_key, platform, decision_type, severity, title, reason,
+           metrics_snapshot_json, proposed_action_json, status, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+        [
+          g.campaign_id,
+          g.game_key,
+          g.platform,
+          g.decision_type,
+          g.severity,
+          g.title,
+          g.reason,
+          JSON.stringify(g.metrics_snapshot),
+          JSON.stringify(g.proposed_action),
+          now,
+          now,
+        ],
+      );
+      createdIds.push(res.insertId);
+    }
+  }
+
+  const topPromo = ov.promotable_creatives.find((p) => !p.already_in_ua && p.promotion_score >= 70);
+  if (topPromo) {
+    const key = `0:${topPromo.game_key}:promote_creative`;
+    if (!existingPendingKeys.has(key)) {
+      const [res] = await pool.query<mysql.ResultSetHeader>(
+        `INSERT INTO ua_optimization_decisions (
+           campaign_id, game_key, platform, decision_type, severity, title, reason,
+           metrics_snapshot_json, proposed_action_json, status, created_at, updated_at
+         ) VALUES (NULL, ?, ?, 'promote_creative', 'p2', ?, ?, ?, ?, 'pending', ?, ?)`,
+        [
+          topPromo.game_key,
+          topPromo.recommended_platform,
+          `🔥 [素材晋升] 建议将《${topPromo.display_name}》高分素材送入测款池`,
+          `${topPromo.title}（评分 ${topPromo.promotion_score}/100 · ${topPromo.promotion_reason}）。点击批准将自动生成 PAUSED 测试计划草案（优先消耗微信免费激励广告金或 ¥200/天 小额测 CTR/CPI），绝不直接扣费。`,
+          JSON.stringify({ creative_id: topPromo.creative_id, score: topPromo.promotion_score, organic_plays: topPromo.organic_plays }),
+          JSON.stringify({
+            action: 'promote_creative_to_draft',
+            game_key: topPromo.game_key,
+            platform: topPromo.recommended_platform,
+            creative_id: topPromo.creative_id,
+          }),
+          now,
+          now,
+        ],
+      );
+      createdIds.push(res.insertId);
+    }
+  }
+
+  const createdDecisions: UaDecisionRecord[] = [];
+  if (createdIds.length > 0) {
+    const [rows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT * FROM ua_optimization_decisions WHERE id IN (${createdIds.map(() => '?').join(',')})`,
+      createdIds,
+    );
+    for (const r of rows) createdDecisions.push(mapDecisionRow(r));
+  }
+
+  return {
+    scanned_campaigns: ov.campaigns.filter((c) => c.status === 'active').length,
+    created_decisions: createdDecisions.length,
+    decisions: createdDecisions,
+  };
+}
+
+/**
+ * 负责人批复 AI 决策卡（内置原子乐观锁 `WHERE id=? AND status='pending'`，彻底杜绝并发双击重入）。
+ */
+export async function reviewUaDecision(params: {
+  id: number;
+  decision: 'approve' | 'reject';
+  actor?: string;
+  note?: string;
+}): Promise<{ decision: UaDecisionRecord; execution_note: string }> {
+  await ensureUaAdCenterTables();
+  const pool = await getMysqlPool();
+  const actor = cleanStr(params.actor || '负责人', 64);
+  const now = Date.now();
+
+  if (params.decision === 'reject') {
+    const note = cleanStr(params.note || '负责人驳回该建议', 500);
+    const [upd] = await pool.query<mysql.ResultSetHeader>(
+      `UPDATE ua_optimization_decisions
+          SET status = 'rejected', reviewed_by = ?, reviewed_at = ?, execution_note = ?, updated_at = ?
+        WHERE id = ? AND status = 'pending'`,
+      [actor, now, note, now, params.id],
+    );
+    if (upd.affectedRows === 0) {
+      throw new Error('该决策单不存在或已被处理，不可重复操作');
+    }
+    const [after] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT * FROM ua_optimization_decisions WHERE id = ?`,
+      [params.id],
+    );
+    await recordUaAuditLog({
+      entity_type: 'decision',
+      entity_id: params.id,
+      action: 'reject_decision',
+      actor,
+      note,
+    });
+    return { decision: mapDecisionRow(after[0]), execution_note: note };
+  }
+
+  // 原子抢占 pending -> approved（乐观锁防双击）
+  const [lockRes] = await pool.query<mysql.ResultSetHeader>(
+    `UPDATE ua_optimization_decisions
+        SET status = 'approved', reviewed_by = ?, reviewed_at = ?, updated_at = ?
+      WHERE id = ? AND status = 'pending'`,
+    [actor, now, now, params.id],
+  );
+  if (lockRes.affectedRows === 0) {
+    throw new Error('该决策单不存在或已被审批执行，不可重复触发');
+  }
+
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM ua_optimization_decisions WHERE id = ? LIMIT 1`,
+    [params.id],
+  );
+  const rec = mapDecisionRow(rows[0]);
+
+  let execNote = '已审批确认';
+  try {
+    if (rec.decision_type === 'kill' && rec.campaign_id) {
+      const res = await transitionUaCampaign({ id: rec.campaign_id, action: 'kill', actor, note: rec.title });
+      execNote = `已止损关停计划 #${rec.campaign_id}（${res.remote_sync.note}）`;
+    } else if (rec.decision_type === 'emergency_pause' && rec.campaign_id) {
+      const res = await transitionUaCampaign({ id: rec.campaign_id, action: 'pause', actor, note: rec.title });
+      execNote = `已熔断暂停计划 #${rec.campaign_id}（${res.remote_sync.note}）`;
+    } else if (rec.decision_type === 'scale_budget' && rec.campaign_id) {
+      const nextBudget = cleanNum(rec.proposed_action.next_budget_cny, 0);
+      const res = await transitionUaCampaign({
+        id: rec.campaign_id,
+        action: 'scale_budget',
+        next_budget_cny: nextBudget,
+        actor,
+        note: rec.title,
+      });
+      execNote = `已安全扩量计划 #${rec.campaign_id} 至 ¥${res.campaign.daily_budget_cny}/天（${res.remote_sync.note}）`;
+    } else if (rec.decision_type === 'promote_creative') {
+      const creativeId = cleanStr(rec.proposed_action.creative_id, 128);
+      const { draft, ocpx_gate } = await generateAiCampaignDraft({
+        game_key: rec.game_key,
+        platform: rec.platform,
+        pool_type: 'test_pool',
+        funding_source: rec.platform === 'tencent_ads' ? 'incentive_credit' : 'cash',
+        daily_budget_cny: 200,
+        creative_ids: creativeId ? [creativeId] : [],
+      });
+      const camp = await createUaCampaignDraft({
+        platform: draft.platform,
+        game_key: draft.game_key,
+        campaign_name: draft.campaign_name,
+        pool_type: draft.pool_type,
+        funding_source: draft.funding_source,
+        bid_strategy: draft.bid_strategy,
+        target_cpi_cny: draft.target_cpi_cny,
+        target_d1_roas: draft.target_d1_roas,
+        daily_budget_cny: draft.daily_budget_cny,
+        creative_ids: draft.creative_ids,
+        targeting: draft.targeting,
+        ocpx_gate_snapshot: ocpx_gate,
+        notes: `由素材晋升决策 #${rec.id} 自动生成 PAUSED 草案`,
+        created_by: actor,
+      });
+      execNote = `已生成测试计划草案 #${camp.id}（${camp.campaign_name} · PAUSED 待启动）`;
+    } else if (rec.decision_type === 'refresh_creative') {
+      execNote = '已确认素材换代工单，请前往内容管线为该计划重做 3 个前 5 秒新钩子变体';
+    }
+  } catch (err) {
+    // 若执行失败（如撞上预算硬顶或 24h 扩量冷却），回滚回 pending 避免单据卡死
+    await pool.query(
+      `UPDATE ua_optimization_decisions
+          SET status = 'pending', execution_note = ?, updated_at = ?
+        WHERE id = ? AND status = 'approved'`,
+      [cleanStr(`审批拦截：${err instanceof Error ? err.message : String(err)}`, 500), Date.now(), params.id],
+    );
+    throw err;
+  }
+
+  await pool.query(
+    `UPDATE ua_optimization_decisions
+        SET status = 'executed', reviewed_by = ?, reviewed_at = ?, execution_note = ?, updated_at = ?
+      WHERE id = ?`,
+    [actor, now, execNote, now, params.id],
+  );
+  const [after] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM ua_optimization_decisions WHERE id = ?`,
+    [params.id],
+  );
+  await recordUaAuditLog({
+    entity_type: 'decision',
+    entity_id: params.id,
+    action: `approve_${rec.decision_type}`,
+    actor,
+    note: execNote,
+  });
+  return { decision: mapDecisionRow(after[0]), execution_note: execNote };
+}
+
+export function listUaCandidateGames(): Array<{ game_key: string; display_name: string }> {
+  return ALL_GAMES.map((g) => ({ game_key: g.gameKey, display_name: g.displayName }));
+}

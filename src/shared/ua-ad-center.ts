@@ -431,6 +431,18 @@ export interface UaPostbackHealthSummary {
   by_event: Record<UaPostbackEventType, number>;
 }
 
+export interface UaAuditLogRecord {
+  id: number;
+  entity_type: 'account' | 'campaign' | 'decision' | 'postback' | 'metrics';
+  entity_id: string;
+  action: string;
+  actor: string;
+  before_snapshot: Record<string, unknown> | null;
+  after_snapshot: Record<string, unknown> | null;
+  note: string;
+  created_at: number;
+}
+
 export interface UaCenterOverviewResponse {
   ok: true;
   generated_at: number;
@@ -451,6 +463,7 @@ export interface UaCenterOverviewResponse {
   postback_health: UaPostbackHealthSummary;
   recent_postbacks: UaPostbackRecord[];
   onboarding_specs: UaChannelOnboardingSpec[];
+  audit_logs?: UaAuditLogRecord[];
 }
 
 export interface AiCampaignDraftInput {
@@ -607,6 +620,64 @@ export function buildAiCampaignDraftSpec(input: AiCampaignDraftInput): AiCampaig
     scale_rule: `连续 48h 达成 CPI ≤ ¥${targetCpi.toFixed(2)} 且 D1 ROAS ≥ ${(targetD1Roas * 100).toFixed(0)}% 后，单次加预算严格锁定 +20%~+30% 且间隔 ≥ 24h`,
     rationale: `基于 ${input.display_name} 当前估算 D7 LTV ¥${ltvCash.toFixed(2)}（回本 CPI 线 ¥${breakevenCpi.toFixed(2)}），按 ${poolLabel} 出价 ${bidStrategy} 建草稿；状态强制锁定 PAUSED 待负责人确认。`,
   };
+}
+
+/**
+ * 账户级累计活跃日预算总硬顶校验：
+ * 严防多条计划叠加突破单账户日消费安全上限（在建单、审批激活、安全扩量三处均强制拦截）。
+ */
+export function validateAccountTotalBudgetCap(params: {
+  accountName: string;
+  accountDailyCapCny: number;
+  otherActiveBudgetsSumCny: number;
+  candidateBudgetCny: number;
+}): { ok: true; projectedTotalCny: number; remainingCapCny: number } | { ok: false; error: string; projectedTotalCny: number } {
+  const cap = round2(Math.max(0, Number(params.accountDailyCapCny) || 0));
+  const others = round2(Math.max(0, Number(params.otherActiveBudgetsSumCny) || 0));
+  const candidate = round2(Math.max(0, Number(params.candidateBudgetCny) || 0));
+  const projected = round2(others + candidate);
+  if (cap > 0 && projected > cap + 0.001) {
+    return {
+      ok: false,
+      projectedTotalCny: projected,
+      error: `账户「${params.accountName || '未命名'}」累计在投日预算将达 ¥${projected.toFixed(2)}（其他在投 ¥${others.toFixed(2)} + 本次 ¥${candidate.toFixed(2)}），超过账户安全总硬顶 ¥${cap.toFixed(2)}。请先暂停旧计划、下调预算或明确调高账户硬顶。`,
+    };
+  }
+  return {
+    ok: true,
+    projectedTotalCny: projected,
+    remainingCapCny: cap > 0 ? round2(Math.max(0, cap - projected)) : 0,
+  };
+}
+
+const POSTBACK_RETRY_BACKOFF_MS = [5 * 60_000, 20 * 60_000, 60 * 60_000] as const;
+
+/**
+ * 判断一条失败的 oCPX 回传是否到达指数退避重试窗（最多重试 3 次：5m / 20m / 60m）。
+ */
+export function shouldRetryFailedPostback(params: {
+  status: UaPostbackStatus;
+  retryCount: number;
+  lastAttemptMs: number;
+  nowMs?: number;
+}): boolean {
+  if (params.status !== 'failed') return false;
+  const count = Math.max(0, Math.trunc(Number(params.retryCount) || 0));
+  if (count >= POSTBACK_RETRY_BACKOFF_MS.length) return false;
+  const now = params.nowMs ?? Date.now();
+  const waitMs = POSTBACK_RETRY_BACKOFF_MS[count];
+  return now - Number(params.lastAttemptMs || 0) >= waitMs;
+}
+
+/**
+ * 将 attribution postback_queue 里的内部事件名映射为 AI 投放中心标准 oCPX 事件类型。
+ */
+export function mapAttributionEventToUaPostback(eventName: string): UaPostbackEventType {
+  const s = String(eventName || '').trim().toLowerCase();
+  if (s === 'tutorial_complete' || s === 'level1_clear' || s === 'level_complete') return 'level1_clear';
+  if (s === 'first_ad_show' || s === 'ad_view_3' || s === 'ad_reward_complete') return 'ad_view_3';
+  if (s === 'estimated_ltv_bucket' || s === 'ad_revenue' || s === 'first_order_deliver') return 'ad_revenue';
+  return 'register';
 }
 
 /**

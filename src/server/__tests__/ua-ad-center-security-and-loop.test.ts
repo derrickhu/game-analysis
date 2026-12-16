@@ -1,0 +1,136 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  mapAttributionEventToUaPostback,
+  shouldRetryFailedPostback,
+  validateAccountTotalBudgetCap,
+} from '../../shared/ua-ad-center';
+import {
+  buildUaOauthAuthorizeUrl,
+  decryptCredentialsPayload,
+  encryptCredentialsPayload,
+  isEncryptedCredentialsBlob,
+  maskCredentialsForClient,
+} from '../ua-ad-center';
+
+test('AES-256-GCM 凭证静态加密支持随机 IV、防篡改与历史明文向下兼容', () => {
+  const secret = 'test-master-secret-2026';
+  const payload = {
+    client_id: '111223344',
+    client_secret: 'super_secret_xyz_999',
+    access_token: 'tok_live_abcdef123456',
+    refresh_token: 'ref_live_987654321',
+    user_action_set_id: '1200889900',
+  };
+
+  const enc1 = encryptCredentialsPayload(payload, secret);
+  const enc2 = encryptCredentialsPayload(payload, secret);
+  assert.ok(isEncryptedCredentialsBlob(enc1));
+  assert.notEqual(enc1, enc2, '每次加密应使用独立随机 IV');
+  assert.ok(!enc1.includes('super_secret_xyz_999'), '密文中不得出现明文 Secret');
+  assert.ok(!enc1.includes('tok_live_abcdef123456'), '密文中不得出现明文 Token');
+
+  const dec = decryptCredentialsPayload(enc1, secret);
+  assert.deepEqual(dec, payload);
+
+  // 篡改密文或用错误主密钥应安全返回空对象而不抛未捕获崩溃
+  const tampered = `${enc1.slice(0, -4)}ffff`;
+  assert.deepEqual(decryptCredentialsPayload(tampered, secret), {});
+  assert.deepEqual(decryptCredentialsPayload(enc1, 'wrong-secret'), {});
+
+  // 向下兼容旧版明文 JSON
+  const legacy = decryptCredentialsPayload(JSON.stringify(payload), secret);
+  assert.equal(legacy.access_token, payload.access_token);
+
+  // 前端脱敏输出绝不暴露明文 Secret
+  const masked = maskCredentialsForClient(dec);
+  assert.equal(masked.client_id, '111223344');
+  assert.ok(masked.access_token.includes('***'));
+  assert.ok(!masked.access_token.includes('abcdef'));
+});
+
+test('validateAccountTotalBudgetCap 严格拦截多条计划叠加突破单账户日预算总硬顶', () => {
+  const blocked = validateAccountTotalBudgetCap({
+    accountName: '腾讯广告·营救宋江',
+    accountDailyCapCny: 500,
+    otherActiveBudgetsSumCny: 360,
+    candidateBudgetCny: 200,
+  });
+  assert.equal(blocked.ok, false);
+  if (!blocked.ok) {
+    assert.equal(blocked.projectedTotalCny, 560);
+    assert.ok(blocked.error.includes('超过账户安全总硬顶'));
+  }
+
+  const allowed = validateAccountTotalBudgetCap({
+    accountName: '腾讯广告·营救宋江',
+    accountDailyCapCny: 500,
+    otherActiveBudgetsSumCny: 300,
+    candidateBudgetCny: 200,
+  });
+  assert.equal(allowed.ok, true);
+  if (allowed.ok) {
+    assert.equal(allowed.projectedTotalCny, 500);
+    assert.equal(allowed.remainingCapCny, 0);
+  }
+});
+
+test('shouldRetryFailedPostback 遵循 5m / 20m / 60m 指数退避且最多重试 3 次', () => {
+  const base = 1_700_000_000_000;
+  // 第 0 次失败：4 分钟未到重试窗，5 分钟到达
+  assert.equal(shouldRetryFailedPostback({ status: 'failed', retryCount: 0, lastAttemptMs: base, nowMs: base + 4 * 60_000 }), false);
+  assert.equal(shouldRetryFailedPostback({ status: 'failed', retryCount: 0, lastAttemptMs: base, nowMs: base + 5 * 60_000 }), true);
+  // 第 1 次失败：需等 20 分钟
+  assert.equal(shouldRetryFailedPostback({ status: 'failed', retryCount: 1, lastAttemptMs: base, nowMs: base + 19 * 60_000 }), false);
+  assert.equal(shouldRetryFailedPostback({ status: 'failed', retryCount: 1, lastAttemptMs: base, nowMs: base + 20 * 60_000 }), true);
+  // 第 2 次失败：需等 60 分钟
+  assert.equal(shouldRetryFailedPostback({ status: 'failed', retryCount: 2, lastAttemptMs: base, nowMs: base + 59 * 60_000 }), false);
+  assert.equal(shouldRetryFailedPostback({ status: 'failed', retryCount: 2, lastAttemptMs: base, nowMs: base + 60 * 60_000 }), true);
+  // 第 3 次失败：已达重试上限停止
+  assert.equal(shouldRetryFailedPostback({ status: 'failed', retryCount: 3, lastAttemptMs: base, nowMs: base + 180 * 60_000 }), false);
+  // 非 failed 状态不重试
+  assert.equal(shouldRetryFailedPostback({ status: 'sent', retryCount: 0, lastAttemptMs: base, nowMs: base + 60 * 60_000 }), false);
+});
+
+test('mapAttributionEventToUaPostback 准确映射归因事件至 oCPX 标准事件', () => {
+  assert.equal(mapAttributionEventToUaPostback('first_open'), 'register');
+  assert.equal(mapAttributionEventToUaPostback('tutorial_complete'), 'level1_clear');
+  assert.equal(mapAttributionEventToUaPostback('first_ad_show'), 'ad_view_3');
+  assert.equal(mapAttributionEventToUaPostback('estimated_ltv_bucket'), 'ad_revenue');
+  assert.equal(mapAttributionEventToUaPostback('first_order_deliver'), 'ad_revenue');
+});
+
+test('buildUaOauthAuthorizeUrl 正确构造腾讯广告与巨量引擎 OAuth2 授权地址', () => {
+  const wx = buildUaOauthAuthorizeUrl({
+    platform: 'tencent_ads',
+    clientId: '111222333',
+    redirectUri: 'https://www.luckygua.cn/game-analysis/api/ua/oauth/tencent_ads/callback',
+    state: 'signed_state_1',
+  });
+  assert.equal(wx.ok, true);
+  if (wx.ok) {
+    assert.ok(wx.authorize_url.startsWith('https://developers.e.qq.com/oauth/authorize?'));
+    assert.ok(wx.authorize_url.includes('client_id=111222333'));
+    assert.ok(wx.authorize_url.includes('state=signed_state_1'));
+  }
+
+  const dy = buildUaOauthAuthorizeUrl({
+    platform: 'ocean_engine',
+    clientId: '1800123456',
+    redirectUri: 'https://www.luckygua.cn/game-analysis/api/ua/oauth/ocean_engine/callback',
+    state: 'signed_state_2',
+  });
+  assert.equal(dy.ok, true);
+  if (dy.ok) {
+    assert.ok(dy.authorize_url.startsWith('https://open.oceanengine.com/audit/oauth.html?'));
+    assert.ok(dy.authorize_url.includes('app_id=1800123456'));
+  }
+
+  const bad = buildUaOauthAuthorizeUrl({
+    platform: 'tencent_ads',
+    clientId: '',
+    redirectUri: 'https://www.luckygua.cn/callback',
+    state: 's',
+  });
+  assert.equal(bad.ok, false);
+});
