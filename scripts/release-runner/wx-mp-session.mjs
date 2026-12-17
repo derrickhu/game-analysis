@@ -908,6 +908,20 @@ export async function probeWechatMpSessionHttp(gameKey, expectedDisplayName = ''
 const MP_ANCHOR_PREFERRED_ORDER = ['cunkou', 'songjiang', 'biehuang', 'hotpot', 'petTower'];
 
 /**
+ * 判断一次微信 sync_status（刷新进度/查审核进度）在免扫码通道全部失效后，
+ * 是否应自动弹出官方微信扫码授权二维码推送至手机/Web 弹窗：
+ *   - 显式 `force_mp_login=true`：必须弹扫码；
+ *   - 用户在小程序（miniprogram）或 Web 管理端（web）主动发起：自动弹扫码；
+ *   - 构建脚本自动上报（cli/script/runner/auto 等后台来源）：绝不弹扫码打扰用户。
+ */
+export function shouldOfferInteractiveWechatScan(job) {
+  if (!job || typeof job !== 'object') return false;
+  if (job.options?.force_mp_login === true) return true;
+  const src = String(job.source || '').trim().toLowerCase();
+  return src === 'miniprogram' || src === 'web';
+}
+
+/**
  * 从本地已保存的 MP 会话中挑选一个存活且带 originalId 的锚点游戏，
  * 用于通过官方 `switchAccount` 跨全工作室 16 款同主体小游戏零扫码读取真实三态与审核进度。
  */

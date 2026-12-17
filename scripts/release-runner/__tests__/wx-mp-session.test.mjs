@@ -13,6 +13,7 @@ import {
   pickAliveMpAnchorSession,
   pickWechatDevSubmitCard,
   probeWechatMpViaAnchorSwitch,
+  shouldOfferInteractiveWechatScan,
   summarizeWxCookieTtl,
 } from '../wx-mp-session.mjs';
 
@@ -503,4 +504,13 @@ test('probeWechatMpViaAnchorSwitch rejects cross-account mismatch (Fail-Closed) 
   assert.equal(res.ok, false);
   assert.match(res.reason, /账号不匹配/);
   assert.equal(restored, true);
+});
+
+test('shouldOfferInteractiveWechatScan enables QR scan for miniprogram/web/force_mp_login and blocks background CLI sync', () => {
+  assert.equal(shouldOfferInteractiveWechatScan({ source: 'miniprogram', options: {} }), true);
+  assert.equal(shouldOfferInteractiveWechatScan({ source: 'web', options: {} }), true);
+  assert.equal(shouldOfferInteractiveWechatScan({ source: 'cli', options: { force_mp_login: true } }), true);
+  assert.equal(shouldOfferInteractiveWechatScan({ source: 'cli', options: {} }), false);
+  assert.equal(shouldOfferInteractiveWechatScan({ source: 'script', options: {} }), false);
+  assert.equal(shouldOfferInteractiveWechatScan({ source: '', options: {} }), false);
 });
