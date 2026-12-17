@@ -263,6 +263,19 @@ export async function ensureUaAdCenterSchemaOnly(): Promise<void> {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
   `);
 
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS ua_hourly_spend_snapshots (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      snapshot_date VARCHAR(16) NOT NULL,
+      platform VARCHAR(32) NOT NULL,
+      game_key VARCHAR(64) NOT NULL,
+      campaign_name VARCHAR(191) NOT NULL,
+      cumulative_spend_cny DECIMAL(12,2) NOT NULL DEFAULT 0,
+      captured_at BIGINT NOT NULL,
+      KEY idx_ua_hourly_lookup (snapshot_date, platform, game_key, captured_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  `);
+
   // 幂等清理历史测试脏数据：移除 dry_run 合成假回传与 0 播虚假高分素材晋升建议
   await pool
     .query(

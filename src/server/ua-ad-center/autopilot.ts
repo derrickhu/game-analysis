@@ -19,7 +19,8 @@ import { toShanghaiDateKey } from '../time';
 import { getWxChannelsOverview } from '../wx-channels-db';
 import { ensureUaAdCenterTables } from './accounts';
 import { createUaCampaignDraft, generateAiCampaignDraft, transitionUaCampaign } from './campaigns';
-import { aggregateCampaignMetrics } from './metrics-sync';
+import { isApprovalPinRequired } from './crypto';
+import { aggregateCampaignMetrics, computeCampaignHourlyBurnMap } from './metrics-sync';
 import { loadPostbackHealthAndRecent } from './postbacks';
 import {
   addDays,
@@ -220,6 +221,8 @@ export async function getUaCenterOverview(options?: {
     ok: true,
     generated_at: now,
     window_days: windowDays,
+    remote_write_enabled: process.env.UA_ENABLE_REMOTE_API_WRITE === '1',
+    approval_pin_required: isApprovalPinRequired(),
     summary,
     accounts,
     campaigns,
@@ -253,13 +256,31 @@ export async function runUaAutopilotScan(): Promise<{
   );
 
   const createdIds: number[] = [];
+  const hourlyBurnMap = await computeCampaignHourlyBurnMap(ov.campaigns).catch(() => new Map<number, number>());
+  const accCapMap = new Map<number, number>(
+    ov.accounts.map((a) => [a.id, Number(a.daily_budget_cap_cny || 0)]),
+  );
+  const activeBudgetByAcc = new Map<number, number>();
+  for (const c of ov.campaigns) {
+    if (c.status === 'active' && c.account_id) {
+      activeBudgetByAcc.set(c.account_id, round2((activeBudgetByAcc.get(c.account_id) || 0) + c.daily_budget_cny));
+    }
+  }
 
   for (const camp of ov.campaigns) {
     if (camp.status !== 'active' || !camp.metrics) continue;
+    const accCap = camp.account_id ? accCapMap.get(camp.account_id) ?? null : null;
+    const otherActive =
+      camp.account_id && activeBudgetByAcc.has(camp.account_id)
+        ? Math.max(0, round2((activeBudgetByAcc.get(camp.account_id) || 0) - camp.daily_budget_cny))
+        : 0;
     const generated = evaluateCampaignForDecisions({
       campaign: camp,
       metrics: camp.metrics,
+      hourlyBurnRatio: hourlyBurnMap.get(camp.id) ?? null,
       postbackSuccessRate: ov.postback_health.success_rate,
+      accountDailyCapCny: accCap,
+      otherActiveBudgetsSumCny: otherActive,
       nowMs: now,
     });
     for (const g of generated) {
@@ -343,6 +364,9 @@ export async function runUaAutopilotScan(): Promise<{
 export async function reviewUaDecision(params: {
   id: number;
   decision: 'approve' | 'reject';
+  confirmed?: boolean;
+  approval_pin?: string;
+  request_ip?: string;
   actor?: string;
   note?: string;
 }): Promise<{ decision: UaDecisionRecord; execution_note: string }> {
@@ -350,6 +374,10 @@ export async function reviewUaDecision(params: {
   const pool = await getMysqlPool();
   const actor = cleanStr(params.actor || '负责人', 64);
   const now = Date.now();
+
+  if (params.decision === 'approve' && !params.confirmed) {
+    throw new Error('财务安全拦截：批准执行 AI 投放决策前必须经过人工二次确认（confirmed=true）');
+  }
 
   if (params.decision === 'reject') {
     const note = cleanStr(params.note || '负责人驳回该建议', 500);
@@ -396,17 +424,38 @@ export async function reviewUaDecision(params: {
   let execNote = '已审批确认';
   try {
     if (rec.decision_type === 'kill' && rec.campaign_id) {
-      const res = await transitionUaCampaign({ id: rec.campaign_id, action: 'kill', actor, note: rec.title });
+      const res = await transitionUaCampaign({
+        id: rec.campaign_id,
+        action: 'kill',
+        confirmed: true,
+        approval_pin: params.approval_pin,
+        request_ip: params.request_ip,
+        actor,
+        note: rec.title,
+      });
       execNote = `已止损关停计划 #${rec.campaign_id}（${res.remote_sync.note}）`;
     } else if (rec.decision_type === 'emergency_pause' && rec.campaign_id) {
-      const res = await transitionUaCampaign({ id: rec.campaign_id, action: 'pause', actor, note: rec.title });
+      const res = await transitionUaCampaign({
+        id: rec.campaign_id,
+        action: 'pause',
+        confirmed: true,
+        approval_pin: params.approval_pin,
+        request_ip: params.request_ip,
+        actor,
+        note: rec.title,
+      });
       execNote = `已熔断暂停计划 #${rec.campaign_id}（${res.remote_sync.note}）`;
     } else if (rec.decision_type === 'scale_budget' && rec.campaign_id) {
       const nextBudget = cleanNum(rec.proposed_action.next_budget_cny, 0);
+      const expectedCurrent = cleanNum(rec.proposed_action.current_budget_cny, 0);
       const res = await transitionUaCampaign({
         id: rec.campaign_id,
         action: 'scale_budget',
         next_budget_cny: nextBudget,
+        expected_current_budget_cny: expectedCurrent > 0 ? expectedCurrent : undefined,
+        confirmed: true,
+        approval_pin: params.approval_pin,
+        request_ip: params.request_ip,
         actor,
         note: rec.title,
       });

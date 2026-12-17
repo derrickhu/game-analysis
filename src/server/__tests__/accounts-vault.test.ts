@@ -9,11 +9,19 @@ import {
 } from '../../shared/accounts-vault';
 import {
   decryptVaultSecretsMap,
+  decryptVaultSecretsMapWithMeta,
   encryptVaultSecretsMap,
   maskVaultSecretsMap,
 } from '../accounts-vault/crypto';
 import { collectRuntimeEnvCredentialInventory } from '../accounts-vault/db';
-import { buildUaOauthAuthorizeUrl } from '../ua-ad-center';
+import {
+  OCEAN_EVENT_MAP,
+  buildUaOauthAuthorizeUrl,
+  decryptCredentialsPayloadWithMeta,
+  encryptCredentialsPayload,
+  matchTencentAdvertiserIdForGame,
+  verifyApprovalPin,
+} from '../ua-ad-center';
 
 test('Accounts Vault AES-256-GCM 静态加密具备随机 IV、防篡改且绝不明文存储', () => {
   const master = 'vault-unit-test-master-2026';
@@ -132,4 +140,99 @@ test('腾讯广告 v3.0 双轨同步与小游戏指标静态守卫', () => {
   const adaptersSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/ua-ad-center/adapters.ts'), 'utf8');
   assert.equal(adaptersSrc.includes('merge_fund_type_funds/get'), true);
   assert.equal(adaptersSrc.includes('FUND_TYPE_FLOW_SOURCE_AD_FUND'), true);
+});
+
+test('主密钥与登录密码解耦迁移：配置独立 UA_CREDENTIALS_SECRET 后平滑兼容历史密码密文并可无损重加密', () => {
+  const prevUa = process.env.UA_CREDENTIALS_SECRET;
+  const prevVault = process.env.STUDIO_VAULT_MASTER_KEY;
+  const prevGa = process.env.GA_ACCESS_PASSWORD;
+  try {
+    delete process.env.UA_CREDENTIALS_SECRET;
+    delete process.env.STUDIO_VAULT_MASTER_KEY;
+    process.env.GA_ACCESS_PASSWORD = 'legacy-login-password-old';
+
+    const legacyUaCipher = encryptCredentialsPayload({ access_token: 'tok_live_abc', refresh_token: 'ref_live_xyz' });
+    const legacyVaultCipher = encryptVaultSecretsMap({ api_key: 'vidu_secret_999' });
+
+    // 上线独立主密钥后，旧密文通过降级密钥无损解密并标记 usedFallbackKey=true
+    process.env.UA_CREDENTIALS_SECRET = 'independent-master-kek-2026-strong';
+    const uaDec = decryptCredentialsPayloadWithMeta(legacyUaCipher);
+    assert.equal(uaDec.usedFallbackKey, true);
+    assert.equal(uaDec.payload.access_token, 'tok_live_abc');
+
+    const vaultDec = decryptVaultSecretsMapWithMeta(legacyVaultCipher);
+    assert.equal(vaultDec.usedFallbackKey, true);
+    assert.equal(vaultDec.secrets.api_key, 'vidu_secret_999');
+
+    // 重加密至独立主密钥后，哪怕日后改掉网站登录密码也绝不影响解密
+    const migratedUaCipher = encryptCredentialsPayload(uaDec.payload);
+    const migratedVaultCipher = encryptVaultSecretsMap(vaultDec.secrets);
+    process.env.GA_ACCESS_PASSWORD = 'rotated-new-login-password-2027';
+
+    const afterRotateUa = decryptCredentialsPayloadWithMeta(migratedUaCipher);
+    assert.equal(afterRotateUa.usedFallbackKey, false);
+    assert.equal(afterRotateUa.payload.access_token, 'tok_live_abc');
+
+    const afterRotateVault = decryptVaultSecretsMapWithMeta(migratedVaultCipher);
+    assert.equal(afterRotateVault.usedFallbackKey, false);
+    assert.equal(afterRotateVault.secrets.api_key, 'vidu_secret_999');
+  } finally {
+    if (prevUa === undefined) delete process.env.UA_CREDENTIALS_SECRET;
+    else process.env.UA_CREDENTIALS_SECRET = prevUa;
+    if (prevVault === undefined) delete process.env.STUDIO_VAULT_MASTER_KEY;
+    else process.env.STUDIO_VAULT_MASTER_KEY = prevVault;
+    if (prevGa === undefined) delete process.env.GA_ACCESS_PASSWORD;
+    else process.env.GA_ACCESS_PASSWORD = prevGa;
+  }
+});
+
+test('金融级审批二次口令、oCPX 多户精准路由与巨量 IAA 事件映射防回归守卫', () => {
+  const prevPin = process.env.UA_APPROVAL_PIN;
+  try {
+    delete process.env.UA_APPROVAL_PIN;
+    assert.equal(verifyApprovalPin(undefined), true);
+
+    process.env.UA_APPROVAL_PIN = '8848-safe-pin';
+    assert.equal(verifyApprovalPin(''), false);
+    assert.equal(verifyApprovalPin('wrong-pin'), false);
+    assert.equal(verifyApprovalPin('8848-safe-pin'), true);
+  } finally {
+    if (prevPin === undefined) delete process.env.UA_APPROVAL_PIN;
+    else process.env.UA_APPROVAL_PIN = prevPin;
+  }
+
+  // 巨量 IAA 看广告事件绝不可误映射为付费充值事件 active_pay
+  assert.notEqual(OCEAN_EVENT_MAP.ad_view_3, 'active_pay');
+  assert.equal(OCEAN_EVENT_MAP.ad_view_3, 'in_app_ad_impr');
+
+  // 腾讯多账户按 game_key 精准路由，未绑定游戏返回 null 绝不串户
+  const mappingsJson = JSON.stringify([
+    { gameKey: 'huahua', accountId: '82178237' },
+    { gameKey: 'blackrosa', accountId: '93143876' },
+    { gameKey: 'caizhu', accountId: '83250829' },
+  ]);
+  assert.equal(matchTencentAdvertiserIdForGame('huahua', mappingsJson), '82178237');
+  assert.equal(matchTencentAdvertiserIdForGame('blackrosa', mappingsJson), '93143876');
+  assert.equal(matchTencentAdvertiserIdForGame('songjiang', mappingsJson), null);
+
+  // 关键金融风控源码静态守卫（Fail-Closed / 行锁 / v3.0 写接口 / 归因守恒 / XSS 转义）
+  const campSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/ua-ad-center/campaigns.ts'), 'utf8');
+  assert.equal(campSrc.includes('FOR UPDATE'), true);
+  assert.equal(campSrc.includes("remoteSync.mode === 'live_write' && !remoteSync.synced_remote"), true);
+  assert.equal(campSrc.includes('if (!params.confirmed)'), true);
+
+  const adaptersSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/ua-ad-center/adapters.ts'), 'utf8');
+  assert.equal(adaptersSrc.includes('/open_api/v3.0/promotion/status/update/'), true);
+  assert.equal(adaptersSrc.includes('/open_api/2/ad/update/status/'), false);
+
+  const metricsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/ua-ad-center/metrics-sync.ts'), 'utf8');
+  assert.equal(metricsSrc.includes('replaceSyncedChannelCosts'), true);
+  assert.equal(metricsSrc.includes('allocateCohortProportionally'), true);
+  assert.equal(metricsSrc.includes('GREATEST(attributed_new_users'), false);
+  assert.equal(metricsSrc.includes('BETWEEN 0 AND 6'), true);
+  assert.equal(metricsSrc.includes('AND is_active = 1'), true);
+
+  const routesSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/routes/ua-ad-center.ts'), 'utf8');
+  assert.equal(routesSrc.includes('allowVerifiedStatus: false'), true);
+  assert.equal(routesSrc.includes('escapeHtml(result.message)'), true);
 });

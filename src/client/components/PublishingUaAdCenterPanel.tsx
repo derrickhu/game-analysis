@@ -65,8 +65,16 @@ export function PublishingUaAdCenterPanel({
           draftCount={sum?.draft_campaigns_count ?? 0}
           pendingDecisions={state.pendingDecisions}
           auditLogs={state.overview?.audit_logs || []}
-          onReviewDecision={(dec, d) => void state.handleReviewDecision(dec, d)}
-          onTransitionCampaign={(camp, act) => void state.handleTransitionCampaign(camp, act)}
+          onReviewDecision={(dec, d) => {
+            if (d === 'approve') {
+              state.openConfirmAction({ kind: 'decision_approve', decision: dec });
+            } else {
+              void state.handleReviewDecision(dec, 'reject');
+            }
+          }}
+          onTransitionCampaign={(camp, act) =>
+            state.openConfirmAction({ kind: 'campaign_transition', campaign: camp, action: act })
+          }
           onOpenScaleModal={(camp) => {
             state.setScaleModalCamp(camp);
             state.setScaleNextBudget(Math.round(camp.daily_budget_cny * 1.25));
@@ -105,6 +113,7 @@ export function PublishingUaAdCenterPanel({
         selectedGameKey={selectedGameKey}
         submitting={state.submitting}
         accounts={state.overview?.accounts || []}
+        campaigns={state.overview?.campaigns || []}
         promotableCreatives={state.overview?.promotable_creatives || []}
         draftModalOpen={state.draftModalOpen}
         aiPreview={state.aiPreview}
@@ -123,9 +132,25 @@ export function PublishingUaAdCenterPanel({
         onCloseScaleModal={() => state.setScaleModalCamp(null)}
         onConfirmScale={() => {
           if (state.scaleModalCamp) {
-            void state.handleTransitionCampaign(state.scaleModalCamp, 'scale_budget', state.scaleNextBudget);
+            const target = state.scaleModalCamp;
+            state.setScaleModalCamp(null);
+            state.openConfirmAction({
+              kind: 'campaign_transition',
+              campaign: target,
+              action: 'scale_budget',
+              nextBudget: state.scaleNextBudget,
+            });
           }
         }}
+        remoteWriteEnabled={Boolean(state.overview?.remote_write_enabled)}
+        approvalPinRequired={Boolean(state.overview?.approval_pin_required)}
+        pendingConfirmAction={state.pendingConfirmAction}
+        confirmChecked={state.confirmChecked}
+        approvalPin={state.approvalPin}
+        onChangeConfirmChecked={state.setConfirmChecked}
+        onChangeApprovalPin={state.setApprovalPin}
+        onCloseConfirmAction={state.closeConfirmAction}
+        onExecuteConfirmedAction={() => void state.handleExecuteConfirmedAction()}
       />
     </Space>
   );

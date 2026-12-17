@@ -9,6 +9,7 @@ import type mysql from 'mysql2/promise';
 import { resolveCanonicalGameKey } from '../../shared/games';
 import {
   UA_PLATFORM_META,
+  allocateCohortProportionally,
   parseAdPlatformCsv,
   type UaCampaignMetricsSummary,
   type UaCampaignRecord,
@@ -16,7 +17,7 @@ import {
   type UaPlatform,
 } from '../../shared/ua-ad-center';
 import { getMysqlPool, isMysqlMode } from '../db';
-import { insertChannelCosts } from '../publishing-db';
+import { replaceSyncedChannelCosts } from '../publishing-db';
 import { toShanghaiDateKey } from '../time';
 import { ensureUaAdCenterTables } from './accounts';
 import { fetchOceanEngineDailyAdvertiserReport, refreshPlatformAccessToken } from './adapters';
@@ -126,7 +127,10 @@ export async function importUaCsvMetrics(input: {
         note: `AI 投放中心 CSV 导入同步（${parsed.rows.length} 行）`,
       }));
     if (costItems.length > 0) {
-      const res = await insertChannelCosts(costItems, gameKey).catch(() => ({ inserted: 0, ids: [] }));
+      const res = await replaceSyncedChannelCosts(costItems, gameKey, 'ua_csv_import').catch(() => ({
+        inserted: 0,
+        ids: [],
+      }));
       syncedCostRows = res.inserted;
     }
   }
@@ -297,17 +301,23 @@ export async function syncOceanEngineLiveMetrics(days = 14): Promise<{
     `SELECT * FROM ua_ad_accounts WHERE platform = 'ocean_engine' AND advertiser_id <> ''`,
   );
   const [campRows] = await pool.query<mysql.RowDataPacket[]>(
-    `SELECT id, game_key, account_id, campaign_name FROM ua_campaigns WHERE platform = 'ocean_engine'`,
+    `SELECT id, game_key, account_id, remote_campaign_id, campaign_name FROM ua_campaigns WHERE platform = 'ocean_engine'`,
   );
-  const campByAcc = new Map<number, { id: number; game_key: string; campaign_name: string }>();
+  const campByRemoteId = new Map<string, { id: number; game_key: string; campaign_name: string }>();
+  const gamesByAcc = new Map<number, Map<string, { id: number; game_key: string; campaign_name: string }>>();
   for (const c of campRows) {
     const aid = Number(c.account_id || 0);
-    if (aid > 0 && !campByAcc.has(aid)) {
-      campByAcc.set(aid, {
-        id: Number(c.id),
-        game_key: resolveCanonicalGameKey(cleanStr(c.game_key, 32)),
-        campaign_name: cleanStr(c.campaign_name, 128),
-      });
+    const info = {
+      id: Number(c.id),
+      game_key: resolveCanonicalGameKey(cleanStr(c.game_key, 32)),
+      campaign_name: cleanStr(c.campaign_name, 128),
+    };
+    const rid = cleanStr(c.remote_campaign_id, 128);
+    if (rid) campByRemoteId.set(rid, info);
+    if (aid > 0) {
+      const gMap = gamesByAcc.get(aid) || new Map();
+      if (!gMap.has(info.game_key)) gMap.set(info.game_key, info);
+      gamesByAcc.set(aid, gMap);
     }
   }
 
@@ -355,11 +365,16 @@ export async function syncOceanEngineLiveMetrics(days = 14): Promise<{
       continue;
     }
 
-    const linkedCamp = campByAcc.get(accId);
-    // 严禁将未绑定计划的巨量消耗误挂到某个特定游戏（避免污染其他游戏 CPI/ROAS）
-    const gameKey = linkedCamp?.game_key || 'unmapped';
-    const campName = linkedCamp?.campaign_name || `巨量引擎 AD-${advId}`;
+    const accGames = gamesByAcc.get(accId);
+    // 只有当该巨量主户名下仅映射唯一一款游戏时，账户级汇总消耗才可安全归属；多款游戏共用主户且未返回项目维度时一律标 unmapped 防串账
+    const singleAccGame = accGames && accGames.size === 1 ? Array.from(accGames.values())[0] : null;
     for (const r of report.rows) {
+      const byProj = r.project_id ? campByRemoteId.get(r.project_id) : undefined;
+      const linkedCamp = byProj || (report.granularity === 'advertiser' ? singleAccGame : null);
+      const gameKey = linkedCamp?.game_key || 'unmapped';
+      const campName =
+        linkedCamp?.campaign_name ||
+        (r.project_id ? `巨量项目 ${r.project_id}` : `巨量引擎 AD-${advId}`);
       totalSpend += r.spend_cny;
       await pool.query(
         `INSERT INTO ua_ad_daily_metrics (
@@ -432,9 +447,10 @@ export async function enrichUaMetricsWithAttribution(days = 14): Promise<{
             ELSE 'tencent_ads'
           END AS ua_platform,
           COUNT(DISTINCT CASE WHEN date_key = first_seen_date THEN user_key END) AS new_users,
-          COUNT(DISTINCT CASE WHEN DATEDIFF(date_key, first_seen_date) = 1 THEN user_key END) AS d1_retained,
-          SUM(CASE WHEN DATEDIFF(date_key, first_seen_date) BETWEEN 0 AND 1 THEN ad_revenue_estimated_cny ELSE 0 END) AS d1_rev,
-          SUM(CASE WHEN DATEDIFF(date_key, first_seen_date) BETWEEN 0 AND 7 THEN ad_revenue_estimated_cny ELSE 0 END) AS d7_rev
+          COUNT(DISTINCT CASE WHEN DATEDIFF(date_key, first_seen_date) = 1 AND is_active = 1 THEN user_key END) AS d1_retained,
+          -- 严格行业队列口径：首日变现（D0，注册当日）= DATEDIFF = 0；7日累计变现（D0~D6 共7个自然日）= BETWEEN 0 AND 6
+          SUM(CASE WHEN DATEDIFF(date_key, first_seen_date) = 0 THEN ad_revenue_estimated_cny ELSE 0 END) AS d1_rev,
+          SUM(CASE WHEN DATEDIFF(date_key, first_seen_date) BETWEEN 0 AND 6 THEN ad_revenue_estimated_cny ELSE 0 END) AS d7_rev
         FROM attributed_user_daily
        WHERE first_seen_date >= ?
          AND (
@@ -493,28 +509,140 @@ export async function enrichUaMetricsWithAttribution(days = 14): Promise<{
   for (const [key, list] of groups.entries()) {
     const cohort = cohortMap.get(key);
     if (!cohort || cohort.newUsers <= 0) continue;
-    const totalWeight = list.reduce((s, row) => s + Math.max(0.01, cleanNum(row.spend_cny) || cleanNum(row.platform_conversions) || 1), 0);
-    for (const row of list) {
-      const w = Math.max(0.01, cleanNum(row.spend_cny) || cleanNum(row.platform_conversions) || 1) / totalWeight;
-      const attrUsers = Math.round(cohort.newUsers * w);
-      const d1Ret = Math.round(cohort.d1Retained * w);
-      const d1Rev = round2(cohort.d1Rev * w);
-      const d7Rev = round2(cohort.d7Rev * w);
+    // 严格总量守恒分摊（最大余数法）并精确覆盖，彻底杜绝 GREATEST 导致的新增/收入虚增与漂移
+    const weights = list.map((row) =>
+      Math.max(0.01, cleanNum(row.spend_cny) || cleanNum(row.platform_conversions) || 1),
+    );
+    const allocated = allocateCohortProportionally(weights, cohort);
+    for (let i = 0; i < list.length; i += 1) {
+      const row = list[i];
+      const part = allocated[i];
       await pool.query(
         `UPDATE ua_ad_daily_metrics
-            SET attributed_new_users = GREATEST(attributed_new_users, ?),
-                d1_retained_users = GREATEST(d1_retained_users, ?),
-                d1_revenue_cny = GREATEST(d1_revenue_cny, ?),
-                d7_revenue_cny = GREATEST(d7_revenue_cny, ?),
+            SET attributed_new_users = ?,
+                d1_retained_users = ?,
+                d1_revenue_cny = ?,
+                d7_revenue_cny = ?,
                 updated_at = ?
           WHERE id = ?`,
-        [attrUsers, d1Ret, d1Rev, d7Rev, now, row.id],
+        [part.newUsers, part.d1Retained, part.d1Rev, part.d7Rev, now, row.id],
       );
       updated += 1;
     }
   }
 
   return { updated_rows: updated, cohorts_matched: cohortMap.size };
+}
+
+/**
+ * 采集当日累计消耗小时快照，用于计算「过去 1 小时真实消耗速度 / 日预算」跑飞熔断指标。
+ */
+export async function captureHourlySpendSnapshots(): Promise<{ captured: number }> {
+  if (!isMysqlMode()) return { captured: 0 };
+  await ensureUaAdCenterTables();
+  const pool = await getMysqlPool();
+  const now = Date.now();
+  const today = toShanghaiDateKey(now);
+
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT platform, game_key, campaign_name, SUM(spend_cny) AS spend_sum
+       FROM ua_ad_daily_metrics
+      WHERE metric_date = ?
+      GROUP BY platform, game_key, campaign_name`,
+    [today],
+  );
+  if (!rows.length) return { captured: 0 };
+
+  for (const r of rows) {
+    await pool.query(
+      `INSERT INTO ua_hourly_spend_snapshots
+        (snapshot_date, platform, game_key, campaign_name, cumulative_spend_cny, captured_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [
+        today,
+        cleanStr(r.platform, 32),
+        resolveCanonicalGameKey(cleanStr(r.game_key, 64)),
+        cleanStr(r.campaign_name, 191),
+        round2(Math.max(0, cleanNum(r.spend_sum))),
+        now,
+      ],
+    );
+  }
+  // 清理 7 天前历史小时快照，防止表无限膨胀
+  await pool
+    .query(`DELETE FROM ua_hourly_spend_snapshots WHERE captured_at < ?`, [now - 7 * 86_400_000])
+    .catch(() => undefined);
+
+  return { captured: rows.length };
+}
+
+/**
+ * 计算每个在投计划最近 1 小时（30~120 分钟窗）的真实消耗占比 `hourlyBurnRatio = deltaSpend / dailyBudget`。
+ */
+export async function computeCampaignHourlyBurnMap(
+  campaigns: UaCampaignRecord[],
+): Promise<Map<number, number>> {
+  const result = new Map<number, number>();
+  if (!isMysqlMode() || !campaigns.length) return result;
+  const activeCamps = campaigns.filter((c) => c.status === 'active' && c.daily_budget_cny > 0);
+  if (!activeCamps.length) return result;
+
+  const pool = await getMysqlPool();
+  const now = Date.now();
+  const today = toShanghaiDateKey(now);
+
+  const [todayRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT platform, game_key, campaign_name, SUM(spend_cny) AS spend_sum
+       FROM ua_ad_daily_metrics
+      WHERE metric_date = ?
+      GROUP BY platform, game_key, campaign_name`,
+    [today],
+  );
+  const currentSpendMap = new Map<string, number>();
+  for (const r of todayRows) {
+    const k = `${cleanStr(r.platform, 32)}|${resolveCanonicalGameKey(cleanStr(r.game_key, 64))}|${cleanStr(r.campaign_name, 191)}`;
+    currentSpendMap.set(k, round2(Math.max(0, cleanNum(r.spend_sum))));
+  }
+
+  // 查找 30 分钟 ~ 120 分钟前距离 1 小时最近的快照
+  const minTs = now - 120 * 60_000;
+  const maxTs = now - 30 * 60_000;
+  const [snapRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT platform, game_key, campaign_name, cumulative_spend_cny, captured_at
+       FROM ua_hourly_spend_snapshots
+      WHERE snapshot_date = ? AND captured_at BETWEEN ? AND ?
+      ORDER BY captured_at DESC`,
+    [today, minTs, maxTs],
+  );
+  const prevSnapMap = new Map<string, { spend: number; capturedAt: number }>();
+  for (const s of snapRows) {
+    const k = `${cleanStr(s.platform, 32)}|${resolveCanonicalGameKey(cleanStr(s.game_key, 64))}|${cleanStr(s.campaign_name, 191)}`;
+    const prev = prevSnapMap.get(k);
+    const ts = cleanNum(s.captured_at);
+    const targetTs = now - 60 * 60_000;
+    if (!prev || Math.abs(ts - targetTs) < Math.abs(prev.capturedAt - targetTs)) {
+      prevSnapMap.set(k, { spend: round2(Math.max(0, cleanNum(s.cumulative_spend_cny))), capturedAt: ts });
+    }
+  }
+
+  for (const c of activeCamps) {
+    const k = `${c.platform}|${resolveCanonicalGameKey(c.game_key)}|${c.campaign_name}`;
+    const curSpend = currentSpendMap.get(k);
+    if (curSpend === undefined) continue;
+    const prev = prevSnapMap.get(k);
+    if (!prev) {
+      // 当日首次观测：若刚开投不足 2 小时就已烧掉 > 40% 日预算，直接按当前累计计算
+      if (c.launched_at && now - c.launched_at <= 2 * 3600_000 && curSpend > 0) {
+        result.set(c.id, round4(curSpend / c.daily_budget_cny));
+      }
+      continue;
+    }
+    const elapsedHours = Math.max(0.5, (now - prev.capturedAt) / 3600_000);
+    const deltaPerHour = Math.max(0, (curSpend - prev.spend) / elapsedHours);
+    result.set(c.id, round4(deltaPerHour / c.daily_budget_cny));
+  }
+
+  return result;
 }
 
 export function aggregateCampaignMetrics(

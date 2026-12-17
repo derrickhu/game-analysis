@@ -25,6 +25,7 @@ import { listWxChannelsAccounts, ensureWxChannelsTables } from '../wx-channels-d
 import { mapAccountRow } from '../ua-ad-center/schema';
 import {
   decryptVaultSecretsMap,
+  decryptVaultSecretsMapWithMeta,
   encryptVaultSecretsMap,
   maskVaultSecretsMap,
 } from './crypto';
@@ -153,6 +154,41 @@ export async function ensureAccountsVaultTables(): Promise<void> {
   );
 
   vaultReady = true;
+  await migrateVaultSecretsToPrimaryKey().catch(() => undefined);
+}
+
+/**
+ * 统一账号密钥中心主密钥迁移：平滑把使用历史密码加密的密钥与企业敏感密文重加密到独立主密钥。
+ */
+export async function migrateVaultSecretsToPrimaryKey(): Promise<{ migrated: number }> {
+  if (!isMysqlMode()) return { migrated: 0 };
+  const pool = await getMysqlPool();
+  let migrated = 0;
+  const [credRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT id, secrets_encrypted FROM studio_vault_credentials WHERE secrets_encrypted IS NOT NULL AND secrets_encrypted <> ''`,
+  );
+  for (const r of credRows) {
+    const { secrets, usedFallbackKey } = decryptVaultSecretsMapWithMeta(r.secrets_encrypted);
+    if (!usedFallbackKey || Object.keys(secrets).length === 0) continue;
+    await pool.query(`UPDATE studio_vault_credentials SET secrets_encrypted = ? WHERE id = ?`, [
+      encryptVaultSecretsMap(secrets),
+      r.id,
+    ]);
+    migrated += 1;
+  }
+  const [compRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT id, sensitive_encrypted FROM studio_company_entities WHERE sensitive_encrypted IS NOT NULL AND sensitive_encrypted <> ''`,
+  );
+  for (const r of compRows) {
+    const { secrets, usedFallbackKey } = decryptVaultSecretsMapWithMeta(r.sensitive_encrypted);
+    if (!usedFallbackKey || Object.keys(secrets).length === 0) continue;
+    await pool.query(`UPDATE studio_company_entities SET sensitive_encrypted = ? WHERE id = ?`, [
+      encryptVaultSecretsMap(secrets),
+      r.id,
+    ]);
+    migrated += 1;
+  }
+  return { migrated };
 }
 
 export async function recordVaultAuditLog(input: {

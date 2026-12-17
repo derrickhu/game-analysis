@@ -8,7 +8,9 @@ import {
   buildAiCampaignDraftSpec,
   validateAccountTotalBudgetCap,
   validateBudgetScaleGuardrail,
+  validateCampaignFinancialGuardrails,
   type AiCampaignDraftSpec,
+  type UaAccountStatus,
   type UaBidStrategy,
   type UaCampaignRecord,
   type UaCampaignStatus,
@@ -20,7 +22,8 @@ import { getMysqlPool } from '../db';
 import { getOcpxGateStatus, getPublishingPortfolioOverview, markCreativesDistributedToTrack } from '../publishing-db';
 import { toShanghaiDateKey } from '../time';
 import { ensureUaAdCenterTables, loadAccountCredentials } from './accounts';
-import { syncApprovedCampaignToRemote } from './adapters';
+import { syncApprovedCampaignToRemote, type RemoteCampaignSyncResult } from './adapters';
+import { encryptCredentialsPayload, verifyApprovalPin } from './crypto';
 import {
   VALID_BID,
   VALID_FUNDING,
@@ -35,31 +38,48 @@ import {
 } from './schema';
 
 /**
- * 校验某账户下「其他活跃计划日预算总和 + 候选预算」是否超过账户总日硬顶。
+ * 校验某账户下「其他活跃计划日预算总和 + 候选预算」是否超过账户总日硬顶，并返回账户状态与余额。
+ * 支持传入事务连接（`PoolConnection`）以启用 `FOR UPDATE` 行锁防并发穿透硬顶。
  */
 async function enforceAccountTotalBudgetCap(
-  pool: mysql.Pool,
+  executor: mysql.Pool | mysql.PoolConnection,
   accountId: number | null,
   candidateBudgetCny: number,
   excludeCampaignId?: number,
-): Promise<void> {
-  if (!accountId) return;
-  const [accRows] = await pool.query<mysql.RowDataPacket[]>(
-    `SELECT account_name, daily_budget_cap_cny FROM ua_ad_accounts WHERE id = ? LIMIT 1`,
+  forUpdate = false,
+): Promise<{
+  status: UaAccountStatus | null;
+  totalBalanceCny: number | null;
+  dailyCapCny: number | null;
+}> {
+  if (!accountId) return { status: null, totalBalanceCny: null, dailyCapCny: null };
+  const lockClause = forUpdate ? ' FOR UPDATE' : '';
+  const [accRows] = await executor.query<mysql.RowDataPacket[]>(
+    `SELECT account_name, status, cash_balance_cny, incentive_credit_cny, daily_budget_cap_cny
+       FROM ua_ad_accounts
+      WHERE id = ?
+      LIMIT 1${lockClause}`,
     [accountId],
   );
-  if (!accRows[0]) return;
+  if (!accRows[0]) {
+    throw new Error(`所绑投放账户 #${accountId} 不存在`);
+  }
   const cap = Number(accRows[0].daily_budget_cap_cny || 0);
   const accName = cleanStr(accRows[0].account_name, 128);
+  const accStatus = cleanStr(accRows[0].status, 32) as UaAccountStatus;
+  const totalBalanceCny = round2(
+    Math.max(0, Number(accRows[0].cash_balance_cny || 0)) +
+      Math.max(0, Number(accRows[0].incentive_credit_cny || 0)),
+  );
 
-  const [sumRows] = await pool.query<mysql.RowDataPacket[]>(
+  const [sumRows] = await executor.query<mysql.RowDataPacket[]>(
     excludeCampaignId
       ? `SELECT COALESCE(SUM(daily_budget_cny), 0) AS total_budget
            FROM ua_campaigns
-          WHERE account_id = ? AND status = 'active' AND id <> ?`
+          WHERE account_id = ? AND status = 'active' AND id <> ?${lockClause}`
       : `SELECT COALESCE(SUM(daily_budget_cny), 0) AS total_budget
            FROM ua_campaigns
-          WHERE account_id = ? AND status = 'active'`,
+          WHERE account_id = ? AND status = 'active'${lockClause}`,
     excludeCampaignId ? [accountId, excludeCampaignId] : [accountId],
   );
   const otherActiveSum = Number(sumRows[0]?.total_budget || 0);
@@ -72,6 +92,20 @@ async function enforceAccountTotalBudgetCap(
   if (!check.ok) {
     throw new Error(check.error);
   }
+  return { status: accStatus, totalBalanceCny, dailyCapCny: cap };
+}
+
+async function checkGameOcpxGate(gameKey: string): Promise<{ ready: boolean; blockingSummary: string }> {
+  const ocpx = await getOcpxGateStatus(gameKey, 14).catch(() => null);
+  if (!ocpx) {
+    return { ready: false, blockingSummary: '无法读取 oCPX 门禁状态（Fail-Closed）' };
+  }
+  const blocking = (ocpx.checks || [])
+    .filter((c) => !c.passed)
+    .map((c) => c.label)
+    .slice(0, 3)
+    .join(' / ');
+  return { ready: Boolean(ocpx.ready_for_live), blockingSummary: blocking };
 }
 
 /**
@@ -178,7 +212,7 @@ export async function createUaCampaignDraft(input: CreateUaCampaignInput): Promi
   const bidStrategy: UaBidStrategy = VALID_BID.has(input.bid_strategy as UaBidStrategy)
     ? (input.bid_strategy as UaBidStrategy)
     : 'KEY_ACTION_AD_VIEW';
-  const dailyBudget = round2(Math.max(50, cleanNum(input.daily_budget_cny, 200)));
+  const dailyBudget = round2(cleanNum(input.daily_budget_cny, 200));
   const targetCpi = round2(Math.max(0.2, cleanNum(input.target_cpi_cny, 0.8)));
   const targetD1Roas = round4(Math.max(0.05, cleanNum(input.target_d1_roas, 0.35)));
   const name =
@@ -187,6 +221,20 @@ export async function createUaCampaignDraft(input: CreateUaCampaignInput): Promi
   const creativeIds = Array.isArray(input.creative_ids)
     ? input.creative_ids.map((s) => cleanStr(s, 128)).filter(Boolean)
     : [];
+
+  // 后端强制执行单计划硬顶 + oCPX 三绿现金门禁（防止前端绕过预览直接建高额纯现金计划）
+  const ocpxGate = await checkGameOcpxGate(gameKey);
+  const finCheck = validateCampaignFinancialGuardrails({
+    stage: 'create_draft',
+    dailyBudgetCny: dailyBudget,
+    fundingSource,
+    ocpxReady: ocpxGate.ready,
+    ocpxBlockingSummary: ocpxGate.blockingSummary,
+    accountId: input.account_id || null,
+  });
+  if (!finCheck.ok) {
+    throw new Error(finCheck.error);
+  }
 
   await enforceAccountTotalBudgetCap(pool, input.account_id || null, dailyBudget);
 
@@ -247,106 +295,220 @@ export async function transitionUaCampaign(params: {
   id: number;
   action: 'approve_launch' | 'pause' | 'kill' | 'scale_budget';
   next_budget_cny?: number;
+  expected_current_budget_cny?: number;
+  confirmed?: boolean;
+  approval_pin?: string;
+  request_ip?: string;
   actor?: string;
   note?: string;
-}): Promise<{ campaign: UaCampaignRecord; remote_sync: { synced_remote: boolean; note: string } }> {
+}): Promise<{ campaign: UaCampaignRecord; remote_sync: RemoteCampaignSyncResult }> {
   await ensureUaAdCenterTables();
+  if (!params.confirmed) {
+    throw new Error('财务安全拦截：所有计划启停、关停与预算变更均须经显式人工二次确认（confirmed=true）');
+  }
+  // 涉及开投或加预算的高危资金动作强制校验审批二次口令（若服务端配置了 UA_APPROVAL_PIN）
+  if (
+    (params.action === 'approve_launch' || params.action === 'scale_budget' || params.action === 'kill') &&
+    !verifyApprovalPin(params.approval_pin)
+  ) {
+    throw new Error('审批二次口令（UA_APPROVAL_PIN）校验失败，拒绝执行高危投放动作');
+  }
+
   const pool = await getMysqlPool();
-  const [rows] = await pool.query<mysql.RowDataPacket[]>(`SELECT * FROM ua_campaigns WHERE id = ? LIMIT 1`, [params.id]);
-  if (!rows[0]) throw new Error('投放计划不存在');
-  const existing = mapCampaignRow(rows[0]);
+  const conn = await pool.getConnection();
   const actor = cleanStr(params.actor || '负责人', 64);
   const now = Date.now();
+  const remoteWriteEnabled = process.env.UA_ENABLE_REMOTE_API_WRITE === '1';
 
-  let nextStatus: UaCampaignStatus = existing.status;
-  let nextBudget = existing.daily_budget_cny;
-  let nextLastScaled = existing.last_scaled_at;
-  let nextLaunched = existing.launched_at;
+  let existing: UaCampaignRecord;
+  let nextStatus: UaCampaignStatus;
+  let nextBudget: number;
+  let nextLastScaled: number | null;
+  let nextLaunched: number | null;
   let remoteAction: 'activate' | 'pause' | 'kill' | 'scale_budget' = 'pause';
+  let remoteSync: RemoteCampaignSyncResult;
 
-  if (params.action === 'approve_launch') {
-    if (existing.status === 'killed') throw new Error('已止损关停的计划不可重新开启，请新建测试计划');
-    // 启动前强制复检账户累计在投日预算硬顶
-    await enforceAccountTotalBudgetCap(pool, existing.account_id, existing.daily_budget_cny, existing.id);
-    nextStatus = 'active';
-    nextLaunched = existing.launched_at || now;
-    remoteAction = 'activate';
-  } else if (params.action === 'pause') {
-    nextStatus = 'paused';
-    remoteAction = 'pause';
-  } else if (params.action === 'kill') {
-    nextStatus = 'killed';
-    remoteAction = 'kill';
-  } else if (params.action === 'scale_budget') {
-    const candidateBudget = round2(cleanNum(params.next_budget_cny, existing.daily_budget_cny));
-    const check = validateBudgetScaleGuardrail({
-      currentBudgetCny: existing.daily_budget_cny,
-      nextBudgetCny: candidateBudget,
-      lastScaledAtMs: existing.last_scaled_at,
-      nowMs: now,
-    });
-    if (!check.ok) throw new Error(check.error);
-    // 扩量同样强制复检账户累计在投日预算硬顶
-    if (existing.status === 'active') {
-      await enforceAccountTotalBudgetCap(pool, existing.account_id, candidateBudget, existing.id);
-    }
-    nextBudget = candidateBudget;
-    if (nextBudget > existing.daily_budget_cny) {
-      nextLastScaled = now;
-    }
-    remoteAction = 'scale_budget';
-  }
+  try {
+    await conn.beginTransaction();
+    const [rows] = await conn.query<mysql.RowDataPacket[]>(
+      `SELECT * FROM ua_campaigns WHERE id = ? LIMIT 1 FOR UPDATE`,
+      [params.id],
+    );
+    if (!rows[0]) throw new Error('投放计划不存在');
+    existing = mapCampaignRow(rows[0]);
 
-  const accInfo = await loadAccountCredentials(existing.account_id);
-  const remoteSync = await syncApprovedCampaignToRemote({
-    platform: existing.platform,
-    advertiserId: accInfo.advertiser_id,
-    action: remoteAction,
-    remoteCampaignId: existing.remote_campaign_id,
-    dailyBudgetCny: nextBudget,
-    credentials: accInfo.credentials,
-  });
-
-  // 未真正推送至远端广告平台激活时，严禁虚假标记为「投放中 active」，改标为 approved_paused（已审批待远端开启）
-  if (params.action === 'approve_launch' && !remoteSync.synced_remote) {
-    nextStatus = 'approved_paused';
+    nextStatus = existing.status;
+    nextBudget = existing.daily_budget_cny;
+    nextLastScaled = existing.last_scaled_at;
     nextLaunched = existing.launched_at;
-  }
 
-  const mergedNote = [existing.notes, cleanStr(params.note, 300), `[${actor} ${params.action}] ${remoteSync.note}`]
-    .filter(Boolean)
-    .join(' | ')
-    .slice(0, 1000);
+    if (params.action === 'approve_launch') {
+      if (existing.status === 'killed') throw new Error('已止损关停的计划不可重新开启，请新建测试计划');
+      const accCheck = await enforceAccountTotalBudgetCap(
+        conn,
+        existing.account_id,
+        existing.daily_budget_cny,
+        existing.id,
+        true,
+      );
+      const ocpxGate = await checkGameOcpxGate(existing.game_key);
+      const finCheck = validateCampaignFinancialGuardrails({
+        stage: 'approve_launch',
+        dailyBudgetCny: existing.daily_budget_cny,
+        fundingSource: existing.funding_source,
+        ocpxReady: ocpxGate.ready,
+        ocpxBlockingSummary: ocpxGate.blockingSummary,
+        accountId: existing.account_id,
+        accountStatus: accCheck.status,
+        accountTotalBalanceCny: accCheck.totalBalanceCny,
+        remoteWriteEnabled,
+      });
+      if (!finCheck.ok) throw new Error(finCheck.error);
+      nextStatus = 'active';
+      nextLaunched = existing.launched_at || now;
+      remoteAction = 'activate';
+    } else if (params.action === 'pause') {
+      nextStatus = 'paused';
+      remoteAction = 'pause';
+    } else if (params.action === 'kill') {
+      nextStatus = 'killed';
+      remoteAction = 'kill';
+    } else if (params.action === 'scale_budget') {
+      if (
+        params.expected_current_budget_cny !== undefined &&
+        params.expected_current_budget_cny > 0 &&
+        Math.abs(existing.daily_budget_cny - params.expected_current_budget_cny) > 0.01
+      ) {
+        throw new Error(
+          `防陈旧审批拦截：计划当前日预算已变为 ¥${existing.daily_budget_cny}（审批单生成时为 ¥${params.expected_current_budget_cny}），请刷新后重新核对决策`,
+        );
+      }
+      const candidateBudget = round2(cleanNum(params.next_budget_cny, existing.daily_budget_cny));
+      const check = validateBudgetScaleGuardrail({
+        currentBudgetCny: existing.daily_budget_cny,
+        nextBudgetCny: candidateBudget,
+        lastScaledAtMs: existing.last_scaled_at,
+        nowMs: now,
+      });
+      if (!check.ok) throw new Error(check.error);
 
-  await pool.query(
-    `UPDATE ua_campaigns
-        SET status = ?, daily_budget_cny = ?, last_scaled_at = ?, launched_at = ?,
-            approved_by = ?, approved_at = ?, notes = ?, updated_at = ?
-      WHERE id = ?`,
-    [
-      nextStatus,
-      nextBudget,
-      nextLastScaled,
-      nextLaunched,
+      const ocpxGate = await checkGameOcpxGate(existing.game_key);
+      const finCheck = validateCampaignFinancialGuardrails({
+        stage: 'scale_budget',
+        dailyBudgetCny: candidateBudget,
+        fundingSource: existing.funding_source,
+        ocpxReady: ocpxGate.ready,
+        ocpxBlockingSummary: ocpxGate.blockingSummary,
+        accountId: existing.account_id,
+      });
+      if (!finCheck.ok) throw new Error(finCheck.error);
+
+      // 无论当前处于在投还是暂停态，扩量一律强制复检账户累计日预算硬顶（事务行锁防并发穿透）
+      await enforceAccountTotalBudgetCap(conn, existing.account_id, candidateBudget, existing.id, true);
+
+      nextBudget = candidateBudget;
+      if (nextBudget > existing.daily_budget_cny) {
+        nextLastScaled = now;
+      }
+      remoteAction = 'scale_budget';
+    }
+
+    const accInfo = await loadAccountCredentials(existing.account_id);
+    remoteSync = await syncApprovedCampaignToRemote({
+      platform: existing.platform,
+      advertiserId: accInfo.advertiser_id,
+      action: remoteAction,
+      remoteCampaignId: existing.remote_campaign_id,
+      dailyBudgetCny: nextBudget,
+      credentials: accInfo.credentials,
+    });
+
+    // 若远端写触发了自动续期，立刻持久化最新密文 Token，防止下次调用失效
+    if (remoteSync.refreshed_credentials && existing.account_id) {
+      await conn
+        .query(`UPDATE ua_ad_accounts SET credentials_json = ?, updated_at = ? WHERE id = ?`, [
+          encryptCredentialsPayload(remoteSync.refreshed_credentials),
+          now,
+          existing.account_id,
+        ])
+        .catch(() => undefined);
+    }
+
+    // 严格 Fail-Closed：开启实盘远端写模式时，远端下发失败绝不可假装本地已暂停/已关停/已调预算！
+    if (remoteSync.mode === 'live_write' && !remoteSync.synced_remote) {
+      await conn.rollback();
+      await recordUaAuditLog({
+        entity_type: 'campaign',
+        entity_id: existing.id,
+        action: `${params.action}_remote_failed`,
+        actor,
+        before: { status: existing.status, daily_budget_cny: existing.daily_budget_cny },
+        after: {
+          remote_mode: remoteSync.mode,
+          remote_error: remoteSync.remote_error || remoteSync.note,
+          ...(params.request_ip ? { request_ip: params.request_ip } : {}),
+        },
+        note: `🚨 P0 远端写失败（已阻断本地状态变更）：${remoteSync.note}`,
+      });
+      throw new Error(
+        `🚨 实盘远端下发失败（已 Fail-Closed 阻断本地假状态变更，请立即前往广告平台人工核查止损）：${remoteSync.remote_error || remoteSync.note}`,
+      );
+    }
+
+    // 观察模式/未绑远端 ID 时，approve_launch 绝不虚标为投放中 active，改标为 approved_paused
+    if (params.action === 'approve_launch' && !remoteSync.synced_remote) {
+      nextStatus = 'approved_paused';
+      nextLaunched = existing.launched_at;
+    }
+
+    const mergedNote = [existing.notes, cleanStr(params.note, 300), `[${actor} ${params.action}] ${remoteSync.note}`]
+      .filter(Boolean)
+      .join(' | ')
+      .slice(0, 1000);
+
+    await conn.query(
+      `UPDATE ua_campaigns
+          SET status = ?, daily_budget_cny = ?, last_scaled_at = ?, launched_at = ?,
+              approved_by = ?, approved_at = ?, notes = ?, updated_at = ?
+        WHERE id = ?`,
+      [
+        nextStatus,
+        nextBudget,
+        nextLastScaled,
+        nextLaunched,
+        actor,
+        now,
+        mergedNote,
+        now,
+        params.id,
+      ],
+    );
+    const [after] = await conn.query<mysql.RowDataPacket[]>(`SELECT * FROM ua_campaigns WHERE id = ?`, [params.id]);
+    await conn.commit();
+    const updated = mapCampaignRow(after[0]);
+
+    await recordUaAuditLog({
+      entity_type: 'campaign',
+      entity_id: updated.id,
+      action: params.action,
       actor,
-      now,
-      mergedNote,
-      now,
-      params.id,
-    ],
-  );
-  const [after] = await pool.query<mysql.RowDataPacket[]>(`SELECT * FROM ua_campaigns WHERE id = ?`, [params.id]);
-  const updated = mapCampaignRow(after[0]);
+      before: { status: existing.status, daily_budget_cny: existing.daily_budget_cny },
+      after: {
+        status: updated.status,
+        daily_budget_cny: updated.daily_budget_cny,
+        synced_remote: remoteSync.synced_remote,
+        remote_mode: remoteSync.mode,
+        confirmed: true,
+        ...(params.request_ip ? { request_ip: params.request_ip } : {}),
+      },
+      note: remoteSync.note,
+    });
 
-  await recordUaAuditLog({
-    entity_type: 'campaign',
-    entity_id: updated.id,
-    action: params.action,
-    actor,
-    before: { status: existing.status, daily_budget_cny: existing.daily_budget_cny },
-    after: { status: updated.status, daily_budget_cny: updated.daily_budget_cny, synced_remote: remoteSync.synced_remote },
-    note: remoteSync.note,
-  });
-
-  return { campaign: updated, remote_sync: remoteSync };
+    return { campaign: updated, remote_sync: remoteSync };
+  } catch (err) {
+    await conn.rollback().catch(() => undefined);
+    throw err;
+  } finally {
+    conn.release();
+  }
 }

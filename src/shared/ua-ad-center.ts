@@ -447,6 +447,10 @@ export interface UaCenterOverviewResponse {
   ok: true;
   generated_at: number;
   window_days: number;
+  /** 服务端是否开启远端实盘写接口（UA_ENABLE_REMOTE_API_WRITE=1）；未开启时处于安全观察台账态 */
+  remote_write_enabled?: boolean;
+  /** 服务端是否启用审批二次口令（UA_APPROVAL_PIN） */
+  approval_pin_required?: boolean;
   summary: UaDualLedgerSummary;
   accounts: UaAccountRecord[];
   campaigns: UaCampaignRecord[];
@@ -505,6 +509,11 @@ export interface AiCampaignDraftSpec {
 
 const MAX_SAFE_SCALE_RATIO = 0.3;
 const MIN_SCALE_INTERVAL_HOURS = 24;
+export const MIN_DAILY_BUDGET_CNY = 50;
+export const MAX_SINGLE_CAMPAIGN_DAILY_BUDGET_CNY = 5000;
+export const MAX_ACCOUNT_DAILY_BUDGET_CAP_CNY = 20000;
+export const MAX_CASH_BUDGET_WITHOUT_OCPX_CNY = 300;
+export const MIN_SCALE_ATTRIBUTED_USERS = 20;
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
@@ -521,7 +530,10 @@ export function buildAiCampaignDraftSpec(input: AiCampaignDraftInput): AiCampaig
   const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   const platMeta = UA_PLATFORM_META[input.platform] || UA_PLATFORM_META.tencent_ads;
   const poolLabel = input.pool_type === 'test_pool' ? '测款池30%' : '放量池70%';
-  const rawBudget = Math.max(50, Number(input.daily_budget_cny) || 200);
+  const rawBudget = Math.min(
+    MAX_SINGLE_CAMPAIGN_DAILY_BUDGET_CNY,
+    Math.max(MIN_DAILY_BUDGET_CNY, Number(input.daily_budget_cny) || 200),
+  );
 
   const hasRealLtv = input.est_d7_ltv_cash_cny !== null && input.est_d7_ltv_cash_cny > 0;
   const ltvCash = hasRealLtv ? input.est_d7_ltv_cash_cny! : null;
@@ -658,6 +670,115 @@ export function validateAccountTotalBudgetCap(params: {
   };
 }
 
+/**
+ * 后端与前端共享的金融级计划参数与资金门禁强校验（在建单、批复启动、扩量三处均强制执行）：
+ * 1) 单计划日预算强锁 [¥50, ¥5,000]；
+ * 2) 未通过 oCPX 三绿门禁前，任何含现金资金来源（cash / mixed）日预算严禁超过 ¥300；
+ * 3) 批复启动时必须绑定具体投放账户，若开启远端真写模式还强制要求账户已连通且余额 ≥ ¥50。
+ */
+export function validateCampaignFinancialGuardrails(params: {
+  stage: 'create_draft' | 'approve_launch' | 'scale_budget';
+  dailyBudgetCny: number;
+  fundingSource: UaFundingSource;
+  ocpxReady: boolean;
+  ocpxBlockingSummary?: string;
+  accountId?: number | null;
+  accountStatus?: UaAccountStatus | null;
+  accountTotalBalanceCny?: number | null;
+  remoteWriteEnabled?: boolean;
+}): { ok: true } | { ok: false; error: string } {
+  const budget = round2(Number(params.dailyBudgetCny));
+  if (!Number.isFinite(budget) || budget < MIN_DAILY_BUDGET_CNY) {
+    return { ok: false, error: `计划日预算不得低于 ¥${MIN_DAILY_BUDGET_CNY}` };
+  }
+  if (budget > MAX_SINGLE_CAMPAIGN_DAILY_BUDGET_CNY) {
+    return {
+      ok: false,
+      error: `触发单计划硬顶拦截：单条计划日预算 ¥${budget.toFixed(0)} 超过系统安全硬顶 ¥${MAX_SINGLE_CAMPAIGN_DAILY_BUDGET_CNY}（防止误填导致资金失控）`,
+    };
+  }
+  if (!params.ocpxReady && params.fundingSource !== 'incentive_credit' && budget > MAX_CASH_BUDGET_WITHOUT_OCPX_CNY) {
+    const why = params.ocpxBlockingSummary ? `（${params.ocpxBlockingSummary}）` : '';
+    return {
+      ok: false,
+      error: `触发 oCPX 三绿硬风控拦截：当前游戏未通过 oCPX 三绿门禁${why}，严禁纯现金/混合资金计划日预算超过 ¥${MAX_CASH_BUDGET_WITHOUT_OCPX_CNY}（当前 ¥${budget.toFixed(0)}）。请改用微信 180 天激励广告金或将日预算降至 ≤ ¥${MAX_CASH_BUDGET_WITHOUT_OCPX_CNY}。`,
+    };
+  }
+  if (params.stage === 'approve_launch') {
+    if (!params.accountId) {
+      return {
+        ok: false,
+        error: '触发资金归属硬风控：批复启动计划前必须绑定具体投放账户，严禁启动无主计划绕过账户日预算硬顶。',
+      };
+    }
+    if (params.remoteWriteEnabled) {
+      if (params.accountStatus !== 'connected') {
+        return {
+          ok: false,
+          error: `实盘写模式拦截：所绑投放账户当前状态为「${params.accountStatus || '未知'}」（非已连通），请先验活连通后再审批启动。`,
+        };
+      }
+      if (
+        params.accountTotalBalanceCny !== null &&
+        params.accountTotalBalanceCny !== undefined &&
+        params.accountTotalBalanceCny < MIN_DAILY_BUDGET_CNY
+      ) {
+        return {
+          ok: false,
+          error: `实盘余额不足拦截：所绑账户可用余额仅 ¥${params.accountTotalBalanceCny.toFixed(2)}（低于最低起投门槛 ¥${MIN_DAILY_BUDGET_CNY}），请先充值或切至有余额账户。`,
+        };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * 守恒按权重分摊归因队列指标（最大余数法）：
+ * 保证所有同日分摊行之和严格等于真实归因总人数与总变现收入，杜绝四舍五入或 GREATEST 导致的虚增与漂移。
+ */
+export function allocateCohortProportionally(
+  weights: number[],
+  totals: { newUsers: number; d1Retained: number; d1Rev: number; d7Rev: number },
+): Array<{ newUsers: number; d1Retained: number; d1Rev: number; d7Rev: number }> {
+  const n = weights.length;
+  if (n === 0) return [];
+  const safeWeights = weights.map((w) => (Number.isFinite(w) && w > 0 ? w : 0));
+  const sumW = safeWeights.reduce((a, b) => a + b, 0);
+  const norm = sumW > 0 ? safeWeights.map((w) => w / sumW) : safeWeights.map(() => 1 / n);
+
+  const splitInt = (totalInt: number): number[] => {
+    const target = Math.max(0, Math.round(totalInt));
+    const exact = norm.map((p) => target * p);
+    const floors = exact.map((x) => Math.floor(x));
+    let rem = target - floors.reduce((a, b) => a + b, 0);
+    const order = exact
+      .map((x, idx) => ({ idx, frac: x - floors[idx] }))
+      .sort((a, b) => b.frac - a.frac || a.idx - b.idx);
+    for (let i = 0; i < rem && i < order.length; i += 1) {
+      floors[order[i].idx] += 1;
+    }
+    return floors;
+  };
+
+  const splitCents = (totalCny: number): number[] => {
+    const cents = splitInt(Math.round(Math.max(0, totalCny) * 100));
+    return cents.map((c) => round2(c / 100));
+  };
+
+  const usersArr = splitInt(totals.newUsers);
+  const retArr = splitInt(totals.d1Retained).map((r, idx) => Math.min(r, usersArr[idx]));
+  const d1Arr = splitCents(totals.d1Rev);
+  const d7Arr = splitCents(totals.d7Rev);
+
+  return norm.map((_, idx) => ({
+    newUsers: usersArr[idx],
+    d1Retained: retArr[idx],
+    d1Rev: d1Arr[idx],
+    d7Rev: d7Arr[idx],
+  }));
+}
+
 const POSTBACK_RETRY_BACKOFF_MS = [5 * 60_000, 20 * 60_000, 60 * 60_000] as const;
 
 /**
@@ -736,6 +857,8 @@ export interface CampaignAuditContext {
   metrics: UaCampaignMetricsSummary;
   hourlyBurnRatio?: number | null; // 最近 1h 消耗 / 日预算
   postbackSuccessRate?: number | null;
+  accountDailyCapCny?: number | null;
+  otherActiveBudgetsSumCny?: number | null;
   nowMs?: number;
 }
 
@@ -852,31 +975,44 @@ export function evaluateCampaignForDecisions(ctx: CampaignAuditContext): Generat
       return out;
     }
 
-    // 4) 48h 稳步放量规则（SCALE：+25%，严格受 24h 冷却保护）
+    // 4) 48h 稳步放量规则（SCALE：+25%，严格受 24h 冷却、真实归因样本量 >= 20、非空 ROAS 与账户硬顶保护）
+    const sampleReady = metrics.attributed_new_users >= MIN_SCALE_ATTRIBUTED_USERS;
     const cpiGood = metrics.cpi_cny !== null && metrics.cpi_cny <= campaign.target_cpi_cny;
-    const roasGood = metrics.naked_d1_roas === null || metrics.naked_d1_roas >= campaign.target_d1_roas;
+    const roasGood = metrics.naked_d1_roas !== null && metrics.naked_d1_roas >= campaign.target_d1_roas;
     const scaleCooldownOk =
       !campaign.last_scaled_at || now - campaign.last_scaled_at >= MIN_SCALE_INTERVAL_HOURS * 3600_000;
 
-    if (cpiGood && roasGood && scaleCooldownOk) {
-      const nextBudget = round2(campaign.daily_budget_cny * 1.25);
-      out.push({
-        campaign_id: campaign.id,
-        game_key: campaign.game_key,
-        platform: campaign.platform,
-        decision_type: 'scale_budget',
-        severity: 'p1',
-        title: `🟢 [SCALE +25%] 建议扩量 ${campaign.campaign_name}（¥${campaign.daily_budget_cny} → ¥${nextBudget}）`,
-        reason: `上线 ${Math.round(metrics.hours_live)}h 持续跑赢目标：真实 CPI ¥${metrics.cpi_cny?.toFixed(2)}（≤ ¥${campaign.target_cpi_cny.toFixed(2)}）${metrics.naked_d1_roas !== null ? `，D1 ROAS ${(metrics.naked_d1_roas * 100).toFixed(1)}%` : ''}。按安全步长上调 +25% 稳步扩量。`,
-        metrics_snapshot: snapshot,
-        proposed_action: {
-          action: 'scale_budget',
+    if (sampleReady && cpiGood && roasGood && scaleCooldownOk) {
+      let nextBudget = round2(Math.min(MAX_SINGLE_CAMPAIGN_DAILY_BUDGET_CNY, campaign.daily_budget_cny * 1.25));
+      if (
+        ctx.accountDailyCapCny !== null &&
+        ctx.accountDailyCapCny !== undefined &&
+        ctx.accountDailyCapCny > 0
+      ) {
+        const otherSum = Math.max(0, Number(ctx.otherActiveBudgetsSumCny || 0));
+        const maxForThis = round2(Math.max(0, ctx.accountDailyCapCny - otherSum));
+        nextBudget = Math.min(nextBudget, maxForThis);
+      }
+      if (nextBudget >= round2(campaign.daily_budget_cny * 1.05)) {
+        const actualDeltaPct = round4((nextBudget - campaign.daily_budget_cny) / campaign.daily_budget_cny);
+        out.push({
           campaign_id: campaign.id,
-          current_budget_cny: campaign.daily_budget_cny,
-          next_budget_cny: nextBudget,
-          delta_pct: 0.25,
-        },
-      });
+          game_key: campaign.game_key,
+          platform: campaign.platform,
+          decision_type: 'scale_budget',
+          severity: 'p1',
+          title: `🟢 [SCALE +${Math.round(actualDeltaPct * 100)}%] 建议扩量 ${campaign.campaign_name}（¥${campaign.daily_budget_cny} → ¥${nextBudget}）`,
+          reason: `上线 ${Math.round(metrics.hours_live)}h 持续跑赢目标：归因新增 ${metrics.attributed_new_users} 人，真实 CPI ¥${metrics.cpi_cny?.toFixed(2)}（≤ ¥${campaign.target_cpi_cny.toFixed(2)}），D1 ROAS ${(metrics.naked_d1_roas! * 100).toFixed(1)}%（≥ ${(campaign.target_d1_roas * 100).toFixed(0)}%）。按安全步长稳步扩量。`,
+          metrics_snapshot: snapshot,
+          proposed_action: {
+            action: 'scale_budget',
+            campaign_id: campaign.id,
+            current_budget_cny: campaign.daily_budget_cny,
+            next_budget_cny: nextBudget,
+            delta_pct: actualDeltaPct,
+          },
+        });
+      }
     }
   }
 

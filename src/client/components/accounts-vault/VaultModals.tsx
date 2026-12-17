@@ -4,7 +4,12 @@ import {
   type StudioCompanyEntityRecord,
   type VaultCredentialRecord,
 } from '../../../shared/accounts-vault';
-import { UA_PLATFORM_META, type UaAccountRecord } from '../../../shared/ua-ad-center';
+import {
+  MAX_ACCOUNT_DAILY_BUDGET_CAP_CNY,
+  MIN_DAILY_BUDGET_CNY,
+  UA_PLATFORM_META,
+  type UaAccountRecord,
+} from '../../../shared/ua-ad-center';
 
 interface Props {
   adModalOpen: boolean;
@@ -88,8 +93,12 @@ export function VaultModals({
           </Row>
           <Row gutter={12}>
             <Col span={12}>
-              <Form.Item name="daily_budget_cap_cny" label="账户日预算总硬顶（元）">
-                <InputNumber min={10} max={50000} style={{ width: '100%' }} />
+              <Form.Item name="daily_budget_cap_cny" label={`账户日预算总硬顶（¥${MIN_DAILY_BUDGET_CNY}~¥${MAX_ACCOUNT_DAILY_BUDGET_CAP_CNY}）`}>
+                <InputNumber
+                  min={MIN_DAILY_BUDGET_CNY}
+                  max={MAX_ACCOUNT_DAILY_BUDGET_CAP_CNY}
+                  style={{ width: '100%' }}
+                />
               </Form.Item>
             </Col>
             <Col span={12}>

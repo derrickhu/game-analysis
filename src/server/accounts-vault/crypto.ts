@@ -7,18 +7,37 @@ import { maskGenericSecret } from '../../shared/accounts-vault';
 
 const ENC_V2_PREFIX = 'enc:v2:';
 
-function deriveVaultKey(customSecret?: string): Buffer {
-  const seed =
-    String(
-      customSecret ||
-        process.env.STUDIO_VAULT_MASTER_KEY ||
-        process.env.UA_CREDENTIALS_SECRET ||
-        process.env.GA_BASIC_AUTH_PASSWORD ||
-        process.env.GA_ACCESS_PASSWORD ||
-        process.env.MYSQL_PASSWORD ||
-        'gameos-studio-vault-default-key-v1',
-    ).trim() || 'gameos-studio-vault-default-key-v1';
+function collectVaultSeeds(customSecret?: string): string[] {
+  if (customSecret && customSecret.trim()) {
+    return [customSecret.trim()];
+  }
+  const raw = [
+    process.env.STUDIO_VAULT_MASTER_KEY,
+    process.env.UA_CREDENTIALS_SECRET,
+    process.env.GA_BASIC_AUTH_PASSWORD,
+    process.env.GA_ACCESS_PASSWORD,
+    process.env.MYSQL_PASSWORD,
+    'gameos-studio-vault-default-key-v1',
+  ];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const s = String(item || '').trim();
+    if (s && !seen.has(s)) {
+      seen.add(s);
+      out.push(s);
+    }
+  }
+  return out;
+}
+
+function deriveVaultKeyFromSeed(seed: string): Buffer {
   return crypto.createHash('sha256').update(`gameos:studio-vault:v2:${seed}`).digest();
+}
+
+function deriveVaultKey(customSecret?: string): Buffer {
+  const seeds = collectVaultSeeds(customSecret);
+  return deriveVaultKeyFromSeed(seeds[0] || 'gameos-studio-vault-default-key-v1');
 }
 
 export function encryptVaultSecretsMap(
@@ -41,41 +60,45 @@ export function encryptVaultSecretsMap(
   return `${ENC_V2_PREFIX}${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
 }
 
-export function decryptVaultSecretsMap(
+export function decryptVaultSecretsMapWithMeta(
   raw: unknown,
   customSecret?: string,
-): Record<string, string> {
-  if (!raw) return {};
+): { secrets: Record<string, string>; usedFallbackKey: boolean } {
+  if (!raw) return { secrets: {}, usedFallbackKey: false };
   if (typeof raw === 'object' && !Array.isArray(raw)) {
     const out: Record<string, string> = {};
     for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
       if (typeof v === 'string' && v.trim()) out[k] = v.trim();
     }
-    return out;
+    return { secrets: out, usedFallbackKey: true };
   }
   const str = String(raw).trim();
-  if (!str) return {};
+  if (!str) return { secrets: {}, usedFallbackKey: false };
   if (str.startsWith(ENC_V2_PREFIX)) {
     const parts = str.slice(ENC_V2_PREFIX.length).split(':');
-    if (parts.length !== 3) return {};
-    try {
-      const [ivHex, tagHex, dataHex] = parts;
-      const key = deriveVaultKey(customSecret);
-      const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
-      decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
-      const plain = Buffer.concat([
-        decipher.update(Buffer.from(dataHex, 'hex')),
-        decipher.final(),
-      ]).toString('utf8');
-      const parsed = JSON.parse(plain) as Record<string, unknown>;
-      const out: Record<string, string> = {};
-      for (const [k, v] of Object.entries(parsed || {})) {
-        if (typeof v === 'string' && v.trim()) out[k] = v.trim();
+    if (parts.length !== 3) return { secrets: {}, usedFallbackKey: false };
+    const [ivHex, tagHex, dataHex] = parts;
+    const iv = Buffer.from(ivHex, 'hex');
+    const tag = Buffer.from(tagHex, 'hex');
+    const data = Buffer.from(dataHex, 'hex');
+    const seeds = collectVaultSeeds(customSecret);
+    for (let i = 0; i < seeds.length; i += 1) {
+      try {
+        const key = deriveVaultKeyFromSeed(seeds[i]);
+        const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+        decipher.setAuthTag(tag);
+        const plain = Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+        const parsed = JSON.parse(plain) as Record<string, unknown>;
+        const out: Record<string, string> = {};
+        for (const [k, v] of Object.entries(parsed || {})) {
+          if (typeof v === 'string' && v.trim()) out[k] = v.trim();
+        }
+        return { secrets: out, usedFallbackKey: i > 0 };
+      } catch {
+        // 尝试候选历史密钥，平滑兼容主密钥轮换
       }
-      return out;
-    } catch {
-      return {};
     }
+    return { secrets: {}, usedFallbackKey: false };
   }
   try {
     const parsed = JSON.parse(str) as Record<string, unknown>;
@@ -83,10 +106,17 @@ export function decryptVaultSecretsMap(
     for (const [k, v] of Object.entries(parsed || {})) {
       if (typeof v === 'string' && v.trim()) out[k] = v.trim();
     }
-    return out;
+    return { secrets: out, usedFallbackKey: true };
   } catch {
-    return {};
+    return { secrets: {}, usedFallbackKey: false };
   }
+}
+
+export function decryptVaultSecretsMap(
+  raw: unknown,
+  customSecret?: string,
+): Record<string, string> {
+  return decryptVaultSecretsMapWithMeta(raw, customSecret).secrets;
 }
 
 export function maskVaultSecretsMap(secrets: Record<string, string>): Record<string, string> {

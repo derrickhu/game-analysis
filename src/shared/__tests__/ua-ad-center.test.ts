@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  MAX_SINGLE_CAMPAIGN_DAILY_BUDGET_CNY,
+  allocateCohortProportionally,
   buildAiCampaignDraftSpec,
   computeUaDualLedgerSummary,
   evaluateCampaignForDecisions,
   parseAdPlatformCsv,
   validateBudgetScaleGuardrail,
+  validateCampaignFinancialGuardrails,
   type UaCampaignRecord,
   type UaCampaignMetricsSummary,
 } from '../ua-ad-center';
@@ -214,4 +217,91 @@ test('parseAdPlatformCsv parses Chinese Tencent Ads and OceanEngine CSV exports 
   assert.equal(parsed.rows[0].creative_id, 'pettower_v11_boss_hook_01');
   assert.equal(parsed.rows[1].metric_date, '2026-12-16');
   assert.equal(parsed.rows[1].cash_spend_cny, 0);
+});
+
+test('validateCampaignFinancialGuardrails enforces system budget ceiling, oCPX cash <= ¥300 gate, and live launch prerequisites', () => {
+  const overCeiling = validateCampaignFinancialGuardrails({
+    stage: 'create_draft',
+    dailyBudgetCny: MAX_SINGLE_CAMPAIGN_DAILY_BUDGET_CNY + 100,
+    fundingSource: 'incentive_credit',
+    ocpxReady: true,
+  });
+  assert.equal(overCeiling.ok, false);
+
+  const cashBlockedNoOcpx = validateCampaignFinancialGuardrails({
+    stage: 'create_draft',
+    dailyBudgetCny: 500,
+    fundingSource: 'cash',
+    ocpxReady: false,
+    ocpxBlockingSummary: 'click_id 覆盖率不足',
+  });
+  assert.equal(cashBlockedNoOcpx.ok, false);
+
+  const incentiveAllowedNoOcpx = validateCampaignFinancialGuardrails({
+    stage: 'create_draft',
+    dailyBudgetCny: 500,
+    fundingSource: 'incentive_credit',
+    ocpxReady: false,
+  });
+  assert.equal(incentiveAllowedNoOcpx.ok, true);
+
+  const orphanLaunchBlocked = validateCampaignFinancialGuardrails({
+    stage: 'approve_launch',
+    dailyBudgetCny: 200,
+    fundingSource: 'cash',
+    ocpxReady: true,
+    accountId: null,
+  });
+  assert.equal(orphanLaunchBlocked.ok, false);
+
+  const lowBalanceLiveBlocked = validateCampaignFinancialGuardrails({
+    stage: 'approve_launch',
+    dailyBudgetCny: 200,
+    fundingSource: 'cash',
+    ocpxReady: true,
+    accountId: 1,
+    accountStatus: 'connected',
+    accountTotalBalanceCny: 12,
+    remoteWriteEnabled: true,
+  });
+  assert.equal(lowBalanceLiveBlocked.ok, false);
+});
+
+test('allocateCohortProportionally strictly conserves integer users and revenue cents without GREATEST inflation', () => {
+  const parts = allocateCohortProportionally([100, 100, 100], {
+    newUsers: 101,
+    d1Retained: 31,
+    d1Rev: 10,
+    d7Rev: 25.01,
+  });
+  assert.equal(parts.length, 3);
+  assert.equal(parts.reduce((s, p) => s + p.newUsers, 0), 101);
+  assert.equal(parts.reduce((s, p) => s + p.d1Retained, 0), 31);
+  assert.equal(Math.round(parts.reduce((s, p) => s + p.d1Rev, 0) * 100), 1000);
+  assert.equal(Math.round(parts.reduce((s, p) => s + p.d7Rev, 0) * 100), 2501);
+  for (const p of parts) {
+    assert.ok(p.d1Retained <= p.newUsers);
+  }
+});
+
+test('evaluateCampaignForDecisions blocks scale_budget on tiny sample (<20 users), null ROAS, or exhausted account cap', () => {
+  const tinySample = evaluateCampaignForDecisions({
+    campaign: makeCampaign({ daily_budget_cny: 300, target_cpi_cny: 1.0, target_d1_roas: 0.35 }),
+    metrics: makeMetrics({ hours_live: 60, spend_cny: 100, attributed_new_users: 5, cpi_cny: 0.8, naked_d1_roas: 0.5 }),
+  });
+  assert.equal(tinySample.some((d) => d.decision_type === 'scale_budget'), false);
+
+  const nullRoas = evaluateCampaignForDecisions({
+    campaign: makeCampaign({ daily_budget_cny: 300, target_cpi_cny: 1.0, target_d1_roas: 0.35 }),
+    metrics: makeMetrics({ hours_live: 60, spend_cny: 200, attributed_new_users: 100, cpi_cny: 0.8, naked_d1_roas: null }),
+  });
+  assert.equal(nullRoas.some((d) => d.decision_type === 'scale_budget'), false);
+
+  const capExhausted = evaluateCampaignForDecisions({
+    campaign: makeCampaign({ daily_budget_cny: 300, target_cpi_cny: 1.0, target_d1_roas: 0.35 }),
+    metrics: makeMetrics({ hours_live: 60, spend_cny: 260, attributed_new_users: 260, cpi_cny: 0.8, naked_d1_roas: 0.5 }),
+    accountDailyCapCny: 500,
+    otherActiveBudgetsSumCny: 200,
+  });
+  assert.equal(capExhausted.some((d) => d.decision_type === 'scale_budget'), false);
 });

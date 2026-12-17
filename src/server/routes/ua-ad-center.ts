@@ -13,6 +13,7 @@ import { ingestTencentAdsBusinessInputs } from '../jobs/ingest-tencent-ads';
 import { toShanghaiDateKey } from '../time';
 import {
   buildUaOauthAuthorizeUrl,
+  captureHourlySpendSnapshots,
   cleanUaPlatform,
   completeUaOauthCallback,
   createUaCampaignDraft,
@@ -70,6 +71,23 @@ function verifyOauthState(state: string): { platform: UaPlatform; accountId?: nu
   }
 }
 
+function escapeHtml(raw: string): string {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function parsePositiveIntId(raw: string, label: string): number {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new Error(`无效的${label} ID`);
+  }
+  return n;
+}
+
 /**
  * GameOS 原生 AI 投放中心（AI UA Hub）REST API 路由（/api/ua/*）。
  */
@@ -91,7 +109,7 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
     }
   });
 
-  // 2) 投放账户管理（新增/更新，凭证服务端脱敏保存）
+  // 2) 投放账户管理（新增/更新，凭证服务端脱敏保存；外部手工接口严禁伪造 connected 状态）
   app.post('/api/ua/accounts', async (request, reply) => {
     try {
       const body = (request.body || {}) as {
@@ -107,8 +125,16 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
         auto_emergency_pause?: boolean;
         credentials?: UaCredentialsPayload;
         notes?: string;
+        confirmed?: boolean;
+        approval_pin?: string;
       };
-      const account = await upsertUaAccount(body);
+      const account = await upsertUaAccount({
+        ...body,
+        confirmed: Boolean(body.confirmed),
+        approval_pin: body.approval_pin,
+        request_ip: request.ip,
+        allowVerifiedStatus: false,
+      });
       return { ok: true, account };
     } catch (error) {
       return reply.code(400).send({
@@ -121,10 +147,15 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
   app.patch('/api/ua/accounts/:id', async (request, reply) => {
     try {
       const { id } = request.params as { id: string };
+      const numericId = parsePositiveIntId(id, '投放账户');
       const body = (request.body || {}) as Record<string, unknown>;
       const account = await upsertUaAccount({
         ...(body as unknown as Parameters<typeof upsertUaAccount>[0]),
-        id: Number(id),
+        id: numericId,
+        confirmed: Boolean(body.confirmed),
+        approval_pin: typeof body.approval_pin === 'string' ? body.approval_pin : undefined,
+        request_ip: request.ip,
+        allowVerifiedStatus: false,
       });
       return { ok: true, account };
     } catch (error) {
@@ -136,16 +167,25 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
   });
 
   app.delete('/api/ua/accounts/:id', async (request, reply) => {
-    const { id } = request.params as { id: string };
-    const deleted = await deleteUaAccount(Number(id));
-    if (!deleted) return reply.code(404).send({ ok: false, error: '投放账户不存在' });
-    return { ok: true, deleted: true };
+    try {
+      const { id } = request.params as { id: string };
+      const numericId = parsePositiveIntId(id, '投放账户');
+      const deleted = await deleteUaAccount(numericId);
+      if (!deleted) return reply.code(404).send({ ok: false, error: '投放账户不存在' });
+      return { ok: true, deleted: true };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   });
 
   app.post('/api/ua/accounts/:id/sync', async (request, reply) => {
     try {
       const { id } = request.params as { id: string };
-      const res = await syncUaAccountLive(Number(id));
+      const numericId = parsePositiveIntId(id, '投放账户');
+      const res = await syncUaAccountLive(numericId);
       return { ok: true, ...res };
     } catch (error) {
       return reply.code(400).send({
@@ -207,20 +247,28 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
     }
   });
 
-  // 5) 人工审批流转计划（启动 / 暂停 / 止损关停 / 护栏校验扩量 ≤ +30% 且 ≥ 24h）
+  // 5) 人工审批流转计划（启动 / 暂停 / 止损关停 / 护栏校验扩量 ≤ +30% 且 ≥ 24h；强校验 confirmed=true）
   app.post('/api/ua/campaigns/:id/transition', async (request, reply) => {
     try {
       const { id } = request.params as { id: string };
+      const numericId = parsePositiveIntId(id, '投放计划');
       const body = (request.body || {}) as {
         action: 'approve_launch' | 'pause' | 'kill' | 'scale_budget';
         next_budget_cny?: number;
+        expected_current_budget_cny?: number;
+        confirmed?: boolean;
+        approval_pin?: string;
         actor?: string;
         note?: string;
       };
       const res = await transitionUaCampaign({
-        id: Number(id),
+        id: numericId,
         action: body.action,
         next_budget_cny: body.next_budget_cny,
+        expected_current_budget_cny: body.expected_current_budget_cny,
+        confirmed: Boolean(body.confirmed),
+        approval_pin: body.approval_pin,
+        request_ip: request.ip,
         actor: body.actor,
         note: body.note,
       });
@@ -315,18 +363,24 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
     }
   });
 
-  // 9) 审批 AI 决策卡（批准并原子化执行，或驳回）
+  // 9) 审批 AI 决策卡（批准并原子化执行，强校验 confirmed=true，或驳回）
   app.post('/api/ua/decisions/:id/review', async (request, reply) => {
     try {
       const { id } = request.params as { id: string };
+      const numericId = parsePositiveIntId(id, 'AI 决策单');
       const body = (request.body || {}) as {
         decision: 'approve' | 'reject';
+        confirmed?: boolean;
+        approval_pin?: string;
         actor?: string;
         note?: string;
       };
       const res = await reviewUaDecision({
-        id: Number(id),
+        id: numericId,
         decision: body.decision === 'reject' ? 'reject' : 'approve',
+        confirmed: Boolean(body.confirmed),
+        approval_pin: body.approval_pin,
+        request_ip: request.ip,
         actor: body.actor,
         note: body.note,
       });
@@ -378,7 +432,10 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
         syncTencentAdsRawToUaMetrics(days),
         syncOceanEngineLiveMetrics(days),
       ]);
-      const attrEnrich = await enrichUaMetricsWithAttribution(days);
+      const [attrEnrich] = await Promise.all([
+        enrichUaMetricsWithAttribution(days),
+        captureHourlySpendSnapshots().catch(() => ({ captured: 0 })),
+      ]);
       return {
         ok: true,
         tencent_ingest: tencentIngest,
@@ -472,7 +529,7 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
       return reply.code(400).send(result);
     }
     return reply.type('text/html; charset=utf-8').send(
-      `<!doctype html><meta charset="utf-8"><title>GameOS 投放授权成功</title><body style="font-family:system-ui;background:#0b1220;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0"><div style="background:#111c30;border:1px solid #1e3a5f;border-radius:14px;padding:28px 36px;max-width:460px;text-align:center"><h2 style="color:#34d399;margin-top:0">✅ 投放账户授权成功</h2><p>${result.message}</p><p style="font-size:13px;color:#94a3b8">凭证已采用 AES-256-GCM 加密写入 GameOS，可直接关闭本页并返回「🎯 AI 投放中心」刷新查看。</p></div></body>`,
+      `<!doctype html><meta charset="utf-8"><title>GameOS 投放授权成功</title><body style="font-family:system-ui;background:#0b1220;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0"><div style="background:#111c30;border:1px solid #1e3a5f;border-radius:14px;padding:28px 36px;max-width:460px;text-align:center"><h2 style="color:#34d399;margin-top:0">✅ 投放账户授权成功</h2><p>${escapeHtml(result.message)}</p><p style="font-size:13px;color:#94a3b8">凭证已采用 AES-256-GCM 加密写入 GameOS，可直接关闭本页并返回「🎯 AI 投放中心」刷新查看。</p></div></body>`,
     );
   });
 }

@@ -31,8 +31,10 @@ import { runLoggedTask } from './process-lifecycle';
 import { ensureAllGameIcons } from './game-icons';
 import { syncTapTapFeedbackForStudio } from './taptap-feedback';
 import {
+  captureHourlySpendSnapshots,
   drainAttributionPostbackQueueToUa,
   enrichUaMetricsWithAttribution,
+  hasActiveUaCampaigns,
   retryFailedUaPostbacks,
   runUaAutopilotScan,
   syncAllConnectedUaAccounts,
@@ -470,7 +472,7 @@ export function startScheduler(): void {
     runLoggedTask('scheduler/taptap-feedback-startup', () => runTapTapFeedbackSync('startup'));
   }, 40_000);
 
-  // 14) AI 投放中心每日 09:25 闭环同步（紧随 09:10 腾讯日报拉数：同步腾讯+巨量消耗 → 真实归因次留/收入回填 → 48h 盯盘哨兵）
+  // 14) AI 投放中心每日 09:25 闭环同步（紧随 09:10 腾讯日报拉数：同步腾讯+巨量消耗 → 真实归因次留/收入回填 → 小时快照 → 48h 盯盘哨兵）
   const uaDailyCron = process.env.UA_AUTOPILOT_DAILY_CRON || '25 9 * * *';
   cron.schedule(uaDailyCron, () => {
     runLoggedTask('scheduler/ua-daily-sync', async () => {
@@ -479,10 +481,31 @@ export function startScheduler(): void {
         syncOceanEngineLiveMetrics(14),
       ]);
       const attrEnrich = await enrichUaMetricsWithAttribution(14);
+      await captureHourlySpendSnapshots().catch(() => undefined);
       const scan = await runUaAutopilotScan();
       console.log(
         `[scheduler] ua_daily_sync: tencent_rows=${tencentSync.synced_rows}, ocean_rows=${oceanSync.synced_rows}, ` +
           `attr_enriched=${attrEnrich.updated_rows}, autopilot(scanned=${scan.scanned_campaigns}, created=${scan.created_decisions})`,
+      );
+    });
+  }, { timezone: 'Asia/Shanghai' });
+
+  // 15) AI 投放中心小时级跑飞消耗哨兵（仅在存在在投 active 计划时触发：每小时 15 分同步当日消耗 + 记录小时快照 + 跑 P0 跑飞熔断巡检）
+  const uaHourlyBurnCron = process.env.UA_HOURLY_BURN_CRON || '15 * * * *';
+  cron.schedule(uaHourlyBurnCron, () => {
+    runLoggedTask('scheduler/ua-hourly-burn-guard', async () => {
+      const active = await hasActiveUaCampaigns();
+      if (!active) return;
+      const today = toShanghaiDateKey(Date.now());
+      await ingestTencentAdsBusinessInputs({ fromDate: today, toDate: today }).catch(() => undefined);
+      await Promise.all([
+        syncTencentAdsRawToUaMetrics(2),
+        syncOceanEngineLiveMetrics(2),
+      ]);
+      await captureHourlySpendSnapshots().catch(() => undefined);
+      const scan = await runUaAutopilotScan();
+      console.log(
+        `[scheduler] ua_hourly_burn_guard: scanned=${scan.scanned_campaigns}, alerts_created=${scan.created_decisions}`,
       );
     });
   }, { timezone: 'Asia/Shanghai' });

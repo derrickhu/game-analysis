@@ -9,7 +9,7 @@ import type {
 } from './config/tencent-ads';
 import { getMysqlPool, isMysqlMode } from './db';
 import { getExternalApiToken, upsertExternalApiToken } from './external-token-store';
-import { decryptCredentialsPayload } from './ua-ad-center/crypto';
+import { decryptCredentialsPayload, encryptCredentialsPayload } from './ua-ad-center/crypto';
 
 export interface TencentAdsDailyReportRow {
   date: string;
@@ -197,8 +197,39 @@ async function refreshTencentAccessToken(mapping: TencentAdsGameMapping, refresh
       expiresAt,
       metadata: { accountId: mapping.accountId, synced_from: 'tencent_ads_refresh' },
     }).catch(() => undefined),
+    syncRefreshedTokenToUaAccount(mapping.accountId, accessToken, nextRefreshToken, expiresAt).catch(() => undefined),
   ]);
   return accessToken;
+}
+
+async function syncRefreshedTokenToUaAccount(
+  accountId: string,
+  accessToken: string,
+  refreshToken: string,
+  expiresAt: number,
+): Promise<void> {
+  if (!accountId || !isMysqlMode()) return;
+  const pool = await getMysqlPool();
+  const [rows] = await pool.query(
+    `SELECT id, credentials_json FROM ua_ad_accounts
+      WHERE platform = 'tencent_ads' AND advertiser_id = ?`,
+    [accountId],
+  );
+  const list = rows as Array<{ id: number; credentials_json?: unknown }>;
+  const now = Date.now();
+  for (const row of list) {
+    const existing = decryptCredentialsPayload(row.credentials_json);
+    const merged = {
+      ...existing,
+      access_token: accessToken,
+      refresh_token: refreshToken || existing.refresh_token,
+      token_expires_at: expiresAt,
+    };
+    await pool.query(
+      `UPDATE ua_ad_accounts SET credentials_json = ?, status = 'connected', updated_at = ? WHERE id = ?`,
+      [encryptCredentialsPayload(merged), now, row.id],
+    );
+  }
 }
 
 async function loadUaAccountFallbackToken(accountId: string): Promise<{

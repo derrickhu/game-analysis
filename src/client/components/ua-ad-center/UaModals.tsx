@@ -1,8 +1,27 @@
-import { Alert, Button, Col, Divider, Form, Input, InputNumber, Modal, Row, Select, Space, Switch, Typography } from 'antd';
-import { RobotOutlined } from '@ant-design/icons';
+import {
+  Alert,
+  Button,
+  Checkbox,
+  Col,
+  Descriptions,
+  Divider,
+  Form,
+  Input,
+  InputNumber,
+  Modal,
+  Row,
+  Select,
+  Space,
+  Switch,
+  Tag,
+  Typography,
+} from 'antd';
+import { RobotOutlined, SafetyCertificateOutlined } from '@ant-design/icons';
 import type { FormInstance } from 'antd/es/form';
 import { ALL_GAMES } from '../../../shared/games';
 import {
+  MAX_SINGLE_CAMPAIGN_DAILY_BUDGET_CNY,
+  MIN_DAILY_BUDGET_CNY,
   UA_PLATFORM_META,
   UA_PLATFORM_ORDER,
   type AiCampaignDraftSpec,
@@ -10,6 +29,7 @@ import {
   type UaCampaignRecord,
   type UaPromotableCreativeItem,
 } from '../../../shared/ua-ad-center';
+import type { PendingUaConfirmAction } from './useUaAdCenter';
 
 const { Text } = Typography;
 const { TextArea } = Input;
@@ -38,12 +58,24 @@ interface Props {
   onChangeScaleBudget: (v: number) => void;
   onCloseScaleModal: () => void;
   onConfirmScale: () => void;
+  // Unified Financial Approval Confirm Modal
+  campaigns: UaCampaignRecord[];
+  remoteWriteEnabled: boolean;
+  approvalPinRequired: boolean;
+  pendingConfirmAction: PendingUaConfirmAction | null;
+  confirmChecked: boolean;
+  approvalPin: string;
+  onChangeConfirmChecked: (v: boolean) => void;
+  onChangeApprovalPin: (v: string) => void;
+  onCloseConfirmAction: () => void;
+  onExecuteConfirmedAction: () => void;
 }
 
 export function UaModals({
   selectedGameKey,
   submitting,
   accounts,
+  campaigns,
   promotableCreatives,
   draftModalOpen,
   aiPreview,
@@ -61,7 +93,100 @@ export function UaModals({
   onChangeScaleBudget,
   onCloseScaleModal,
   onConfirmScale,
+  remoteWriteEnabled,
+  approvalPinRequired,
+  pendingConfirmAction,
+  confirmChecked,
+  approvalPin,
+  onChangeConfirmChecked,
+  onChangeApprovalPin,
+  onCloseConfirmAction,
+  onExecuteConfirmedAction,
 }: Props) {
+  const renderConfirmSummary = () => {
+    if (!pendingConfirmAction) return null;
+    if (pendingConfirmAction.kind === 'campaign_transition') {
+      const { campaign, action, nextBudget } = pendingConfirmAction;
+      const acc = accounts.find((a) => a.id === campaign.account_id);
+      const gameName = ALL_GAMES.find((g) => g.gameKey === campaign.game_key)?.displayName || campaign.game_key;
+      const actionLabelMap: Record<typeof action, string> = {
+        approve_launch: '批复启动投放',
+        scale_budget: '安全调整日预算',
+        pause: '暂停投放',
+        kill: '永久止损关停（不可重启）',
+      };
+      const deltaPct =
+        action === 'scale_budget' && nextBudget !== undefined && campaign.daily_budget_cny > 0
+          ? (((nextBudget - campaign.daily_budget_cny) / campaign.daily_budget_cny) * 100).toFixed(1)
+          : null;
+      return (
+        <Descriptions size="small" bordered column={1}>
+          <Descriptions.Item label="审批动作">
+            <Tag color={action === 'kill' ? 'error' : action === 'approve_launch' || action === 'scale_budget' ? 'gold' : 'blue'}>
+              {actionLabelMap[action]}
+            </Tag>
+          </Descriptions.Item>
+          <Descriptions.Item label="计划 / 游戏">
+            {campaign.campaign_name}（{gameName} · {UA_PLATFORM_META[campaign.platform]?.shortLabel}）
+          </Descriptions.Item>
+          <Descriptions.Item label="资金来源">
+            {campaign.funding_source === 'incentive_credit'
+              ? '微信 180 天激励广告金'
+              : campaign.funding_source === 'mixed'
+                ? '混合资金（含现金）'
+                : '纯现金预算'}
+          </Descriptions.Item>
+          <Descriptions.Item label="日预算影响">
+            {action === 'scale_budget' && nextBudget !== undefined
+              ? `¥${campaign.daily_budget_cny.toFixed(2)} → ¥${nextBudget.toFixed(2)} / 天（${Number(deltaPct) >= 0 ? '+' : ''}${deltaPct}%）`
+              : `当前日预算 ¥${campaign.daily_budget_cny.toFixed(2)} / 天`}
+          </Descriptions.Item>
+          <Descriptions.Item label="关联投放账户">
+            {acc
+              ? `${acc.account_name}（现金 ¥${acc.cash_balance_cny.toFixed(2)} / 广告金 ¥${acc.incentive_credit_cny.toFixed(2)} · 账户硬顶 ¥${acc.daily_budget_cap_cny}/天）`
+              : '⚠️ 未绑定投放账户（启动将被后端硬风控拦截）'}
+          </Descriptions.Item>
+        </Descriptions>
+      );
+    }
+
+    const { decision } = pendingConfirmAction;
+    const camp = decision.campaign_id ? campaigns.find((c) => c.id === decision.campaign_id) : null;
+    const acc = camp?.account_id ? accounts.find((a) => a.id === camp.account_id) : null;
+    const gameName = ALL_GAMES.find((g) => g.gameKey === decision.game_key)?.displayName || decision.game_key;
+    const proposedNext = Number(decision.proposed_action?.next_budget_cny || 0);
+    return (
+      <Descriptions size="small" bordered column={1}>
+        <Descriptions.Item label="AI 决策单">
+          <Text strong>{decision.title}</Text>
+        </Descriptions.Item>
+        <Descriptions.Item label="游戏 / 渠道">
+          {gameName} · {UA_PLATFORM_META[decision.platform]?.shortLabel}
+        </Descriptions.Item>
+        <Descriptions.Item label="决策依据">{decision.reason}</Descriptions.Item>
+        {camp && (
+          <Descriptions.Item label="目标计划与预算">
+            {camp.campaign_name}（当前 ¥{camp.daily_budget_cny}/天
+            {decision.decision_type === 'scale_budget' && proposedNext > 0 ? ` → 拟调至 ¥${proposedNext}/天` : ''}）
+          </Descriptions.Item>
+        )}
+        {acc && (
+          <Descriptions.Item label="账户余额与硬顶">
+            {acc.account_name}（现金 ¥{acc.cash_balance_cny.toFixed(2)} / 广告金 ¥{acc.incentive_credit_cny.toFixed(2)} · 硬顶 ¥{acc.daily_budget_cap_cny}/天）
+          </Descriptions.Item>
+        )}
+      </Descriptions>
+    );
+  };
+
+  const confirmNeedsPin =
+    approvalPinRequired &&
+    pendingConfirmAction !== null &&
+    (pendingConfirmAction.kind === 'campaign_transition'
+      ? pendingConfirmAction.action !== 'pause'
+      : ['kill', 'scale_budget'].includes(pendingConfirmAction.decision.decision_type));
+
+  const confirmDisabled = !confirmChecked || (confirmNeedsPin && !approvalPin.trim());
   return (
     <>
       <Modal
@@ -124,7 +249,11 @@ export function UaModals({
             </Col>
             <Col span={8}>
               <Form.Item name="daily_budget_cny" label="计划日预算 (¥)" rules={[{ required: true }]}>
-                <InputNumber min={50} max={50000} style={{ width: '100%' }} />
+                <InputNumber
+                  min={MIN_DAILY_BUDGET_CNY}
+                  max={MAX_SINGLE_CAMPAIGN_DAILY_BUDGET_CNY}
+                  style={{ width: '100%' }}
+                />
               </Form.Item>
             </Col>
           </Row>
@@ -248,27 +377,78 @@ export function UaModals({
         open={Boolean(scaleModalCamp)}
         onCancel={onCloseScaleModal}
         onOk={onConfirmScale}
-        okText="确认调整日预算"
+        okText="下一步：进入资金二次审批确认"
       >
         {scaleModalCamp && (
           <Space direction="vertical" size={12} style={{ width: '100%' }}>
             <Alert
               type="warning"
               showIcon
-              message={`财务防崩盘护栏：当前日预算 ¥${scaleModalCamp.daily_budget_cny}，单次最高仅允许上调 +30%（即 ≤ ¥${Math.round(scaleModalCamp.daily_budget_cny * 1.3)}）且距上次加预算需满 24h，并受单账户累计日预算总硬顶约束。`}
+              message={`财务防崩盘护栏：当前日预算 ¥${scaleModalCamp.daily_budget_cny}，单次最高仅允许上调 +30%（即 ≤ ¥${Math.round(scaleModalCamp.daily_budget_cny * 1.3)}）且距上次加预算需满 24h，系统单计划硬顶 ¥${MAX_SINGLE_CAMPAIGN_DAILY_BUDGET_CNY}，并受单账户累计日预算总硬顶约束。`}
             />
             <div>
               <Text>新日预算（¥ / 天）：</Text>
               <InputNumber
-                min={50}
-                max={50000}
+                min={MIN_DAILY_BUDGET_CNY}
+                max={MAX_SINGLE_CAMPAIGN_DAILY_BUDGET_CNY}
                 value={scaleNextBudget}
-                onChange={(v) => onChangeScaleBudget(Number(v || 50))}
+                onChange={(v) => onChangeScaleBudget(Number(v || MIN_DAILY_BUDGET_CNY))}
                 style={{ width: 180, marginLeft: 8 }}
               />
             </div>
           </Space>
         )}
+      </Modal>
+
+      <Modal
+        title={
+          <Space>
+            <SafetyCertificateOutlined style={{ color: remoteWriteEnabled ? '#ef4444' : '#a78bfa' }} />
+            <span>金融级投放决策人工二次确认</span>
+          </Space>
+        }
+        open={Boolean(pendingConfirmAction)}
+        width={620}
+        onCancel={onCloseConfirmAction}
+        okText="确认审批并执行"
+        okButtonProps={{
+          danger:
+            pendingConfirmAction?.kind === 'campaign_transition'
+              ? pendingConfirmAction.action === 'kill' || remoteWriteEnabled
+              : remoteWriteEnabled,
+          disabled: confirmDisabled,
+          loading: submitting,
+        }}
+        onOk={onExecuteConfirmedAction}
+      >
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <Alert
+            type={remoteWriteEnabled ? 'error' : 'info'}
+            showIcon
+            message={
+              remoteWriteEnabled
+                ? '🚨 当前已开启【实盘远端写模式】：确认后将真实调用腾讯广告 / 巨量引擎 API 变更线上状态或预算，如远端下发失败将 Fail-Closed 阻断本地变更。'
+                : '🛡️ 当前处于【安全观察台账模式】：服务端远端写总闸（UA_ENABLE_REMOTE_API_WRITE）未开启，本次确认仅记录审批并更新 GameOS 台账，不会触发广告平台扣费。'
+            }
+          />
+          {renderConfirmSummary()}
+          <Checkbox checked={confirmChecked} onChange={(e) => onChangeConfirmChecked(e.target.checked)}>
+            <Text strong>我已核对以上资金来源、账户余额、日预算影响与远端模式，确认由本人审批执行</Text>
+          </Checkbox>
+          {confirmNeedsPin && (
+            <div>
+              <Text type="danger" style={{ fontSize: 12 }}>
+                服务端已启用审批二次口令（UA_APPROVAL_PIN），请输入口令完成核验：
+              </Text>
+              <Input.Password
+                style={{ marginTop: 6 }}
+                placeholder="请输入审批二次口令"
+                value={approvalPin}
+                onChange={(e) => onChangeApprovalPin(e.target.value)}
+              />
+            </div>
+          )}
+        </Space>
       </Modal>
     </>
   );

@@ -5,7 +5,7 @@
  *  3) 失败回传指数退避自动重试队列（5m / 20m / 60m，最多重试 3 次），杜绝网络抖动丢转化导致算法模型学歪。
  */
 import type mysql from 'mysql2/promise';
-import { resolveCanonicalGameKey } from '../../shared/games';
+import { getGameDescriptor, resolveCanonicalGameKey } from '../../shared/games';
 import {
   mapAttributionEventToUaPostback,
   shouldRetryFailedPostback,
@@ -89,12 +89,99 @@ export async function loadPostbackHealthAndRecent(): Promise<{
   };
 }
 
-async function resolveDefaultAccountForPlatform(pool: mysql.Pool, platform: UaPlatform): Promise<number | null> {
+/**
+ * 按 game_key 从 TENCENT_ADS_GAME_MAPPINGS_JSON 精准解析腾讯广告主 ID，杜绝多户回传串户。
+ */
+export function matchTencentAdvertiserIdForGame(
+  gameKey: string,
+  rawMappingsJson = process.env.TENCENT_ADS_GAME_MAPPINGS_JSON || '',
+): string | null {
+  const canonical = resolveCanonicalGameKey(gameKey);
+  if (!canonical || !rawMappingsJson.trim()) return null;
+  try {
+    const parsed = JSON.parse(rawMappingsJson);
+    if (!Array.isArray(parsed)) return null;
+    for (const item of parsed as Array<{ gameKey?: string; accountId?: string }>) {
+      const mapped = resolveCanonicalGameKey(String(item.gameKey || '').trim());
+      const advId = String(item.accountId || '').trim();
+      if (mapped === canonical && advId) return advId;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * 精准按 (platform, gameKey) 解析对应已连通广告账户（Fail-Closed：多户场景找不到对应游戏户时绝不错发给其他游戏）。
+ */
+async function resolveAccountForPlatformAndGame(
+  pool: mysql.Pool,
+  platform: UaPlatform,
+  gameKey: string,
+): Promise<{ accountId: number | null; mismatchError?: string }> {
+  const canonical = resolveCanonicalGameKey(gameKey);
+
+  // 1) 腾讯广告：优先匹配 TENCENT_ADS_GAME_MAPPINGS_JSON 精确绑定的 advertiser_id
+  if (platform === 'tencent_ads' || platform === 'wx_mp_boost') {
+    const mappedAdvId = matchTencentAdvertiserIdForGame(canonical);
+    if (mappedAdvId) {
+      const [rows] = await pool.query<mysql.RowDataPacket[]>(
+        `SELECT id FROM ua_ad_accounts
+          WHERE platform IN ('tencent_ads', 'wx_mp_boost')
+            AND advertiser_id = ?
+            AND status = 'connected'
+          ORDER BY id DESC LIMIT 1`,
+        [mappedAdvId],
+      );
+      if (rows[0]) return { accountId: Number(rows[0].id) };
+    }
+  }
+
+  // 2) 其次匹配 ua_campaigns 中该游戏已绑定的连通投放账户
+  const [campRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT c.account_id
+       FROM ua_campaigns c
+       INNER JOIN ua_ad_accounts a ON a.id = c.account_id
+      WHERE c.platform = ? AND c.game_key = ? AND a.status = 'connected'
+      ORDER BY FIELD(c.status, 'active', 'approved_paused', 'paused', 'draft', 'killed'), c.id DESC
+      LIMIT 1`,
+    [platform, canonical],
+  );
+  if (campRows[0]?.account_id) {
+    return { accountId: Number(campRows[0].account_id) };
+  }
+
+  // 3) 其次按账户备注/名称中的游戏标识精确匹配
+  const desc = getGameDescriptor(canonical);
   const [accRows] = await pool.query<mysql.RowDataPacket[]>(
-    `SELECT id FROM ua_ad_accounts WHERE platform = ? AND status = 'connected' ORDER BY id DESC LIMIT 1`,
+    `SELECT id, account_name, notes FROM ua_ad_accounts WHERE platform = ? AND status = 'connected' ORDER BY id DESC`,
     [platform],
   );
-  return accRows[0] ? Number(accRows[0].id) : null;
+  if (accRows.length === 0) return { accountId: null };
+  if (accRows.length === 1 && platform === 'ocean_engine') {
+    // 巨量引擎通常为公司级单主户管理多款抖音小游戏，单主户可直接匹配
+    return { accountId: Number(accRows[0].id) };
+  }
+  for (const row of accRows) {
+    const name = cleanStr(row.account_name, 128);
+    const notes = cleanStr(row.notes, 1000);
+    if (
+      notes.includes(`关联游戏 ${canonical}`) ||
+      (desc?.displayName && name.includes(desc.displayName))
+    ) {
+      return { accountId: Number(row.id) };
+    }
+  }
+  if (accRows.length === 1) {
+    return { accountId: Number(accRows[0].id) };
+  }
+
+  // 多账户存在但未匹配到当前游戏时强制 Fail-Closed，严禁错发给其他游戏的广告账户污染算法模型
+  return {
+    accountId: null,
+    mismatchError: `拒绝跨户误回传：${platform} 存在 ${accRows.length} 个已连通账户，但未找到游戏 ${canonical}（${desc?.displayName || canonical}）的专属绑定账户`,
+  };
 }
 
 export async function recordAndDispatchPostback(input: {
@@ -127,7 +214,14 @@ export async function recordAndDispatchPostback(input: {
   }
   const dedupeKey = input.dedupe_key ? cleanStr(input.dedupe_key, 191) : null;
 
-  const accId = input.account_id || (await resolveDefaultAccountForPlatform(pool, platform));
+  let accId = input.account_id || null;
+  if (!accId) {
+    const resolved = await resolveAccountForPlatformAndGame(pool, platform, gameKey);
+    if (resolved.mismatchError) {
+      throw new Error(resolved.mismatchError);
+    }
+    accId = resolved.accountId;
+  }
   const accInfo = await loadAccountCredentials(accId);
 
   const dispatched = await dispatchOcpxPostback({
@@ -328,8 +422,17 @@ export async function retryFailedUaPostbacks(limit = 30): Promise<{
     ) {
       continue;
     }
-    const accId = await resolveDefaultAccountForPlatform(pool, rec.platform);
-    const accInfo = await loadAccountCredentials(accId);
+    const resolved = await resolveAccountForPlatformAndGame(pool, rec.platform, rec.game_key);
+    if (resolved.mismatchError || !resolved.accountId) {
+      await pool.query(
+        `UPDATE ua_conversion_postbacks
+            SET response_snippet = ?, retry_count = 3, sent_at = ?
+          WHERE id = ?`,
+        [cleanStr(resolved.mismatchError || '未找到对应游戏的已连通投放账户，停止重试', 512), now, rec.id],
+      );
+      continue;
+    }
+    const accInfo = await loadAccountCredentials(resolved.accountId);
     const dispatched = await dispatchOcpxPostback({
       platform: rec.platform,
       advertiser_id: accInfo.advertiser_id,

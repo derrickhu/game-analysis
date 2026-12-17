@@ -3,11 +3,13 @@
  */
 import type mysql from 'mysql2/promise';
 import { getGameDescriptor, resolveCanonicalGameKey } from '../../shared/games';
-import type {
-  UaAccountAuthMode,
-  UaAccountRecord,
-  UaAccountStatus,
-  UaPlatform,
+import {
+  MAX_ACCOUNT_DAILY_BUDGET_CAP_CNY,
+  MIN_DAILY_BUDGET_CNY,
+  type UaAccountAuthMode,
+  type UaAccountRecord,
+  type UaAccountStatus,
+  type UaPlatform,
 } from '../../shared/ua-ad-center';
 import { getMysqlPool, isMysqlMode } from '../db';
 import { getExternalApiToken, upsertExternalApiToken } from '../external-token-store';
@@ -18,7 +20,12 @@ import {
   probeAdAccountLiveBalance,
   type UaCredentialsPayload,
 } from './adapters';
-import { decryptCredentialsPayload, encryptCredentialsPayload } from './crypto';
+import {
+  decryptCredentialsPayload,
+  decryptCredentialsPayloadWithMeta,
+  encryptCredentialsPayload,
+  verifyApprovalPin,
+} from './crypto';
 import {
   VALID_ACCOUNT_STATUS,
   VALID_AUTH_MODES,
@@ -32,6 +39,7 @@ import {
 } from './schema';
 
 let envSeedAttempted = false;
+let keyMigrationAttempted = false;
 
 export async function ensureUaAdCenterTables(): Promise<void> {
   await ensureUaAdCenterSchemaOnly();
@@ -39,6 +47,43 @@ export async function ensureUaAdCenterTables(): Promise<void> {
     envSeedAttempted = true;
     await seedEnvTencentAdsAccounts().catch(() => undefined);
   }
+  if (!keyMigrationAttempted && isMysqlMode()) {
+    keyMigrationAttempted = true;
+    await migrateUaAccountCredentialsToPrimaryKey().catch(() => undefined);
+  }
+}
+
+/**
+ * 主密钥轮换平滑迁移：当配置了独立 UA_CREDENTIALS_SECRET / STUDIO_VAULT_MASTER_KEY 后，
+ * 自动将历史用登录密码加密的凭证无损重加密至独立主密钥，彻底解耦登录密码与密文存储。
+ */
+export async function migrateUaAccountCredentialsToPrimaryKey(): Promise<{ migrated: number }> {
+  if (!isMysqlMode()) return { migrated: 0 };
+  const pool = await getMysqlPool();
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT id, credentials_json FROM ua_ad_accounts WHERE credentials_json IS NOT NULL AND credentials_json <> ''`,
+  );
+  let migrated = 0;
+  for (const row of rows) {
+    const { payload, usedFallbackKey } = decryptCredentialsPayloadWithMeta(row.credentials_json);
+    if (!usedFallbackKey || Object.keys(payload).length === 0) continue;
+    await pool.query(`UPDATE ua_ad_accounts SET credentials_json = ? WHERE id = ?`, [
+      encryptCredentialsPayload(payload),
+      row.id,
+    ]);
+    migrated += 1;
+  }
+  return { migrated };
+}
+
+export async function hasActiveUaCampaigns(): Promise<boolean> {
+  if (!isMysqlMode()) return false;
+  await ensureUaAdCenterTables();
+  const pool = await getMysqlPool();
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT 1 FROM ua_campaigns WHERE status = 'active' LIMIT 1`,
+  );
+  return rows.length > 0;
 }
 
 function resolveMappedGameKeysForTencentAccount(accountId: string): string[] {
@@ -185,6 +230,11 @@ export interface UpsertUaAccountInput {
   credentials?: UaCredentialsPayload;
   notes?: string;
   actor?: string;
+  confirmed?: boolean;
+  approval_pin?: string;
+  request_ip?: string;
+  /** 仅限 OAuth 回调与实时余额探测内部调用置 true，外部手工接口严禁伪造 connected 状态或假余额 */
+  allowVerifiedStatus?: boolean;
 }
 
 export async function upsertUaAccount(input: UpsertUaAccountInput): Promise<UaAccountRecord> {
@@ -199,12 +249,19 @@ export async function upsertUaAccount(input: UpsertUaAccountInput): Promise<UaAc
     : hasLiveApiCredentials(platform, input.credentials)
       ? 'api_oauth'
       : 'csv_import';
+  const rawCap = cleanNum(input.daily_budget_cap_cny, 300);
+  if (rawCap < MIN_DAILY_BUDGET_CNY || rawCap > MAX_ACCOUNT_DAILY_BUDGET_CAP_CNY) {
+    throw new Error(
+      `账户日预算安全硬顶必须在 ¥${MIN_DAILY_BUDGET_CNY} ~ ¥${MAX_ACCOUNT_DAILY_BUDGET_CAP_CNY} 之间`,
+    );
+  }
+  const cap = round2(rawCap);
   const cashBal = round2(Math.max(0, cleanNum(input.cash_balance_cny)));
   const incBal = round2(Math.max(0, cleanNum(input.incentive_credit_cny)));
-  const cap = round2(Math.max(50, cleanNum(input.daily_budget_cap_cny, 300)));
   const autoPause = input.auto_emergency_pause !== false ? 1 : 0;
   const notes = cleanStr(input.notes, 1000);
   const now = Date.now();
+  const trusted = Boolean(input.allowVerifiedStatus);
 
   if (input.id) {
     const [existingRows] = await pool.query<mysql.RowDataPacket[]>(
@@ -213,6 +270,16 @@ export async function upsertUaAccount(input: UpsertUaAccountInput): Promise<UaAc
     );
     if (!existingRows[0]) throw new Error('投放账户不存在');
     const beforeAcc = mapAccountRow(existingRows[0]);
+    if (!trusted && cap > beforeAcc.daily_budget_cap_cny + 0.01) {
+      if (!input.confirmed) {
+        throw new Error(
+          `调高账户日预算硬顶（¥${beforeAcc.daily_budget_cap_cny} → ¥${cap}）涉及放宽资金敞口，必须经显式二次确认`,
+        );
+      }
+      if (!verifyApprovalPin(input.approval_pin)) {
+        throw new Error('审批二次口令（UA_APPROVAL_PIN）校验失败，拒绝放宽账户日预算硬顶');
+      }
+    }
     const oldCreds = decryptCredentialsPayload(existingRows[0].credentials_json);
     const mergedCreds: UaCredentialsPayload = { ...oldCreds };
     if (input.credentials && typeof input.credentials === 'object') {
@@ -223,12 +290,21 @@ export async function upsertUaAccount(input: UpsertUaAccountInput): Promise<UaAc
         }
       }
     }
-    // 严禁把未验活或纯 CSV 过渡态账户虚假标为 connected；未显式传入 status 时沿用原状态或落回 pending_auth
-    const inferredStatus: UaAccountStatus = VALID_ACCOUNT_STATUS.has(input.status as UaAccountStatus)
-      ? (input.status as UaAccountStatus)
-      : beforeAcc.status === 'connected' && hasLiveApiCredentials(platform, mergedCreds)
-        ? 'connected'
-        : 'pending_auth';
+    // 外部手工修改严禁直接伪造 connected 状态；仅允许内部验活/OAuth 置为 connected，手工仅可停用(paused)或沿用已验活态
+    let inferredStatus: UaAccountStatus;
+    if (trusted && VALID_ACCOUNT_STATUS.has(input.status as UaAccountStatus)) {
+      inferredStatus = input.status as UaAccountStatus;
+    } else if (input.status === 'paused') {
+      inferredStatus = 'paused';
+    } else if (beforeAcc.status === 'connected' && hasLiveApiCredentials(platform, mergedCreds)) {
+      inferredStatus = 'connected';
+    } else {
+      inferredStatus = 'pending_auth';
+    }
+
+    // 真实 API 托管账户的现金/广告金余额禁止被手工 POST 覆盖（仅内部验活或纯 CSV 过渡账户可写余额）
+    const nextCashBal = trusted || authMode === 'csv_import' ? cashBal : beforeAcc.cash_balance_cny;
+    const nextIncBal = trusted || authMode === 'csv_import' ? incBal : beforeAcc.incentive_credit_cny;
 
     await pool.query(
       `UPDATE ua_ad_accounts
@@ -242,13 +318,13 @@ export async function upsertUaAccount(input: UpsertUaAccountInput): Promise<UaAc
         advertiserId,
         authMode,
         inferredStatus,
-        cashBal,
-        incBal,
+        nextCashBal,
+        nextIncBal,
         cap,
         autoPause,
         encryptCredentialsPayload(mergedCreds),
         notes,
-        now,
+        trusted ? now : beforeAcc.last_synced_at,
         now,
         input.id,
       ],
@@ -261,17 +337,26 @@ export async function upsertUaAccount(input: UpsertUaAccountInput): Promise<UaAc
       action: 'update_account',
       actor: input.actor || '负责人',
       before: { daily_budget_cap_cny: beforeAcc.daily_budget_cap_cny, status: beforeAcc.status },
-      after: { daily_budget_cap_cny: updated.daily_budget_cap_cny, status: updated.status },
+      after: {
+        daily_budget_cap_cny: updated.daily_budget_cap_cny,
+        status: updated.status,
+        ...(input.request_ip ? { request_ip: input.request_ip } : {}),
+      },
       note: `更新投放账户 ${updated.account_name}`,
     });
     return updated;
   }
 
   const creds = input.credentials || {};
-  // 新增账户未通过真实 API 验活前一律标记为 pending_auth（只有 OAuth 回调或实测验活成功才可置为 connected）
-  const status: UaAccountStatus = VALID_ACCOUNT_STATUS.has(input.status as UaAccountStatus)
-    ? (input.status as UaAccountStatus)
-    : 'pending_auth';
+  // 新增账户未通过真实 API 验活前一律标记为 pending_auth（仅内部 OAuth 回调 / 实时探活可置为 connected）
+  const status: UaAccountStatus =
+    trusted && VALID_ACCOUNT_STATUS.has(input.status as UaAccountStatus)
+      ? (input.status as UaAccountStatus)
+      : input.status === 'paused'
+        ? 'paused'
+        : 'pending_auth';
+  const initCashBal = trusted || authMode === 'csv_import' ? cashBal : 0;
+  const initIncBal = trusted || authMode === 'csv_import' ? incBal : 0;
 
   const [res] = await pool.query<mysql.ResultSetHeader>(
     `INSERT INTO ua_ad_accounts (
@@ -285,8 +370,8 @@ export async function upsertUaAccount(input: UpsertUaAccountInput): Promise<UaAc
       advertiserId,
       authMode,
       status,
-      cashBal,
-      incBal,
+      initCashBal,
+      initIncBal,
       cap,
       autoPause,
       encryptCredentialsPayload(creds),
@@ -307,6 +392,7 @@ export async function upsertUaAccount(input: UpsertUaAccountInput): Promise<UaAc
       platform: created.platform,
       account_name: created.account_name,
       daily_budget_cap_cny: created.daily_budget_cap_cny,
+      ...(input.request_ip ? { request_ip: input.request_ip } : {}),
     },
     note: `新增投放账户 ${created.account_name}`,
   });
@@ -316,6 +402,14 @@ export async function upsertUaAccount(input: UpsertUaAccountInput): Promise<UaAc
 export async function deleteUaAccount(id: number, actor = '负责人'): Promise<boolean> {
   await ensureUaAdCenterTables();
   const pool = await getMysqlPool();
+  const [activeRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT COUNT(*) AS cnt FROM ua_campaigns WHERE account_id = ? AND status IN ('active', 'approved_paused')`,
+    [id],
+  );
+  const activeCnt = Number(activeRows[0]?.cnt || 0);
+  if (activeCnt > 0) {
+    throw new Error(`该投放账户名下仍有 ${activeCnt} 条在投/待启计划，请先止损关停后再移除账户`);
+  }
   const [res] = await pool.query<mysql.ResultSetHeader>(`DELETE FROM ua_ad_accounts WHERE id = ?`, [id]);
   if (res.affectedRows > 0) {
     await recordUaAuditLog({
@@ -559,6 +653,7 @@ export async function completeUaOauthCallback(params: {
     credentials: liveProbe?.refreshed_credentials || nextCreds,
     notes: existingRow ? cleanStr(existingRow.notes, 1000) : '通过 GameOS OAuth2 授权完成接入',
     actor: 'OAuth 授权',
+    allowVerifiedStatus: true,
   });
 
   if (advId) {

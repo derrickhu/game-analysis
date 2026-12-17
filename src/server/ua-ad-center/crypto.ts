@@ -23,17 +23,51 @@ export interface UaCredentialsPayload {
 const SECRET_KEYS = new Set(['client_secret', 'app_secret', 'access_token', 'refresh_token']);
 const ENC_PREFIX = 'enc:v1:';
 
-function deriveAesKey(customSecret?: string): Buffer {
-  const seed =
-    String(
-      customSecret ||
-        process.env.UA_CREDENTIALS_SECRET ||
-        process.env.GA_BASIC_AUTH_PASSWORD ||
-        process.env.GA_ACCESS_PASSWORD ||
-        process.env.MYSQL_PASSWORD ||
-        'gameos-ua-credentials-default-key-v1',
-    ).trim() || 'gameos-ua-credentials-default-key-v1';
+function collectCandidateSeeds(customSecret?: string): string[] {
+  if (customSecret && customSecret.trim()) {
+    return [customSecret.trim()];
+  }
+  const raw = [
+    process.env.UA_CREDENTIALS_SECRET,
+    process.env.STUDIO_VAULT_MASTER_KEY,
+    process.env.GA_BASIC_AUTH_PASSWORD,
+    process.env.GA_ACCESS_PASSWORD,
+    process.env.MYSQL_PASSWORD,
+    'gameos-ua-credentials-default-key-v1',
+  ];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const s = String(item || '').trim();
+    if (s && !seen.has(s)) {
+      seen.add(s);
+      out.push(s);
+    }
+  }
+  return out;
+}
+
+function deriveAesKeyFromSeed(seed: string): Buffer {
   return crypto.createHash('sha256').update(`gameos:ua-creds:v1:${seed}`).digest();
+}
+
+function deriveAesKey(customSecret?: string): Buffer {
+  const seeds = collectCandidateSeeds(customSecret);
+  return deriveAesKeyFromSeed(seeds[0] || 'gameos-ua-credentials-default-key-v1');
+}
+
+export function isApprovalPinRequired(): boolean {
+  return Boolean(String(process.env.UA_APPROVAL_PIN || '').trim());
+}
+
+export function verifyApprovalPin(inputPin?: string): boolean {
+  const expected = String(process.env.UA_APPROVAL_PIN || '').trim();
+  if (!expected) return true;
+  const provided = String(inputPin || '').trim();
+  if (!provided) return false;
+  const a = crypto.createHash('sha256').update(expected).digest();
+  const b = crypto.createHash('sha256').update(provided).digest();
+  return crypto.timingSafeEqual(a, b);
 }
 
 export function encryptCredentialsPayload(
@@ -50,41 +84,58 @@ export function encryptCredentialsPayload(
   return `${ENC_PREFIX}${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
 }
 
-export function decryptCredentialsPayload(
+export function decryptCredentialsPayloadWithMeta(
   raw: unknown,
   customSecret?: string,
-): UaCredentialsPayload {
-  if (!raw) return {};
+): { payload: UaCredentialsPayload; usedFallbackKey: boolean } {
+  if (!raw) return { payload: {}, usedFallbackKey: false };
   if (typeof raw === 'object' && !Array.isArray(raw)) {
-    return raw as UaCredentialsPayload;
+    return { payload: raw as UaCredentialsPayload, usedFallbackKey: true };
   }
   const str = String(raw).trim();
-  if (!str) return {};
+  if (!str) return { payload: {}, usedFallbackKey: false };
 
   if (str.startsWith(ENC_PREFIX)) {
     const parts = str.slice(ENC_PREFIX.length).split(':');
-    if (parts.length !== 3) return {};
-    try {
-      const iv = Buffer.from(parts[0], 'hex');
-      const tag = Buffer.from(parts[1], 'hex');
-      const ciphertext = Buffer.from(parts[2], 'hex');
-      const key = deriveAesKey(customSecret);
-      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-      decipher.setAuthTag(tag);
-      const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
-      const parsed = JSON.parse(plain);
-      return parsed && typeof parsed === 'object' ? (parsed as UaCredentialsPayload) : {};
-    } catch {
-      return {};
+    if (parts.length !== 3) return { payload: {}, usedFallbackKey: false };
+    const iv = Buffer.from(parts[0], 'hex');
+    const tag = Buffer.from(parts[1], 'hex');
+    const ciphertext = Buffer.from(parts[2], 'hex');
+    const seeds = collectCandidateSeeds(customSecret);
+    for (let i = 0; i < seeds.length; i += 1) {
+      try {
+        const key = deriveAesKeyFromSeed(seeds[i]);
+        const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+        decipher.setAuthTag(tag);
+        const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+        const parsed = JSON.parse(plain);
+        return {
+          payload: parsed && typeof parsed === 'object' ? (parsed as UaCredentialsPayload) : {},
+          usedFallbackKey: i > 0,
+        };
+      } catch {
+        // 尝试下一候选历史密钥以实现平滑密钥轮换
+      }
     }
+    return { payload: {}, usedFallbackKey: false };
   }
 
   try {
     const parsed = JSON.parse(str);
-    return parsed && typeof parsed === 'object' ? (parsed as UaCredentialsPayload) : {};
+    return {
+      payload: parsed && typeof parsed === 'object' ? (parsed as UaCredentialsPayload) : {},
+      usedFallbackKey: true,
+    };
   } catch {
-    return {};
+    return { payload: {}, usedFallbackKey: false };
   }
+}
+
+export function decryptCredentialsPayload(
+  raw: unknown,
+  customSecret?: string,
+): UaCredentialsPayload {
+  return decryptCredentialsPayloadWithMeta(raw, customSecret).payload;
 }
 
 export function isEncryptedCredentialsBlob(raw: unknown): boolean {

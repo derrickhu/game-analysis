@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Form, message } from 'antd';
+import { Form, Modal, message } from 'antd';
 import type {
   AccountsVaultOverviewResponse,
   StudioCompanyEntityRecord,
@@ -86,6 +86,26 @@ export function useAccountsVault() {
     if (vals.refresh_token) creds.refresh_token = vals.refresh_token;
     if (vals.organization_id) creds.organization_id = vals.organization_id;
 
+    const raisingCap =
+      editingAd !== null &&
+      Number(vals.daily_budget_cap_cny || 0) > Number(editingAd.daily_budget_cap_cny || 0) + 0.01;
+    let confirmed = false;
+    if (raisingCap && editingAd) {
+      const ok = await new Promise<boolean>((resolve) => {
+        Modal.confirm({
+          title: '🛡️ 确认调高账户日预算安全硬顶？',
+          content: `账户「${editingAd.account_name}」的累计日预算总硬顶将从 ¥${editingAd.daily_budget_cap_cny} 调高至 ¥${vals.daily_budget_cap_cny}。此操作会放宽该账户的单日最高资金敞口，请确认由本人审批。`,
+          okText: '确认调高硬顶',
+          cancelText: '取消',
+          okButtonProps: { danger: true },
+          onOk: () => resolve(true),
+          onCancel: () => resolve(false),
+        });
+      });
+      if (!ok) return;
+      confirmed = true;
+    }
+
     const res = await fetchJson<{ ok: boolean; error?: string }>('/api/ua/accounts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -98,6 +118,7 @@ export function useAccountsVault() {
         daily_budget_cap_cny: vals.daily_budget_cap_cny,
         auto_emergency_pause: vals.auto_emergency_pause,
         notes: vals.notes,
+        confirmed,
         ...(Object.keys(creds).length > 0 ? { credentials: creds } : {}),
       }),
     });

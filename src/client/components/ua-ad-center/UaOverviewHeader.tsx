@@ -71,6 +71,12 @@ export function UaOverviewHeader({
                 <Tag color="purple" icon={<SafetyCertificateOutlined />} style={{ margin: 0 }}>
                   Draft-Only + AES256 护栏
                 </Tag>
+                <Tag
+                  color={overview?.remote_write_enabled ? 'error' : 'cyan'}
+                  style={{ margin: 0 }}
+                >
+                  {overview?.remote_write_enabled ? '⚡ 实盘远端写已开启' : '🛡️ 仅观察台账（远端写锁关）'}
+                </Tag>
                 <Tag color={(sum?.connected_accounts_count || 0) > 0 ? 'success' : 'warning'} style={{ margin: 0 }}>
                   已接账户 {sum?.connected_accounts_count ?? 0} 个
                 </Tag>

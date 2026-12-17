@@ -1,4 +1,4 @@
-import { Button, Card, Col, Empty, Popconfirm, Row, Space, Table, Tag, Typography } from 'antd';
+import { Button, Card, Col, Empty, Row, Space, Table, Tag, Typography } from 'antd';
 import {
   AuditOutlined,
   CheckCircleOutlined,
@@ -131,9 +131,9 @@ export function UaCampaignsTab({
       },
     },
     {
-      title: '裸现金 / 含激励 ROAS',
+      title: '全消耗 / 实付现金 D7 ROAS',
       key: 'roas',
-      width: 165,
+      width: 175,
       align: 'right',
       render: (_, r) => {
         const m = r.metrics;
@@ -141,10 +141,10 @@ export function UaCampaignsTab({
         return (
           <Space direction="vertical" size={0}>
             <Text style={{ fontSize: 12 }}>
-              裸现金 D7：<b>{fmtPct(m.naked_d7_roas)}</b>
+              全消耗 D7：<b>{fmtPct(m.naked_d7_roas)}</b>
             </Text>
             <Text style={{ fontSize: 11, color: '#10b981' }}>
-              含激励：{fmtPct(m.blended_d7_roas_with_incentive)}
+              实付现金 D7：{fmtPct(m.blended_d7_roas_with_incentive)}
             </Text>
           </Space>
         );
@@ -157,14 +157,14 @@ export function UaCampaignsTab({
       render: (_, r) => (
         <Space size={4} wrap>
           {(r.status === 'draft' || r.status === 'approved_paused' || r.status === 'paused') && (
-            <Popconfirm
-              title={`确认审批并启动计划「${r.campaign_name}」（日预算 ¥${r.daily_budget_cny}）？`}
-              onConfirm={() => onTransitionCampaign(r, 'approve_launch')}
+            <Button
+              size="small"
+              type="primary"
+              icon={<PlayCircleOutlined />}
+              onClick={() => onTransitionCampaign(r, 'approve_launch')}
             >
-              <Button size="small" type="primary" icon={<PlayCircleOutlined />}>
-                批复启动
-              </Button>
-            </Popconfirm>
+              批复启动
+            </Button>
           )}
           {r.status === 'active' && (
             <>
@@ -177,14 +177,9 @@ export function UaCampaignsTab({
             </>
           )}
           {r.status !== 'killed' && (
-            <Popconfirm
-              title="确认止损关停该计划？（关停后不可重启）"
-              onConfirm={() => onTransitionCampaign(r, 'kill')}
-            >
-              <Button size="small" danger icon={<StopOutlined />}>
-                关停
-              </Button>
-            </Popconfirm>
+            <Button size="small" danger icon={<StopOutlined />} onClick={() => onTransitionCampaign(r, 'kill')}>
+              关停
+            </Button>
           )}
         </Space>
       ),

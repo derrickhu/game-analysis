@@ -536,6 +536,77 @@ export async function insertChannelCosts(
   return { inserted: ids.length, ids };
 }
 
+/**
+ * 幂等替换同步型渠道成本（例如 AI 投放中心 CSV 导入同步 `source='ua_csv_import'`）：
+ * 同 (game_key, date_key, channel_group, channel, cost_type, source) 先删旧再插新，彻底杜绝重复导入导致成本总账翻倍。
+ */
+export async function replaceSyncedChannelCosts(
+  items: UpsertChannelCostInput[],
+  defaultGameKey?: string,
+  syncSource = 'ua_csv_import',
+): Promise<{ inserted: number; ids: number[] }> {
+  await ensurePublishingTables();
+  const pool = await getMysqlPool();
+  const conn = await pool.getConnection();
+  const now = Date.now();
+  const ids: number[] = [];
+  const src = cleanStr(syncSource, 32) || 'ua_csv_import';
+
+  try {
+    await conn.beginTransaction();
+    for (const raw of items) {
+      const gameKeyRaw = cleanStr(raw.game_key || defaultGameKey, 32);
+      const dateKey = cleanStr(raw.date_key || toShanghaiDateKey(now), 10);
+      const cost = Number(raw.cost_cny);
+      if (!gameKeyRaw || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+        throw new Error('每条成本记录需提供有效 game_key 与 date_key (YYYY-MM-DD)');
+      }
+      if (!Number.isFinite(cost) || cost < 0) {
+        throw new Error('cost_cny 必须为非负数字');
+      }
+      const gameKey = resolveCanonicalGameKey(gameKeyRaw);
+      const channelGroup = normalizeChannelGroup(raw.channel_group) || 'creator_content';
+      const channel = cleanStr(raw.channel, 64);
+      const costTypeRaw = cleanStr(raw.cost_type, 32) || 'other';
+      const costType = (VALID_COST_TYPES.has(costTypeRaw) ? costTypeRaw : 'other') as ChannelCostType;
+
+      await conn.query(
+        `DELETE FROM channel_cost_ledger
+          WHERE game_key = ? AND date_key = ? AND channel_group = ?
+            AND channel = ? AND cost_type = ? AND source = ?`,
+        [gameKey, dateKey, channelGroup, channel, costType, src],
+      );
+      const [res] = await conn.query(
+        `INSERT INTO channel_cost_ledger
+          (game_key, date_key, channel_group, channel, campaign_id, creative_id, cost_cny, cost_type, note, source, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          gameKey,
+          dateKey,
+          channelGroup,
+          channel,
+          cleanStr(raw.campaign_id, 128),
+          cleanStr(raw.creative_id, 128),
+          round2(cost),
+          costType,
+          cleanStr(raw.note, 255),
+          src,
+          now,
+          now,
+        ],
+      );
+      ids.push(Number((res as mysql.ResultSetHeader).insertId));
+    }
+    await conn.commit();
+    return { inserted: ids.length, ids };
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
 export async function deleteChannelCost(id: number): Promise<boolean> {
   await ensurePublishingTables();
   const pool = await getMysqlPool();

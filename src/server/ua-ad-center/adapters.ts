@@ -59,10 +59,11 @@ const TENCENT_EVENT_MAP: Record<UaPostbackEventType, string> = {
   ad_revenue: 'AD_REVENUE',
 };
 
-const OCEAN_EVENT_MAP: Record<UaPostbackEventType, string> = {
+// 巨量引擎小游戏 IAA 转化事件映射：严禁将 0 元看广告（ad_view_3）误映射为付费事件 active_pay 污染模型
+export const OCEAN_EVENT_MAP: Record<UaPostbackEventType, string> = {
   register: 'active_register',
   level1_clear: 'game_addiction',
-  ad_view_3: 'active_pay',
+  ad_view_3: 'in_app_ad_impr',
   ad_revenue: 'in_app_ad_impr',
 };
 
@@ -663,11 +664,20 @@ export async function discoverOceanEngineChildAdvertisers(params: {
   };
 }
 
+export interface OceanEngineDailyReportItem {
+  metric_date: string;
+  project_id?: string;
+  spend_cny: number;
+  impressions: number;
+  clicks: number;
+  conversions: number;
+}
+
 /**
  * 拉取巨量引擎广告主分日消耗/曝光/点击/转化报表：
- * 优先调用巨量广告升级版 OpenAPI v3.0 自定义报表（`GET /open_api/v3.0/report/custom/get/`），
- * 自动兼容 `YYYY-MM-DD HH:mm:ss` / `YYYY-MM-DD` 时间格式与 `rows`/`list` 返回结构，
- * 若遇历史老账户仅开通 v2 报表权限则自动降级 `/open_api/2/report/advertiser/get/`。
+ * 优先按巨量广告升级版 OpenAPI v3.0 自定义报表（`GET /open_api/v3.0/report/custom/get/`）尝试按项目维度
+ * (`stat_time_day`, `cdp_project_id`) 拉取以防多款抖音小游戏共用公司主户时串账；若维度不受支持再降级账户日维度，
+ * 若遇历史老账户仅开通 v2 报表权限再降级 `/open_api/2/report/advertiser/get/`。
  */
 export async function fetchOceanEngineDailyAdvertiserReport(params: {
   accessToken: string;
@@ -676,21 +686,19 @@ export async function fetchOceanEngineDailyAdvertiserReport(params: {
   endDate: string;
 }): Promise<{
   ok: boolean;
-  rows: Array<{
-    metric_date: string;
-    spend_cny: number;
-    impressions: number;
-    clicks: number;
-    conversions: number;
-  }>;
+  granularity: 'project' | 'advertiser';
+  rows: OceanEngineDailyReportItem[];
   token_expired?: boolean;
   message: string;
 }> {
-  const callV3 = async (useDatetimeSuffix: boolean) => {
+  const callV3 = async (useDatetimeSuffix: boolean, includeProjectDim: boolean) => {
     const u = new URL('https://api.oceanengine.com/open_api/v3.0/report/custom/get/');
     u.searchParams.set('advertiser_id', params.advertiserId);
     u.searchParams.set('data_topic', 'BASIC_DATA');
-    u.searchParams.set('dimensions', JSON.stringify(['stat_time_day']));
+    u.searchParams.set(
+      'dimensions',
+      JSON.stringify(includeProjectDim ? ['stat_time_day', 'cdp_project_id'] : ['stat_time_day']),
+    );
     u.searchParams.set('metrics', JSON.stringify(['stat_cost', 'show_cnt', 'click_cnt', 'convert_cnt']));
     u.searchParams.set('filters', '[]');
     u.searchParams.set(
@@ -721,6 +729,7 @@ export async function fetchOceanEngineDailyAdvertiserReport(params: {
           metrics?: Record<string, unknown>;
           stat_time_day?: string;
           stat_datetime?: string;
+          cdp_project_id?: string | number;
           stat_cost?: number | string;
           show_cnt?: number | string;
           click_cnt?: number | string;
@@ -731,9 +740,18 @@ export async function fetchOceanEngineDailyAdvertiserReport(params: {
   };
 
   try {
-    let v3 = await callV3(false);
+    let granularity: 'project' | 'advertiser' = 'project';
+    let v3 = await callV3(false, true);
     if (v3.code !== 0 && /time|format|date|40002/i.test(`${v3.message || ''} ${v3.code ?? ''}`)) {
-      v3 = await callV3(true);
+      v3 = await callV3(true, true);
+    }
+    if (v3.code !== 0 && !/token|auth|expire|40105|40102/i.test(`${v3.message || ''} ${v3.code ?? ''}`)) {
+      // 项目维度暂不支持或报错时回退到账户维度
+      granularity = 'advertiser';
+      v3 = await callV3(false, false);
+      if (v3.code !== 0 && /time|format|date|40002/i.test(`${v3.message || ''} ${v3.code ?? ''}`)) {
+        v3 = await callV3(true, false);
+      }
     }
 
     if (v3.code === 0) {
@@ -753,6 +771,9 @@ export async function fetchOceanEngineDailyAdvertiserReport(params: {
             ? `${rawDate.slice(0, 4)}-${rawDate.slice(4, 6)}-${rawDate.slice(6, 8)}`
             : rawDate.slice(0, 10);
           if (!/^\d{4}-\d{2}-\d{2}$/.test(normalized)) return null;
+          const projRaw = String(
+            dims.cdp_project_id ?? (item as { cdp_project_id?: string | number }).cdp_project_id ?? '',
+          ).trim();
           const cost = Number(mets.stat_cost ?? (item as { stat_cost?: number | string }).stat_cost ?? 0);
           const show = Number(mets.show_cnt ?? (item as { show_cnt?: number | string }).show_cnt ?? 0);
           const click = Number(mets.click_cnt ?? (item as { click_cnt?: number | string }).click_cnt ?? 0);
@@ -761,6 +782,7 @@ export async function fetchOceanEngineDailyAdvertiserReport(params: {
           );
           return {
             metric_date: normalized,
+            ...(projRaw ? { project_id: projRaw } : {}),
             spend_cny: Math.round((Number.isFinite(cost) ? cost : 0) * 100) / 100,
             impressions: Math.max(0, Math.round(Number.isFinite(show) ? show : 0)),
             clicks: Math.max(0, Math.round(Number.isFinite(click) ? click : 0)),
@@ -768,12 +790,23 @@ export async function fetchOceanEngineDailyAdvertiserReport(params: {
           };
         })
         .filter((x): x is NonNullable<typeof x> => Boolean(x));
-      return { ok: true, rows, message: `成功拉取 ${rows.length} 天巨量 v3.0 分日消耗数据` };
+      return {
+        ok: true,
+        granularity,
+        rows,
+        message: `成功拉取 ${rows.length} 条巨量 v3.0 分日消耗数据（粒度：${granularity}）`,
+      };
     }
 
     const v3Msg = v3.message || `code=${v3.code}`;
     if (/token|auth|expire|40105|40102/i.test(`${v3Msg} ${v3.code ?? ''}`)) {
-      return { ok: false, rows: [], token_expired: true, message: `巨量 v3.0 日报接口鉴权失效：${v3Msg}` };
+      return {
+        ok: false,
+        granularity: 'advertiser',
+        rows: [],
+        token_expired: true,
+        message: `巨量 v3.0 日报接口鉴权失效：${v3Msg}`,
+      };
     }
 
     // 仅当 v3.0 返回权限/白名单差异时降级尝试历史 v2 报表接口
@@ -806,6 +839,7 @@ export async function fetchOceanEngineDailyAdvertiserReport(params: {
       const expired = /token|auth|expire|40105|40102/i.test(`${msg2} ${json2.code}`);
       return {
         ok: false,
+        granularity: 'advertiser',
         rows: [],
         token_expired: expired,
         message: `巨量日报接口异常（v3: ${v3Msg}；v2: ${msg2}）`,
@@ -824,10 +858,11 @@ export async function fetchOceanEngineDailyAdvertiserReport(params: {
         };
       })
       .filter((x): x is NonNullable<typeof x> => Boolean(x));
-    return { ok: true, rows, message: `成功拉取 ${rows.length} 天巨量 v2 分日消耗数据` };
+    return { ok: true, granularity: 'advertiser', rows, message: `成功拉取 ${rows.length} 天巨量 v2 分日消耗数据` };
   } catch (err) {
     return {
       ok: false,
+      granularity: 'advertiser',
       rows: [],
       message: err instanceof Error ? err.message : String(err),
     };
@@ -893,11 +928,20 @@ export async function probeAdAccountLiveBalance(params: {
   };
 }
 
+export interface RemoteCampaignSyncResult {
+  synced_remote: boolean;
+  mode: 'observe_only' | 'unlinked' | 'live_write';
+  remote_error?: string;
+  refreshed_credentials?: UaCredentialsPayload;
+  note: string;
+}
+
 /**
- * 人工审批通过后的远端执行钩子（双锁安全护栏）：
+ * 人工审批通过后的远端执行钩子（双锁 + Fail-Closed + Token 自动续期重试）：
  * - 锁 1：必须先经人工审批流转（由 campaigns.ts / autopilot.ts 调用）；
- * - 锁 2：仅当账户拥有有效 API 凭证 + 已绑定 remoteCampaignId + 环境变量 `UA_ENABLE_REMOTE_API_WRITE=1` 开启时才发远端写请求，
- *   否则保持台账同步并返回清晰说明，杜绝误写远端广告账户。
+ * - 锁 2：仅当账户拥有有效 API 凭证 + 已绑定 remoteCampaignId + 环境变量 `UA_ENABLE_REMOTE_API_WRITE=1` 开启时才发远端写请求；
+ * - Fail-Closed：实盘写模式（`mode='live_write'`）一旦远端拒单或网络异常，必须返回 `synced_remote: false` + `remote_error`，
+ *   由上层阻断本地假状态更新，绝不把仍在远端烧钱的计划假标为“已关停”。
  */
 export async function syncApprovedCampaignToRemote(params: {
   platform: UaPlatform;
@@ -906,10 +950,11 @@ export async function syncApprovedCampaignToRemote(params: {
   remoteCampaignId: string;
   dailyBudgetCny: number;
   credentials: UaCredentialsPayload | null;
-}): Promise<{ synced_remote: boolean; note: string }> {
+}): Promise<RemoteCampaignSyncResult> {
   if (!hasLiveApiCredentials(params.platform, params.credentials) || !params.remoteCampaignId) {
     return {
       synced_remote: false,
+      mode: 'unlinked',
       note: '已更新 GameOS 投放台账状态（当前账户处于 CSV/过渡态或未关联远端计划 ID，绑定官方 API 后将自动同步远端启停与预算）。',
     };
   }
@@ -917,18 +962,29 @@ export async function syncApprovedCampaignToRemote(params: {
   if (process.env.UA_ENABLE_REMOTE_API_WRITE !== '1') {
     return {
       synced_remote: false,
+      mode: 'observe_only',
       note: `已验证 ${params.platform} 凭证有效且记录审批指令（计划 ${params.remoteCampaignId} · 动作 ${params.action} · 日预算 ¥${params.dailyBudgetCny}；当前处于安全观察模式，在服务端开启 UA_ENABLE_REMOTE_API_WRITE=1 后将自动透传至广告平台）。`,
     };
   }
 
-  const token = params.credentials!.access_token!;
+  const creds = params.credentials!;
   const advId = String(params.advertiserId || '').trim();
+  if (!advId) {
+    return {
+      synced_remote: false,
+      mode: 'live_write',
+      remote_error: '缺少广告主 advertiser_id，无法执行远端写操作',
+      note: '实盘下发被拒：缺少广告主 ID',
+    };
+  }
 
-  if (params.platform === 'tencent_ads' && advId) {
-    try {
+  const executeOnce = async (
+    accessToken: string,
+  ): Promise<{ ok: boolean; tokenExpired?: boolean; message: string }> => {
+    if (params.platform === 'tencent_ads') {
       const ts = Math.floor(Date.now() / 1000);
       const nonce = crypto.randomBytes(8).toString('hex');
-      const url = `https://api.e.qq.com/v3.0/adgroups/update?access_token=${encodeURIComponent(token)}&timestamp=${ts}&nonce=${nonce}`;
+      const url = `https://api.e.qq.com/v3.0/adgroups/update?access_token=${encodeURIComponent(accessToken)}&timestamp=${ts}&nonce=${nonce}`;
       const body: Record<string, unknown> = {
         account_id: Number(advId) || advId,
         adgroup_id: Number(params.remoteCampaignId) || params.remoteCampaignId,
@@ -946,65 +1002,113 @@ export async function syncApprovedCampaignToRemote(params: {
       const json = (await res.json()) as { code?: number; message_cn?: string; message?: string };
       if (json.code === 0) {
         return {
-          synced_remote: true,
-          note: `已实时下发腾讯广告计划 ${params.remoteCampaignId}（${params.action} · 日预算 ¥${params.dailyBudgetCny}）`,
+          ok: true,
+          message: `已实时下发腾讯广告计划 ${params.remoteCampaignId}（${params.action} · 日预算 ¥${params.dailyBudgetCny}）`,
         };
       }
+      const errMsg = json.message_cn || json.message || `code=${json.code}`;
       return {
-        synced_remote: false,
-        note: `腾讯广告远端下发被拒：${json.message_cn || json.message || `code=${json.code}`}（台账状态已更新，请人工核查）`,
-      };
-    } catch (err) {
-      return {
-        synced_remote: false,
-        note: `腾讯广告远端下发网络异常：${err instanceof Error ? err.message : String(err)}`,
+        ok: false,
+        tokenExpired: /token|auth|expire|失效|过期|11000|11017/i.test(`${errMsg} ${json.code ?? ''}`),
+        message: errMsg,
       };
     }
-  }
 
-  if (params.platform === 'ocean_engine' && advId) {
-    try {
+    if (params.platform === 'ocean_engine') {
+      // 巨量广告升级版 OpenAPI v3.0 广告（promotion）状态 / 预算更新接口（替代已下线的 v2 ad/update）
       const isStatus = params.action !== 'scale_budget';
       const url = isStatus
-        ? 'https://ad.oceanengine.com/open_api/2/ad/update/status/'
-        : 'https://ad.oceanengine.com/open_api/2/ad/update/budget/';
+        ? 'https://api.oceanengine.com/open_api/v3.0/promotion/status/update/'
+        : 'https://api.oceanengine.com/open_api/v3.0/promotion/budget/update/';
+      const promoId = Number(params.remoteCampaignId) || params.remoteCampaignId;
       const body = isStatus
         ? {
             advertiser_id: Number(advId) || advId,
-            ad_ids: [Number(params.remoteCampaignId) || params.remoteCampaignId],
-            opt_status: params.action === 'activate' ? 'enable' : 'disable',
+            data: [
+              {
+                promotion_id: promoId,
+                opt_status: params.action === 'activate' ? 'ENABLE' : 'DISABLE',
+              },
+            ],
           }
         : {
             advertiser_id: Number(advId) || advId,
-            data: [{ ad_id: Number(params.remoteCampaignId) || params.remoteCampaignId, budget: params.dailyBudgetCny }],
+            data: [{ promotion_id: promoId, budget: params.dailyBudgetCny }],
           };
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Access-Token': token },
+        headers: { 'Content-Type': 'application/json', 'Access-Token': accessToken },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(10_000),
       });
-      const json = (await res.json()) as { code?: number; message?: string };
-      if (json.code === 0) {
+      const json = (await res.json()) as {
+        code?: number;
+        message?: string;
+        data?: { errors?: Array<{ error_message?: string }> };
+      };
+      const subErr = json.data?.errors?.[0]?.error_message;
+      if (json.code === 0 && !subErr) {
         return {
-          synced_remote: true,
-          note: `已实时下发巨量引擎计划 ${params.remoteCampaignId}（${params.action} · 日预算 ¥${params.dailyBudgetCny}）`,
+          ok: true,
+          message: `已实时下发巨量引擎 v3.0 广告 ${params.remoteCampaignId}（${params.action} · 日预算 ¥${params.dailyBudgetCny}）`,
         };
       }
+      const errMsg = subErr || json.message || `code=${json.code}`;
       return {
-        synced_remote: false,
-        note: `巨量引擎远端下发被拒：${json.message || `code=${json.code}`}`,
-      };
-    } catch (err) {
-      return {
-        synced_remote: false,
-        note: `巨量引擎远端下发网络异常：${err instanceof Error ? err.message : String(err)}`,
+        ok: false,
+        tokenExpired: /token|auth|expire|40105|40102/i.test(`${errMsg} ${json.code ?? ''}`),
+        message: errMsg,
       };
     }
-  }
 
-  return {
-    synced_remote: false,
-    note: `已记录 ${params.platform} 计划 ${params.remoteCampaignId} 远端动作（${params.action}）`,
+    return {
+      ok: false,
+      message: `平台 ${params.platform} 尚未接入远端写 API`,
+    };
   };
+
+  try {
+    let token = creds.access_token!;
+    let refreshedCreds: UaCredentialsPayload | undefined;
+    let attempt = await executeOnce(token);
+
+    if (!attempt.ok && attempt.tokenExpired && creds.refresh_token) {
+      const refreshed = await refreshPlatformAccessToken({ platform: params.platform, credentials: creds });
+      if (refreshed.ok && refreshed.access_token) {
+        token = refreshed.access_token;
+        refreshedCreds = {
+          ...creds,
+          access_token: refreshed.access_token,
+          refresh_token: refreshed.refresh_token || creds.refresh_token,
+          token_expires_at: refreshed.expires_at,
+        };
+        attempt = await executeOnce(token);
+      }
+    }
+
+    if (attempt.ok) {
+      return {
+        synced_remote: true,
+        mode: 'live_write',
+        refreshed_credentials: refreshedCreds,
+        note: refreshedCreds ? `[已自动续期 Token] ${attempt.message}` : attempt.message,
+      };
+    }
+
+    return {
+      synced_remote: false,
+      mode: 'live_write',
+      remote_error: attempt.message,
+      refreshed_credentials: refreshedCreds,
+      note: `${params.platform} 远端下发被拒：${attempt.message}`,
+    };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    return {
+      synced_remote: false,
+      mode: 'live_write',
+      remote_error: errMsg,
+      note: `${params.platform} 远端下发网络异常：${errMsg}`,
+    };
+  }
 }

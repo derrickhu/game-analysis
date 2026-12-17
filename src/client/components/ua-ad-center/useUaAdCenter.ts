@@ -12,6 +12,18 @@ import type {
 import { fetchJson } from '../../fetchJson';
 import type { UaCenterTabKey } from './format';
 
+export type PendingUaConfirmAction =
+  | {
+      kind: 'campaign_transition';
+      campaign: UaCampaignRecord;
+      action: 'approve_launch' | 'pause' | 'kill' | 'scale_budget';
+      nextBudget?: number;
+    }
+  | {
+      kind: 'decision_approve';
+      decision: UaDecisionRecord;
+    };
+
 export function useUaAdCenter(params: {
   windowDays: number;
   selectedGameKey: string;
@@ -38,6 +50,23 @@ export function useUaAdCenter(params: {
 
   const [scaleModalCamp, setScaleModalCamp] = useState<UaCampaignRecord | null>(null);
   const [scaleNextBudget, setScaleNextBudget] = useState<number>(250);
+
+  // 金融级统一二级人工审批确认弹窗状态
+  const [pendingConfirmAction, setPendingConfirmAction] = useState<PendingUaConfirmAction | null>(null);
+  const [confirmChecked, setConfirmChecked] = useState(false);
+  const [approvalPin, setApprovalPin] = useState('');
+
+  const openConfirmAction = useCallback((action: PendingUaConfirmAction) => {
+    setConfirmChecked(false);
+    setApprovalPin('');
+    setPendingConfirmAction(action);
+  }, []);
+
+  const closeConfirmAction = useCallback(() => {
+    setPendingConfirmAction(null);
+    setConfirmChecked(false);
+    setApprovalPin('');
+  }, []);
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
@@ -196,36 +225,78 @@ export function useUaAdCenter(params: {
     camp: UaCampaignRecord,
     action: 'approve_launch' | 'pause' | 'kill' | 'scale_budget',
     nextBudget?: number,
+    options?: { confirmed?: boolean; approvalPin?: string },
   ) => {
+    setSubmitting(true);
     try {
       const res = await fetchJson<{ ok: boolean; remote_sync?: { note: string } }>(
         `/api/ua/campaigns/${camp.id}/transition`,
         {
           method: 'POST',
-          body: JSON.stringify({ action, next_budget_cny: nextBudget, actor: '负责人' }),
+          body: JSON.stringify({
+            action,
+            next_budget_cny: nextBudget,
+            expected_current_budget_cny: action === 'scale_budget' ? camp.daily_budget_cny : undefined,
+            confirmed: Boolean(options?.confirmed),
+            approval_pin: options?.approvalPin || undefined,
+            actor: '负责人',
+          }),
         },
       );
       message.success(res.remote_sync?.note || '计划状态已更新');
       setScaleModalCamp(null);
+      closeConfirmAction();
       await loadOverview();
     } catch (err) {
       message.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
     }
   };
 
-  const handleReviewDecision = async (dec: UaDecisionRecord, decision: 'approve' | 'reject') => {
+  const handleReviewDecision = async (
+    dec: UaDecisionRecord,
+    decision: 'approve' | 'reject',
+    options?: { confirmed?: boolean; approvalPin?: string },
+  ) => {
+    setSubmitting(true);
     try {
       const res = await fetchJson<{ ok: boolean; execution_note: string }>(
         `/api/ua/decisions/${dec.id}/review`,
         {
           method: 'POST',
-          body: JSON.stringify({ decision, actor: '负责人' }),
+          body: JSON.stringify({
+            decision,
+            confirmed: decision === 'approve' ? Boolean(options?.confirmed) : undefined,
+            approval_pin: options?.approvalPin || undefined,
+            actor: '负责人',
+          }),
         },
       );
       message.success(res.execution_note || '已处理决策单');
+      closeConfirmAction();
       await loadOverview();
     } catch (err) {
       message.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleExecuteConfirmedAction = async () => {
+    if (!pendingConfirmAction || !confirmChecked) return;
+    if (pendingConfirmAction.kind === 'campaign_transition') {
+      await handleTransitionCampaign(
+        pendingConfirmAction.campaign,
+        pendingConfirmAction.action,
+        pendingConfirmAction.nextBudget,
+        { confirmed: true, approvalPin },
+      );
+    } else if (pendingConfirmAction.kind === 'decision_approve') {
+      await handleReviewDecision(pendingConfirmAction.decision, 'approve', {
+        confirmed: true,
+        approvalPin,
+      });
     }
   };
 
@@ -333,6 +404,14 @@ export function useUaAdCenter(params: {
     setScaleModalCamp,
     scaleNextBudget,
     setScaleNextBudget,
+    pendingConfirmAction,
+    confirmChecked,
+    setConfirmChecked,
+    approvalPin,
+    setApprovalPin,
+    openConfirmAction,
+    closeConfirmAction,
+    handleExecuteConfirmedAction,
     loadOverview,
     handleRunScan,
     handleSyncLiveMetrics,
