@@ -29,7 +29,16 @@ import {
   type UaRemoteReviewBadge,
 } from '../../../shared/ua-ad-center';
 import { GameIcon } from '../GameIcon';
-import { CAMPAIGN_STATUS_TAG, DECISION_TAG, HEALTH_TAG, fmtCny, fmtPct } from './format';
+import {
+  CAMPAIGN_STATUS_TAG,
+  DECISION_TAG,
+  HEALTH_TAG,
+  fmtCny,
+  fmtPct,
+  formatAuditAction,
+  formatAuditActor,
+  formatAuditTime,
+} from './format';
 
 const { Text } = Typography;
 
@@ -110,7 +119,7 @@ export function UaCampaignsTab({
     {
       title: '计划 / 游戏 / 池位',
       key: 'name',
-      width: 260,
+      width: 300,
       render: (_, r) => {
         const g = ALL_GAMES.find((x) => x.gameKey === r.game_key);
         const pm = UA_PLATFORM_META[r.platform];
@@ -168,7 +177,7 @@ export function UaCampaignsTab({
     {
       title: '状态 / 远端审核',
       key: 'status',
-      width: 175,
+      width: 195,
       render: (_, r) => {
         const st = CAMPAIGN_STATUS_TAG[r.status] || { label: r.status, color: 'default' };
         const ht = r.metrics ? HEALTH_TAG[r.metrics.health_tag] : null;
@@ -310,37 +319,88 @@ export function UaCampaignsTab({
     {
       title: '时间',
       dataIndex: 'created_at',
-      width: 145,
-      render: (ts: number) => new Date(ts).toLocaleString('zh-CN', { hour12: false }),
+      width: 162,
+      render: (ts: number) => (
+        <Text style={{ fontSize: 12, whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
+          {formatAuditTime(ts)}
+        </Text>
+      ),
     },
-    { title: '操作人', dataIndex: 'actor', width: 90 },
+    {
+      title: '操作人',
+      dataIndex: 'actor',
+      width: 145,
+      render: (actor: string) => (
+        <Text style={{ fontSize: 12, wordBreak: 'break-word' }}>{formatAuditActor(actor)}</Text>
+      ),
+    },
     {
       title: '动作',
       key: 'act',
-      width: 140,
-      render: (_, r) => <Tag color="geekblue">{`${r.entity_type}:${r.action}`}</Tag>,
+      width: 148,
+      render: (_, r) => {
+        const meta = formatAuditAction(r.entity_type, r.action);
+        return (
+          <Tooltip title={meta.raw}>
+            <Tag
+              color={meta.color}
+              style={{
+                margin: 0,
+                maxWidth: '100%',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                display: 'inline-block',
+                verticalAlign: 'middle',
+              }}
+            >
+              {meta.label}
+            </Tag>
+          </Tooltip>
+        );
+      },
     },
-    { title: '审计说明', dataIndex: 'note', ellipsis: true },
+    {
+      title: '审计说明',
+      dataIndex: 'note',
+      render: (note: string) => (
+        <Text style={{ fontSize: 12, whiteSpace: 'normal', wordBreak: 'break-word', lineHeight: 1.55 }}>
+          {note || '—'}
+        </Text>
+      ),
+    },
   ];
 
   const creativeRaceCols: ColumnsType<UaCreativeRaceItem> = [
     {
       title: '创意素材 / 游戏',
       key: 'cr',
-      width: 260,
+      width: 280,
       render: (_, r) => (
-        <Space direction="vertical" size={2}>
+        <Space direction="vertical" size={2} style={{ maxWidth: '100%' }}>
           <Space size={6}>
             <GameIcon gameKey={r.game_key} name={r.display_name} className="pub-game-icon" />
-            <Text strong style={{ fontSize: 12 }}>
+            <Text strong style={{ fontSize: 12, wordBreak: 'break-word' }}>
               {r.title}
             </Text>
           </Space>
           <Space size={4} wrap>
             <Tag style={{ margin: 0, fontSize: 11 }}>{r.display_name}</Tag>
-            <Tag color="purple" style={{ margin: 0, fontSize: 11 }}>
-              {r.creative_id}
-            </Tag>
+            <Tooltip title={r.creative_id}>
+              <Tag
+                color="purple"
+                style={{
+                  margin: 0,
+                  fontSize: 11,
+                  maxWidth: 190,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  display: 'inline-block',
+                  verticalAlign: 'middle',
+                }}
+              >
+                {r.creative_id}
+              </Tag>
+            </Tooltip>
             {r.preview_url && (
               <a href={r.preview_url} target="_blank" rel="noreferrer" style={{ fontSize: 11 }}>
                 ▶ 预览
@@ -556,6 +616,7 @@ export function UaCampaignsTab({
           loading={loading}
           columns={campaignCols}
           dataSource={campaigns}
+          scroll={{ x: 1180 }}
           pagination={{ pageSize: 10 }}
           locale={{
             emptyText: (
@@ -581,6 +642,7 @@ export function UaCampaignsTab({
           loading={loading}
           columns={creativeRaceCols}
           dataSource={creativeRace}
+          scroll={{ x: 860 }}
           pagination={{ pageSize: 8 }}
           locale={{
             emptyText: (
@@ -605,6 +667,7 @@ export function UaCampaignsTab({
             rowKey="id"
             columns={auditCols}
             dataSource={auditLogs}
+            scroll={{ x: 860 }}
             pagination={{ pageSize: 5 }}
           />
         </Card>

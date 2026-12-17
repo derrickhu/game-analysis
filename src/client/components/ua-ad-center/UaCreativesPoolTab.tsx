@@ -1,4 +1,4 @@
-import { Button, Card, Space, Table, Tag, Typography } from 'antd';
+import { Button, Card, Space, Table, Tag, Tooltip, Typography } from 'antd';
 import { FireOutlined, RocketOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import { UA_PLATFORM_META, type UaPromotableCreativeItem } from '../../../shared/ua-ad-center';
@@ -27,9 +27,22 @@ export function UaCreativesPoolTab({ loading, items, onPromote }: Props) {
           </Space>
           <Space size={4} wrap>
             <Tag style={{ margin: 0, fontSize: 11 }}>{r.display_name}</Tag>
-            <Tag color="purple" style={{ margin: 0, fontSize: 11 }}>
-              {r.creative_id}
-            </Tag>
+            <Tooltip title={r.creative_id}>
+              <Tag
+                color="purple"
+                style={{
+                  margin: 0,
+                  fontSize: 11,
+                  maxWidth: 190,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  display: 'inline-block',
+                  verticalAlign: 'middle',
+                }}
+              >
+                {r.creative_id}
+              </Tag>
+            </Tooltip>
             {r.preview_url && (
               <a href={r.preview_url} target="_blank" rel="noreferrer" style={{ fontSize: 11 }}>
                 ▶ 预览成片
@@ -107,6 +120,7 @@ export function UaCreativesPoolTab({ loading, items, onPromote }: Props) {
         loading={loading}
         columns={creativeCols}
         dataSource={items}
+        scroll={{ x: 880 }}
         pagination={{ pageSize: 12 }}
       />
     </Card>

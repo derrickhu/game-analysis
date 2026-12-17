@@ -1,4 +1,4 @@
-import { Button, Card, Col, Row, Space, Statistic, Table, Tag, Typography } from 'antd';
+import { Button, Card, Col, Row, Space, Statistic, Table, Tag, Tooltip, Typography } from 'antd';
 import { SyncOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import { ALL_GAMES } from '../../../shared/games';
@@ -7,7 +7,7 @@ import {
   type UaPostbackHealthSummary,
   type UaPostbackRecord,
 } from '../../../shared/ua-ad-center';
-import { fmtPct } from './format';
+import { fmtPct, formatAuditTime } from './format';
 
 const { Text } = Typography;
 
@@ -28,13 +28,17 @@ export function UaOcpxTab({
     {
       title: '时间',
       dataIndex: 'created_at',
-      width: 145,
-      render: (ts: number) => new Date(ts).toLocaleString('zh-CN', { hour12: false }),
+      width: 160,
+      render: (ts: number) => (
+        <Text style={{ fontSize: 12, whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
+          {formatAuditTime(ts)}
+        </Text>
+      ),
     },
     {
       title: '渠道 / 游戏',
       key: 'pg',
-      width: 170,
+      width: 175,
       render: (_, r) => (
         <Space size={4}>
           <Tag color={UA_PLATFORM_META[r.platform]?.color} style={{ margin: 0 }}>
@@ -47,9 +51,12 @@ export function UaOcpxTab({
     {
       title: '价值事件',
       dataIndex: 'event_type',
-      width: 130,
+      width: 140,
       render: (e: string, r) => (
-        <Tag color="geekblue">
+        <Tag
+          color="geekblue"
+          style={{ margin: 0, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', display: 'inline-block' }}
+        >
           {e}
           {r.event_value_cny > 0 ? ` ¥${r.event_value_cny.toFixed(2)}` : ''}
         </Tag>
@@ -58,13 +65,28 @@ export function UaOcpxTab({
     {
       title: 'Click ID / gdt_vid',
       key: 'cid',
-      width: 180,
-      ellipsis: true,
-      render: (_, r) => (
-        <Text code style={{ fontSize: 11 }}>
-          {r.gdt_vid || r.click_id || '—'}
-        </Text>
-      ),
+      width: 190,
+      render: (_, r) => {
+        const val = r.gdt_vid || r.click_id || '—';
+        return (
+          <Tooltip title={val}>
+            <Text
+              code
+              style={{
+                fontSize: 11,
+                maxWidth: 170,
+                display: 'inline-block',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+                verticalAlign: 'middle',
+              }}
+            >
+              {val}
+            </Text>
+          </Tooltip>
+        );
+      },
     },
     {
       title: '状态 / 重试',
@@ -72,7 +94,7 @@ export function UaOcpxTab({
       width: 120,
       render: (st: string, r) => (
         <Space size={4}>
-          <Tag color={st === 'sent' ? 'success' : 'error'}>
+          <Tag color={st === 'sent' ? 'success' : 'error'} style={{ margin: 0 }}>
             {st === 'sent' ? '已实发' : '失败'}
           </Tag>
           {r.retry_count > 0 && <Tag style={{ margin: 0 }}>×{r.retry_count}</Tag>}
@@ -82,9 +104,8 @@ export function UaOcpxTab({
     {
       title: '平台回执',
       dataIndex: 'response_snippet',
-      ellipsis: true,
       render: (v: string) => (
-        <Text type="secondary" style={{ fontSize: 12 }}>
+        <Text type="secondary" style={{ fontSize: 12, whiteSpace: 'normal', wordBreak: 'break-word' }}>
           {v || '—'}
         </Text>
       ),
@@ -129,6 +150,7 @@ export function UaOcpxTab({
           rowKey="id"
           columns={postbackCols}
           dataSource={recentPostbacks}
+          scroll={{ x: 920 }}
           pagination={{ pageSize: 8 }}
           locale={{ emptyText: '暂无真实买量转化回传记录（仅统计带有真实 gdt_vid / click_id 的玩家转化事件）' }}
         />

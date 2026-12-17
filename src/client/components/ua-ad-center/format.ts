@@ -36,3 +36,47 @@ export const DECISION_TAG: Record<string, { label: string; color: string }> = {
   creative_fatigue: { label: '创意衰退', color: 'warning' },
   promote_creative: { label: '素材晋升', color: 'purple' },
 };
+
+const AUDIT_ACTION_META: Record<string, { label: string; color: string }> = {
+  'campaign:create_draft': { label: '📝 新建计划草稿', color: 'default' },
+  'campaign:push_remote_tencent_adgroup': { label: '📤 推腾讯建组', color: 'blue' },
+  'campaign:approve_launch': { label: '🚀 批复启动', color: 'success' },
+  'campaign:scale_budget': { label: '💰 调整预算', color: 'gold' },
+  'campaign:pause': { label: '⏸ 暂停计划', color: 'orange' },
+  'campaign:kill': { label: '🛑 止损关停', color: 'error' },
+  'campaign:approve_launch_remote_failed': { label: '⚠️ 启动远端失败', color: 'error' },
+  'campaign:pause_remote_failed': { label: '⚠️ 暂停远端失败', color: 'error' },
+  'campaign:kill_remote_failed': { label: '⚠️ 关停远端失败', color: 'error' },
+  'campaign:scale_budget_remote_failed': { label: '⚠️ 调预算失败', color: 'error' },
+  'decision:approve': { label: '✅ 批准决策', color: 'success' },
+  'decision:reject': { label: '🚫 驳回建议', color: 'default' },
+  'decision:auto_emergency_pause_executed': { label: '🛡️ 自动熔断止血', color: 'error' },
+  'account:create_account': { label: '➕ 新增投放户', color: 'cyan' },
+  'account:update_account': { label: '⚙️ 更新投放户', color: 'cyan' },
+  'account:delete_account': { label: '🗑️ 移除投放户', color: 'default' },
+  'account:oauth_connected': { label: '🔗 OAuth 连通', color: 'success' },
+  'operator:tencent_operator_profile_saved': { label: '🪪 登记投手', color: 'purple' },
+  'operator:tencent_user_token_verified': { label: '✅ 投手实名生效', color: 'success' },
+  'operator:delete_operator': { label: '🗑️ 移除投手', color: 'default' },
+  'metrics:import_csv': { label: '📊 导入消耗报表', color: 'geekblue' },
+};
+
+export function formatAuditAction(entityType: string, action: string): { label: string; color: string; raw: string } {
+  const raw = `${entityType}:${action}`;
+  const hit = AUDIT_ACTION_META[raw];
+  if (hit) return { ...hit, raw };
+  return { label: action || raw, color: 'geekblue', raw };
+}
+
+export function formatAuditActor(actor: string): string {
+  const s = String(actor || '').trim();
+  if (!s || s === 'owner') return '系统负责人';
+  return s;
+}
+
+export function formatAuditTime(ts: number): string {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '—';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
