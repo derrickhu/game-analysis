@@ -305,3 +305,19 @@ test('evaluateCampaignForDecisions blocks scale_budget on tiny sample (<20 users
   });
   assert.equal(capExhausted.some((d) => d.decision_type === 'scale_budget'), false);
 });
+
+test('evaluateCampaignForDecisions triggers P0 emergency_pause on zero-conversion bleed even during 0-24h cold start', () => {
+  const zeroBleed = evaluateCampaignForDecisions({
+    campaign: makeCampaign({ daily_budget_cny: 50 }),
+    metrics: makeMetrics({ hours_live: 5, spend_cny: 32, platform_conversions: 0, attributed_new_users: 0 }),
+  });
+  assert.equal(zeroBleed.length, 1);
+  assert.equal(zeroBleed[0].decision_type, 'emergency_pause');
+  assert.equal(zeroBleed[0].severity, 'p0');
+
+  const safeEarly = evaluateCampaignForDecisions({
+    campaign: makeCampaign({ daily_budget_cny: 50 }),
+    metrics: makeMetrics({ hours_live: 5, spend_cny: 20, platform_conversions: 0, attributed_new_users: 0 }),
+  });
+  assert.equal(safeEarly.length, 0);
+});

@@ -963,6 +963,27 @@ export function evaluateCampaignForDecisions(ctx: CampaignAuditContext): Generat
     return out;
   }
 
+  // 1b) P0 零转化空烧熔断（即使在冷启 0-24h 内，只要烧掉 ≥ max(¥30, 60%日预算) 且平台转化与归因新增均为 0，立即止血）
+  const zeroConvThreshold = Math.max(30, round2(campaign.daily_budget_cny * 0.6));
+  if (
+    metrics.spend_cny >= zeroConvThreshold &&
+    metrics.platform_conversions === 0 &&
+    metrics.attributed_new_users === 0
+  ) {
+    out.push({
+      campaign_id: campaign.id,
+      game_key: campaign.game_key,
+      platform: campaign.platform,
+      decision_type: 'emergency_pause',
+      severity: 'p0',
+      title: `🚨 [零转化空烧熔断] ${campaign.campaign_name} 已消耗 ¥${metrics.spend_cny.toFixed(0)} 但新增与转化均为 0`,
+      reason: `已消耗 ¥${metrics.spend_cny.toFixed(2)}（触达零转化止损红线 ¥${zeroConvThreshold.toFixed(0)}），但平台转化与游戏归因新增均为 0，立即暂停止血并排查落地页、审核或归因链路。`,
+      metrics_snapshot: { ...snapshot, zero_conv_threshold_cny: zeroConvThreshold },
+      proposed_action: { action: 'pause_campaign', campaign_id: campaign.id },
+    });
+    return out;
+  }
+
   if (
     ctx.postbackSuccessRate !== null &&
     ctx.postbackSuccessRate !== undefined &&

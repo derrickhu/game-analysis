@@ -289,6 +289,12 @@ test('腾讯全链路闭环静态守卫：1视频1独立动态创意、jump_info
   const autopilotSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/ua-ad-center/autopilot.ts'), 'utf8');
   assert.equal(autopilotSrc.includes("rec.decision_type === 'kill_underperformer'"), true);
   assert.equal(autopilotSrc.includes('pauseTencentDynamicCreative'), true);
+  assert.equal(autopilotSrc.includes('auto_emergency_pause_executed'), true);
+
+  const adaptersSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/ua-ad-center/adapters.ts'), 'utf8');
+  assert.equal(adaptersSrc.includes('v3.0/dynamic_creatives/get'), true);
+  assert.equal(adaptersSrc.includes('v3.0/dynamic_creatives/update'), true);
+  assert.equal(adaptersSrc.includes('activeCount === 0 && suspendedCreatives.length > 0'), true);
 
   const metricsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/ua-ad-center/metrics-sync.ts'), 'utf8');
   assert.equal(metricsSrc.includes("campaign_name LIKE '腾讯广告账户_%'"), true);

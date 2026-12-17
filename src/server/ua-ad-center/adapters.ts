@@ -1004,9 +1004,82 @@ export async function syncApprovedCampaignToRemote(params: {
       });
       const json = (await res.json()) as { code?: number; message_cn?: string; message?: string };
       if (json.code === 0) {
+        // 腾讯广告 v3.0 关键闭环：首次从暂停态激活广告组时，若其下所有动态创意仍处于 AD_STATUS_SUSPEND，
+        // 必须同步开启这些动态创意（已单素材剪枝过的部分暂停创意不误恢复），否则会出现“组在投、创意全停、0曝光”！
+        let creativeSummary = '';
+        if (params.action === 'activate') {
+          try {
+            const dcTs = Math.floor(Date.now() / 1000);
+            const dcNonce = crypto.randomBytes(8).toString('hex');
+            const dcQs = new URLSearchParams({
+              access_token: accessToken,
+              timestamp: String(dcTs),
+              nonce: dcNonce,
+              account_id: advId,
+              filtering: JSON.stringify([
+                { field: 'adgroup_id', operator: 'EQUALS', values: [String(params.remoteCampaignId)] },
+              ]),
+              fields: JSON.stringify(['dynamic_creative_id', 'configured_status', 'is_deleted']),
+              page_size: '50',
+            });
+            const dcGetRes = await fetch(`https://api.e.qq.com/v3.0/dynamic_creatives/get?${dcQs.toString()}`, {
+              signal: AbortSignal.timeout(10_000),
+            });
+            const dcGetJson = (await dcGetRes.json()) as {
+              code?: number;
+              data?: {
+                list?: Array<{
+                  dynamic_creative_id?: number | string;
+                  configured_status?: string;
+                  is_deleted?: boolean;
+                }>;
+              };
+            };
+            const liveCreatives = (dcGetJson.data?.list || []).filter((dc) => !dc.is_deleted && dc.dynamic_creative_id);
+            const activeCount = liveCreatives.filter((dc) => dc.configured_status === 'AD_STATUS_NORMAL').length;
+            const suspendedCreatives = liveCreatives.filter((dc) => dc.configured_status === 'AD_STATUS_SUSPEND');
+
+            if (activeCount === 0 && suspendedCreatives.length > 0) {
+              let activated = 0;
+              const errs: string[] = [];
+              for (const dc of suspendedCreatives) {
+                const uTs = Math.floor(Date.now() / 1000);
+                const uNonce = crypto.randomBytes(8).toString('hex');
+                const uUrl = `https://api.e.qq.com/v3.0/dynamic_creatives/update?access_token=${encodeURIComponent(accessToken)}&timestamp=${uTs}&nonce=${uNonce}${userTokenQs}`;
+                const uRes = await fetch(uUrl, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    account_id: Number(advId) || advId,
+                    dynamic_creative_id: Number(dc.dynamic_creative_id) || dc.dynamic_creative_id,
+                    configured_status: 'AD_STATUS_NORMAL',
+                  }),
+                  signal: AbortSignal.timeout(10_000),
+                });
+                const uJson = (await uRes.json()) as { code?: number; message_cn?: string; message?: string };
+                if (uJson.code === 0) {
+                  activated += 1;
+                } else {
+                  errs.push(`#${dc.dynamic_creative_id}:${uJson.message_cn || uJson.message || `code=${uJson.code}`}`);
+                }
+              }
+              if (activated === 0) {
+                return {
+                  ok: false,
+                  message: `广告组 ${params.remoteCampaignId} 已开启，但同步激活动态创意全部失败（${errs.join('；')}），为防 0 曝光空挂已拦截`,
+                };
+              }
+              creativeSummary = `；同步开启 ${activated}/${suspendedCreatives.length} 条动态创意${errs.length ? `（部分异常：${errs.join('；')}）` : ''}`;
+            } else if (activeCount > 0) {
+              creativeSummary = `；保留当前 ${activeCount} 条在投动态创意（不误恢复已剪枝素材）`;
+            }
+          } catch (dcErr) {
+            creativeSummary = `；动态创意联动检查异常(${dcErr instanceof Error ? dcErr.message : String(dcErr)})`;
+          }
+        }
         return {
           ok: true,
-          message: `已实时下发腾讯广告计划 ${params.remoteCampaignId}（${params.action} · 日预算 ¥${params.dailyBudgetCny}）`,
+          message: `已实时下发腾讯广告计划 ${params.remoteCampaignId}（${params.action} · 日预算 ¥${params.dailyBudgetCny}${creativeSummary}）`,
         };
       }
       const errMsg = json.message_cn || json.message || `code=${json.code}`;

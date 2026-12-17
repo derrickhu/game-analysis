@@ -344,6 +344,9 @@ export async function runUaAutopilotScan(): Promise<{
   const accCapMap = new Map<number, number>(
     ov.accounts.map((a) => [a.id, Number(a.daily_budget_cap_cny || 0)]),
   );
+  const accAutoPauseMap = new Map<number, boolean>(
+    ov.accounts.map((a) => [a.id, Boolean(a.auto_emergency_pause)]),
+  );
   const activeBudgetByAcc = new Map<number, number>();
   for (const c of ov.campaigns) {
     if (c.status === 'active' && c.account_id) {
@@ -390,7 +393,51 @@ export async function runUaAutopilotScan(): Promise<{
           now,
         ],
       );
-      createdIds.push(res.insertId);
+      const decId = res.insertId;
+      createdIds.push(decId);
+
+      // P0 异常熔断（仅向下止损暂停，绝不自动启动或加预算）：
+      // 当账户已开启 auto_emergency_pause 且处于实盘写模式时，自动远端暂停止血并留存审计记录。
+      if (
+        g.decision_type === 'emergency_pause' &&
+        g.severity === 'p0' &&
+        camp.account_id &&
+        accAutoPauseMap.get(camp.account_id) &&
+        process.env.UA_ENABLE_REMOTE_API_WRITE === '1'
+      ) {
+        try {
+          const paused = await transitionUaCampaign({
+            id: camp.id,
+            action: 'pause',
+            confirmed: true,
+            actor: 'AI风控自动熔断',
+            note: g.title,
+          });
+          const execNote = `🛡️ 账户自动熔断生效，已远端暂停止血（${paused.remote_sync.note}）`;
+          await pool.query(
+            `UPDATE ua_optimization_decisions
+                SET status = 'executed', reviewed_by = 'AI风控自动熔断', reviewed_at = ?, execution_note = ?, updated_at = ?
+              WHERE id = ?`,
+            [Date.now(), execNote, Date.now(), decId],
+          );
+          await recordUaAuditLog({
+            entity_type: 'decision',
+            entity_id: decId,
+            action: 'auto_emergency_pause_executed',
+            actor: 'AI风控自动熔断',
+            after: { campaign_id: camp.id, remote_sync: paused.remote_sync },
+            note: execNote,
+          });
+        } catch (fuseErr) {
+          const errMsg = fuseErr instanceof Error ? fuseErr.message : String(fuseErr);
+          await pool
+            .query(
+              `UPDATE ua_optimization_decisions SET execution_note = ?, updated_at = ? WHERE id = ?`,
+              [`⚠️ 自动熔断执行失败，请立即人工暂停：${errMsg}`.slice(0, 500), Date.now(), decId],
+            )
+            .catch(() => undefined);
+        }
+      }
     }
   }
 
