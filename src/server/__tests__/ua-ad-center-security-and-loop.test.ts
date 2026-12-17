@@ -19,6 +19,7 @@ import {
   pauseTencentDynamicCreative,
   pickRecommendedUaPlatform,
   pushCampaignToTencentAds,
+  sanitizeTencentAdName,
 } from '../ua-ad-center';
 
 test('AES-256-GCM 凭证静态加密支持随机 IV、防篡改与历史明文向下兼容', () => {
@@ -293,4 +294,7 @@ test('腾讯全链路闭环静态守卫：1视频1独立动态创意、jump_info
   const modalsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/client/components/ua-ad-center/UaModals.tsx'), 'utf8');
   assert.equal(modalsSrc.includes('disabled={!remoteWriteEnabled}'), true);
   assert.equal(modalsSrc.includes("'kill_underperformer'"), true);
+
+  assert.equal(sanitizeTencentAdName('灵宠消消塔_智龙迷城v12_A/B/C三片测款', 45), '灵宠消消塔_智龙迷城v12_A_B_C三片测款');
+  assert.equal(sanitizeTencentAdName('  [测试] 6连×16.8! / 7×6  ', 45), '测试_6连_16_8_7_6');
 });

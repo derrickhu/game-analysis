@@ -83,6 +83,17 @@ export function buildTencentUserAuthorizeUrl(params: {
   return { ok: true, authorize_url: u.toString() };
 }
 
+/**
+ * 清洗腾讯广告 v3.0 广告组 / 动态创意名称：剔除 `/`、引号、括号等易触发 18006 报错的字符，仅保留中英文、数字、下划线与连字符。
+ */
+export function sanitizeTencentAdName(raw: string, maxLen = 50): string {
+  return String(raw || '')
+    .replace(/[^\u4e00-\u9fa5A-Za-z0-9_-]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, maxLen) || 'GameOS_Ad';
+}
+
 function mapOperatorRow(row: mysql.RowDataPacket): UaOperatorSessionRecord {
   const now = Date.now();
   const expireMs = row.expire_time_ms ? Number(row.expire_time_ms) : null;
@@ -744,7 +755,8 @@ export async function pushCampaignToTencentAds(input: {
     ? 'AD_STATUS_NORMAL'
     : 'AD_STATUS_SUSPEND';
   const today = toShanghaiDateKey(Date.now());
-  const endDate = addDays(today, 7);
+  // 测款池物理排期硬锁 3 天（防遗忘烧超），放量池 7 天
+  const endDate = addDays(today, camp.pool_type === 'test_pool' ? 3 : 7);
   const optGoal =
     camp.bid_strategy === 'DIRECT_PLAY_REGISTER'
       ? 'OPTIMIZATIONGOAL_MOBILE_APP_REGISTER'
@@ -759,7 +771,7 @@ export async function pushCampaignToTencentAds(input: {
 
   const agBody: Record<string, unknown> = {
     account_id: Number(acc.advertiserId) || acc.advertiserId,
-    adgroup_name: `${cleanStr(camp.campaign_name, 50)}_${today.slice(5).replace('-', '')}`,
+    adgroup_name: `${sanitizeTencentAdName(camp.campaign_name, 45)}_${today.slice(5).replace('-', '')}`,
     marketing_goal: 'MARKETING_GOAL_USER_GROWTH',
     marketing_sub_goal: 'MARKETING_SUB_GOAL_MINI_GAME_NEW_CUSTOMER_GROWTH',
     marketing_carrier_type: 'MARKETING_CARRIER_TYPE_WECHAT_MINI_GAME',
@@ -890,7 +902,7 @@ export async function pushCampaignToTencentAds(input: {
       jsonBody: {
         account_id: Number(acc.advertiserId) || acc.advertiserId,
         adgroup_id: Number(adgroupId) || adgroupId,
-        dynamic_creative_name: `${cleanStr(camp.campaign_name, 36)}${dcSuffix}_${today.slice(5).replace('-', '')}`,
+        dynamic_creative_name: `${sanitizeTencentAdName(camp.campaign_name, 34)}${dcSuffix}_${today.slice(5).replace('-', '')}`,
         delivery_mode: 'DELIVERY_MODE_COMPONENT',
         dynamic_creative_type: 'DYNAMIC_CREATIVE_TYPE_PROGRAM',
         configured_status: configuredStatus,
