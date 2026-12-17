@@ -302,14 +302,24 @@ export function useUaAdCenter(params: {
 
   const handlePromoteCreative = async (item: UaPromotableCreativeItem) => {
     try {
+      const matchedAcc = (overview?.accounts || []).find(
+        (a) =>
+          a.platform === item.recommended_platform &&
+          a.status === 'connected' &&
+          (a.account_name.includes(item.display_name) || a.platform === 'ocean_engine'),
+      );
+      const fundingSource =
+        item.recommended_platform === 'tencent_ads' && (matchedAcc?.incentive_credit_cny || 0) >= 50
+          ? 'incentive_credit'
+          : 'cash';
       await fetchJson('/api/ua/creatives/promote', {
         method: 'POST',
         body: JSON.stringify({
           game_key: item.game_key,
           creative_id: item.creative_id,
           platform: item.recommended_platform,
-          funding_source: item.recommended_platform === 'tencent_ads' ? 'incentive_credit' : 'cash',
-          daily_budget_cny: 200,
+          funding_source: fundingSource,
+          daily_budget_cny: 100,
         }),
       });
       message.success(`已将《${item.display_name}》素材晋升至测款池（PAUSED 草稿态），请到「AI 盯盘与计划台」复核`);

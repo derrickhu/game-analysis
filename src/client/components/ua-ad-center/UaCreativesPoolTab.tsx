@@ -97,7 +97,7 @@ export function UaCreativesPoolTab({ loading, items, onPromote }: Props) {
       title="🔥 内容管线 → 买量素材晋升池（自然流跑赢基因一键进测款池）"
       extra={
         <Text type="secondary" style={{ fontSize: 12 }}>
-          自动优先标注 V11 实拍反转 / V10 标杆片与自然流高播素材，抖音已上线游戏直推巨量引擎，微信主力直推腾讯广告
+          按真实自然流播放/互动、素材母库可投标记及当前已打通广告户余额智能推荐渠道；点「一键建测款草稿」仅建 PAUSED 草稿，绝不自动扣费
         </Text>
       }
     >

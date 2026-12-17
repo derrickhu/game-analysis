@@ -11,6 +11,7 @@ import {
   encryptCredentialsPayload,
   isEncryptedCredentialsBlob,
   maskCredentialsForClient,
+  pickRecommendedUaPlatform,
 } from '../ua-ad-center';
 
 test('AES-256-GCM 凭证静态加密支持随机 IV、防篡改与历史明文向下兼容', () => {
@@ -133,4 +134,37 @@ test('buildUaOauthAuthorizeUrl 正确构造腾讯广告与巨量引擎 OAuth2 �
     state: 's',
   });
   assert.equal(bad.ok, false);
+});
+
+test('pickRecommendedUaPlatform 优先推荐当前已打通且有可用余额的广告渠道', () => {
+  const douyinLive = new Set(['petTower', 'jiancai']);
+
+  // 场景 1：petTower 虽已上抖音，但目前仅腾讯广告 80675251 已连通且有 ¥832 余额，巨量尚待周六刷脸 -> 应推荐腾讯广告
+  const r1 = pickRecommendedUaPlatform(
+    'petTower',
+    [
+      { platform: 'tencent_ads', account_name: '腾讯广告 · 灵宠消消塔', advertiser_id: '80675251', status: 'connected', cash_balance_cny: 832, incentive_credit_cny: 0 },
+      { platform: 'ocean_engine', account_name: '巨量引擎 · 幸运呱主体', advertiser_id: 'AD-1875957370022019', status: 'pending_auth', cash_balance_cny: 0, incentive_credit_cny: 0 },
+    ],
+    douyinLive,
+  );
+  assert.equal(r1.platform, 'tencent_ads');
+  assert.ok(r1.accountHint?.includes('832.00'));
+
+  // 场景 2：双端都连通且巨量已充值、腾讯余额为 0 -> 优先推荐巨量引擎
+  const r2 = pickRecommendedUaPlatform(
+    'petTower',
+    [
+      { platform: 'tencent_ads', account_name: '腾讯广告 · 灵宠消消塔', advertiser_id: '80675251', status: 'connected', cash_balance_cny: 0, incentive_credit_cny: 0 },
+      { platform: 'ocean_engine', account_name: '巨量引擎 · 幸运呱主体', advertiser_id: 'AD-1875957370022019', status: 'connected', cash_balance_cny: 500, incentive_credit_cny: 0 },
+    ],
+    douyinLive,
+  );
+  assert.equal(r2.platform, 'ocean_engine');
+
+  // 场景 3：未打通任何广告户时按抖音是否上线兜底
+  const r3 = pickRecommendedUaPlatform('jiancai', [], douyinLive);
+  assert.equal(r3.platform, 'ocean_engine');
+  const r4 = pickRecommendedUaPlatform('biehuang', [], douyinLive);
+  assert.equal(r4.platform, 'tencent_ads');
 });

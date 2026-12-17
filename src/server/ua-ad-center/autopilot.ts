@@ -7,6 +7,7 @@ import {
   UA_CHANNEL_ONBOARDING_SPECS,
   computeUaDualLedgerSummary,
   evaluateCampaignForDecisions,
+  type UaAccountRecord,
   type UaCampaignRecord,
   type UaCenterOverviewResponse,
   type UaDecisionRecord,
@@ -37,11 +38,78 @@ import {
 } from './schema';
 
 /**
+ * 根据游戏当前真实已打通且可用的广告户余额，智能决定晋升池推荐投放渠道：
+ * - 腾讯广告为单游戏一户（按 account_name 含游戏名或 advertiser_id 映射识别）；
+ * - 巨量引擎可为单游戏户或主体通用户（仅在 status === 'connected' 时视作可用）；
+ * - 若该游戏仅腾讯广告已连通而巨量尚待授权（如灵宠消消塔当前腾讯 80675251 有余额、巨量待周六刷脸），优先推荐腾讯广告；
+ * - 若双端均已连通，优先推荐有可用余额的一端；余额均衡时抖音已上线游戏优先巨量，其余优先腾讯。
+ */
+export function pickRecommendedUaPlatform(
+  gameKey: string,
+  accounts: Pick<UaAccountRecord, 'platform' | 'account_name' | 'advertiser_id' | 'status' | 'cash_balance_cny' | 'incentive_credit_cny'>[],
+  douyinLiveGames: Set<string>,
+): { platform: UaPlatform; accountHint: string | null } {
+  const canonical = resolveCanonicalGameKey(gameKey);
+  const desc = getGameDescriptor(canonical);
+  const displayName = desc?.displayName || canonical;
+  const connected = accounts.filter((a) => a.status === 'connected');
+
+  const matchesSpecificGame = (a: Pick<UaAccountRecord, 'account_name'>) =>
+    Boolean(a.account_name && (a.account_name.includes(displayName) || a.account_name.toLowerCase().includes(canonical.toLowerCase())));
+  const matchesOtherGame = (a: Pick<UaAccountRecord, 'account_name'>) =>
+    ALL_GAMES.some(
+      (g) => g.gameKey !== canonical && a.account_name && a.account_name.includes(g.displayName),
+    );
+
+  const tencentAcc = connected.find((a) => a.platform === 'tencent_ads' && matchesSpecificGame(a));
+  const oceanAcc =
+    connected.find((a) => a.platform === 'ocean_engine' && matchesSpecificGame(a)) ||
+    (douyinLiveGames.has(canonical)
+      ? connected.find((a) => a.platform === 'ocean_engine' && !matchesOtherGame(a))
+      : undefined);
+
+  const totalFunds = (a?: Pick<UaAccountRecord, 'cash_balance_cny' | 'incentive_credit_cny'>) =>
+    a ? round2(Math.max(0, Number(a.cash_balance_cny || 0)) + Math.max(0, Number(a.incentive_credit_cny || 0))) : 0;
+
+  const tencentFunds = totalFunds(tencentAcc);
+  const oceanFunds = totalFunds(oceanAcc);
+  const fmtFunds = (v: number) => (v > 0 ? ` · 可用 ¥${v.toFixed(2)}` : '');
+
+  if (tencentAcc && !oceanAcc) {
+    return { platform: 'tencent_ads', accountHint: `腾讯广告户已连通${fmtFunds(tencentFunds)}` };
+  }
+  if (oceanAcc && !tencentAcc) {
+    return { platform: 'ocean_engine', accountHint: `巨量广告户已连通${fmtFunds(oceanFunds)}` };
+  }
+  if (tencentAcc && oceanAcc) {
+    if (tencentFunds > 0 && oceanFunds <= 0) {
+      return { platform: 'tencent_ads', accountHint: `腾讯广告户可用 ¥${tencentFunds.toFixed(2)}` };
+    }
+    if (oceanFunds > 0 && tencentFunds <= 0) {
+      return { platform: 'ocean_engine', accountHint: `巨量广告户可用 ¥${oceanFunds.toFixed(2)}` };
+    }
+    const preferred: UaPlatform = douyinLiveGames.has(canonical) ? 'ocean_engine' : 'tencent_ads';
+    const prefFunds = preferred === 'tencent_ads' ? tencentFunds : oceanFunds;
+    return {
+      platform: preferred,
+      accountHint: `${preferred === 'tencent_ads' ? '腾讯' : '巨量'}广告户已连通${fmtFunds(prefFunds)}`,
+    };
+  }
+  return {
+    platform: douyinLiveGames.has(canonical) ? 'ocean_engine' : 'tencent_ads',
+    accountHint: null,
+  };
+}
+
+/**
  * 构建「🔥 素材晋升池」：从 GameOS `promo_creatives` + 五平台实测播放中筛选最值得买量测款的爆款素材。
  */
-async function buildPromotableCreatives(campaigns: UaCampaignRecord[]): Promise<UaPromotableCreativeItem[]> {
+async function buildPromotableCreatives(
+  campaigns: UaCampaignRecord[],
+  accounts: UaAccountRecord[],
+): Promise<UaPromotableCreativeItem[]> {
   const [creatives, channelsOv] = await Promise.all([
-    listPromoCreatives({ limit: 80 }).catch(() => []),
+    listPromoCreatives({ limit: 120 }).catch(() => []),
     getWxChannelsOverview().catch(() => null),
   ]);
 
@@ -65,7 +133,7 @@ async function buildPromotableCreatives(campaigns: UaCampaignRecord[]): Promise<
 
   // 动态读取已配置抖音小游戏 AppID 的游戏列表，严禁硬编码 2 款
   const DOUYIN_LIVE_GAMES = new Set(ALL_GAMES.filter((g) => Boolean(g.douyinAppId)).map((g) => g.gameKey));
-  const items: UaPromotableCreativeItem[] = [];
+  const items: Array<UaPromotableCreativeItem & { _updatedAt: number }> = [];
 
   for (const cr of creatives) {
     if (!cr.preview_url || !/^https?:\/\//.test(cr.preview_url)) continue;
@@ -105,7 +173,12 @@ async function buildPromotableCreatives(campaigns: UaCampaignRecord[]): Promise<
       reasons.push('素材母库已标记可投');
     }
 
-    const recommendedPlatform: UaPlatform = DOUYIN_LIVE_GAMES.has(cr.game_key) ? 'ocean_engine' : 'tencent_ads';
+    const { platform: recommendedPlatform, accountHint } = pickRecommendedUaPlatform(
+      cr.game_key,
+      accounts,
+      DOUYIN_LIVE_GAMES,
+    );
+    if (accountHint) reasons.push(accountHint);
     const desc = getGameDescriptor(cr.game_key);
 
     items.push({
@@ -124,12 +197,14 @@ async function buildPromotableCreatives(campaigns: UaCampaignRecord[]): Promise<
       recommended_platform: recommendedPlatform,
       promotion_score: Math.min(100, score),
       promotion_reason: reasons.length ? reasons.join(' · ') : '尚未产生真实自然流播放数据，待实测验证',
+      _updatedAt: Number(cr.updated_at || cr.created_at || 0),
     });
   }
 
   return items
-    .sort((a, b) => b.promotion_score - a.promotion_score || b.organic_plays - a.organic_plays)
-    .slice(0, 24);
+    .sort((a, b) => b.promotion_score - a.promotion_score || b.organic_plays - a.organic_plays || b._updatedAt - a._updatedAt)
+    .slice(0, 48)
+    .map(({ _updatedAt: _, ...rest }) => rest);
 }
 
 /**
@@ -204,7 +279,7 @@ export async function getUaCenterOverview(options?: {
   }
 
   const [promotableCreatives, postbackData, auditLogs] = await Promise.all([
-    buildPromotableCreatives(campaigns),
+    buildPromotableCreatives(campaigns, accounts),
     loadPostbackHealthAndRecent(),
     listUaAuditLogs(25).catch(() => []),
   ]);
