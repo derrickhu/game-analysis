@@ -1,10 +1,13 @@
-import { Button, Card, Col, Empty, Row, Space, Table, Tag, Typography } from 'antd';
+import { Alert, Button, Card, Col, Empty, Row, Space, Table, Tag, Typography } from 'antd';
 import {
   AuditOutlined,
   CheckCircleOutlined,
   CloseCircleOutlined,
+  CloudUploadOutlined,
+  FireOutlined,
   PauseCircleOutlined,
   PlayCircleOutlined,
+  QrcodeOutlined,
   RobotOutlined,
   StopOutlined,
   ThunderboltOutlined,
@@ -15,12 +18,22 @@ import {
   UA_PLATFORM_META,
   type UaAuditLogRecord,
   type UaCampaignRecord,
+  type UaCreativeRaceItem,
+  type UaCreativeRaceVerdict,
   type UaDecisionRecord,
+  type UaOperatorSessionRecord,
 } from '../../../shared/ua-ad-center';
 import { GameIcon } from '../GameIcon';
 import { CAMPAIGN_STATUS_TAG, DECISION_TAG, HEALTH_TAG, fmtCny, fmtPct } from './format';
 
 const { Text } = Typography;
+
+const CREATIVE_VERDICT_TAG: Record<UaCreativeRaceVerdict, { label: string; color: string }> = {
+  winner: { label: '🏆 赢家基因', color: 'success' },
+  loser: { label: '✂️ 止损淘汰', color: 'error' },
+  fatigue: { label: '🎬 素材衰退', color: 'warning' },
+  learning: { label: '⏳ 样本采集中', color: 'processing' },
+};
 
 interface Props {
   loading: boolean;
@@ -29,9 +42,13 @@ interface Props {
   draftCount: number;
   pendingDecisions: UaDecisionRecord[];
   auditLogs: UaAuditLogRecord[];
+  operators: UaOperatorSessionRecord[];
+  creativeRace: UaCreativeRaceItem[];
   onReviewDecision: (dec: UaDecisionRecord, decision: 'approve' | 'reject') => void;
   onTransitionCampaign: (camp: UaCampaignRecord, action: 'approve_launch' | 'pause' | 'kill') => void;
   onOpenScaleModal: (camp: UaCampaignRecord) => void;
+  onPushRemoteTencent: (camp: UaCampaignRecord) => void;
+  onOpenOperatorModal: () => void;
 }
 
 export function UaCampaignsTab({
@@ -41,10 +58,18 @@ export function UaCampaignsTab({
   draftCount,
   pendingDecisions,
   auditLogs,
+  operators,
+  creativeRace,
   onReviewDecision,
   onTransitionCampaign,
   onOpenScaleModal,
+  onPushRemoteTencent,
+  onOpenOperatorModal,
 }: Props) {
+  const validTencentOp = operators.find((o) => o.is_valid);
+  const hasUnpushedTencentDraft = campaigns.some(
+    (c) => c.platform === 'tencent_ads' && !c.remote_campaign_id && c.status !== 'killed',
+  );
   const campaignCols: ColumnsType<UaCampaignRecord> = [
     {
       title: '计划 / 游戏 / 池位',
@@ -153,9 +178,20 @@ export function UaCampaignsTab({
     {
       title: '人工审批操作',
       key: 'actions',
-      width: 215,
+      width: 245,
       render: (_, r) => (
         <Space size={4} wrap>
+          {r.platform === 'tencent_ads' && !r.remote_campaign_id && r.status !== 'killed' && (
+            <Button
+              size="small"
+              type="primary"
+              ghost
+              icon={<CloudUploadOutlined />}
+              onClick={() => onPushRemoteTencent(r)}
+            >
+              推腾讯建组
+            </Button>
+          )}
           {(r.status === 'draft' || r.status === 'approved_paused' || r.status === 'paused') && (
             <Button
               size="small"
@@ -203,8 +239,108 @@ export function UaCampaignsTab({
     { title: '审计说明', dataIndex: 'note', ellipsis: true },
   ];
 
+  const creativeRaceCols: ColumnsType<UaCreativeRaceItem> = [
+    {
+      title: '创意素材 / 游戏',
+      key: 'cr',
+      width: 260,
+      render: (_, r) => (
+        <Space direction="vertical" size={2}>
+          <Space size={6}>
+            <GameIcon gameKey={r.game_key} name={r.display_name} className="pub-game-icon" />
+            <Text strong style={{ fontSize: 12 }}>
+              {r.title}
+            </Text>
+          </Space>
+          <Space size={4} wrap>
+            <Tag style={{ margin: 0, fontSize: 11 }}>{r.display_name}</Tag>
+            <Tag color="purple" style={{ margin: 0, fontSize: 11 }}>
+              {r.creative_id}
+            </Tag>
+            {r.preview_url && (
+              <a href={r.preview_url} target="_blank" rel="noreferrer" style={{ fontSize: 11 }}>
+                ▶ 预览
+              </a>
+            )}
+          </Space>
+        </Space>
+      ),
+    },
+    {
+      title: '曝光 / 点击 / CTR',
+      key: 'ctr',
+      width: 150,
+      align: 'right',
+      render: (_, r) => (
+        <Space direction="vertical" size={0}>
+          <Text strong>{fmtPct(r.ctr)}</Text>
+          <Text type="secondary" style={{ fontSize: 11 }}>
+            {r.impressions.toLocaleString()} 曝 / {r.clicks.toLocaleString()} 点
+          </Text>
+        </Space>
+      ),
+    },
+    {
+      title: '实耗 / 转化 / CPA',
+      key: 'spend',
+      width: 150,
+      align: 'right',
+      render: (_, r) => (
+        <Space direction="vertical" size={0}>
+          <Text strong>{fmtCny(r.spend_cny)}</Text>
+          <Text type="secondary" style={{ fontSize: 11 }}>
+            转化 {r.conversions} · CPA {r.cpa_cny !== null ? `¥${r.cpa_cny.toFixed(2)}` : '—'}
+          </Text>
+        </Space>
+      ),
+    },
+    {
+      title: 'AI 赛马裁决与迭代建议',
+      key: 'verdict',
+      render: (_, r) => {
+        const vt = CREATIVE_VERDICT_TAG[r.ai_verdict];
+        return (
+          <Space direction="vertical" size={2}>
+            <Tag color={vt.color} style={{ margin: 0 }}>
+              {vt.label}
+            </Tag>
+            <Text type="secondary" style={{ fontSize: 11 }}>
+              {r.ai_suggestion}
+            </Text>
+          </Space>
+        );
+      },
+    },
+  ];
+
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      {!validTencentOp && hasUnpushedTencentDraft && (
+        <Alert
+          type="warning"
+          showIcon
+          message="腾讯闭环一键建组就绪差最后一步：让投手微信扫一次实名认证码（扫一次管 15 天）"
+          description="扫码完成后，下方计划点「🚀 推腾讯建组」即可全自动在 GameOS 内完成传片、建广告组、挂动态创意与后续 AI 数据优化，无需再跳去 ad.qq.com。"
+          action={
+            <Button type="primary" size="small" icon={<QrcodeOutlined />} onClick={onOpenOperatorModal}>
+              录入投手 & 生成扫码链接
+            </Button>
+          }
+        />
+      )}
+      {validTencentOp && (
+        <Alert
+          type="success"
+          showIcon
+          message={`✅ 腾讯广告闭环投手「${validTencentOp.operator_name}」实名已生效（剩 ${validTencentOp.days_remaining ?? 15} 天）`}
+          description="现在可直接在下方对草稿计划点「🚀 推腾讯建组」，全自动在 GameOS 内传片建组并接入 48h 单素材级 AI 赛马优化。"
+          action={
+            <Button size="small" icon={<QrcodeOutlined />} onClick={onOpenOperatorModal}>
+              管理 / 续期投手
+            </Button>
+          }
+        />
+      )}
       {pendingDecisions.length > 0 && (
         <Card
           size="small"
@@ -287,6 +423,31 @@ export function UaCampaignsTab({
           locale={{
             emptyText: (
               <Empty description="暂无投放计划：可点击右上角「AI 一键建单（草稿）」或从「🔥 素材晋升池」一键将 V11/V10 爆款送入测款池" />
+            ),
+          }}
+        />
+      </Card>
+
+      <Card
+        size="small"
+        title={
+          <Space>
+            <FireOutlined style={{ color: '#f97316' }} />
+            <span>单素材级真实数据赛马 & AI 迭代建议（动态创意粒度自动回写）</span>
+            <Tag color="volcano">{creativeRace.length} 条已归因创意</Tag>
+          </Space>
+        }
+      >
+        <Table<UaCreativeRaceItem>
+          size="small"
+          rowKey={(r) => `${r.advertiser_id}:${r.remote_dynamic_creative_id || r.creative_id}`}
+          loading={loading}
+          columns={creativeRaceCols}
+          dataSource={creativeRace}
+          pagination={{ pageSize: 8 }}
+          locale={{
+            emptyText: (
+              <Empty description="开跑投放并点击「拉取线上实时消耗」后，这里会自动展示每条视频的真实 CTR / CPA 与 AI 赢家基因/止损淘汰建议" />
             ),
           }}
         />

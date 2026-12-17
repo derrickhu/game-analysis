@@ -24,6 +24,7 @@ import { toShanghaiDateKey } from '../time';
 import { ensureUaAdCenterTables, loadAccountCredentials } from './accounts';
 import { syncApprovedCampaignToRemote, type RemoteCampaignSyncResult } from './adapters';
 import { encryptCredentialsPayload, verifyApprovalPin } from './crypto';
+import { resolveActiveTencentUserToken } from './tencent-launch';
 import {
   VALID_BID,
   VALID_FUNDING,
@@ -414,6 +415,10 @@ export async function transitionUaCampaign(params: {
     }
 
     const accInfo = await loadAccountCredentials(existing.account_id);
+    const activeOp =
+      existing.platform === 'tencent_ads'
+        ? await resolveActiveTencentUserToken(accInfo.advertiser_id).catch(() => null)
+        : null;
     remoteSync = await syncApprovedCampaignToRemote({
       platform: existing.platform,
       advertiserId: accInfo.advertiser_id,
@@ -421,6 +426,7 @@ export async function transitionUaCampaign(params: {
       remoteCampaignId: existing.remote_campaign_id,
       dailyBudgetCny: nextBudget,
       credentials: accInfo.credentials,
+      userToken: activeOp?.userToken || null,
     });
 
     // 若远端写触发了自动续期，立刻持久化最新密文 Token，防止下次调用失效

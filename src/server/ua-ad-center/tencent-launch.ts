@@ -1,0 +1,1215 @@
+/**
+ * 腾讯广告 15 天投手实名认证托管（user_token）、闭环传片建组挂创意，以及单素材级真实效果赛马回写。
+ *
+ * 严格遵循资金与隐私安全红线：
+ * 1. `user_token` 统一走 `UA_CREDENTIALS_SECRET` AES-256-GCM 静态加密入库，绝不明文落盘或透传前端；
+ * 2. 一键推送腾讯建组默认创建 `AD_STATUS_SUSPEND`（暂停草稿态，¥0 消耗），且必须经显式 `confirmed: true` 与资金硬顶校验；
+ * 3. 单素材级赛马严禁伪造播放/点击，全部来自腾讯广告 `v3.0/daily_reports/get`（`REPORT_LEVEL_DYNAMIC_CREATIVE`）真实数据。
+ */
+import crypto from 'node:crypto';
+import type mysql from 'mysql2/promise';
+import { getGameDescriptor, resolveCanonicalGameKey } from '../../shared/games';
+import {
+  MAX_SINGLE_CAMPAIGN_DAILY_BUDGET_CNY,
+  MIN_DAILY_BUDGET_CNY,
+  evaluateCreativeRaceVerdict,
+  validateAccountTotalBudgetCap,
+  type UaCampaignRecord,
+  type UaCreativeRaceItem,
+  type UaOperatorSessionRecord,
+} from '../../shared/ua-ad-center';
+import { getMysqlPool, isMysqlMode } from '../db';
+import { getOcpxGateStatus, listPromoCreatives } from '../publishing-db';
+import { toShanghaiDateKey } from '../time';
+import { ensureUaAdCenterTables, loadAccountCredentials } from './accounts';
+import { refreshPlatformAccessToken } from './adapters';
+import {
+  decryptCredentialsPayload,
+  encryptCredentialsPayload,
+  maskCredentialsForClient,
+  verifyApprovalPin,
+} from './crypto';
+import {
+  addDays,
+  cleanNum,
+  cleanStr,
+  mapCampaignRow,
+  parseJsonSafe,
+  recordUaAuditLog,
+  round2,
+  round4,
+} from './schema';
+
+const TENCENT_USER_AUTH_BASE = 'https://ad.qq.com/account-center/single/user-authorize';
+const OCPX_UNREADY_MAX_CASH_BUDGET_CNY = 300;
+const FIFTEEN_DAYS_MS = 15 * 24 * 3600 * 1000;
+
+/**
+ * 安全 URL 解码腾讯回调返回的 `user_token`：
+ * 腾讯文档特别提醒若发现末尾残留 `%3D` / `%2B` / `%2F` 说明未完成二次解码，必须解码干净再传 OpenAPI。
+ */
+export function normalizeTencentUserToken(raw: string): string {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  for (let i = 0; i < 2; i += 1) {
+    if (!/%[0-9A-Fa-f]{2}/.test(s)) break;
+    try {
+      const decoded = decodeURIComponent(s);
+      if (decoded === s) break;
+      s = decoded;
+    } catch {
+      break;
+    }
+  }
+  return s.trim();
+}
+
+/**
+ * 构造腾讯广告官方投手实名认证组件链接（一次微信扫码有效期 15 天）。
+ */
+export function buildTencentUserAuthorizeUrl(params: {
+  redirectUri: string;
+  state: string;
+}): { ok: true; authorize_url: string } | { ok: false; error: string } {
+  const redirect = cleanStr(params.redirectUri, 512);
+  const state = cleanStr(params.state, 512);
+  if (!redirect || !/^https?:\/\//.test(redirect)) {
+    return { ok: false, error: '回调地址 redirect_uri 无效' };
+  }
+  const u = new URL(TENCENT_USER_AUTH_BASE);
+  u.searchParams.set('redirect_uri', redirect);
+  if (state) u.searchParams.set('state', state);
+  return { ok: true, authorize_url: u.toString() };
+}
+
+function mapOperatorRow(row: mysql.RowDataPacket): UaOperatorSessionRecord {
+  const now = Date.now();
+  const expireMs = row.expire_time_ms ? Number(row.expire_time_ms) : null;
+  const userStatus = Number(row.user_status || 0);
+  const hasToken = Boolean(cleanStr(row.user_token_enc, 2048));
+  const isValid = userStatus === 2 && hasToken && (!expireMs || expireMs > now + 60_000);
+  const daysRemaining =
+    expireMs && expireMs > now ? round2((expireMs - now) / (24 * 3600 * 1000)) : expireMs ? 0 : null;
+  return {
+    id: Number(row.id),
+    platform: 'tencent_ads',
+    operator_name: cleanStr(row.operator_name, 64),
+    operator_wechat: cleanStr(row.operator_wechat, 64),
+    operator_phone: cleanStr(row.operator_phone, 32),
+    operator_role: cleanStr(row.operator_role, 32) || 'media_buyer',
+    bound_advertiser_ids: parseJsonSafe<string[]>(row.bound_advertiser_ids_json, []).filter(Boolean),
+    user_status: userStatus,
+    user_token_masked: cleanStr(row.user_token_masked, 64),
+    token_configured: hasToken,
+    is_valid: isValid,
+    days_remaining: daysRemaining,
+    expire_time_ms: expireMs,
+    last_verified_at: row.last_verified_at ? Number(row.last_verified_at) : null,
+    notes: cleanStr(row.notes, 512),
+    created_at: Number(row.created_at || 0),
+    updated_at: Number(row.updated_at || 0),
+  };
+}
+
+export async function listTencentOperatorSessions(): Promise<UaOperatorSessionRecord[]> {
+  if (!isMysqlMode()) return [];
+  await ensureUaAdCenterTables();
+  const pool = await getMysqlPool();
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM ua_operator_sessions WHERE platform = 'tencent_ads' ORDER BY user_status DESC, expire_time_ms DESC, id DESC`,
+  );
+  return rows.map(mapOperatorRow);
+}
+
+export async function upsertTencentOperatorSession(input: {
+  operator_name: string;
+  operator_wechat?: string;
+  operator_phone?: string;
+  operator_role?: string;
+  bound_advertiser_ids?: string[];
+  user_status: number;
+  user_token?: string;
+  expire_time_sec?: number | null;
+  notes?: string;
+  actor?: string;
+}): Promise<UaOperatorSessionRecord> {
+  await ensureUaAdCenterTables();
+  const pool = await getMysqlPool();
+  const name = cleanStr(input.operator_name, 64);
+  if (!name) throw new Error('请填写投手姓名或花名');
+  const wechat = cleanStr(input.operator_wechat, 64);
+  const phone = cleanStr(input.operator_phone, 32);
+  const role = cleanStr(input.operator_role, 32) || 'media_buyer';
+  const advIds = Array.from(
+    new Set((input.bound_advertiser_ids || []).map((x) => cleanStr(x, 64)).filter(Boolean)),
+  );
+  const now = Date.now();
+  const decodedToken = normalizeTencentUserToken(input.user_token || '');
+  const userStatus = Math.trunc(Number(input.user_status || 0));
+  const expireMs =
+    input.expire_time_sec && Number(input.expire_time_sec) > 0
+      ? Number(input.expire_time_sec) > 1e12
+        ? Math.trunc(Number(input.expire_time_sec))
+        : Math.trunc(Number(input.expire_time_sec) * 1000)
+      : decodedToken
+        ? now + FIFTEEN_DAYS_MS
+        : null;
+
+  const [existingRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM ua_operator_sessions WHERE platform = 'tencent_ads' AND operator_name = ? LIMIT 1`,
+    [name],
+  );
+  const existing = existingRows[0];
+
+  const tokenEnc = decodedToken
+    ? encryptCredentialsPayload({ access_token: decodedToken })
+    : existing?.user_token_enc || '';
+  const tokenMasked = decodedToken
+    ? maskCredentialsForClient({ access_token: decodedToken }).access_token || '***'
+    : cleanStr(existing?.user_token_masked, 64);
+  const finalStatus = decodedToken && userStatus === 0 ? 2 : userStatus || Number(existing?.user_status || 0);
+  const finalExpire = expireMs || (existing?.expire_time_ms ? Number(existing.expire_time_ms) : null);
+  const notes = cleanStr(input.notes, 512) || cleanStr(existing?.notes, 512);
+
+  let rowId: number;
+  if (existing) {
+    rowId = Number(existing.id);
+    await pool.query(
+      `UPDATE ua_operator_sessions
+          SET operator_wechat = COALESCE(NULLIF(?, ''), operator_wechat),
+              operator_phone = COALESCE(NULLIF(?, ''), operator_phone),
+              operator_role = ?,
+              bound_advertiser_ids_json = ?,
+              user_status = ?,
+              user_token_enc = ?,
+              user_token_masked = ?,
+              expire_time_ms = ?,
+              last_verified_at = ?,
+              notes = ?,
+              updated_at = ?
+        WHERE id = ?`,
+      [
+        wechat,
+        phone,
+        role,
+        JSON.stringify(advIds.length ? advIds : parseJsonSafe<string[]>(existing.bound_advertiser_ids_json, [])),
+        finalStatus,
+        tokenEnc,
+        tokenMasked,
+        finalExpire,
+        decodedToken ? now : existing.last_verified_at || now,
+        notes,
+        now,
+        rowId,
+      ],
+    );
+  } else {
+    const [res] = await pool.query<mysql.ResultSetHeader>(
+      `INSERT INTO ua_operator_sessions (
+         platform, operator_name, operator_wechat, operator_phone, operator_role,
+         bound_advertiser_ids_json, user_status, user_token_enc, user_token_masked,
+         expire_time_ms, last_verified_at, notes, created_at, updated_at
+       ) VALUES ('tencent_ads', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        name,
+        wechat,
+        phone,
+        role,
+        JSON.stringify(advIds),
+        finalStatus,
+        tokenEnc,
+        tokenMasked,
+        finalExpire,
+        decodedToken ? now : null,
+        notes,
+        now,
+        now,
+      ],
+    );
+    rowId = Number(res.insertId);
+  }
+
+  await recordUaAuditLog({
+    entity_type: 'operator',
+    entity_id: rowId,
+    action: decodedToken ? 'tencent_user_token_verified' : 'tencent_operator_profile_saved',
+    actor: input.actor || name,
+    after: {
+      operator_name: name,
+      operator_role: role,
+      user_status: finalStatus,
+      expire_time_ms: finalExpire,
+      bound_advertiser_ids: advIds,
+    },
+    note: decodedToken
+      ? `腾讯广告投手「${name}」已完成实名认证（user_status=${finalStatus}），令牌有效期 15 天`
+      : `登记腾讯广告投手资料「${name}」（待微信扫码完成 15 天实名令牌绑定）`,
+  });
+
+  const [fresh] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM ua_operator_sessions WHERE id = ? LIMIT 1`,
+    [rowId],
+  );
+  return mapOperatorRow(fresh[0]);
+}
+
+export async function deleteTencentOperatorSession(id: number, actor = 'owner'): Promise<boolean> {
+  if (!isMysqlMode()) return false;
+  await ensureUaAdCenterTables();
+  const pool = await getMysqlPool();
+  const [res] = await pool.query<mysql.ResultSetHeader>(
+    `DELETE FROM ua_operator_sessions WHERE id = ? AND platform = 'tencent_ads'`,
+    [id],
+  );
+  if (res.affectedRows > 0) {
+    await recordUaAuditLog({
+      entity_type: 'operator',
+      entity_id: id,
+      action: 'delete_operator',
+      actor,
+      note: `移除腾讯广告投手实名会话 #${id}`,
+    });
+  }
+  return res.affectedRows > 0;
+}
+
+/**
+ * 解析当前针对指定腾讯广告主 ID 有效的实名 `user_token`（优先精确匹配绑定广告主，其次通配所有户的最新有效投手）。
+ */
+export async function resolveActiveTencentUserToken(advertiserId?: string): Promise<{
+  operatorId: number;
+  operatorName: string;
+  userToken: string;
+  expireTimeMs: number | null;
+} | null> {
+  if (!isMysqlMode()) return null;
+  await ensureUaAdCenterTables();
+  const pool = await getMysqlPool();
+  const now = Date.now();
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM ua_operator_sessions
+      WHERE platform = 'tencent_ads'
+        AND user_status = 2
+        AND user_token_enc IS NOT NULL
+        AND user_token_enc <> ''
+        AND (expire_time_ms IS NULL OR expire_time_ms > ?)
+      ORDER BY expire_time_ms DESC, updated_at DESC`,
+    [now + 60_000],
+  );
+  const targetAdv = cleanStr(advertiserId, 64);
+  const candidates: Array<{ score: number; row: mysql.RowDataPacket }> = [];
+  for (const r of rows) {
+    const bound = parseJsonSafe<string[]>(r.bound_advertiser_ids_json, []).filter(Boolean);
+    if (targetAdv && bound.includes(targetAdv)) {
+      candidates.push({ score: 2, row: r });
+    } else if (bound.length === 0 || !targetAdv) {
+      candidates.push({ score: 1, row: r });
+    }
+  }
+  // 若全部投手都填了具体户列表且未包含当前户，也允许同一主体下的最新有效投手兜底尝试
+  if (candidates.length === 0 && rows.length > 0) {
+    candidates.push({ score: 0, row: rows[0] });
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  for (const c of candidates) {
+    const dec = decryptCredentialsPayload(c.row.user_token_enc);
+    const tok = normalizeTencentUserToken(dec.access_token || '');
+    if (tok) {
+      return {
+        operatorId: Number(c.row.id),
+        operatorName: cleanStr(c.row.operator_name, 64),
+        userToken: tok,
+        expireTimeMs: c.row.expire_time_ms ? Number(c.row.expire_time_ms) : null,
+      };
+    }
+  }
+  return null;
+}
+
+async function tadsRequest<T = Record<string, unknown>>(params: {
+  method: 'GET' | 'POST';
+  endpoint: string;
+  accessToken: string;
+  userToken?: string;
+  query?: Record<string, string>;
+  jsonBody?: Record<string, unknown>;
+  formBody?: FormData;
+  timeoutMs?: number;
+}): Promise<{ code?: number; message?: string; message_cn?: string; data?: T }> {
+  const qs = new URLSearchParams({
+    access_token: params.accessToken,
+    timestamp: String(Math.floor(Date.now() / 1000)),
+    nonce: crypto.randomBytes(8).toString('hex'),
+    ...(params.userToken ? { user_token: params.userToken } : {}),
+    ...(params.query || {}),
+  });
+  const url = `https://api.e.qq.com/${params.endpoint.replace(/^\//, '')}?${qs.toString()}`;
+  const init: RequestInit = {
+    method: params.method,
+    signal: AbortSignal.timeout(params.timeoutMs || 25_000),
+  };
+  if (params.method === 'POST') {
+    if (params.formBody) {
+      init.body = params.formBody;
+    } else if (params.jsonBody) {
+      init.headers = { 'Content-Type': 'application/json' };
+      init.body = JSON.stringify(params.jsonBody);
+    }
+  }
+  const res = await fetch(url, init);
+  return (await res.json()) as { code?: number; message?: string; message_cn?: string; data?: T };
+}
+
+async function resolveWorkingTencentAccessToken(accountId: number): Promise<{
+  advertiserId: string;
+  accessToken: string;
+  userActionSetId: string;
+  dailyBudgetCapCny: number;
+  accountName: string;
+}> {
+  const pool = await getMysqlPool();
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM ua_ad_accounts WHERE id = ? LIMIT 1`,
+    [accountId],
+  );
+  const accRow = rows[0];
+  if (!accRow || cleanStr(accRow.platform, 32) !== 'tencent_ads') {
+    throw new Error('所选计划未关联有效的腾讯广告账户');
+  }
+  const accInfo = await loadAccountCredentials(accountId);
+  let accessToken = cleanStr(accInfo.credentials?.access_token, 512);
+  if (!accessToken) {
+    throw new Error('腾讯广告账户缺少有效 access_token，请先完成 OAuth 授权');
+  }
+  const exp = Number(accInfo.credentials?.token_expires_at || 0);
+  if (exp > 0 && exp < Date.now() + 5 * 60_000 && accInfo.credentials?.refresh_token) {
+    const refreshed = await refreshPlatformAccessToken({
+      platform: 'tencent_ads',
+      credentials: accInfo.credentials,
+    });
+    if (refreshed.ok && refreshed.access_token) {
+      accessToken = refreshed.access_token;
+      const updatedCreds = {
+        ...accInfo.credentials,
+        access_token: refreshed.access_token,
+        ...(refreshed.refresh_token ? { refresh_token: refreshed.refresh_token } : {}),
+        ...(refreshed.expires_at ? { token_expires_at: Number(refreshed.expires_at) } : {}),
+      };
+      await pool.query(`UPDATE ua_ad_accounts SET credentials_json = ?, updated_at = ? WHERE id = ?`, [
+        encryptCredentialsPayload(updatedCreds),
+        Date.now(),
+        accountId,
+      ]);
+    }
+  }
+  return {
+    advertiserId: cleanStr(accInfo.advertiser_id || accRow.advertiser_id, 64),
+    accessToken,
+    userActionSetId: cleanStr(accInfo.credentials?.user_action_set_id, 64),
+    dailyBudgetCapCny: cleanNum(accRow.daily_budget_cap_cny, 300),
+    accountName: cleanStr(accRow.account_name, 128),
+  };
+}
+
+/**
+ * 幂等确保某个 GameOS 素材已上传至指定腾讯广告主素材库，自动复用已传视频与封面（零重复上传）。
+ */
+async function ensureCreativeUploadedToTencent(params: {
+  advertiserId: string;
+  accessToken: string;
+  gameKey: string;
+  creativeId: string;
+  title: string;
+  previewUrl: string;
+  coverUrl: string;
+}): Promise<{ video_id: string; cover_image_id: string; reused: boolean }> {
+  const pool = await getMysqlPool();
+  const [bindRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM ua_remote_media_bindings
+      WHERE platform = 'tencent_ads' AND advertiser_id = ? AND creative_id = ?
+      LIMIT 1`,
+    [params.advertiserId, params.creativeId],
+  );
+  if (bindRows[0] && cleanStr(bindRows[0].remote_video_id, 64)) {
+    return {
+      video_id: cleanStr(bindRows[0].remote_video_id, 64),
+      cover_image_id: cleanStr(bindRows[0].remote_cover_image_id, 64),
+      reused: true,
+    };
+  }
+
+  // 下载视频并计算 MD5，同时检查腾讯素材库是否已存在同签名视频
+  const vidResp = await fetch(params.previewUrl, { signal: AbortSignal.timeout(45_000) });
+  if (!vidResp.ok) throw new Error(`拉取素材视频失败 (${params.creativeId}): HTTP ${vidResp.status}`);
+  const vidBuf = Buffer.from(await vidResp.arrayBuffer());
+  const vidMd5 = crypto.createHash('md5').update(vidBuf).digest('hex');
+
+  const existingVids = await tadsRequest<{
+    list?: Array<{ video_id?: number | string; signature?: string; cover_id?: string }>;
+  }>({
+    method: 'GET',
+    endpoint: 'v3.0/videos/get',
+    accessToken: params.accessToken,
+    query: {
+      account_id: params.advertiserId,
+      page_size: '50',
+      fields: JSON.stringify(['video_id', 'signature', 'cover_id', 'description']),
+    },
+  });
+  let videoId = '';
+  let coverId = '';
+  let reused = false;
+  const matched = (existingVids.data?.list || []).find((v) => v.signature === vidMd5);
+  if (matched?.video_id) {
+    videoId = String(matched.video_id);
+    coverId = String(matched.cover_id || '');
+    reused = true;
+  } else {
+    const form = new FormData();
+    form.append('account_id', params.advertiserId);
+    form.append('signature', vidMd5);
+    form.append('description', cleanStr(params.title || params.creativeId, 60));
+    form.append('video_file', new Blob([vidBuf], { type: 'video/mp4' }), `${params.creativeId}.mp4`);
+    const upVid = await tadsRequest<{ video_id?: number | string; cover_image_id?: number | string }>({
+      method: 'POST',
+      endpoint: 'v3.0/videos/add',
+      accessToken: params.accessToken,
+      formBody: form,
+      timeoutMs: 60_000,
+    });
+    if (upVid.code !== 0 || !upVid.data?.video_id) {
+      throw new Error(`上传视频至腾讯广告失败 (${params.creativeId}): ${upVid.message_cn || upVid.message || upVid.code}`);
+    }
+    videoId = String(upVid.data.video_id);
+    coverId = upVid.data.cover_image_id ? String(upVid.data.cover_image_id) : '';
+  }
+
+  // 若有独立封面 URL 则上传封面（同签名自动复用）
+  if (params.coverUrl && /^https?:\/\//.test(params.coverUrl)) {
+    try {
+      const imgResp = await fetch(params.coverUrl, { signal: AbortSignal.timeout(20_000) });
+      if (imgResp.ok) {
+        const imgBuf = Buffer.from(await imgResp.arrayBuffer());
+        const imgMd5 = crypto.createHash('md5').update(imgBuf).digest('hex');
+        const imgForm = new FormData();
+        imgForm.append('account_id', params.advertiserId);
+        imgForm.append('upload_type', 'UPLOAD_TYPE_FILE');
+        imgForm.append('signature', imgMd5);
+        imgForm.append('description', cleanStr(`${params.creativeId}_cover`, 60));
+        imgForm.append('file', new Blob([imgBuf], { type: 'image/jpeg' }), `${params.creativeId}_cover.jpg`);
+        const upImg = await tadsRequest<{ image_id?: string | number }>({
+          method: 'POST',
+          endpoint: 'v3.0/images/add',
+          accessToken: params.accessToken,
+          formBody: imgForm,
+          timeoutMs: 30_000,
+        });
+        if (upImg.code === 0 && upImg.data?.image_id) {
+          coverId = String(upImg.data.image_id);
+        }
+      }
+    } catch {
+      // 封面上传非致命，回退使用腾讯自动抽取的视频关键帧封面
+    }
+  }
+
+  const now = Date.now();
+  await pool.query(
+    `INSERT INTO ua_remote_media_bindings (
+       platform, advertiser_id, game_key, creative_id, remote_video_id,
+       remote_cover_image_id, file_md5, uploaded_at, updated_at
+     ) VALUES ('tencent_ads', ?, ?, ?, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE
+       remote_video_id = VALUES(remote_video_id),
+       remote_cover_image_id = COALESCE(NULLIF(VALUES(remote_cover_image_id), ''), remote_cover_image_id),
+       file_md5 = VALUES(file_md5),
+       updated_at = VALUES(updated_at)`,
+    [params.advertiserId, params.gameKey, params.creativeId, videoId, coverId, vidMd5, now, now],
+  );
+
+  return { video_id: videoId, cover_image_id: coverId, reused };
+}
+
+/**
+ * 从已有动态创意中自动探测该腾讯广告户已绑定的微信视频号品牌身份（避免硬编码）。
+ */
+async function discoverAdvertiserChannelsBrand(
+  advertiserId: string,
+  accessToken: string,
+): Promise<string | null> {
+  try {
+    const res = await tadsRequest<{
+      list?: Array<{
+        creative_components?: {
+          wechat_channels?: Array<{ value?: { username?: string; wechat_channels_account_id?: string } }>;
+          brand?: Array<{
+            value?: {
+              jump_info?: {
+                page_spec?: {
+                  wechat_channels_profile_spec?: { username?: string; wechat_channels_account_id?: string };
+                };
+              };
+            };
+          }>;
+        };
+      }>;
+    }>({
+      method: 'GET',
+      endpoint: 'v3.0/dynamic_creatives/get',
+      accessToken,
+      query: {
+        account_id: advertiserId,
+        page_size: '5',
+        fields: JSON.stringify(['dynamic_creative_id', 'creative_components']),
+      },
+    });
+    for (const item of res.data?.list || []) {
+      const ch = item.creative_components?.wechat_channels?.[0]?.value;
+      if (ch?.username) return ch.username;
+      const br = item.creative_components?.brand?.[0]?.value?.jump_info?.page_spec?.wechat_channels_profile_spec;
+      if (br?.username) return br.username;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export interface PushCampaignToTencentResult {
+  ok: true;
+  campaign: UaCampaignRecord;
+  adgroup_id: string;
+  dynamic_creative_id: string | null;
+  configured_status: 'AD_STATUS_SUSPEND' | 'AD_STATUS_NORMAL';
+  operator_name: string;
+  uploaded_videos: Array<{ creative_id: string; video_id: string; cover_image_id: string; reused: boolean }>;
+  note: string;
+}
+
+/**
+ * GameOS 一键闭环推送至腾讯广告：
+ * 校验资金硬顶 + 实名 user_token → 自动传片/复用 → `adgroups/add` → `dynamic_creatives/add` → 回写 `remote_campaign_id`。
+ * 默认严格建为 `AD_STATUS_SUSPEND`（暂停草稿态，¥0 消耗），仅在用户显式勾选 `launch_active: true` 且通过二次确认时才直接开启。
+ */
+export async function pushCampaignToTencentAds(input: {
+  campaignId: number;
+  confirmed: boolean;
+  approvalPin?: string;
+  launchActive?: boolean;
+  bidAmountFen?: number;
+  adDescriptions?: string[];
+  actor?: string;
+}): Promise<PushCampaignToTencentResult> {
+  if (!input.confirmed) {
+    throw new Error('推送建组涉及广告账户写操作，必须经人工显式二次确认（confirmed=true）');
+  }
+  if (!verifyApprovalPin(input.approvalPin)) {
+    throw new Error('审批二次口令（UA_APPROVAL_PIN）校验失败');
+  }
+  await ensureUaAdCenterTables();
+  const pool = await getMysqlPool();
+
+  const [campRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM ua_campaigns WHERE id = ? LIMIT 1`,
+    [input.campaignId],
+  );
+  if (!campRows[0]) throw new Error('投放计划不存在');
+  const camp = mapCampaignRow(campRows[0]);
+  if (camp.platform !== 'tencent_ads') {
+    throw new Error(`当前一键推送闭环仅支持腾讯广告（该计划渠道为 ${camp.platform}）`);
+  }
+  if (camp.remote_campaign_id) {
+    throw new Error(`该计划已关联远端腾讯广告组 ${camp.remote_campaign_id}，请勿重复建组`);
+  }
+  if (!camp.account_id) {
+    throw new Error('该计划尚未关联腾讯广告账户，请先选择投放账户');
+  }
+
+  const gameDesc = getGameDescriptor(camp.game_key);
+  const wxAppId = cleanStr(gameDesc?.wechatAppId, 64);
+  if (!wxAppId) {
+    throw new Error(`游戏 ${camp.game_key} 尚未配置微信小游戏 AppID，无法创建微信小游戏广告组`);
+  }
+
+  // 严格资金硬顶与 oCPX 现金闸门校验
+  if (camp.daily_budget_cny < MIN_DAILY_BUDGET_CNY || camp.daily_budget_cny > MAX_SINGLE_CAMPAIGN_DAILY_BUDGET_CNY) {
+    throw new Error(`单计划日预算必须在 ¥${MIN_DAILY_BUDGET_CNY} ~ ¥${MAX_SINGLE_CAMPAIGN_DAILY_BUDGET_CNY} 之间`);
+  }
+  const acc = await resolveWorkingTencentAccessToken(camp.account_id);
+  const [otherActiveRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT COALESCE(SUM(daily_budget_cny), 0) AS s FROM ua_campaigns WHERE account_id = ? AND status = 'active' AND id <> ?`,
+    [camp.account_id, camp.id],
+  );
+  const otherSum = cleanNum(otherActiveRows[0]?.s);
+  const capCheck = validateAccountTotalBudgetCap({
+    accountName: acc.accountName,
+    accountDailyCapCny: acc.dailyBudgetCapCny,
+    otherActiveBudgetsSumCny: otherSum,
+    candidateBudgetCny: camp.daily_budget_cny,
+  });
+  if (!capCheck.ok) {
+    throw new Error(capCheck.error);
+  }
+  if (camp.funding_source !== 'incentive_credit' && camp.daily_budget_cny > OCPX_UNREADY_MAX_CASH_BUDGET_CNY) {
+    const gate = await getOcpxGateStatus(camp.game_key, 14).catch(() => null);
+    if (gate && !gate.ready_for_live) {
+      throw new Error(
+        `oCPX 核心回传闸门未全绿，现金测款单计划日预算硬顶 ≤ ¥${OCPX_UNREADY_MAX_CASH_BUDGET_CNY}/天`,
+      );
+    }
+  }
+
+  // 校验 15 天实名 user_token
+  const op = await resolveActiveTencentUserToken(acc.advertiserId);
+  if (!op) {
+    throw new Error(
+      '尚未绑定有效的腾讯广告投手 15 天实名令牌（user_token）。请先在「账户与授权」点「生成投手扫码链接」，让投手用微信扫一次码完成实名授权！',
+    );
+  }
+
+  // 1) 上传或复用创意素材
+  const allCreatives = await listPromoCreatives({ gameKey: camp.game_key, limit: 120 });
+  const crMap = new Map(allCreatives.map((c) => [c.creative_id, c]));
+  const targetCreativeIds = camp.creative_ids.length ? camp.creative_ids : [];
+  if (targetCreativeIds.length === 0) {
+    throw new Error('该计划未绑定任何视频素材，请至少关联 1 条已过检成片再推送');
+  }
+  const uploadedVideos: Array<{ creative_id: string; video_id: string; cover_image_id: string; reused: boolean }> = [];
+  for (const cid of targetCreativeIds.slice(0, 6)) {
+    const cr = crMap.get(cid);
+    if (!cr || !cr.preview_url || !/^https?:\/\//.test(cr.preview_url)) {
+      throw new Error(`素材 ${cid} 缺少公网视频地址（preview_url），请先上传至 COS`);
+    }
+    const up = await ensureCreativeUploadedToTencent({
+      advertiserId: acc.advertiserId,
+      accessToken: acc.accessToken,
+      gameKey: camp.game_key,
+      creativeId: cid,
+      title: cr.title || cid,
+      previewUrl: cr.preview_url,
+      coverUrl: cr.cover_url || (/^https?:\/\//.test(cr.asset_source_path || '') ? cr.asset_source_path : ''),
+    });
+    uploadedVideos.push({ creative_id: cid, ...up });
+  }
+
+  // 2) 创建腾讯广告组（默认 PAUSED，仅显式 launchActive 才 AD_STATUS_NORMAL）
+  const configuredStatus: 'AD_STATUS_SUSPEND' | 'AD_STATUS_NORMAL' = input.launchActive
+    ? 'AD_STATUS_NORMAL'
+    : 'AD_STATUS_SUSPEND';
+  const today = toShanghaiDateKey(Date.now());
+  const endDate = addDays(today, 7);
+  const optGoal =
+    camp.bid_strategy === 'DIRECT_PLAY_REGISTER'
+      ? 'OPTIMIZATIONGOAL_MOBILE_APP_REGISTER'
+      : 'OPTIMIZATIONGOAL_MOBILE_APP_AD_INCOME';
+  const bidAmount = Math.max(
+    1,
+    Math.round(
+      input.bidAmountFen ||
+        (optGoal === 'OPTIMIZATIONGOAL_MOBILE_APP_AD_INCOME' ? 4 : Math.max(100, camp.target_cpi_cny * 100)),
+    ),
+  );
+
+  const agBody: Record<string, unknown> = {
+    account_id: Number(acc.advertiserId) || acc.advertiserId,
+    adgroup_name: `${cleanStr(camp.campaign_name, 50)}_${today.slice(5).replace('-', '')}`,
+    marketing_goal: 'MARKETING_GOAL_USER_GROWTH',
+    marketing_sub_goal: 'MARKETING_SUB_GOAL_MINI_GAME_NEW_CUSTOMER_GROWTH',
+    marketing_carrier_type: 'MARKETING_CARRIER_TYPE_WECHAT_MINI_GAME',
+    marketing_carrier_detail: {
+      marketing_carrier_id: wxAppId,
+    },
+    marketing_scene: 'DEFAULT',
+    automatic_site_enabled: true,
+    begin_date: today,
+    end_date: endDate,
+    time_series: '1'.repeat(336),
+    daily_budget: Math.round(camp.daily_budget_cny * 100),
+    bid_mode: 'BID_MODE_OCPM',
+    bid_amount: bidAmount,
+    optimization_goal: optGoal,
+    configured_status: configuredStatus,
+    targeting: {
+      age: [
+        { min: 20, max: 29 },
+        { min: 30, max: 39 },
+        { min: 40, max: 49 },
+      ],
+    },
+  };
+
+  const agRes = await tadsRequest<{ adgroup_id?: number | string }>({
+    method: 'POST',
+    endpoint: 'v3.0/adgroups/add',
+    accessToken: acc.accessToken,
+    userToken: op.userToken,
+    jsonBody: agBody,
+  });
+  if (agRes.code !== 0 || !agRes.data?.adgroup_id) {
+    const err = agRes.message_cn || agRes.message || `code=${agRes.code}`;
+    if (agRes.code === 11101 || agRes.code === 11102 || agRes.code === 11103) {
+      throw new Error(`腾讯实名令牌校验未通过（${agRes.code}: ${err}），请让投手重新扫码刷新 15 天 user_token`);
+    }
+    throw new Error(`腾讯广告建组失败（${agRes.code}）: ${err}`);
+  }
+  const adgroupId = String(agRes.data.adgroup_id);
+
+  // 3) 创建组件化动态创意挂载全部视频与文案
+  const channelsBrand = await discoverAdvertiserChannelsBrand(acc.advertiserId, acc.accessToken);
+  const displayName = gameDesc?.displayName || camp.game_key;
+  const descriptions = (input.adDescriptions || [])
+    .map((s) => cleanStr(s, 30))
+    .filter(Boolean);
+  const fallbackDescs =
+    camp.game_key === 'petTower'
+      ? [
+          '玩过智龙迷城必看！微信免下载直接搓正宗自由转珠',
+          '零氪紫蛋天雷出UR锋芒剑姬！一笔十连破天清场',
+          '国风7×6大盘28.4倍爽搓，单手3分钟免下载即玩',
+        ]
+      : [
+          `微信免下载直接玩《${displayName}》，单手3分钟爽一把`,
+          `零氪也能爽玩《${displayName}》，高燃实机即刻体验`,
+        ];
+  const finalDescs = (descriptions.length ? descriptions : fallbackDescs).slice(0, 3);
+
+  const creativeComponents: Record<string, unknown> = {
+    video: uploadedVideos.map((v) => ({
+      value: {
+        video_id: v.video_id,
+        ...(v.cover_image_id ? { cover_id: v.cover_image_id } : {}),
+      },
+    })),
+    description: finalDescs.map((content) => ({ value: { content } })),
+    action_button: [
+      {
+        value: {
+          button_text: '立即体验',
+          jump_info: {
+            page_type: 'PAGE_TYPE_WECHAT_MINI_GAME',
+            page_spec: { wechat_mini_game_spec: { mini_game_id: wxAppId } },
+          },
+        },
+      },
+    ],
+    main_jump_info: [
+      {
+        value: {
+          page_type: 'PAGE_TYPE_WECHAT_MINI_GAME',
+          page_spec: { wechat_mini_game_spec: { mini_game_id: wxAppId } },
+        },
+      },
+    ],
+  };
+  if (channelsBrand) {
+    creativeComponents.brand = [
+      {
+        value: {
+          jump_info: {
+            page_type: 'PAGE_TYPE_WECHAT_CHANNELS_PROFILE',
+            page_spec: {
+              wechat_channels_profile_spec: {
+                username: channelsBrand,
+                wechat_channels_account_id: channelsBrand,
+              },
+            },
+          },
+        },
+      },
+    ];
+    creativeComponents.wechat_channels = [
+      {
+        value: {
+          username: channelsBrand,
+          finder_object_visibility: false,
+          wechat_channels_account_id: channelsBrand,
+        },
+      },
+    ];
+  }
+
+  const dcRes = await tadsRequest<{ dynamic_creative_id?: number | string }>({
+    method: 'POST',
+    endpoint: 'v3.0/dynamic_creatives/add',
+    accessToken: acc.accessToken,
+    userToken: op.userToken,
+    jsonBody: {
+      account_id: Number(acc.advertiserId) || acc.advertiserId,
+      adgroup_id: Number(adgroupId) || adgroupId,
+      dynamic_creative_name: `${cleanStr(camp.campaign_name, 42)}_创意_${today.slice(5).replace('-', '')}`,
+      delivery_mode: 'DELIVERY_MODE_COMPONENT',
+      dynamic_creative_type: 'DYNAMIC_CREATIVE_TYPE_PROGRAM',
+      configured_status: configuredStatus,
+      creative_components: creativeComponents,
+    },
+  });
+  const dynamicCreativeId = dcRes.code === 0 && dcRes.data?.dynamic_creative_id ? String(dcRes.data.dynamic_creative_id) : null;
+  const dcWarn =
+    dcRes.code !== 0
+      ? `（注：广告组 ${adgroupId} 已建成功，动态创意附加提示：${dcRes.message_cn || dcRes.message || dcRes.code}）`
+      : '';
+
+  // 4) 回写 GameOS 计划与审计日志
+  const now = Date.now();
+  const nextStatus = configuredStatus === 'AD_STATUS_NORMAL' ? 'active' : 'approved_paused';
+  const noteText = `经投手「${op.operatorName}」闭环推腾讯建组成功：adgroup_id=${adgroupId}${dynamicCreativeId ? `, dynamic_creative_id=${dynamicCreativeId}` : ''}，挂载 ${uploadedVideos.length} 条视频，远端状态=${configuredStatus}${dcWarn}`;
+  await pool.query(
+    `UPDATE ua_campaigns
+        SET remote_campaign_id = ?,
+            status = ?,
+            approved_by = ?,
+            approved_at = COALESCE(approved_at, ?),
+            launched_at = CASE WHEN ? = 'active' THEN COALESCE(launched_at, ?) ELSE launched_at END,
+            notes = CONCAT(IF(notes = '', '', CONCAT(notes, ' | ')), ?),
+            updated_at = ?
+      WHERE id = ?`,
+    [adgroupId, nextStatus, input.actor || op.operatorName, now, nextStatus, now, cleanStr(noteText, 480), now, camp.id],
+  );
+
+  await recordUaAuditLog({
+    entity_type: 'campaign',
+    entity_id: camp.id,
+    action: 'push_remote_tencent_adgroup',
+    actor: input.actor || op.operatorName,
+    after: {
+      adgroup_id: adgroupId,
+      dynamic_creative_id: dynamicCreativeId,
+      configured_status: configuredStatus,
+      daily_budget_cny: camp.daily_budget_cny,
+      uploaded_videos: uploadedVideos,
+    },
+    note: noteText,
+  });
+
+  const [freshRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM ua_campaigns WHERE id = ? LIMIT 1`,
+    [camp.id],
+  );
+  return {
+    ok: true,
+    campaign: mapCampaignRow(freshRows[0]),
+    adgroup_id: adgroupId,
+    dynamic_creative_id: dynamicCreativeId,
+    configured_status: configuredStatus,
+    operator_name: op.operatorName,
+    uploaded_videos: uploadedVideos,
+    note: noteText,
+  };
+}
+
+/**
+ * 拉取所有已连通腾讯广告户近 N 天「动态创意级」真实消耗/曝光/点击/转化，回写 `ua_creative_daily_metrics`。
+ */
+export async function syncTencentCreativeDailyMetrics(days = 7): Promise<{
+  accounts_scanned: number;
+  rows_upserted: number;
+}> {
+  if (!isMysqlMode()) return { accounts_scanned: 0, rows_upserted: 0 };
+  await ensureUaAdCenterTables();
+  const pool = await getMysqlPool();
+  const [accRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT * FROM ua_ad_accounts WHERE platform = 'tencent_ads' AND status = 'connected'`,
+  );
+  if (!accRows.length) return { accounts_scanned: 0, rows_upserted: 0 };
+
+  const [bindRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT advertiser_id, creative_id, remote_video_id, game_key FROM ua_remote_media_bindings WHERE platform = 'tencent_ads'`,
+  );
+  const videoToCreative = new Map<string, { creative_id: string; game_key: string }>();
+  for (const b of bindRows) {
+    if (b.remote_video_id) {
+      videoToCreative.set(`${cleanStr(b.advertiser_id, 64)}|${cleanStr(b.remote_video_id, 64)}`, {
+        creative_id: cleanStr(b.creative_id, 128),
+        game_key: cleanStr(b.game_key, 64),
+      });
+    }
+  }
+
+  // 解析 TENCENT_ADS_GAME_MAPPINGS_JSON 获取 account_id -> gameKey
+  const advToGame = new Map<string, string>();
+  try {
+    const parsed = JSON.parse(String(process.env.TENCENT_ADS_GAME_MAPPINGS_JSON || '[]'));
+    if (Array.isArray(parsed)) {
+      for (const m of parsed as Array<{ gameKey?: string; accountId?: string }>) {
+        if (m.accountId && m.gameKey) {
+          advToGame.set(String(m.accountId).trim(), resolveCanonicalGameKey(String(m.gameKey).trim()));
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const endDate = toShanghaiDateKey(Date.now());
+  const startDate = addDays(endDate, -(Math.max(1, Math.min(30, days)) - 1));
+  const now = Date.now();
+  let scanned = 0;
+  let upserted = 0;
+
+  for (const accRow of accRows) {
+    const accId = Number(accRow.id);
+    const advId = cleanStr(accRow.advertiser_id, 64);
+    if (!advId) continue;
+    let tok: string;
+    try {
+      tok = (await resolveWorkingTencentAccessToken(accId)).accessToken;
+    } catch {
+      continue;
+    }
+    scanned += 1;
+
+    // 先查该户动态创意列表，映射 dynamic_creative_id -> video_id + creative_name
+    const dcMeta = new Map<string, { name: string; video_id: string; creative_id: string; game_key: string }>();
+    try {
+      const dcs = await tadsRequest<{
+        list?: Array<{
+          dynamic_creative_id?: number | string;
+          dynamic_creative_name?: string;
+          creative_components?: { video?: Array<{ value?: { video_id?: string | number } }> };
+        }>;
+      }>({
+        method: 'GET',
+        endpoint: 'v3.0/dynamic_creatives/get',
+        accessToken: tok,
+        query: {
+          account_id: advId,
+          page_size: '50',
+          fields: JSON.stringify(['dynamic_creative_id', 'dynamic_creative_name', 'creative_components']),
+        },
+      });
+      for (const dc of dcs.data?.list || []) {
+        const dcId = String(dc.dynamic_creative_id || '');
+        const vid = String(dc.creative_components?.video?.[0]?.value?.video_id || '');
+        const mapped = vid ? videoToCreative.get(`${advId}|${vid}`) : undefined;
+        dcMeta.set(dcId, {
+          name: cleanStr(dc.dynamic_creative_name, 191),
+          video_id: vid,
+          creative_id: mapped?.creative_id || '',
+          game_key: mapped?.game_key || advToGame.get(advId) || '',
+        });
+      }
+    } catch {
+      // ignore creative meta failure
+    }
+
+    // 拉取动态创意维度分日真实报表
+    try {
+      const rep = await tadsRequest<{
+        list?: Array<{
+          date?: string;
+          dynamic_creative_id?: number | string;
+          view_count?: number;
+          valid_click_count?: number;
+          cost?: number;
+          conversions_count?: number;
+          mini_game_register_users?: number;
+          mini_game_ad_monetization_amount?: number;
+        }>;
+      }>({
+        method: 'GET',
+        endpoint: 'v3.0/daily_reports/get',
+        accessToken: tok,
+        query: {
+          account_id: advId,
+          level: 'REPORT_LEVEL_DYNAMIC_CREATIVE',
+          date_range: JSON.stringify({ start_date: startDate, end_date: endDate }),
+          group_by: JSON.stringify(['date', 'dynamic_creative_id']),
+          fields: JSON.stringify([
+            'date',
+            'dynamic_creative_id',
+            'view_count',
+            'valid_click_count',
+            'cost',
+            'conversions_count',
+            'mini_game_register_users',
+            'mini_game_ad_monetization_amount',
+          ]),
+          page_size: '200',
+        },
+      });
+      if (rep.code !== 0) continue;
+      for (const row of rep.data?.list || []) {
+        const d = cleanStr(row.date, 16);
+        const dcId = String(row.dynamic_creative_id || '');
+        if (!d || !dcId) continue;
+        const meta = dcMeta.get(dcId);
+        const gameKey = meta?.game_key || advToGame.get(advId) || '';
+        const imp = Math.max(0, Math.round(cleanNum(row.view_count)));
+        const clk = Math.max(0, Math.round(cleanNum(row.valid_click_count)));
+        const spend = round2(cleanNum(row.cost) / 100);
+        const conv = Math.max(
+          0,
+          Math.round(cleanNum(row.mini_game_register_users) || cleanNum(row.conversions_count)),
+        );
+        const rev = round2(cleanNum(row.mini_game_ad_monetization_amount) / 100);
+        await pool.query(
+          `INSERT INTO ua_creative_daily_metrics (
+             metric_date, platform, advertiser_id, game_key, creative_id,
+             remote_dynamic_creative_id, remote_video_id, creative_name,
+             impressions, clicks, spend_cny, conversions, revenue_cny, updated_at
+           ) VALUES (?, 'tencent_ads', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON DUPLICATE KEY UPDATE
+             game_key = COALESCE(NULLIF(VALUES(game_key), ''), game_key),
+             creative_id = COALESCE(NULLIF(VALUES(creative_id), ''), creative_id),
+             remote_video_id = COALESCE(NULLIF(VALUES(remote_video_id), ''), remote_video_id),
+             creative_name = COALESCE(NULLIF(VALUES(creative_name), ''), creative_name),
+             impressions = VALUES(impressions),
+             clicks = VALUES(clicks),
+             spend_cny = VALUES(spend_cny),
+             conversions = VALUES(conversions),
+             revenue_cny = VALUES(revenue_cny),
+             updated_at = VALUES(updated_at)`,
+          [
+            d,
+            advId,
+            gameKey,
+            meta?.creative_id || '',
+            dcId,
+            meta?.video_id || '',
+            meta?.name || `创意 #${dcId}`,
+            imp,
+            clk,
+            spend,
+            conv,
+            rev,
+            now,
+          ],
+        );
+        upserted += 1;
+      }
+    } catch {
+      // ignore per-account report error
+    }
+  }
+  return { accounts_scanned: scanned, rows_upserted: upserted };
+}
+
+/**
+ * 汇总近 N 天单素材赛马榜单 + 确定性 AI 判定（winner / loser / fatigue / learning）。
+ */
+export async function getCreativeRaceItems(options?: {
+  days?: number;
+  gameKey?: string;
+}): Promise<UaCreativeRaceItem[]> {
+  if (!isMysqlMode()) return [];
+  await ensureUaAdCenterTables();
+  const pool = await getMysqlPool();
+  const windowDays = Math.max(1, Math.min(90, Number(options?.days) || 14));
+  const fromDate = addDays(toShanghaiDateKey(Date.now()), -(windowDays - 1));
+  const filterGame = options?.gameKey ? resolveCanonicalGameKey(options.gameKey) : '';
+
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    filterGame
+      ? `SELECT * FROM ua_creative_daily_metrics WHERE metric_date >= ? AND game_key = ? ORDER BY metric_date ASC`
+      : `SELECT * FROM ua_creative_daily_metrics WHERE metric_date >= ? ORDER BY metric_date ASC`,
+    filterGame ? [fromDate, filterGame] : [fromDate],
+  );
+  if (!rows.length) return [];
+
+  const promoCreatives = await listPromoCreatives({ limit: 150 }).catch(() => []);
+  const promoMap = new Map(promoCreatives.map((c) => [c.creative_id, c]));
+
+  interface Acc {
+    game_key: string;
+    platform: 'tencent_ads' | 'ocean_engine';
+    advertiser_id: string;
+    creative_id: string;
+    remote_dynamic_creative_id: string;
+    remote_video_id: string;
+    creative_name: string;
+    impressions: number;
+    clicks: number;
+    spend_cny: number;
+    conversions: number;
+    revenue_cny: number;
+    last_metric_date: string;
+    dailyCtrs: Array<{ date: string; ctr: number }>;
+  }
+
+  const byKey = new Map<string, Acc>();
+  for (const r of rows) {
+    const advId = cleanStr(r.advertiser_id, 64);
+    const dcId = cleanStr(r.remote_dynamic_creative_id, 64);
+    const cid = cleanStr(r.creative_id, 128);
+    const key = cid ? `${advId}|cid:${cid}` : `${advId}|dc:${dcId}`;
+    let slot = byKey.get(key);
+    if (!slot) {
+      slot = {
+        game_key: resolveCanonicalGameKey(cleanStr(r.game_key, 64)),
+        platform: cleanStr(r.platform, 32) === 'ocean_engine' ? 'ocean_engine' : 'tencent_ads',
+        advertiser_id: advId,
+        creative_id: cid,
+        remote_dynamic_creative_id: dcId,
+        remote_video_id: cleanStr(r.remote_video_id, 64),
+        creative_name: cleanStr(r.creative_name, 191),
+        impressions: 0,
+        clicks: 0,
+        spend_cny: 0,
+        conversions: 0,
+        revenue_cny: 0,
+        last_metric_date: cleanStr(r.metric_date, 16),
+        dailyCtrs: [],
+      };
+      byKey.set(key, slot);
+    }
+    const imp = Math.max(0, Math.round(cleanNum(r.impressions)));
+    const clk = Math.max(0, Math.round(cleanNum(r.clicks)));
+    slot.impressions += imp;
+    slot.clicks += clk;
+    slot.spend_cny = round2(slot.spend_cny + cleanNum(r.spend_cny));
+    slot.conversions += Math.max(0, Math.round(cleanNum(r.conversions)));
+    slot.revenue_cny = round2(slot.revenue_cny + cleanNum(r.revenue_cny));
+    const md = cleanStr(r.metric_date, 16);
+    if (md > slot.last_metric_date) slot.last_metric_date = md;
+    if (imp >= 100) slot.dailyCtrs.push({ date: md, ctr: clk / imp });
+  }
+
+  const items: UaCreativeRaceItem[] = [];
+  for (const s of byKey.values()) {
+    const promo = s.creative_id ? promoMap.get(s.creative_id) : undefined;
+    const desc = getGameDescriptor(s.game_key);
+    const ctr = s.impressions > 0 ? round4(s.clicks / s.impressions) : null;
+    const cpa = s.conversions > 0 ? round2(s.spend_cny / s.conversions) : null;
+    const roas = s.spend_cny > 0 ? round4(s.revenue_cny / s.spend_cny) : null;
+    const peakCtr = s.dailyCtrs.length ? Math.max(...s.dailyCtrs.map((d) => d.ctr)) : null;
+    const recentSlice = s.dailyCtrs.slice(-2);
+    const recentCtr = recentSlice.length
+      ? recentSlice.reduce((sum, x) => sum + x.ctr, 0) / recentSlice.length
+      : null;
+
+    const evalRes = evaluateCreativeRaceVerdict({
+      impressions: s.impressions,
+      clicks: s.clicks,
+      spend_cny: s.spend_cny,
+      conversions: s.conversions,
+      revenue_cny: s.revenue_cny,
+      peak_ctr: peakCtr,
+      recent_ctr: recentCtr,
+    });
+
+    items.push({
+      game_key: s.game_key,
+      display_name: desc?.displayName || s.game_key || '未归属',
+      platform: s.platform,
+      advertiser_id: s.advertiser_id,
+      creative_id: s.creative_id || `dc_${s.remote_dynamic_creative_id}`,
+      remote_dynamic_creative_id: s.remote_dynamic_creative_id,
+      remote_video_id: s.remote_video_id,
+      title: promo?.title || s.creative_name || s.creative_id,
+      preview_url: promo?.preview_url || '',
+      impressions: s.impressions,
+      clicks: s.clicks,
+      ctr,
+      spend_cny: s.spend_cny,
+      conversions: s.conversions,
+      cpa_cny: cpa,
+      revenue_cny: s.revenue_cny,
+      roas,
+      ai_verdict: evalRes.verdict,
+      ai_suggestion: evalRes.suggestion,
+      last_metric_date: s.last_metric_date,
+    });
+  }
+
+  return items.sort((a, b) => b.spend_cny - a.spend_cny || b.impressions - a.impressions).slice(0, 40);
+}

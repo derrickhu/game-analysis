@@ -6,6 +6,7 @@ import type {
   UaCampaignRecord,
   UaCenterOverviewResponse,
   UaDecisionRecord,
+  UaOperatorSessionRecord,
   UaPlatform,
   UaPromotableCreativeItem,
 } from '../../../shared/ua-ad-center';
@@ -22,7 +23,18 @@ export type PendingUaConfirmAction =
   | {
       kind: 'decision_approve';
       decision: UaDecisionRecord;
+    }
+  | {
+      kind: 'push_remote_tencent';
+      campaign: UaCampaignRecord;
+      launchActive: boolean;
     };
+
+export interface TencentOperatorAuthLinkResult {
+  operator: UaOperatorSessionRecord;
+  authorize_url: string;
+  share_message: string;
+}
 
 export function useUaAdCenter(params: {
   windowDays: number;
@@ -50,6 +62,12 @@ export function useUaAdCenter(params: {
 
   const [scaleModalCamp, setScaleModalCamp] = useState<UaCampaignRecord | null>(null);
   const [scaleNextBudget, setScaleNextBudget] = useState<number>(250);
+
+  // 腾讯广告投手 15 天实名扫码托管弹窗
+  const [operatorModalOpen, setOperatorModalOpen] = useState(false);
+  const [operatorForm] = Form.useForm();
+  const [operatorAuthResult, setOperatorAuthResult] = useState<TencentOperatorAuthLinkResult | null>(null);
+  const [operatorManualText, setOperatorManualText] = useState('');
 
   // 金融级统一二级人工审批确认弹窗状态
   const [pendingConfirmAction, setPendingConfirmAction] = useState<PendingUaConfirmAction | null>(null);
@@ -283,6 +301,120 @@ export function useUaAdCenter(params: {
     }
   };
 
+  const handlePushCampaignToTencent = async (
+    camp: UaCampaignRecord,
+    launchActive: boolean,
+    confirmOpts: { confirmed: boolean; approvalPin?: string },
+  ) => {
+    setSubmitting(true);
+    try {
+      const res = await fetchJson<{
+        ok: boolean;
+        adgroup_id: string;
+        dynamic_creative_id: string | null;
+        configured_status: string;
+        operator_name: string;
+        note: string;
+      }>(`/api/ua/campaigns/${camp.id}/push-remote`, {
+        method: 'POST',
+        body: JSON.stringify({
+          confirmed: confirmOpts.confirmed,
+          approval_pin: confirmOpts.approvalPin || undefined,
+          launch_active: launchActive,
+        }),
+      });
+      message.success(res.note || `已成功推送腾讯广告组 ${res.adgroup_id}`);
+      closeConfirmAction();
+      await loadOverview();
+      onRefreshParent?.();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleOpenOperatorModal = (preset?: UaOperatorSessionRecord) => {
+    setOperatorAuthResult(null);
+    setOperatorManualText('');
+    const tencentAdvIds = (overview?.accounts || [])
+      .filter((a) => a.platform === 'tencent_ads' && a.advertiser_id)
+      .map((a) => a.advertiser_id);
+    operatorForm.setFieldsValue({
+      operator_name: preset?.operator_name || '',
+      operator_wechat: preset?.operator_wechat || '',
+      operator_phone: preset?.operator_phone || '',
+      operator_role: preset?.operator_role || 'media_buyer',
+      bound_advertiser_ids: preset?.bound_advertiser_ids?.length ? preset.bound_advertiser_ids : tencentAdvIds,
+      notes: preset?.notes || '',
+    });
+    setOperatorModalOpen(true);
+  };
+
+  const handleGenerateOperatorAuthUrl = async () => {
+    try {
+      const vals = await operatorForm.validateFields();
+      setSubmitting(true);
+      const res = await fetchJson<TencentOperatorAuthLinkResult & { ok: boolean }>(
+        '/api/ua/tencent/operators/auth-url',
+        {
+          method: 'POST',
+          body: JSON.stringify(vals),
+        },
+      );
+      setOperatorAuthResult(res);
+      message.success(`已登记投手「${res.operator.operator_name}」并生成腾讯官方 15 天实名扫码链接`);
+      await loadOverview();
+    } catch (err) {
+      if (err && typeof err === 'object' && 'errorFields' in err) return;
+      message.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleManualBindOperator = async () => {
+    const raw = operatorManualText.trim();
+    if (!raw) {
+      message.warning('请粘贴回调 URL 或 user_token');
+      return;
+    }
+    try {
+      const vals = operatorForm.getFieldsValue();
+      setSubmitting(true);
+      const isUrl = /^https?:\/\//i.test(raw);
+      const res = await fetchJson<{ ok: boolean; operator: UaOperatorSessionRecord }>(
+        '/api/ua/tencent/operators/manual-bind',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            ...vals,
+            operator_name: vals.operator_name || '腾讯主投手',
+            ...(isUrl ? { callback_url: raw } : { user_token: raw }),
+          }),
+        },
+      );
+      message.success(`投手「${res.operator.operator_name}」实名令牌已加密入库（有效期 15 天）`);
+      setOperatorManualText('');
+      setOperatorModalOpen(false);
+      await loadOverview();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleDeleteOperator = async (id: number) => {
+    try {
+      await fetchJson(`/api/ua/tencent/operators/${id}`, { method: 'DELETE' });
+      message.success('已移除该投手实名托管会话');
+      await loadOverview();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleExecuteConfirmedAction = async () => {
     if (!pendingConfirmAction || !confirmChecked) return;
     if (pendingConfirmAction.kind === 'campaign_transition') {
@@ -297,6 +429,12 @@ export function useUaAdCenter(params: {
         confirmed: true,
         approvalPin,
       });
+    } else if (pendingConfirmAction.kind === 'push_remote_tencent') {
+      await handlePushCampaignToTencent(
+        pendingConfirmAction.campaign,
+        pendingConfirmAction.launchActive,
+        { confirmed: true, approvalPin },
+      );
     }
   };
 
@@ -414,7 +552,18 @@ export function useUaAdCenter(params: {
     setScaleModalCamp,
     scaleNextBudget,
     setScaleNextBudget,
+    operatorModalOpen,
+    setOperatorModalOpen,
+    operatorForm,
+    operatorAuthResult,
+    operatorManualText,
+    setOperatorManualText,
+    handleOpenOperatorModal,
+    handleGenerateOperatorAuthUrl,
+    handleManualBindOperator,
+    handleDeleteOperator,
     pendingConfirmAction,
+    setPendingConfirmAction,
     confirmChecked,
     setConfirmChecked,
     approvalPin,

@@ -950,6 +950,8 @@ export async function syncApprovedCampaignToRemote(params: {
   remoteCampaignId: string;
   dailyBudgetCny: number;
   credentials: UaCredentialsPayload | null;
+  /** 腾讯广告 15 天实名认证令牌（存在时自动附带，防止 11101 拦截） */
+  userToken?: string | null;
 }): Promise<RemoteCampaignSyncResult> {
   if (!hasLiveApiCredentials(params.platform, params.credentials) || !params.remoteCampaignId) {
     return {
@@ -984,7 +986,8 @@ export async function syncApprovedCampaignToRemote(params: {
     if (params.platform === 'tencent_ads') {
       const ts = Math.floor(Date.now() / 1000);
       const nonce = crypto.randomBytes(8).toString('hex');
-      const url = `https://api.e.qq.com/v3.0/adgroups/update?access_token=${encodeURIComponent(accessToken)}&timestamp=${ts}&nonce=${nonce}`;
+      const userTokenQs = params.userToken ? `&user_token=${encodeURIComponent(params.userToken)}` : '';
+      const url = `https://api.e.qq.com/v3.0/adgroups/update?access_token=${encodeURIComponent(accessToken)}&timestamp=${ts}&nonce=${nonce}${userTokenQs}`;
       const body: Record<string, unknown> = {
         account_id: Number(advId) || advId,
         adgroup_id: Number(params.remoteCampaignId) || params.remoteCampaignId,

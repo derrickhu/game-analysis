@@ -3,6 +3,7 @@ import {
   Button,
   Checkbox,
   Col,
+  Collapse,
   Descriptions,
   Divider,
   Form,
@@ -15,8 +16,15 @@ import {
   Switch,
   Tag,
   Typography,
+  message,
 } from 'antd';
-import { RobotOutlined, SafetyCertificateOutlined } from '@ant-design/icons';
+import {
+  CopyOutlined,
+  LinkOutlined,
+  QrcodeOutlined,
+  RobotOutlined,
+  SafetyCertificateOutlined,
+} from '@ant-design/icons';
 import type { FormInstance } from 'antd/es/form';
 import { ALL_GAMES } from '../../../shared/games';
 import {
@@ -29,7 +37,7 @@ import {
   type UaCampaignRecord,
   type UaPromotableCreativeItem,
 } from '../../../shared/ua-ad-center';
-import type { PendingUaConfirmAction } from './useUaAdCenter';
+import type { PendingUaConfirmAction, TencentOperatorAuthLinkResult } from './useUaAdCenter';
 
 const { Text } = Typography;
 const { TextArea } = Input;
@@ -58,11 +66,21 @@ interface Props {
   onChangeScaleBudget: (v: number) => void;
   onCloseScaleModal: () => void;
   onConfirmScale: () => void;
+  // Tencent 15-day Operator Real-Name Modal
+  operatorModalOpen: boolean;
+  operatorForm: FormInstance;
+  operatorAuthResult: TencentOperatorAuthLinkResult | null;
+  operatorManualText: string;
+  onChangeOperatorManualText: (v: string) => void;
+  onCloseOperatorModal: () => void;
+  onGenerateOperatorAuthUrl: () => void;
+  onManualBindOperator: () => void;
   // Unified Financial Approval Confirm Modal
   campaigns: UaCampaignRecord[];
   remoteWriteEnabled: boolean;
   approvalPinRequired: boolean;
   pendingConfirmAction: PendingUaConfirmAction | null;
+  onChangePendingConfirmAction: (next: PendingUaConfirmAction | null) => void;
   confirmChecked: boolean;
   approvalPin: string;
   onChangeConfirmChecked: (v: boolean) => void;
@@ -93,9 +111,18 @@ export function UaModals({
   onChangeScaleBudget,
   onCloseScaleModal,
   onConfirmScale,
+  operatorModalOpen,
+  operatorForm,
+  operatorAuthResult,
+  operatorManualText,
+  onChangeOperatorManualText,
+  onCloseOperatorModal,
+  onGenerateOperatorAuthUrl,
+  onManualBindOperator,
   remoteWriteEnabled,
   approvalPinRequired,
   pendingConfirmAction,
+  onChangePendingConfirmAction,
   confirmChecked,
   approvalPin,
   onChangeConfirmChecked,
@@ -105,6 +132,51 @@ export function UaModals({
 }: Props) {
   const renderConfirmSummary = () => {
     if (!pendingConfirmAction) return null;
+    if (pendingConfirmAction.kind === 'push_remote_tencent') {
+      const { campaign, launchActive } = pendingConfirmAction;
+      const acc = accounts.find((a) => a.id === campaign.account_id);
+      const gameName = ALL_GAMES.find((g) => g.gameKey === campaign.game_key)?.displayName || campaign.game_key;
+      return (
+        <Space direction="vertical" size={10} style={{ width: '100%' }}>
+          <Descriptions size="small" bordered column={1}>
+            <Descriptions.Item label="远端动作">
+              <Tag color={launchActive ? 'error' : 'blue'}>
+                {launchActive ? '🚀 推送腾讯建组并立即开跑（会消耗预算）' : '🛡️ 推送腾讯建组（暂停草稿态，¥0 消耗）'}
+              </Tag>
+            </Descriptions.Item>
+            <Descriptions.Item label="计划 / 游戏">
+              {campaign.campaign_name}（{gameName}）
+            </Descriptions.Item>
+            <Descriptions.Item label="目标腾讯广告户">
+              {acc ? `${acc.account_name}（${acc.advertiser_id} · 现金 ¥${acc.cash_balance_cny.toFixed(2)}）` : '未关联'}
+            </Descriptions.Item>
+            <Descriptions.Item label="日预算">
+              <b>¥{campaign.daily_budget_cny} / 天</b>（受账户日总硬顶与 oCPX 现金安全闸门约束）
+            </Descriptions.Item>
+            <Descriptions.Item label="自动上传 / 复用视频素材">
+              {campaign.creative_ids.length} 条（{campaign.creative_ids.join(', ') || '无'}）
+            </Descriptions.Item>
+          </Descriptions>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 10px', background: 'rgba(148,163,184,0.08)', borderRadius: 8 }}>
+            <Text style={{ fontSize: 12 }}>
+              创建完成后是否立即开启投放？（关闭则建为 <b>PAUSED 暂停态</b>，安全零扣费）
+            </Text>
+            <Switch
+              checked={launchActive}
+              checkedChildren="立即开跑"
+              unCheckedChildren="先建暂停态"
+              onChange={(checked) =>
+                onChangePendingConfirmAction({
+                  kind: 'push_remote_tencent',
+                  campaign,
+                  launchActive: checked,
+                })
+              }
+            />
+          </div>
+        </Space>
+      );
+    }
     if (pendingConfirmAction.kind === 'campaign_transition') {
       const { campaign, action, nextBudget } = pendingConfirmAction;
       const acc = accounts.find((a) => a.id === campaign.account_id);
@@ -182,9 +254,11 @@ export function UaModals({
   const confirmNeedsPin =
     approvalPinRequired &&
     pendingConfirmAction !== null &&
-    (pendingConfirmAction.kind === 'campaign_transition'
-      ? pendingConfirmAction.action !== 'pause'
-      : ['kill', 'scale_budget'].includes(pendingConfirmAction.decision.decision_type));
+    (pendingConfirmAction.kind === 'push_remote_tencent'
+      ? true
+      : pendingConfirmAction.kind === 'campaign_transition'
+        ? pendingConfirmAction.action !== 'pause'
+        : ['kill', 'scale_budget'].includes(pendingConfirmAction.decision.decision_type));
 
   const confirmDisabled = !confirmChecked || (confirmNeedsPin && !approvalPin.trim());
   return (
@@ -423,12 +497,24 @@ export function UaModals({
       >
         <Space direction="vertical" size={12} style={{ width: '100%' }}>
           <Alert
-            type={remoteWriteEnabled ? 'error' : 'info'}
+            type={
+              pendingConfirmAction?.kind === 'push_remote_tencent'
+                ? pendingConfirmAction.launchActive
+                  ? 'error'
+                  : 'info'
+                : remoteWriteEnabled
+                  ? 'error'
+                  : 'info'
+            }
             showIcon
             message={
-              remoteWriteEnabled
-                ? '🚨 当前已开启【实盘远端写模式】：确认后将真实调用腾讯广告 / 巨量引擎 API 变更线上状态或预算，如远端下发失败将 Fail-Closed 阻断本地变更。'
-                : '🛡️ 当前处于【安全观察台账模式】：服务端远端写总闸（UA_ENABLE_REMOTE_API_WRITE）未开启，本次确认仅记录审批并更新 GameOS 台账，不会触发广告平台扣费。'
+              pendingConfirmAction?.kind === 'push_remote_tencent'
+                ? pendingConfirmAction.launchActive
+                  ? '🚨 将真实调用腾讯广告 API 创建广告组+动态创意并【立即开启投放】，开启后将按日预算产生实际消耗！'
+                  : '🛡️ 将真实调用腾讯广告 API 上传视频并创建【暂停态（PAUSED）】广告组与动态创意，当前不会产生任何扣费，随时可在 GameOS 核对后一键启动。'
+                : remoteWriteEnabled
+                  ? '🚨 当前已开启【实盘远端写模式】：确认后将真实调用腾讯广告 / 巨量引擎 API 变更线上状态或预算，如远端下发失败将 Fail-Closed 阻断本地变更。'
+                  : '🛡️ 当前处于【安全观察台账模式】：服务端远端写总闸（UA_ENABLE_REMOTE_API_WRITE）未开启，本次确认仅记录审批并更新 GameOS 台账，不会触发广告平台扣费。'
             }
           />
           {renderConfirmSummary()}
@@ -449,6 +535,155 @@ export function UaModals({
             </div>
           )}
         </Space>
+      </Modal>
+      <Modal
+        title={
+          <Space>
+            <QrcodeOutlined style={{ color: '#38bdf8' }} />
+            <span>腾讯广告投手信息登记 & 15 天实名扫码托管</span>
+          </Space>
+        }
+        open={operatorModalOpen}
+        width={640}
+        onCancel={onCloseOperatorModal}
+        footer={[
+          <Button key="close" onClick={onCloseOperatorModal}>
+            关闭
+          </Button>,
+          <Button
+            key="gen"
+            type="primary"
+            icon={<QrcodeOutlined />}
+            loading={submitting}
+            onClick={onGenerateOperatorAuthUrl}
+          >
+            保存投手信息并生成官方扫码链接
+          </Button>,
+        ]}
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="一次微信扫码有效期 15 天 · 令牌全程 AES-256-GCM 加密托管"
+          description="请使用已在腾讯广告后台完成实名并绑定对应投放户（如 80675251）的投手微信号点开下方官方链接完成扫码，回跳后 GameOS 自动加密入库，后续建组、挂创意、调预算全在 GameOS 闭环完成。"
+        />
+        <Form form={operatorForm} layout="vertical" size="small">
+          <Row gutter={12}>
+            <Col span={12}>
+              <Form.Item
+                name="operator_name"
+                label="投手姓名 / 花名"
+                rules={[{ required: true, message: '请输入投手姓名或花名' }]}
+              >
+                <Input placeholder="例如：小李 / 投放主手" />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="operator_role" label="岗位角色">
+                <Select
+                  options={[
+                    { value: 'media_buyer', label: '投放投手' },
+                    { value: 'owner', label: '发行负责人' },
+                    { value: 'ops', label: '买量运营' },
+                  ]}
+                />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Row gutter={12}>
+            <Col span={12}>
+              <Form.Item name="operator_wechat" label="投手微信号 / 微信名（便于续期联系）">
+                <Input placeholder="微信号或备注名" />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="operator_phone" label="手机号（可选）">
+                <Input placeholder="便于 15 天到期提醒" />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Form.Item name="bound_advertiser_ids" label="该投手管辖的腾讯广告户（不选则默认通配全量腾讯户）">
+            <Select
+              mode="multiple"
+              allowClear
+              placeholder="选择该投手有操作权限的腾讯广告户"
+              options={accounts
+                .filter((a) => a.platform === 'tencent_ads' && a.advertiser_id)
+                .map((a) => ({
+                  value: a.advertiser_id,
+                  label: `${a.account_name} (${a.advertiser_id})`,
+                }))}
+            />
+          </Form.Item>
+          <Form.Item name="notes" label="备注（可选）">
+            <Input placeholder="例如：负责灵宠消消塔 + 花花妙屋腾讯投放" />
+          </Form.Item>
+        </Form>
+
+        {operatorAuthResult && (
+          <Alert
+            type="success"
+            showIcon
+            style={{ marginTop: 12 }}
+            message={`✅ 扫码链接已生成（投手：${operatorAuthResult.operator.operator_name} · 2 小时内有效）`}
+            description={
+              <Space direction="vertical" size={8} style={{ width: '100%', marginTop: 6 }}>
+                <Input.TextArea
+                  readOnly
+                  rows={3}
+                  value={operatorAuthResult.share_message}
+                  style={{ fontSize: 12 }}
+                />
+                <Space wrap>
+                  <Button
+                    size="small"
+                    type="primary"
+                    icon={<CopyOutlined />}
+                    onClick={() => {
+                      void navigator.clipboard.writeText(operatorAuthResult.share_message);
+                      message.success('已复制发给投手的授权消息，直接粘贴到微信发给投手扫码即可！');
+                    }}
+                  >
+                    一键复制发给投手微信
+                  </Button>
+                  <Button
+                    size="small"
+                    icon={<LinkOutlined />}
+                    onClick={() => window.open(operatorAuthResult.authorize_url, '_blank', 'noopener')}
+                  >
+                    本机直接打开扫码页
+                  </Button>
+                </Space>
+              </Space>
+            }
+          />
+        )}
+
+        <Collapse
+          size="small"
+          ghost
+          style={{ marginTop: 10 }}
+          items={[
+            {
+              key: 'manual',
+              label: '备用通道：已有回调链接或 user_token？点此直接粘贴绑定',
+              children: (
+                <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                  <Input.TextArea
+                    rows={2}
+                    placeholder="粘贴包含 user_token=... 的完整回调 URL，或直接粘贴 128 位 user_token"
+                    value={operatorManualText}
+                    onChange={(e) => onChangeOperatorManualText(e.target.value)}
+                  />
+                  <Button size="small" loading={submitting} onClick={onManualBindOperator}>
+                    加密绑定至 GameOS
+                  </Button>
+                </Space>
+              ),
+            },
+          ]}
+        />
       </Modal>
     </>
   );

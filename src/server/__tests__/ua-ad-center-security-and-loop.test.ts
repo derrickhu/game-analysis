@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  evaluateCreativeRaceVerdict,
   mapAttributionEventToUaPostback,
   shouldRetryFailedPostback,
   validateAccountTotalBudgetCap,
 } from '../../shared/ua-ad-center';
 import {
+  buildTencentUserAuthorizeUrl,
   buildUaOauthAuthorizeUrl,
   decryptCredentialsPayload,
   encryptCredentialsPayload,
   isEncryptedCredentialsBlob,
   maskCredentialsForClient,
+  normalizeTencentUserToken,
   pickRecommendedUaPlatform,
 } from '../ua-ad-center';
 
@@ -167,4 +170,69 @@ test('pickRecommendedUaPlatform 优先推荐当前已打通且有可用余额的
   assert.equal(r3.platform, 'ocean_engine');
   const r4 = pickRecommendedUaPlatform('biehuang', [], douyinLive);
   assert.equal(r4.platform, 'tencent_ads');
+});
+
+test('腾讯 15 天实名 user_token 授权链接构造与双层 URL 解码（防 %3D 残留）', () => {
+  const built = buildTencentUserAuthorizeUrl({
+    redirectUri: 'https://www.luckygua.cn/game-analysis/api/ua/oauth/tencent_ads/user-token-callback',
+    state: 'signed_state_abc.123',
+  });
+  assert.equal(built.ok, true);
+  if (built.ok) {
+    assert.ok(built.authorize_url.startsWith('https://ad.qq.com/account-center/single/user-authorize?'));
+    assert.ok(built.authorize_url.includes('redirect_uri=https%3A%2F%2Fwww.luckygua.cn'));
+    assert.ok(built.authorize_url.includes('state=signed_state_abc.123'));
+  }
+  assert.equal(buildTencentUserAuthorizeUrl({ redirectUri: 'invalid', state: 'x' }).ok, false);
+
+  // 腾讯文档明确要求：末尾含 %3D / %2B / %2F 必须 URL 解码干净
+  assert.equal(normalizeTencentUserToken('Abc%2BDef%2FGhi%3D%3D'), 'Abc+Def/Ghi==');
+  assert.equal(normalizeTencentUserToken('Abc%252BDef%253D'), 'Abc+Def=');
+  assert.equal(normalizeTencentUserToken('plain_token_123456'), 'plain_token_123456');
+});
+
+test('evaluateCreativeRaceVerdict 单素材赛马引擎严格区分 learning / winner / loser / fatigue', () => {
+  // 曝光不足绝不盲杀
+  const learning = evaluateCreativeRaceVerdict({
+    impressions: 240,
+    clicks: 1,
+    spend_cny: 12,
+    conversions: 0,
+    revenue_cny: 0,
+  });
+  assert.equal(learning.verdict, 'learning');
+
+  // 高 CTR + 达标 CPA → 赢家基因
+  const winner = evaluateCreativeRaceVerdict({
+    impressions: 2500,
+    clicks: 85,
+    spend_cny: 60,
+    conversions: 45,
+    revenue_cny: 28,
+    target_cpi_cny: 1.5,
+    target_d1_roas: 0.35,
+  });
+  assert.equal(winner.verdict, 'winner');
+
+  // 花满 ¥60 仍 0 转化 → 止损淘汰
+  const loser = evaluateCreativeRaceVerdict({
+    impressions: 1800,
+    clicks: 10,
+    spend_cny: 68,
+    conversions: 0,
+    revenue_cny: 0,
+  });
+  assert.equal(loser.verdict, 'loser');
+
+  // CTR 较峰值衰减 >= 35% → 素材衰退建议裂变
+  const fatigue = evaluateCreativeRaceVerdict({
+    impressions: 4200,
+    clicks: 60,
+    spend_cny: 95,
+    conversions: 50,
+    revenue_cny: 32,
+    peak_ctr: 0.036,
+    recent_ctr: 0.015,
+  });
+  assert.equal(fatigue.verdict, 'fatigue');
 });

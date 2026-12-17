@@ -23,6 +23,7 @@ import { createUaCampaignDraft, generateAiCampaignDraft, transitionUaCampaign } 
 import { isApprovalPinRequired } from './crypto';
 import { aggregateCampaignMetrics, computeCampaignHourlyBurnMap } from './metrics-sync';
 import { loadPostbackHealthAndRecent } from './postbacks';
+import { getCreativeRaceItems, listTencentOperatorSessions } from './tencent-launch';
 import {
   addDays,
   cleanNum,
@@ -278,10 +279,12 @@ export async function getUaCenterOverview(options?: {
     slot.d7_revenue_cny = round2(slot.d7_revenue_cny + m.d7_revenue_cny);
   }
 
-  const [promotableCreatives, postbackData, auditLogs] = await Promise.all([
+  const [promotableCreatives, postbackData, auditLogs, operatorSessions, creativeRace] = await Promise.all([
     buildPromotableCreatives(campaigns, accounts),
     loadPostbackHealthAndRecent(),
     listUaAuditLogs(25).catch(() => []),
+    listTencentOperatorSessions().catch(() => []),
+    getCreativeRaceItems({ days: windowDays, gameKey: filterGame || undefined }).catch(() => []),
   ]);
 
   const summary = computeUaDualLedgerSummary({
@@ -308,6 +311,8 @@ export async function getUaCenterOverview(options?: {
     recent_postbacks: postbackData.recent,
     onboarding_specs: UA_CHANNEL_ONBOARDING_SPECS,
     audit_logs: auditLogs,
+    operator_sessions: operatorSessions,
+    creative_race: creativeRace,
   };
 }
 
@@ -415,6 +420,49 @@ export async function runUaAutopilotScan(): Promise<{
       );
       createdIds.push(res.insertId);
     }
+  }
+
+  // 单素材级真实数据赛马决策：仅针对真实曝光/消耗达标的亏损/衰退素材自动生成换片/止损审批卡
+  for (const cr of ov.creative_race || []) {
+    if (cr.ai_verdict !== 'loser' && cr.ai_verdict !== 'fatigue') continue;
+    const decType = cr.ai_verdict === 'fatigue' ? 'creative_fatigue' : 'kill_underperformer';
+    const key = `0:${cr.game_key}:${decType}`;
+    if (existingPendingKeys.has(key)) continue;
+    existingPendingKeys.add(key);
+    const [res] = await pool.query<mysql.ResultSetHeader>(
+      `INSERT INTO ua_optimization_decisions (
+         campaign_id, game_key, platform, decision_type, severity, title, reason,
+         metrics_snapshot_json, proposed_action_json, status, created_at, updated_at
+       ) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+      [
+        cr.game_key,
+        cr.platform,
+        decType,
+        cr.ai_verdict === 'loser' ? 'p1' : 'p2',
+        cr.ai_verdict === 'fatigue'
+          ? `🎬 [素材衰退] 《${cr.display_name}》创意「${cr.title.slice(0, 22)}」点击率衰减，建议 AI 裂变新变体`
+          : `✂️ [单素材止损] 《${cr.display_name}》创意「${cr.title.slice(0, 22)}」低效消耗 ¥${cr.spend_cny.toFixed(1)}`,
+        `${cr.ai_suggestion}（创意 ID: ${cr.creative_id} · 远端创意 #${cr.remote_dynamic_creative_id} · 实耗 ¥${cr.spend_cny.toFixed(2)} · 曝光 ${cr.impressions} · 点击 ${cr.clicks}）`,
+        JSON.stringify({
+          creative_id: cr.creative_id,
+          remote_dynamic_creative_id: cr.remote_dynamic_creative_id,
+          spend_cny: cr.spend_cny,
+          impressions: cr.impressions,
+          clicks: cr.clicks,
+          ctr: cr.ctr,
+          conversions: cr.conversions,
+        }),
+        JSON.stringify({
+          action: cr.ai_verdict === 'fatigue' ? 'remix_winning_hook' : 'pause_creative',
+          creative_id: cr.creative_id,
+          remote_dynamic_creative_id: cr.remote_dynamic_creative_id,
+          advertiser_id: cr.advertiser_id,
+        }),
+        now,
+        now,
+      ],
+    );
+    createdIds.push(res.insertId);
   }
 
   const createdDecisions: UaDecisionRecord[] = [];

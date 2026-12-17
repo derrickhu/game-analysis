@@ -431,9 +431,54 @@ export interface UaPostbackHealthSummary {
   by_event: Record<UaPostbackEventType, number>;
 }
 
+export interface UaOperatorSessionRecord {
+  id: number;
+  platform: UaPlatform;
+  operator_name: string;
+  operator_wechat: string;
+  operator_phone: string;
+  operator_role: string;
+  bound_advertiser_ids: string[];
+  user_status: number;
+  user_token_masked: string;
+  token_configured: boolean;
+  is_valid: boolean;
+  days_remaining: number | null;
+  expire_time_ms: number | null;
+  last_verified_at: number | null;
+  notes: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export type UaCreativeRaceVerdict = 'winner' | 'loser' | 'fatigue' | 'learning';
+
+export interface UaCreativeRaceItem {
+  game_key: string;
+  display_name: string;
+  platform: UaPlatform;
+  advertiser_id: string;
+  creative_id: string;
+  remote_dynamic_creative_id: string;
+  remote_video_id: string;
+  title: string;
+  preview_url: string;
+  impressions: number;
+  clicks: number;
+  ctr: number | null;
+  spend_cny: number;
+  conversions: number;
+  cpa_cny: number | null;
+  revenue_cny: number;
+  roas: number | null;
+  ai_verdict: UaCreativeRaceVerdict;
+  ai_suggestion: string;
+  last_metric_date: string;
+}
+
 export interface UaAuditLogRecord {
   id: number;
-  entity_type: 'account' | 'campaign' | 'decision' | 'postback' | 'metrics';
+  entity_type: 'account' | 'campaign' | 'decision' | 'postback' | 'metrics' | 'operator';
   entity_id: string;
   action: string;
   actor: string;
@@ -468,6 +513,10 @@ export interface UaCenterOverviewResponse {
   recent_postbacks: UaPostbackRecord[];
   onboarding_specs: UaChannelOnboardingSpec[];
   audit_logs?: UaAuditLogRecord[];
+  /** 腾讯广告投手 15 天实名认证托管会话（用于闭环建组/挂创意/调预算） */
+  operator_sessions?: UaOperatorSessionRecord[];
+  /** 单条视频/动态创意级真实数据赛马与 AI 进化建议 */
+  creative_race?: UaCreativeRaceItem[];
 }
 
 export interface AiCampaignDraftInput {
@@ -1238,4 +1287,88 @@ export function parseAdPlatformCsv(csvText: string): ParseAdCsvResult {
   }
 
   return { rows, skipped, errors };
+}
+
+/**
+ * 单条视频 / 动态创意级 AI 赛马判定引擎（纯函数、确定性、零臆造）：
+ * - 曝光 < 500 且消耗 < ¥30 → learning（样本不足继续采集，严禁盲杀）
+ * - 花费 >= ¥50 且 (CTR < 0.8% 或 CPA > 目标 1.8 倍) → loser（建议止损停投并换新片）
+ * - 近 2 天 CTR 较历史峰值衰减 >= 35% 且累计消耗 >= ¥50 → fatigue（5 天素材衰退，建议保留钩子结构裂变新变体）
+ * - 曝光 >= 500 且 CTR >= 2.2% 且 (目标 CPA 达标或尚无异常超标) → winner（赢家基因，建议加预算并提取前 3 秒钩子做下一轮 AI 裂变）
+ */
+export function evaluateCreativeRaceVerdict(input: {
+  impressions: number;
+  clicks: number;
+  spend_cny: number;
+  conversions: number;
+  revenue_cny: number;
+  target_cpi_cny?: number;
+  target_d1_roas?: number;
+  recent_ctr?: number | null;
+  peak_ctr?: number | null;
+}): { verdict: UaCreativeRaceVerdict; suggestion: string } {
+  const imp = Math.max(0, Number(input.impressions || 0));
+  const clicks = Math.max(0, Number(input.clicks || 0));
+  const spend = Math.max(0, Number(input.spend_cny || 0));
+  const conv = Math.max(0, Number(input.conversions || 0));
+  const rev = Math.max(0, Number(input.revenue_cny || 0));
+  const ctr = imp > 0 ? clicks / imp : null;
+  const cpa = conv > 0 ? spend / conv : null;
+  const roas = spend > 0 ? rev / spend : null;
+  const targetCpi = Number(input.target_cpi_cny || 1.8);
+  const targetRoas = Number(input.target_d1_roas || 0.35);
+
+  if (imp < 500 && spend < 30) {
+    return {
+      verdict: 'learning',
+      suggestion: `样本采集中（当前 ${imp} 曝 / ¥${spend.toFixed(1)}），建议跑满 500 曝光或 ¥50 再裁决`,
+    };
+  }
+
+  if (
+    spend >= 50 &&
+    input.peak_ctr &&
+    input.peak_ctr >= 0.018 &&
+    input.recent_ctr !== null &&
+    input.recent_ctr !== undefined &&
+    input.recent_ctr <= input.peak_ctr * 0.65
+  ) {
+    return {
+      verdict: 'fatigue',
+      suggestion: `点击率从峰值 ${(input.peak_ctr * 100).toFixed(2)}% 衰减至 ${(input.recent_ctr * 100).toFixed(2)}%，建议保留前 3 秒钩子裂变 3 条新变体替换`,
+    };
+  }
+
+  if (
+    spend >= 50 &&
+    ((ctr !== null && ctr < 0.008) ||
+      (cpa !== null && cpa > targetCpi * 1.8) ||
+      (conv === 0 && spend >= 60))
+  ) {
+    return {
+      verdict: 'loser',
+      suggestion:
+        conv === 0
+          ? `已消耗 ¥${spend.toFixed(1)} 仍 0 转化，建议立即在 GameOS 停用该创意并把预算集中给赢家素材`
+          : `CTR ${ctr !== null ? (ctr * 100).toFixed(2) + '%' : '—'} / CPA ${cpa !== null ? '¥' + cpa.toFixed(2) : '—'} 低于及格线，建议止损淘汰`,
+    };
+  }
+
+  if (
+    imp >= 500 &&
+    ctr !== null &&
+    ctr >= 0.022 &&
+    (cpa === null || cpa <= targetCpi * 1.15) &&
+    (roas === null || rev === 0 || roas >= targetRoas * 0.9)
+  ) {
+    return {
+      verdict: 'winner',
+      suggestion: `高潜赢家基因（CTR ${(ctr * 100).toFixed(2)}%${cpa !== null ? ` · CPA ¥${cpa.toFixed(2)}` : ''}），建议加预算放量并提取前 3 秒钩子做下一轮 AI 迭代`,
+    };
+  }
+
+  return {
+    verdict: 'learning',
+    suggestion: `平稳投放中（CTR ${ctr !== null ? (ctr * 100).toFixed(2) + '%' : '—'} · 实耗 ¥${spend.toFixed(1)}），继续积累 48h 数据供 AI 赛马对比`,
+  };
 }

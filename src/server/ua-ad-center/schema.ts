@@ -276,6 +276,68 @@ export async function ensureUaAdCenterSchemaOnly(): Promise<void> {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
   `);
 
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS ua_operator_sessions (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      platform VARCHAR(32) NOT NULL DEFAULT 'tencent_ads',
+      operator_name VARCHAR(64) NOT NULL,
+      operator_wechat VARCHAR(64) NOT NULL DEFAULT '',
+      operator_phone VARCHAR(32) NOT NULL DEFAULT '',
+      operator_role VARCHAR(32) NOT NULL DEFAULT 'media_buyer',
+      bound_advertiser_ids_json TEXT NULL,
+      user_status INT NOT NULL DEFAULT 0,
+      user_token_enc TEXT NULL,
+      user_token_masked VARCHAR(64) NOT NULL DEFAULT '',
+      expire_time_ms BIGINT NULL,
+      last_verified_at BIGINT NULL,
+      notes VARCHAR(512) NOT NULL DEFAULT '',
+      created_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL,
+      UNIQUE KEY uk_ua_op_plat_name (platform, operator_name),
+      KEY idx_ua_op_exp (platform, user_status, expire_time_ms)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS ua_remote_media_bindings (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      platform VARCHAR(32) NOT NULL DEFAULT 'tencent_ads',
+      advertiser_id VARCHAR(64) NOT NULL,
+      game_key VARCHAR(64) NOT NULL DEFAULT '',
+      creative_id VARCHAR(128) NOT NULL,
+      remote_video_id VARCHAR(64) NOT NULL DEFAULT '',
+      remote_cover_image_id VARCHAR(64) NOT NULL DEFAULT '',
+      file_md5 VARCHAR(64) NOT NULL DEFAULT '',
+      uploaded_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL,
+      UNIQUE KEY uk_ua_media_bind (platform, advertiser_id, creative_id),
+      KEY idx_ua_media_video (platform, advertiser_id, remote_video_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS ua_creative_daily_metrics (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      metric_date VARCHAR(16) NOT NULL,
+      platform VARCHAR(32) NOT NULL DEFAULT 'tencent_ads',
+      advertiser_id VARCHAR(64) NOT NULL,
+      game_key VARCHAR(64) NOT NULL DEFAULT '',
+      creative_id VARCHAR(128) NOT NULL DEFAULT '',
+      remote_dynamic_creative_id VARCHAR(64) NOT NULL DEFAULT '',
+      remote_video_id VARCHAR(64) NOT NULL DEFAULT '',
+      creative_name VARCHAR(191) NOT NULL DEFAULT '',
+      impressions BIGINT NOT NULL DEFAULT 0,
+      clicks BIGINT NOT NULL DEFAULT 0,
+      spend_cny DECIMAL(12,2) NOT NULL DEFAULT 0,
+      conversions INT NOT NULL DEFAULT 0,
+      revenue_cny DECIMAL(12,2) NOT NULL DEFAULT 0,
+      updated_at BIGINT NOT NULL,
+      UNIQUE KEY uk_ua_cr_daily (metric_date, platform, advertiser_id, remote_dynamic_creative_id),
+      KEY idx_ua_cr_game (game_key, metric_date),
+      KEY idx_ua_cr_cid (creative_id, metric_date)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  `);
+
   // 幂等清理历史测试脏数据：移除 dry_run 合成假回传与 0 播虚假高分素材晋升建议
   await pool
     .query(

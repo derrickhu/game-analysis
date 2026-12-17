@@ -101,7 +101,7 @@ app.addHook('onRequest', async (request, reply) => {
     urlPath.startsWith('/api/client/') ||
     urlPath.startsWith('/api/wechat/open/') ||
     urlPath.startsWith('/api/douyin/open/') ||
-    (isReadMethod && /^\/api\/ua\/oauth\/[^/]+\/callback$/.test(urlPath)) ||
+    (isReadMethod && /^\/api\/ua\/oauth\/[^/]+\/(callback|user-token-callback)$/.test(urlPath)) ||
     isPublicCreatorKit
   ) {
     return;

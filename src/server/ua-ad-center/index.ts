@@ -6,3 +6,4 @@ export * from './campaigns';
 export * from './metrics-sync';
 export * from './postbacks';
 export * from './autopilot';
+export * from './tencent-launch';

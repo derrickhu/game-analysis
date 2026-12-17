@@ -40,6 +40,7 @@ import {
   syncAllConnectedUaAccounts,
   syncOceanEngineLiveMetrics,
   syncTencentAdsRawToUaMetrics,
+  syncTencentCreativeDailyMetrics,
 } from './ua-ad-center';
 
 let started = false;
@@ -479,6 +480,7 @@ export function startScheduler(): void {
       const [tencentSync, oceanSync] = await Promise.all([
         syncTencentAdsRawToUaMetrics(14),
         syncOceanEngineLiveMetrics(14),
+        syncTencentCreativeDailyMetrics(14).catch(() => ({ accounts_scanned: 0, rows_upserted: 0 })),
       ]);
       const attrEnrich = await enrichUaMetricsWithAttribution(14);
       await captureHourlySpendSnapshots().catch(() => undefined);
@@ -501,6 +503,7 @@ export function startScheduler(): void {
       await Promise.all([
         syncTencentAdsRawToUaMetrics(2),
         syncOceanEngineLiveMetrics(2),
+        syncTencentCreativeDailyMetrics(2).catch(() => ({ accounts_scanned: 0, rows_upserted: 0 })),
       ]);
       await captureHourlySpendSnapshots().catch(() => undefined);
       const scan = await runUaAutopilotScan();

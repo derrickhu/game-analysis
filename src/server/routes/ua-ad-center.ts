@@ -12,29 +12,98 @@ import type {
 import { ingestTencentAdsBusinessInputs } from '../jobs/ingest-tencent-ads';
 import { toShanghaiDateKey } from '../time';
 import {
+  buildTencentUserAuthorizeUrl,
   buildUaOauthAuthorizeUrl,
   captureHourlySpendSnapshots,
   cleanUaPlatform,
   completeUaOauthCallback,
   createUaCampaignDraft,
+  deleteTencentOperatorSession,
   deleteUaAccount,
   drainAttributionPostbackQueueToUa,
   enrichUaMetricsWithAttribution,
   generateAiCampaignDraft,
   getUaCenterOverview,
   importUaCsvMetrics,
+  listTencentOperatorSessions,
   listUaAuditLogs,
+  normalizeTencentUserToken,
+  pushCampaignToTencentAds,
   recordAndDispatchPostback,
   retryFailedUaPostbacks,
   reviewUaDecision,
   runUaAutopilotScan,
   syncOceanEngineLiveMetrics,
   syncTencentAdsRawToUaMetrics,
+  syncTencentCreativeDailyMetrics,
   syncUaAccountLive,
   transitionUaCampaign,
+  upsertTencentOperatorSession,
   upsertUaAccount,
   type UaCredentialsPayload,
 } from '../ua-ad-center';
+
+function oauthStateSecret(): string {
+  return (
+    process.env.UA_CREDENTIALS_SECRET ||
+    process.env.GA_BASIC_AUTH_PASSWORD ||
+    process.env.GA_ACCESS_PASSWORD ||
+    'gameos-ua-oauth-state-v1'
+  );
+}
+
+function signOperatorState(payload: {
+  operator_name: string;
+  operator_wechat?: string;
+  operator_phone?: string;
+  operator_role?: string;
+  bound_advertiser_ids?: string[];
+  notes?: string;
+  ts: number;
+}): string {
+  const raw = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', oauthStateSecret()).update(raw).digest('base64url').slice(0, 24);
+  return `${raw}.${sig}`;
+}
+
+function verifyOperatorState(state: string): {
+  operator_name: string;
+  operator_wechat?: string;
+  operator_phone?: string;
+  operator_role?: string;
+  bound_advertiser_ids?: string[];
+  notes?: string;
+  ts: number;
+} | null {
+  const [raw, sig] = String(state || '').split('.');
+  if (!raw || !sig) return null;
+  const expected = crypto.createHmac('sha256', oauthStateSecret()).update(raw).digest('base64url').slice(0, 24);
+  if (sig !== expected) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as {
+      operator_name?: string;
+      operator_wechat?: string;
+      operator_phone?: string;
+      operator_role?: string;
+      bound_advertiser_ids?: string[];
+      notes?: string;
+      ts?: number;
+    };
+    // 2 小时有效期，方便发到微信群/私聊给投手扫码
+    if (!parsed.ts || Math.abs(Date.now() - parsed.ts) > 120 * 60_000 || !parsed.operator_name) return null;
+    return {
+      operator_name: parsed.operator_name,
+      operator_wechat: parsed.operator_wechat,
+      operator_phone: parsed.operator_phone,
+      operator_role: parsed.operator_role,
+      bound_advertiser_ids: parsed.bound_advertiser_ids,
+      notes: parsed.notes,
+      ts: parsed.ts,
+    };
+  } catch {
+    return null;
+  }
+}
 
 function signOauthState(payload: { platform: UaPlatform; accountId?: number | null; ts: number }): string {
   const secret =
@@ -428,9 +497,10 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
         ok: false,
         error: err instanceof Error ? err.message : String(err),
       }));
-      const [tencentSync, oceanSync] = await Promise.all([
+      const [tencentSync, oceanSync, creativeSync] = await Promise.all([
         syncTencentAdsRawToUaMetrics(days),
         syncOceanEngineLiveMetrics(days),
+        syncTencentCreativeDailyMetrics(days).catch(() => ({ accounts_scanned: 0, rows_upserted: 0 })),
       ]);
       const [attrEnrich] = await Promise.all([
         enrichUaMetricsWithAttribution(days),
@@ -441,6 +511,7 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
         tencent_ingest: tencentIngest,
         tencent_sync: tencentSync,
         ocean_sync: oceanSync,
+        creative_sync: creativeSync,
         attribution_enrich: attrEnrich,
       };
     } catch (error) {
@@ -531,5 +602,241 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
     return reply.type('text/html; charset=utf-8').send(
       `<!doctype html><meta charset="utf-8"><title>GameOS 投放授权成功</title><body style="font-family:system-ui;background:#0b1220;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0"><div style="background:#111c30;border:1px solid #1e3a5f;border-radius:14px;padding:28px 36px;max-width:460px;text-align:center"><h2 style="color:#34d399;margin-top:0">✅ 投放账户授权成功</h2><p>${escapeHtml(result.message)}</p><p style="font-size:13px;color:#94a3b8">凭证已采用 AES-256-GCM 加密写入 GameOS，可直接关闭本页并返回「🎯 AI 投放中心」刷新查看。</p></div></body>`,
     );
+  });
+
+  // 15) 腾讯广告 15 天投手实名认证托管（录入投手资料 + 生成官方微信扫码实名链接 + 回调入库 + 删除）
+  app.get('/api/ua/tencent/operators', async (_request, reply) => {
+    try {
+      const operators = await listTencentOperatorSessions();
+      return { ok: true, operators };
+    } catch (error) {
+      return reply.code(500).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/ua/tencent/operators/auth-url', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as {
+        operator_name?: string;
+        operator_wechat?: string;
+        operator_phone?: string;
+        operator_role?: string;
+        bound_advertiser_ids?: string[];
+        notes?: string;
+      };
+      const operatorName = String(body.operator_name || '').trim();
+      if (!operatorName) {
+        return reply.code(400).send({ ok: false, error: '请填写投手姓名或花名（如：张三 / 投放小王）' });
+      }
+      // 先落库登记投手详细信息（user_status=0 待扫码），扫码回调回来后自动升级为 user_status=2 并写入加密 15 天令牌
+      const saved = await upsertTencentOperatorSession({
+        operator_name: operatorName,
+        operator_wechat: body.operator_wechat,
+        operator_phone: body.operator_phone,
+        operator_role: body.operator_role || 'media_buyer',
+        bound_advertiser_ids: body.bound_advertiser_ids || [],
+        user_status: 0,
+        notes: body.notes,
+        actor: 'owner',
+      });
+
+      const publicBase = String(process.env.GA_PUBLIC_BASE_URL || 'https://www.luckygua.cn/game-analysis').replace(/\/$/, '');
+      const redirectUri = `${publicBase}/api/ua/oauth/tencent_ads/user-token-callback`;
+      const state = signOperatorState({
+        operator_name: saved.operator_name,
+        operator_wechat: saved.operator_wechat,
+        operator_phone: saved.operator_phone,
+        operator_role: saved.operator_role,
+        bound_advertiser_ids: saved.bound_advertiser_ids,
+        notes: saved.notes,
+        ts: Date.now(),
+      });
+      const built = buildTencentUserAuthorizeUrl({ redirectUri, state });
+      if (!built.ok) {
+        return reply.code(400).send(built);
+      }
+      return {
+        ok: true,
+        operator: saved,
+        authorize_url: built.authorize_url,
+        redirect_uri: redirectUri,
+        share_message: `【GameOS 腾讯广告投手实名授权】请用已绑定腾讯广告户的微信点开此链接完成实名扫码（2小时内有效，扫一次管15天）：${built.authorize_url}`,
+      };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/ua/tencent/operators/manual-bind', async (request, reply) => {
+    try {
+      const body = (request.body || {}) as {
+        operator_name?: string;
+        operator_wechat?: string;
+        operator_phone?: string;
+        operator_role?: string;
+        bound_advertiser_ids?: string[];
+        user_token?: string;
+        callback_url?: string;
+        expire_time?: number;
+        notes?: string;
+      };
+      let token = String(body.user_token || '').trim();
+      let expireSec = body.expire_time ? Number(body.expire_time) : null;
+      let userStatus = 2;
+      if (!token && body.callback_url) {
+        try {
+          const u = new URL(body.callback_url.trim());
+          token = u.searchParams.get('user_token') || '';
+          const expRaw = u.searchParams.get('expire_time');
+          if (expRaw && Number(expRaw) > 0) expireSec = Number(expRaw);
+          const stRaw = u.searchParams.get('user_status');
+          if (stRaw !== null && stRaw !== '') userStatus = Number(stRaw);
+        } catch {
+          return reply.code(400).send({ ok: false, error: '回调链接格式无效，请粘贴完整回调 URL 或直接粘贴 user_token' });
+        }
+      }
+      token = normalizeTencentUserToken(token);
+      if (!token || token.length < 16) {
+        return reply.code(400).send({ ok: false, error: '缺少有效的 user_token（至少 16 位）' });
+      }
+      const saved = await upsertTencentOperatorSession({
+        operator_name: String(body.operator_name || '').trim() || '腾讯主投手',
+        operator_wechat: body.operator_wechat,
+        operator_phone: body.operator_phone,
+        operator_role: body.operator_role || 'media_buyer',
+        bound_advertiser_ids: body.bound_advertiser_ids || [],
+        user_status: userStatus,
+        user_token: token,
+        expire_time_sec: expireSec,
+        notes: body.notes,
+        actor: 'owner',
+      });
+      return { ok: true, operator: saved };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.delete('/api/ua/tencent/operators/:id', async (request, reply) => {
+    try {
+      const id = parsePositiveIntId((request.params as { id: string }).id, '投手会话');
+      const deleted = await deleteTencentOperatorSession(id);
+      if (!deleted) return reply.code(404).send({ ok: false, error: '投手会话不存在' });
+      return { ok: true, deleted: true };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // 腾讯广告官方实名组件回调（免 Basic Auth，由 HMAC-SHA256 state 验签防伪造）
+  app.get('/api/ua/oauth/tencent_ads/user-token-callback', async (request, reply) => {
+    const q = (request.query || {}) as {
+      state?: string;
+      user_status?: string;
+      user_token?: string;
+      expire_time?: string;
+    };
+    const verified = verifyOperatorState(q.state || '');
+    if (!verified) {
+      return reply
+        .code(400)
+        .type('text/html; charset=utf-8')
+        .send(
+          `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>链接已过期</title><body style="font-family:system-ui;background:#0b1220;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px"><div style="background:#111c30;border:1px solid #7f1d1d;border-radius:14px;padding:24px 28px;max-width:420px;text-align:center"><h2 style="color:#f87171;margin-top:0">⚠️ 扫码链接校验失败或已过期</h2><p style="font-size:14px;line-height:1.6">该实名授权链接已超过 2 小时或签名无效，请回到 GameOS「AI 投放中心 → 账户与授权」重新生成链接再扫码。</p></div></body>`,
+        );
+    }
+
+    const userStatus = Number(q.user_status ?? 0);
+    const decodedToken = normalizeTencentUserToken(q.user_token || '');
+    const expireSec = q.expire_time && Number(q.expire_time) > 0 ? Number(q.expire_time) : null;
+
+    if (userStatus !== 2 || !decodedToken) {
+      const reason =
+        userStatus === 0
+          ? '未找到对应腾讯广告员工账号，请确认所扫微信号已绑定腾讯广告投放户（如 80675251）。'
+          : userStatus === 1
+            ? '该员工账号尚未在腾讯广告完成实名认证，请先在腾讯广告后台完成实名后再重新扫码。'
+            : `腾讯返回状态 user_status=${userStatus}，未下发有效 user_token。`;
+      await upsertTencentOperatorSession({
+        operator_name: verified.operator_name,
+        operator_wechat: verified.operator_wechat,
+        operator_phone: verified.operator_phone,
+        operator_role: verified.operator_role,
+        bound_advertiser_ids: verified.bound_advertiser_ids,
+        user_status: userStatus,
+        notes: reason,
+        actor: verified.operator_name,
+      }).catch(() => undefined);
+      return reply
+        .code(400)
+        .type('text/html; charset=utf-8')
+        .send(
+          `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>实名状态未通过</title><body style="font-family:system-ui;background:#0b1220;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px"><div style="background:#111c30;border:1px solid #92400e;border-radius:14px;padding:24px 28px;max-width:440px;text-align:center"><h2 style="color:#fbbf24;margin-top:0">⚠️ 腾讯实名校验未通过</h2><p style="font-size:14px;line-height:1.6">${escapeHtml(reason)}</p></div></body>`,
+        );
+    }
+
+    const saved = await upsertTencentOperatorSession({
+      operator_name: verified.operator_name,
+      operator_wechat: verified.operator_wechat,
+      operator_phone: verified.operator_phone,
+      operator_role: verified.operator_role,
+      bound_advertiser_ids: verified.bound_advertiser_ids,
+      user_status: 2,
+      user_token: decodedToken,
+      expire_time_sec: expireSec,
+      notes: verified.notes || '已通过官方实名扫码接入 GameOS 闭环投放',
+      actor: verified.operator_name,
+    });
+    const expStr = saved.expire_time_ms
+      ? new Date(saved.expire_time_ms).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
+      : '15 天后';
+
+    return reply
+      .type('text/html; charset=utf-8')
+      .send(
+        `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GameOS 投手实名授权成功</title><body style="font-family:system-ui;background:#0b1220;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px"><div style="background:#111c30;border:1px solid #065f46;border-radius:14px;padding:28px 32px;max-width:440px;text-align:center"><h2 style="color:#34d399;margin-top:0">✅ 腾讯广告投手实名已接入 GameOS</h2><p style="font-size:15px">投手：<b>${escapeHtml(saved.operator_name)}</b></p><p style="font-size:13px;color:#94a3b8;line-height:1.6">15 天实名令牌（${escapeHtml(saved.user_token_masked)}）已通过 AES-256-GCM 加密托管至 GameOS，有效期至 <b>${escapeHtml(expStr)}</b>。<br/>现在可以直接关闭本页，回到 GameOS 一键闭环推腾讯建组、挂视频与 AI 自动优化！</p></div></body>`,
+      );
+  });
+
+  // 16) 一键闭环推送草稿计划至腾讯广告（自动传片/复用 + 建广告组 + 挂动态创意；默认建暂停态 ¥0 消耗）
+  app.post('/api/ua/campaigns/:id/push-remote', async (request, reply) => {
+    try {
+      const id = parsePositiveIntId((request.params as { id: string }).id, '计划');
+      const body = (request.body || {}) as {
+        confirmed?: boolean;
+        approval_pin?: string;
+        launch_active?: boolean;
+        bid_amount_fen?: number;
+        ad_descriptions?: string[];
+        actor?: string;
+      };
+      const result = await pushCampaignToTencentAds({
+        campaignId: id,
+        confirmed: Boolean(body.confirmed),
+        approvalPin: body.approval_pin,
+        launchActive: Boolean(body.launch_active),
+        bidAmountFen: body.bid_amount_fen,
+        adDescriptions: body.ad_descriptions,
+        actor: body.actor,
+      });
+      return result;
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   });
 }
