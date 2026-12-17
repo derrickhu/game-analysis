@@ -548,85 +548,38 @@ async function ensureCreativeUploadedToTencent(params: {
   return { video_id: videoId, cover_image_id: coverId, reused };
 }
 
-/**
- * 自动探测该腾讯广告户已绑定的微信小游戏推广产品 ID（`marketing_asset_id`）：
- * 优先从该户既有广告组读取精确匹配 `wxAppId` 的 `marketing_asset_id`，次之查 `v3.0/marketing_target_assets/get`。
- */
-async function discoverAdvertiserMarketingAssetId(
-  advertiserId: string,
-  accessToken: string,
-  wxAppId: string,
-): Promise<number | null> {
-  try {
-    const res = await tadsRequest<{
-      list?: Array<{
-        marketing_asset_id?: number | string;
-        marketing_carrier_detail?: { marketing_carrier_id?: string };
-      }>;
-    }>({
-      method: 'GET',
-      endpoint: 'v3.0/adgroups/get',
-      accessToken,
-      query: {
-        account_id: advertiserId,
-        page_size: '10',
-        fields: JSON.stringify(['adgroup_id', 'marketing_asset_id', 'marketing_carrier_detail']),
-      },
-    });
-    const list = res.data?.list || [];
-    const exact = list.find(
-      (a) =>
-        a.marketing_carrier_detail?.marketing_carrier_id === wxAppId &&
-        Number(a.marketing_asset_id || 0) > 0,
-    );
-    if (exact?.marketing_asset_id) return Number(exact.marketing_asset_id);
-    const anyMatch = list.find((a) => Number(a.marketing_asset_id || 0) > 0);
-    if (anyMatch?.marketing_asset_id) return Number(anyMatch.marketing_asset_id);
-  } catch {
-    // ignore
-  }
-  try {
-    const res = await tadsRequest<{
-      list?: Array<{ marketing_asset_id?: number | string }>;
-    }>({
-      method: 'GET',
-      endpoint: 'v3.0/marketing_target_assets/get',
-      accessToken,
-      query: {
-        account_id: advertiserId,
-        marketing_target_type: 'MARKETING_TARGET_TYPE_WECHAT_MINI_GAME',
-        page: '1',
-        page_size: '10',
-      },
-    });
-    const first = (res.data?.list || []).find((a) => Number(a.marketing_asset_id || 0) > 0);
-    if (first?.marketing_asset_id) return Number(first.marketing_asset_id);
-  } catch {
-    // ignore
-  }
-  return null;
-}
-
 interface AdvertiserCreativeTemplate {
+  brandComponentId: number | null;
+  channelsComponentId: number | null;
+  floatingZoneComponentId: number | null;
   channelsUsername: string | null;
   floatingZone: Record<string, unknown> | null;
 }
 
 /**
- * 从已有动态创意中自动探测该腾讯广告户已绑定的微信视频号品牌身份与浮层卡片模板（避免硬编码，兼容实盘组件校验）。
+ * 从已有动态创意中自动探测该腾讯广告户已审核通过的微信视频号品牌身份与浮层卡片组件 ID（优先复用 component_id，新户降级内联 value）。
  */
 async function discoverAdvertiserCreativeTemplate(
   advertiserId: string,
   accessToken: string,
 ): Promise<AdvertiserCreativeTemplate> {
+  let brandComponentId: number | null = null;
+  let channelsComponentId: number | null = null;
+  let floatingZoneComponentId: number | null = null;
   let channelsUsername: string | null = null;
   let floatingZone: Record<string, unknown> | null = null;
   try {
     const res = await tadsRequest<{
       list?: Array<{
         creative_components?: {
-          wechat_channels?: Array<{ value?: { username?: string; wechat_channels_account_id?: string } }>;
+          wechat_channels?: Array<{
+            component_id?: number | string;
+            is_deleted?: boolean;
+            value?: { username?: string; wechat_channels_account_id?: string };
+          }>;
           brand?: Array<{
+            component_id?: number | string;
+            is_deleted?: boolean;
             value?: {
               jump_info?: {
                 page_spec?: {
@@ -635,7 +588,11 @@ async function discoverAdvertiserCreativeTemplate(
               };
             };
           }>;
-          floating_zone?: Array<{ value?: Record<string, unknown> }>;
+          floating_zone?: Array<{
+            component_id?: number | string;
+            is_deleted?: boolean;
+            value?: Record<string, unknown>;
+          }>;
         };
       }>;
     }>({
@@ -649,30 +606,45 @@ async function discoverAdvertiserCreativeTemplate(
       },
     });
     for (const item of res.data?.list || []) {
+      const chItem = item.creative_components?.wechat_channels?.find((x) => !x.is_deleted);
+      const brItem = item.creative_components?.brand?.find((x) => !x.is_deleted);
+      const fzItem = item.creative_components?.floating_zone?.find((x) => !x.is_deleted);
+      if (!brandComponentId && Number(brItem?.component_id || 0) > 0) {
+        brandComponentId = Number(brItem!.component_id);
+      }
+      if (!channelsComponentId && Number(chItem?.component_id || 0) > 0) {
+        channelsComponentId = Number(chItem!.component_id);
+      }
+      if (!floatingZoneComponentId && Number(fzItem?.component_id || 0) > 0) {
+        floatingZoneComponentId = Number(fzItem!.component_id);
+      }
       if (!channelsUsername) {
-        const ch = item.creative_components?.wechat_channels?.[0]?.value;
-        const br = item.creative_components?.brand?.[0]?.value?.jump_info?.page_spec?.wechat_channels_profile_spec;
+        const ch = chItem?.value;
+        const br = brItem?.value?.jump_info?.page_spec?.wechat_channels_profile_spec;
         channelsUsername = ch?.username || br?.username || null;
       }
-      if (!floatingZone) {
-        const fz = item.creative_components?.floating_zone?.[0]?.value;
-        if (fz && fz.floating_zone_image_id && fz.floating_zone_name) {
-          floatingZone = {
-            floating_zone_switch: true,
-            floating_zone_image_id: String(fz.floating_zone_image_id),
-            floating_zone_name: String(fz.floating_zone_name),
-            floating_zone_desc: String(fz.floating_zone_desc || '不用下载，点击试玩'),
-            floating_zone_button_text: String(fz.floating_zone_button_text || '进入小游戏'),
-            floating_zone_type: String(fz.floating_zone_type || 'FLOATING_ZONE_TYPE_IMAGE_TEXT'),
-          };
-        }
+      if (!floatingZone && fzItem?.value?.floating_zone_image_id && fzItem?.value?.floating_zone_name) {
+        floatingZone = {
+          floating_zone_switch: true,
+          floating_zone_image_id: String(fzItem.value.floating_zone_image_id),
+          floating_zone_name: String(fzItem.value.floating_zone_name),
+          floating_zone_desc: String(fzItem.value.floating_zone_desc || '不用下载，点击试玩'),
+          floating_zone_button_text: String(fzItem.value.floating_zone_button_text || '进入小游戏'),
+          floating_zone_type: String(fzItem.value.floating_zone_type || 'FLOATING_ZONE_TYPE_IMAGE_TEXT'),
+        };
       }
-      if (channelsUsername && floatingZone) break;
+      if (brandComponentId && channelsComponentId && floatingZoneComponentId) break;
     }
   } catch {
     // ignore
   }
-  return { channelsUsername, floatingZone };
+  return {
+    brandComponentId,
+    channelsComponentId,
+    floatingZoneComponentId,
+    channelsUsername,
+    floatingZone,
+  };
 }
 
 export interface PushCampaignToTencentResult {
@@ -828,15 +800,16 @@ export async function pushCampaignToTencentAds(input: {
     ),
   );
 
-  const marketingAssetId = await discoverAdvertiserMarketingAssetId(acc.advertiserId, acc.accessToken, wxAppId);
-
+  // 腾讯广告 v3.0 微信小游戏建组强制使用 marketing_asset_outer_spec（与 marketing_asset_id 互斥）
   const agBody: Record<string, unknown> = {
     account_id: Number(acc.advertiserId) || acc.advertiserId,
     adgroup_name: `${sanitizeTencentAdName(camp.campaign_name, 45)}_${today.slice(5).replace('-', '')}`,
     marketing_goal: 'MARKETING_GOAL_USER_GROWTH',
     marketing_sub_goal: 'MARKETING_SUB_GOAL_MINI_GAME_NEW_CUSTOMER_GROWTH',
-    marketing_target_type: 'MARKETING_TARGET_TYPE_WECHAT_MINI_GAME',
-    ...(marketingAssetId ? { marketing_asset_id: marketingAssetId } : {}),
+    marketing_asset_outer_spec: {
+      marketing_target_type: 'MARKETING_TARGET_TYPE_WECHAT_MINI_GAME',
+      marketing_asset_outer_id: wxAppId,
+    },
     marketing_carrier_type: 'MARKETING_CARRIER_TYPE_WECHAT_MINI_GAME',
     marketing_carrier_detail: {
       marketing_carrier_id: wxAppId,
@@ -924,10 +897,11 @@ export async function pushCampaignToTencentAds(input: {
           },
         },
       ],
-      jump_info: [{ value: miniGameJump }],
       main_jump_info: [{ value: miniGameJump }],
     };
-    if (template.channelsUsername) {
+    if (template.brandComponentId) {
+      creativeComponents.brand = [{ component_id: template.brandComponentId }];
+    } else if (template.channelsUsername) {
       creativeComponents.brand = [
         {
           value: {
@@ -943,6 +917,10 @@ export async function pushCampaignToTencentAds(input: {
           },
         },
       ];
+    }
+    if (template.channelsComponentId) {
+      creativeComponents.wechat_channels = [{ component_id: template.channelsComponentId }];
+    } else if (template.channelsUsername) {
       creativeComponents.wechat_channels = [
         {
           value: {
@@ -953,7 +931,9 @@ export async function pushCampaignToTencentAds(input: {
         },
       ];
     }
-    if (template.floatingZone) {
+    if (template.floatingZoneComponentId) {
+      creativeComponents.floating_zone = [{ component_id: template.floatingZoneComponentId }];
+    } else if (template.floatingZone) {
       creativeComponents.floating_zone = [{ value: template.floatingZone }];
     }
 
