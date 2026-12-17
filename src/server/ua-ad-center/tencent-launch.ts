@@ -548,6 +548,65 @@ async function ensureCreativeUploadedToTencent(params: {
   return { video_id: videoId, cover_image_id: coverId, reused };
 }
 
+/**
+ * 自动探测该腾讯广告户已绑定的微信小游戏推广产品 ID（`marketing_asset_id`）：
+ * 优先从该户既有广告组读取精确匹配 `wxAppId` 的 `marketing_asset_id`，次之查 `v3.0/marketing_target_assets/get`。
+ */
+async function discoverAdvertiserMarketingAssetId(
+  advertiserId: string,
+  accessToken: string,
+  wxAppId: string,
+): Promise<number | null> {
+  try {
+    const res = await tadsRequest<{
+      list?: Array<{
+        marketing_asset_id?: number | string;
+        marketing_carrier_detail?: { marketing_carrier_id?: string };
+      }>;
+    }>({
+      method: 'GET',
+      endpoint: 'v3.0/adgroups/get',
+      accessToken,
+      query: {
+        account_id: advertiserId,
+        page_size: '10',
+        fields: JSON.stringify(['adgroup_id', 'marketing_asset_id', 'marketing_carrier_detail']),
+      },
+    });
+    const list = res.data?.list || [];
+    const exact = list.find(
+      (a) =>
+        a.marketing_carrier_detail?.marketing_carrier_id === wxAppId &&
+        Number(a.marketing_asset_id || 0) > 0,
+    );
+    if (exact?.marketing_asset_id) return Number(exact.marketing_asset_id);
+    const anyMatch = list.find((a) => Number(a.marketing_asset_id || 0) > 0);
+    if (anyMatch?.marketing_asset_id) return Number(anyMatch.marketing_asset_id);
+  } catch {
+    // ignore
+  }
+  try {
+    const res = await tadsRequest<{
+      list?: Array<{ marketing_asset_id?: number | string }>;
+    }>({
+      method: 'GET',
+      endpoint: 'v3.0/marketing_target_assets/get',
+      accessToken,
+      query: {
+        account_id: advertiserId,
+        marketing_target_type: 'MARKETING_TARGET_TYPE_WECHAT_MINI_GAME',
+        page: '1',
+        page_size: '10',
+      },
+    });
+    const first = (res.data?.list || []).find((a) => Number(a.marketing_asset_id || 0) > 0);
+    if (first?.marketing_asset_id) return Number(first.marketing_asset_id);
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 interface AdvertiserCreativeTemplate {
   channelsUsername: string | null;
   floatingZone: Record<string, unknown> | null;
@@ -769,11 +828,15 @@ export async function pushCampaignToTencentAds(input: {
     ),
   );
 
+  const marketingAssetId = await discoverAdvertiserMarketingAssetId(acc.advertiserId, acc.accessToken, wxAppId);
+
   const agBody: Record<string, unknown> = {
     account_id: Number(acc.advertiserId) || acc.advertiserId,
     adgroup_name: `${sanitizeTencentAdName(camp.campaign_name, 45)}_${today.slice(5).replace('-', '')}`,
     marketing_goal: 'MARKETING_GOAL_USER_GROWTH',
     marketing_sub_goal: 'MARKETING_SUB_GOAL_MINI_GAME_NEW_CUSTOMER_GROWTH',
+    marketing_target_type: 'MARKETING_TARGET_TYPE_WECHAT_MINI_GAME',
+    ...(marketingAssetId ? { marketing_asset_id: marketingAssetId } : {}),
     marketing_carrier_type: 'MARKETING_CARRIER_TYPE_WECHAT_MINI_GAME',
     marketing_carrier_detail: {
       marketing_carrier_id: wxAppId,
@@ -785,6 +848,7 @@ export async function pushCampaignToTencentAds(input: {
     time_series: '1'.repeat(336),
     daily_budget: Math.round(camp.daily_budget_cny * 100),
     bid_mode: 'BID_MODE_OCPM',
+    bid_scene: 'BID_SCENE_NORMAL_AVERAGE',
     bid_amount: bidAmount,
     optimization_goal: optGoal,
     configured_status: configuredStatus,

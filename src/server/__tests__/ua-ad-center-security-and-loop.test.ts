@@ -278,6 +278,8 @@ test('腾讯实盘写总闸双锁守卫：未开启 UA_ENABLE_REMOTE_API_WRITE �
 test('腾讯全链路闭环静态守卫：1视频1独立动态创意、jump_info+floating_zone、单创意止损执行、广告组级消耗不双算', () => {
   const launchSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/ua-ad-center/tencent-launch.ts'), 'utf8');
   assert.equal(launchSrc.includes('discoverAdvertiserCreativeTemplate'), true);
+  assert.equal(launchSrc.includes('discoverAdvertiserMarketingAssetId'), true);
+  assert.equal(launchSrc.includes('marketing_asset_id'), true);
   assert.equal(launchSrc.includes('jump_info: [{ value: miniGameJump }]'), true);
   assert.equal(launchSrc.includes('creativeComponents.floating_zone'), true);
   assert.equal(launchSrc.includes('dynamic_creative_ids: string[]'), true);
