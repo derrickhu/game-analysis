@@ -84,7 +84,6 @@ export function PublishingUaAdCenterPanel({
           onPushRemoteTencent={(camp) =>
             state.openConfirmAction({ kind: 'push_remote_tencent', campaign: camp, launchActive: false })
           }
-          onOpenOperatorModal={() => state.handleOpenOperatorModal()}
         />
       )}
 
@@ -111,8 +110,6 @@ export function PublishingUaAdCenterPanel({
           operators={state.overview?.operator_sessions || []}
           onSyncAccountLive={(acc) => void state.handleSyncAccountLive(acc)}
           onStartOauth={(plat, accId) => void state.handleStartOauth(plat, accId)}
-          onOpenOperatorModal={(preset) => state.handleOpenOperatorModal(preset)}
-          onDeleteOperator={(id) => void state.handleDeleteOperator(id)}
         />
       )}
 
@@ -151,14 +148,6 @@ export function PublishingUaAdCenterPanel({
             });
           }
         }}
-        operatorModalOpen={state.operatorModalOpen}
-        operatorForm={state.operatorForm}
-        operatorAuthResult={state.operatorAuthResult}
-        operatorManualText={state.operatorManualText}
-        onChangeOperatorManualText={state.setOperatorManualText}
-        onCloseOperatorModal={() => state.setOperatorModalOpen(false)}
-        onGenerateOperatorAuthUrl={() => void state.handleGenerateOperatorAuthUrl()}
-        onManualBindOperator={() => void state.handleManualBindOperator()}
         remoteWriteEnabled={Boolean(state.overview?.remote_write_enabled)}
         approvalPinRequired={Boolean(state.overview?.approval_pin_required)}
         pendingConfirmAction={state.pendingConfirmAction}

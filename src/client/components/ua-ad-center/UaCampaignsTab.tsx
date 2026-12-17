@@ -1,18 +1,20 @@
 import { Alert, Button, Card, Col, Empty, Row, Space, Table, Tag, Typography } from 'antd';
 import {
+  ArrowRightOutlined,
   AuditOutlined,
   CheckCircleOutlined,
   CloseCircleOutlined,
   CloudUploadOutlined,
   FireOutlined,
+  IdcardOutlined,
   PauseCircleOutlined,
   PlayCircleOutlined,
-  QrcodeOutlined,
   RobotOutlined,
   StopOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
+import { useNavigate } from 'react-router-dom';
 import { ALL_GAMES } from '../../../shared/games';
 import {
   UA_PLATFORM_META,
@@ -48,7 +50,6 @@ interface Props {
   onTransitionCampaign: (camp: UaCampaignRecord, action: 'approve_launch' | 'pause' | 'kill') => void;
   onOpenScaleModal: (camp: UaCampaignRecord) => void;
   onPushRemoteTencent: (camp: UaCampaignRecord) => void;
-  onOpenOperatorModal: () => void;
 }
 
 export function UaCampaignsTab({
@@ -64,8 +65,8 @@ export function UaCampaignsTab({
   onTransitionCampaign,
   onOpenScaleModal,
   onPushRemoteTencent,
-  onOpenOperatorModal,
 }: Props) {
+  const navigate = useNavigate();
   const validTencentOp = operators.find((o) => o.is_valid);
   const hasUnpushedTencentDraft = campaigns.some(
     (c) => c.platform === 'tencent_ads' && !c.remote_campaign_id && c.status !== 'killed',
@@ -319,11 +320,16 @@ export function UaCampaignsTab({
         <Alert
           type="warning"
           showIcon
-          message="腾讯闭环一键建组就绪差最后一步：让投手微信扫一次实名认证码（扫一次管 15 天）"
+          message="腾讯闭环一键建组就绪差最后一步：在「账号与密钥中心」让投手微信扫一次实名认证码（扫一次管 15 天）"
           description="扫码完成后，下方计划点「🚀 推腾讯建组」即可全自动在 GameOS 内完成传片、建广告组、挂动态创意与后续 AI 数据优化，无需再跳去 ad.qq.com。"
           action={
-            <Button type="primary" size="small" icon={<QrcodeOutlined />} onClick={onOpenOperatorModal}>
-              录入投手 & 生成扫码链接
+            <Button
+              type="primary"
+              size="small"
+              icon={<IdcardOutlined />}
+              onClick={() => navigate('/accounts?tab=operators')}
+            >
+              前往账号中心登记投手 / 扫码 <ArrowRightOutlined />
             </Button>
           }
         />
@@ -332,11 +338,11 @@ export function UaCampaignsTab({
         <Alert
           type="success"
           showIcon
-          message={`✅ 腾讯广告闭环投手「${validTencentOp.operator_name}」实名已生效（剩 ${validTencentOp.days_remaining ?? 15} 天）`}
+          message={`✅ 腾讯广告闭环投手「${validTencentOp?.operator_name || '已实名投手'}」实名已生效（剩 ${validTencentOp?.days_remaining ?? 15} 天）`}
           description="现在可直接在下方对草稿计划点「🚀 推腾讯建组」，全自动在 GameOS 内传片建组并接入 48h 单素材级 AI 赛马优化。"
           action={
-            <Button size="small" icon={<QrcodeOutlined />} onClick={onOpenOperatorModal}>
-              管理 / 续期投手
+            <Button size="small" icon={<IdcardOutlined />} onClick={() => navigate('/accounts?tab=operators')}>
+              去账号中心管理 / 续期 <ArrowRightOutlined />
             </Button>
           }
         />

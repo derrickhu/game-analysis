@@ -1,11 +1,9 @@
-import { Alert, Button, Card, Col, Empty, Popconfirm, Row, Space, Tag, Tooltip, Typography } from 'antd';
+import { Alert, Button, Card, Col, Empty, Row, Space, Tag, Tooltip, Typography } from 'antd';
 import {
   ArrowRightOutlined,
-  DeleteOutlined,
   IdcardOutlined,
   KeyOutlined,
   LinkOutlined,
-  QrcodeOutlined,
   ReloadOutlined,
   SafetyCertificateOutlined,
 } from '@ant-design/icons';
@@ -25,14 +23,12 @@ interface Props {
   operators: UaOperatorSessionRecord[];
   onSyncAccountLive: (acc: UaAccountRecord) => void;
   onStartOauth: (platform: UaPlatform, accountId?: number) => void;
-  onOpenOperatorModal: (preset?: UaOperatorSessionRecord) => void;
-  onDeleteOperator: (id: number) => void;
 }
 
 const ROLE_LABEL: Record<string, string> = {
   media_buyer: '投放投手',
-  owner: '负责人',
-  ops: '发行运营',
+  owner: '发行负责人',
+  ops: '买量运营',
 };
 
 export function UaAccountsTab({
@@ -40,28 +36,44 @@ export function UaAccountsTab({
   operators,
   onSyncAccountLive,
   onStartOauth,
-  onOpenOperatorModal,
-  onDeleteOperator,
 }: Props) {
   const navigate = useNavigate();
   const validOpsCount = operators.filter((o) => o.is_valid).length;
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      <Alert
+        type="info"
+        showIcon
+        icon={<SafetyCertificateOutlined />}
+        message="投放账户、实名投放投手、开放平台 AppSecret、5 平台官号与企业资质已全部统一收口至「账号与密钥中心」"
+        description="投放中心仅展示当前投放账户余额与实名投手授权状态速览，不再在投放台重复录入或维护人员与密钥；登记投手、微信扫码续期、增改账户请统一点击右侧前往「账号与密钥中心」。"
+        action={
+          <Space>
+            <Button type="primary" icon={<IdcardOutlined />} onClick={() => navigate('/accounts?tab=operators')}>
+              管理投手 / 扫码 <ArrowRightOutlined />
+            </Button>
+            <Button icon={<KeyOutlined />} onClick={() => navigate('/accounts')}>
+              管理账户与密钥
+            </Button>
+          </Space>
+        }
+      />
+
       <Card
         size="small"
         title={
           <Space>
             <IdcardOutlined style={{ color: '#38bdf8' }} />
-            <span>腾讯广告投手信息与 15 天实名认证托管（GameOS 闭环建组 / 调预算 / AI 自动优化通行证）</span>
+            <span>腾讯广告 15 天实名投手速览（闭环建组 / 挂创意通行证）</span>
             <Tag color={validOpsCount > 0 ? 'success' : 'warning'} style={{ margin: 0 }}>
-              {validOpsCount > 0 ? `已实名 ${validOpsCount} 位投手` : '待投手微信扫码'}
+              {validOpsCount > 0 ? `已实名 ${validOpsCount} 位投手` : '待去账号中心扫码'}
             </Tag>
           </Space>
         }
         extra={
-          <Button type="primary" size="small" icon={<QrcodeOutlined />} onClick={() => onOpenOperatorModal()}>
-            登记投手 / 生成扫码链接
+          <Button size="small" type="primary" ghost icon={<IdcardOutlined />} onClick={() => navigate('/accounts?tab=operators')}>
+            前往账号中心管理 / 扫码 <ArrowRightOutlined />
           </Button>
         }
       >
@@ -69,8 +81,8 @@ export function UaAccountsTab({
           <Alert
             type="warning"
             showIcon
-            message="腾讯广告 API 创建广告组与动态创意要求附带投手实名令牌（user_token，扫一次码管 15 天）"
-            description="点击右上角「登记投手 / 生成扫码链接」录入投手信息并把官方链接发给投手微信扫一次码，即可在 GameOS 100% 闭环传片、建组、挂创意并自动跑 AI 数据优化，无需再切回 ad.qq.com。"
+            message="当前尚未登记实名投手（扫一次微信码管 15 天）"
+            description="点击右上角前往「账号与密钥中心 → 投放投手」登记投手并转发官方扫码链接，扫码完成后即可在本页一键推腾讯建组、挂视频并跑 AI 数据优化。"
           />
         ) : (
           <Row gutter={[12, 12]}>
@@ -90,7 +102,7 @@ export function UaAccountsTab({
               return (
                 <Col xs={24} md={12} key={op.id}>
                   <Card size="small" style={{ borderColor: op.is_valid ? 'rgba(16,185,129,0.35)' : 'rgba(245,158,11,0.35)' }}>
-                    <Space direction="vertical" size={6} style={{ width: '100%' }}>
+                    <Space direction="vertical" size={4} style={{ width: '100%' }}>
                       <Row justify="space-between" align="middle">
                         <Space wrap>
                           <Text strong>{op.operator_name}</Text>
@@ -101,27 +113,14 @@ export function UaAccountsTab({
                             {statusText}
                           </Tag>
                         </Space>
-                        <Space size={4}>
-                          <Button
-                            size="small"
-                            type="link"
-                            icon={<QrcodeOutlined />}
-                            onClick={() => onOpenOperatorModal(op)}
-                          >
-                            {op.is_valid ? '续期重扫' : '发扫码链接'}
-                          </Button>
-                          <Popconfirm
-                            title={`确认移除投手「${op.operator_name}」的实名托管会话？`}
-                            onConfirm={() => onDeleteOperator(op.id)}
-                          >
-                            <Button size="small" type="text" danger icon={<DeleteOutlined />} />
-                          </Popconfirm>
-                        </Space>
+                        <Button
+                          size="small"
+                          type="link"
+                          onClick={() => navigate('/accounts?tab=operators')}
+                        >
+                          {op.is_valid ? '去续期' : '去扫码'} →
+                        </Button>
                       </Row>
-                      <Text type="secondary" style={{ fontSize: 12 }}>
-                        微信：{op.operator_wechat || '未填'} · 手机：{op.operator_phone || '未填'} · 令牌：
-                        <code>{op.user_token_masked || '未获取'}</code>
-                      </Text>
                       <Text type="secondary" style={{ fontSize: 12 }}>
                         管辖腾讯户：
                         {op.bound_advertiser_ids.length > 0 ? op.bound_advertiser_ids.join(' / ') : '全量腾讯广告户（通配）'}
@@ -129,11 +128,6 @@ export function UaAccountsTab({
                           ? ` · 到期：${new Date(op.expire_time_ms).toLocaleString('zh-CN', { hour12: false })}`
                           : ''}
                       </Text>
-                      {op.notes && (
-                        <Text type="secondary" style={{ fontSize: 11 }}>
-                          备注：{op.notes}
-                        </Text>
-                      )}
                     </Space>
                   </Card>
                 </Col>
@@ -143,25 +137,12 @@ export function UaAccountsTab({
         )}
       </Card>
 
-      <Alert
-        type="info"
-        showIcon
-        icon={<SafetyCertificateOutlined />}
-        message="投放账户、开放平台 App Secret、OAuth Token、5 平台官号与企业资质已全部收口至全站「账号与密钥中心」"
-        description="投放中心仅保留当前投放账户的余额与授权连通态速览（支持一键刷新余额 / 重走 OAuth），不再在投放台重复配置密钥。新增/编辑账户、托管 API 密钥、管理主体银行与社媒续期请统一前往顶栏「账号与密钥」操作。"
-        action={
-          <Button type="primary" icon={<KeyOutlined />} onClick={() => navigate('/accounts')}>
-            前往账号与密钥中心 <ArrowRightOutlined />
-          </Button>
-        }
-      />
-
       <Card
         size="small"
         title="投放账户实时连通态与余额速览（AES-256-GCM 加密 · 每 6h 自动验活续期）"
         extra={
           <Button size="small" type="primary" ghost icon={<KeyOutlined />} onClick={() => navigate('/accounts')}>
-            去密钥中心新增 / 编辑账户
+            去账号中心新增 / 编辑账户
           </Button>
         }
       >

@@ -1,8 +1,16 @@
-/** 解析经分 API 响应；后端未启动或代理失败时给出可读错误，避免空 body 的 JSON.parse 异常 */
+/** 解析经分 API 响应；自动补齐 JSON Content-Type，后端未启动或代理失败时给出可读错误 */
 export async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  let finalInit = init;
+  if (init && typeof init.body === 'string') {
+    const headers = new Headers(init.headers);
+    if (!headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    finalInit = { ...init, headers };
+  }
   let res: Response;
   try {
-    res = await fetch(url, init);
+    res = await fetch(url, finalInit);
   } catch (error) {
     throw new Error(`无法连接后端（${url}）：${String(error)}。请确认 npm run api 已在 8787 端口运行。`);
   }

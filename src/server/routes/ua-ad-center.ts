@@ -754,7 +754,7 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
         .code(400)
         .type('text/html; charset=utf-8')
         .send(
-          `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>链接已过期</title><body style="font-family:system-ui;background:#0b1220;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px"><div style="background:#111c30;border:1px solid #7f1d1d;border-radius:14px;padding:24px 28px;max-width:420px;text-align:center"><h2 style="color:#f87171;margin-top:0">⚠️ 扫码链接校验失败或已过期</h2><p style="font-size:14px;line-height:1.6">该实名授权链接已超过 2 小时或签名无效，请回到 GameOS「AI 投放中心 → 账户与授权」重新生成链接再扫码。</p></div></body>`,
+          `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>链接已过期</title><body style="font-family:system-ui;background:#0b1220;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px"><div style="background:#111c30;border:1px solid #7f1d1d;border-radius:14px;padding:24px 28px;max-width:420px;text-align:center"><h2 style="color:#f87171;margin-top:0">⚠️ 扫码链接校验失败或已过期</h2><p style="font-size:14px;line-height:1.6">该实名授权链接已超过 2 小时或签名无效，请回到 GameOS「账号与密钥中心 → 投放投手」重新生成链接再扫码。</p></div></body>`,
         );
     }
 
@@ -806,7 +806,7 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
     return reply
       .type('text/html; charset=utf-8')
       .send(
-        `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GameOS 投手实名授权成功</title><body style="font-family:system-ui;background:#0b1220;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px"><div style="background:#111c30;border:1px solid #065f46;border-radius:14px;padding:28px 32px;max-width:440px;text-align:center"><h2 style="color:#34d399;margin-top:0">✅ 腾讯广告投手实名已接入 GameOS</h2><p style="font-size:15px">投手：<b>${escapeHtml(saved.operator_name)}</b></p><p style="font-size:13px;color:#94a3b8;line-height:1.6">15 天实名令牌（${escapeHtml(saved.user_token_masked)}）已通过 AES-256-GCM 加密托管至 GameOS，有效期至 <b>${escapeHtml(expStr)}</b>。<br/>现在可以直接关闭本页，回到 GameOS 一键闭环推腾讯建组、挂视频与 AI 自动优化！</p></div></body>`,
+        `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GameOS 投手实名授权成功</title><body style="font-family:system-ui;background:#0b1220;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px"><div style="background:#111c30;border:1px solid #065f46;border-radius:14px;padding:28px 32px;max-width:440px;text-align:center"><h2 style="color:#34d399;margin-top:0">✅ 腾讯广告投手实名已接入 GameOS</h2><p style="font-size:15px">投手：<b>${escapeHtml(saved.operator_name)}</b></p><p style="font-size:13px;color:#94a3b8;line-height:1.6">15 天实名令牌（${escapeHtml(saved.user_token_masked)}）已通过 AES-256-GCM 加密托管至 GameOS「账号与密钥中心」，有效期至 <b>${escapeHtml(expStr)}</b>。<br/>现在可以直接关闭本页，回到 GameOS AI 投放中心一键闭环推腾讯建组、挂视频与 AI 自动优化！</p></div></body>`,
       );
   });
 

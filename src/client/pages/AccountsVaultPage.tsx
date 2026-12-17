@@ -19,7 +19,7 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import type { VaultAuditLogRecord } from '../../shared/accounts-vault';
-import { useAccountsVault } from '../components/accounts-vault/useAccountsVault';
+import { useAccountsVault, type VaultTabKey } from '../components/accounts-vault/useAccountsVault';
 import { VaultAdAccountsTab } from '../components/accounts-vault/VaultAdAccountsTab';
 import {
   VaultCompaniesTab,
@@ -27,12 +27,14 @@ import {
 } from '../components/accounts-vault/VaultCompaniesAndSocialTab';
 import { VaultCredentialsTab } from '../components/accounts-vault/VaultCredentialsTab';
 import { VaultModals } from '../components/accounts-vault/VaultModals';
+import { VaultOperatorsTab } from '../components/accounts-vault/VaultOperatorsTab';
 
 const { Text, Title } = Typography;
 
 export function AccountsVaultPage() {
   const v = useAccountsVault();
   const s = v.overview?.summary;
+  const tencentAccounts = (v.overview?.ad_accounts || []).filter((a) => a.platform === 'tencent_ads');
 
   const auditCols: ColumnsType<VaultAuditLogRecord> = [
     {
@@ -46,8 +48,12 @@ export function AccountsVaultPage() {
       dataIndex: 'domain',
       width: 105,
       render: (d: VaultAuditLogRecord['domain']) => (
-        <Tag color={d === 'ad_account' ? 'blue' : d === 'company' ? 'gold' : 'purple'}>
-          {d === 'ad_account' ? '投放账户' : d === 'company' ? '企业主体' : 'API 密钥'}
+        <Tag
+          color={
+            d === 'ad_account' ? 'blue' : d === 'operator' ? 'cyan' : d === 'company' ? 'gold' : 'purple'
+          }
+        >
+          {d === 'ad_account' ? '投放账户' : d === 'operator' ? '投放投手' : d === 'company' ? '企业主体' : 'API 密钥'}
         </Tag>
       ),
     },
@@ -73,9 +79,13 @@ export function AccountsVaultPage() {
               </Title>
               <Segmented
                 value={v.activeTab}
-                onChange={(val) => v.setActiveTab(val as typeof v.activeTab)}
+                onChange={(val) => v.setActiveTab(val as VaultTabKey)}
                 options={[
                   { label: `🎯 投放账户 (${s?.ad_accounts_total ?? 0})`, value: 'ad_accounts' },
+                  {
+                    label: `🪪 投放投手 (${s?.operators_valid ?? 0}/${s?.operators_total ?? 0})`,
+                    value: 'operators',
+                  },
                   {
                     label: `🔐 API 密钥库 (${(s?.vault_db_keys ?? 0) + (s?.env_runtime_keys ?? 0)})`,
                     value: 'credentials',
@@ -100,56 +110,59 @@ export function AccountsVaultPage() {
         showIcon
         icon={<SafetyCertificateOutlined />}
         message="严格密钥安全策略已生效（AES-256-GCM 静态加密 · 前端零明文透传 · 全链路不可篡改审计）"
-        description="全工作室的广告投放 OAuth 账户、开放平台 AppSecret、小游戏流量主 API、五平台官号会话与营业执照主体均在此统一托管，投放中心与内容中心直接复用，无需多处分散配置。"
+        description="全工作室的广告投放 OAuth 账户、腾讯 15 天实名投放投手、开放平台 AppSecret、小游戏流量主 API、五平台官号会话与营业执照主体均在此统一托管，AI 投放中心与内容中心直接复用，无需多处分散配置。"
       />
 
-      <Row gutter={[12, 12]}>
-        <Col xs={12} md={6}>
-          <Card size="small">
-            <Statistic
-              title="🎯 投放账户连通 / 总数"
-              value={s?.ad_accounts_connected ?? 0}
-              suffix={`/ ${s?.ad_accounts_total ?? 0}`}
-              valueStyle={{ color: '#10b981' }}
-            />
-            <Text type="secondary" style={{ fontSize: 11 }}>
-              总现金 ¥{(s?.ad_total_cash_cny ?? 0).toFixed(2)} · 赠金 ¥{(s?.ad_total_incentive_cny ?? 0).toFixed(2)}
-            </Text>
-          </Card>
-        </Col>
-        <Col xs={12} md={6}>
-          <Card size="small">
-            <Statistic
-              title="🔐 加密托管 API 密钥"
-              value={(s?.vault_db_keys ?? 0) + (s?.env_runtime_keys ?? 0)}
-              suffix="组"
-            />
-            <Text type="secondary" style={{ fontSize: 11 }}>
-              云端 Env {s?.env_runtime_keys ?? 0} 组 · DB 加密库 {s?.vault_db_keys ?? 0} 组
-            </Text>
-          </Card>
-        </Col>
-        <Col xs={12} md={6}>
-          <Card size="small">
-            <Statistic
-              title="📱 官号矩阵在线 / 总数"
-              value={s?.social_accounts_alive ?? 0}
-              suffix={`/ ${s?.social_accounts_total ?? 0}`}
-            />
-            <Text type="secondary" style={{ fontSize: 11 }}>
-              覆盖微信视频号 / 抖音 / 快手 / 小红书 / B 站
-            </Text>
-          </Card>
-        </Col>
-        <Col xs={12} md={6}>
-          <Card size="small">
-            <Statistic title="🏢 已归档企业主体" value={s?.companies_total ?? 0} suffix="家" />
-            <Text type="secondary" style={{ fontSize: 11 }}>
-              统一复用营业执照、信用代码与对公信息
-            </Text>
-          </Card>
-        </Col>
-      </Row>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 12 }}>
+        <Card size="small" hoverable onClick={() => v.setActiveTab('ad_accounts')}>
+          <Statistic
+            title="🎯 投放账户连通 / 总数"
+            value={s?.ad_accounts_connected ?? 0}
+            suffix={`/ ${s?.ad_accounts_total ?? 0}`}
+            valueStyle={{ color: '#10b981' }}
+          />
+          <Text type="secondary" style={{ fontSize: 11 }}>
+            总现金 ¥{(s?.ad_total_cash_cny ?? 0).toFixed(2)} · 赠金 ¥{(s?.ad_total_incentive_cny ?? 0).toFixed(2)}
+          </Text>
+        </Card>
+        <Card size="small" hoverable onClick={() => v.setActiveTab('operators')}>
+          <Statistic
+            title="🪪 实名投手有效 / 总数"
+            value={s?.operators_valid ?? 0}
+            suffix={`/ ${s?.operators_total ?? 0}`}
+            valueStyle={{ color: (s?.operators_valid ?? 0) > 0 ? '#10b981' : '#f59e0b' }}
+          />
+          <Text type="secondary" style={{ fontSize: 11 }}>
+            腾讯 15 天扫码实名令牌 · 供投放中心闭环建组
+          </Text>
+        </Card>
+        <Card size="small" hoverable onClick={() => v.setActiveTab('credentials')}>
+          <Statistic
+            title="🔐 加密托管 API 密钥"
+            value={(s?.vault_db_keys ?? 0) + (s?.env_runtime_keys ?? 0)}
+            suffix="组"
+          />
+          <Text type="secondary" style={{ fontSize: 11 }}>
+            云端 Env {s?.env_runtime_keys ?? 0} 组 · DB 加密库 {s?.vault_db_keys ?? 0} 组
+          </Text>
+        </Card>
+        <Card size="small" hoverable onClick={() => v.setActiveTab('social')}>
+          <Statistic
+            title="📱 官号矩阵在线 / 总数"
+            value={s?.social_accounts_alive ?? 0}
+            suffix={`/ ${s?.social_accounts_total ?? 0}`}
+          />
+          <Text type="secondary" style={{ fontSize: 11 }}>
+            覆盖微信视频号 / 抖音 / 快手 / 小红书 / B 站
+          </Text>
+        </Card>
+        <Card size="small" hoverable onClick={() => v.setActiveTab('companies')}>
+          <Statistic title="🏢 已归档企业主体" value={s?.companies_total ?? 0} suffix="家" />
+          <Text type="secondary" style={{ fontSize: 11 }}>
+            统一复用营业执照、信用代码与对公信息
+          </Text>
+        </Card>
+      </div>
 
       {v.activeTab === 'ad_accounts' && (
         <VaultAdAccountsTab
@@ -161,6 +174,17 @@ export function AccountsVaultPage() {
           onSync={(acc) => void v.handleSyncAdAccount(acc)}
           onOauth={(p, id) => void v.handleStartOauth(p, id)}
           onDelete={(acc) => void v.handleDeleteAdAccount(acc)}
+        />
+      )}
+
+      {v.activeTab === 'operators' && (
+        <VaultOperatorsTab
+          operators={v.overview?.operator_sessions || []}
+          tencentAccounts={tencentAccounts}
+          loading={v.loading}
+          busyId={v.busyId}
+          onOpenModal={v.openOperatorModal}
+          onDelete={(op) => void v.handleDeleteOperator(op)}
         />
       )}
 
@@ -228,6 +252,16 @@ export function AccountsVaultPage() {
         companyForm={v.companyForm}
         onCloseCompany={() => v.setCompanyModalOpen(false)}
         onSubmitCompany={v.submitCompany}
+        operatorModalOpen={v.operatorModalOpen}
+        operatorForm={v.operatorForm}
+        operatorSubmitting={v.operatorSubmitting}
+        operatorAuthResult={v.operatorAuthResult}
+        operatorManualText={v.operatorManualText}
+        tencentAccounts={tencentAccounts}
+        onChangeOperatorManualText={v.setOperatorManualText}
+        onCloseOperator={() => v.setOperatorModalOpen(false)}
+        onGenerateOperatorAuthUrl={v.generateOperatorAuthUrl}
+        onManualBindOperator={v.manualBindOperator}
       />
     </Space>
   );

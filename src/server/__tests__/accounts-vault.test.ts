@@ -236,3 +236,33 @@ test('金融级审批二次口令、oCPX 多户精准路由与巨量 IAA 事件�
   assert.equal(routesSrc.includes('allowVerifiedStatus: false'), true);
   assert.equal(routesSrc.includes('escapeHtml(result.message)'), true);
 });
+
+test('fetchJson 自动补齐 JSON Content-Type，且投手实名管理已统一收口至账号与密钥中心', () => {
+  const fetchJsonSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/client/fetchJson.ts'), 'utf8');
+  assert.equal(fetchJsonSrc.includes("typeof init.body === 'string'"), true);
+  assert.equal(fetchJsonSrc.includes("headers.set('Content-Type', 'application/json')"), true);
+
+  const vaultPageSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/client/pages/AccountsVaultPage.tsx'), 'utf8');
+  assert.equal(vaultPageSrc.includes("value: 'operators'"), true);
+  assert.equal(vaultPageSrc.includes('VaultOperatorsTab'), true);
+
+  const vaultHookSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/client/components/accounts-vault/useAccountsVault.ts'),
+    'utf8',
+  );
+  assert.equal(vaultHookSrc.includes('useSearchParams'), true);
+  assert.equal(vaultHookSrc.includes('!res?.ok || !res.operator || !res.authorize_url'), true);
+
+  const uaAccountsSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/client/components/ua-ad-center/UaAccountsTab.tsx'),
+    'utf8',
+  );
+  assert.equal(uaAccountsSrc.includes("navigate('/accounts?tab=operators')"), true);
+  assert.equal(uaAccountsSrc.includes('onOpenOperatorModal'), false);
+
+  const uaModalsSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/client/components/ua-ad-center/UaModals.tsx'),
+    'utf8',
+  );
+  assert.equal(uaModalsSrc.includes('operatorModalOpen'), false);
+});

@@ -20,7 +20,7 @@ import {
   type VaultCredentialStatus,
 } from '../../shared/accounts-vault';
 import { getMysqlPool, isMysqlMode } from '../db';
-import { listUaAuditLogs, ensureUaAdCenterTables } from '../ua-ad-center';
+import { listTencentOperatorSessions, listUaAuditLogs, ensureUaAdCenterTables } from '../ua-ad-center';
 import { listWxChannelsAccounts, ensureWxChannelsTables } from '../wx-channels-db';
 import { mapAccountRow } from '../ua-ad-center/schema';
 import {
@@ -802,6 +802,7 @@ export async function getAccountsVaultOverview(): Promise<AccountsVaultOverviewR
     [companyRows],
     [vaultAuditRows],
     socialAccounts,
+    operatorSessions,
     uaAuditLogs,
   ] = await Promise.all([
     pool.query<mysql.RowDataPacket[]>(
@@ -817,6 +818,7 @@ export async function getAccountsVaultOverview(): Promise<AccountsVaultOverviewR
       `SELECT * FROM studio_vault_audit_logs ORDER BY created_at DESC LIMIT 40`,
     ),
     listWxChannelsAccounts().catch(() => []),
+    listTencentOperatorSessions().catch(() => []),
     listUaAuditLogs(30).catch(() => []),
   ]);
 
@@ -829,7 +831,9 @@ export async function getAccountsVaultOverview(): Promise<AccountsVaultOverviewR
   const mergedAuditLogs: VaultAuditLogRecord[] = [
     ...vaultAuditRows.map((r) => ({
       id: `vault_${r.id}`,
-      domain: (r.domain === 'company' || r.domain === 'ad_account' ? r.domain : 'credential') as VaultAuditLogRecord['domain'],
+      domain: (r.domain === 'company' || r.domain === 'ad_account' || r.domain === 'operator'
+        ? r.domain
+        : 'credential') as VaultAuditLogRecord['domain'],
       entity_id: cleanStr(r.entity_id, 64),
       entity_label: cleanStr(r.entity_label, 160),
       action: cleanStr(r.action, 48),
@@ -838,12 +842,12 @@ export async function getAccountsVaultOverview(): Promise<AccountsVaultOverviewR
       created_at: Number(r.created_at || 0),
     })),
     ...uaAuditLogs
-      .filter((u) => u.entity_type === 'account')
+      .filter((u) => u.entity_type === 'account' || u.entity_type === 'operator')
       .map((u) => ({
         id: `ua_${u.id}`,
-        domain: 'ad_account' as const,
+        domain: (u.entity_type === 'operator' ? 'operator' : 'ad_account') as VaultAuditLogRecord['domain'],
         entity_id: u.entity_id,
-        entity_label: `投放账户 #${u.entity_id}`,
+        entity_label: u.entity_type === 'operator' ? `投放投手 #${u.entity_id}` : `投放账户 #${u.entity_id}`,
         action: u.action,
         actor: u.actor,
         summary: u.note,
@@ -863,6 +867,8 @@ export async function getAccountsVaultOverview(): Promise<AccountsVaultOverviewR
       ad_total_cash_cny: Math.round(adAccounts.reduce((s, a) => s + a.cash_balance_cny, 0) * 100) / 100,
       ad_total_incentive_cny:
         Math.round(adAccounts.reduce((s, a) => s + a.incentive_credit_cny, 0) * 100) / 100,
+      operators_total: operatorSessions.length,
+      operators_valid: operatorSessions.filter((o) => o.is_valid).length,
       vault_db_keys: dbVaultCreds.length,
       env_runtime_keys: envVaultCreds.length,
       social_accounts_total: socialAccounts.length,
@@ -870,6 +876,7 @@ export async function getAccountsVaultOverview(): Promise<AccountsVaultOverviewR
       companies_total: companies.length,
     },
     ad_accounts: adAccounts,
+    operator_sessions: operatorSessions,
     vault_credentials: vaultCredentials,
     social_accounts: socialAccounts,
     companies,

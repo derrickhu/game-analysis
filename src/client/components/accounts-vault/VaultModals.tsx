@@ -1,4 +1,24 @@
-import { Col, Form, Input, InputNumber, Modal, Row, Select, Switch, type FormInstance } from 'antd';
+import {
+  CopyOutlined,
+  LinkOutlined,
+  QrcodeOutlined,
+} from '@ant-design/icons';
+import {
+  Alert,
+  Button,
+  Col,
+  Collapse,
+  Form,
+  Input,
+  InputNumber,
+  Modal,
+  Row,
+  Select,
+  Space,
+  Switch,
+  message,
+  type FormInstance,
+} from 'antd';
 import {
   VAULT_CATEGORY_META,
   type StudioCompanyEntityRecord,
@@ -9,7 +29,14 @@ import {
   MIN_DAILY_BUDGET_CNY,
   UA_PLATFORM_META,
   type UaAccountRecord,
+  type UaOperatorSessionRecord,
 } from '../../../shared/ua-ad-center';
+
+export interface VaultOperatorAuthLinkResult {
+  operator: UaOperatorSessionRecord;
+  authorize_url: string;
+  share_message: string;
+}
 
 interface Props {
   adModalOpen: boolean;
@@ -27,6 +54,17 @@ interface Props {
   companyForm: FormInstance;
   onCloseCompany: () => void;
   onSubmitCompany: () => Promise<void>;
+  // Tencent 15-day operator modal
+  operatorModalOpen: boolean;
+  operatorForm: FormInstance;
+  operatorSubmitting: boolean;
+  operatorAuthResult: VaultOperatorAuthLinkResult | null;
+  operatorManualText: string;
+  tencentAccounts: UaAccountRecord[];
+  onChangeOperatorManualText: (v: string) => void;
+  onCloseOperator: () => void;
+  onGenerateOperatorAuthUrl: () => Promise<void>;
+  onManualBindOperator: () => Promise<void>;
 }
 
 export function VaultModals({
@@ -45,6 +83,16 @@ export function VaultModals({
   companyForm,
   onCloseCompany,
   onSubmitCompany,
+  operatorModalOpen,
+  operatorForm,
+  operatorSubmitting,
+  operatorAuthResult,
+  operatorManualText,
+  tencentAccounts,
+  onChangeOperatorManualText,
+  onCloseOperator,
+  onGenerateOperatorAuthUrl,
+  onManualBindOperator,
 }: Props) {
   return (
     <>
@@ -314,6 +362,164 @@ export function VaultModals({
             <Input.TextArea rows={2} />
           </Form.Item>
         </Form>
+      </Modal>
+
+      {/* 腾讯广告投手信息登记 & 15 天实名扫码托管弹窗 */}
+      <Modal
+        title={
+          <Space>
+            <QrcodeOutlined style={{ color: '#38bdf8' }} />
+            <span>腾讯广告投手信息登记 & 15 天实名扫码托管</span>
+          </Space>
+        }
+        open={operatorModalOpen}
+        width={640}
+        onCancel={onCloseOperator}
+        footer={[
+          <Button key="close" onClick={onCloseOperator}>
+            关闭
+          </Button>,
+          <Button
+            key="gen"
+            type="primary"
+            icon={<QrcodeOutlined />}
+            loading={operatorSubmitting}
+            onClick={() => void onGenerateOperatorAuthUrl()}
+          >
+            保存投手信息并生成官方扫码链接
+          </Button>,
+        ]}
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="一次微信扫码有效期 15 天 · 令牌全程 AES-256-GCM 加密托管"
+          description="请使用已在腾讯广告后台完成实名并绑定对应投放户（如 80675251）的投手微信号点开下方官方链接完成扫码，回跳后 GameOS 自动加密入库，后续在 AI 投放中心一键建组、挂创意与 AI 自动优化全程复用。"
+        />
+        <Form form={operatorForm} layout="vertical" size="small">
+          <Row gutter={12}>
+            <Col span={12}>
+              <Form.Item
+                name="operator_name"
+                label="投手姓名 / 花名"
+                rules={[{ required: true, message: '请输入投手姓名或花名' }]}
+              >
+                <Input placeholder="例如：小李 / 投放主手" />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="operator_role" label="岗位角色">
+                <Select
+                  options={[
+                    { value: 'media_buyer', label: '投放投手' },
+                    { value: 'owner', label: '发行负责人' },
+                    { value: 'ops', label: '买量运营' },
+                  ]}
+                />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Row gutter={12}>
+            <Col span={12}>
+              <Form.Item name="operator_wechat" label="投手微信号 / 微信名（便于续期联系）">
+                <Input placeholder="微信号或备注名" />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="operator_phone" label="手机号（可选）">
+                <Input placeholder="便于 15 天到期提醒" />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Form.Item name="bound_advertiser_ids" label="该投手管辖的腾讯广告户（不选则默认通配全量腾讯户）">
+            <Select
+              mode="multiple"
+              allowClear
+              placeholder="选择该投手有操作权限的腾讯广告户"
+              options={tencentAccounts
+                .filter((a) => a.advertiser_id)
+                .map((a) => ({
+                  value: a.advertiser_id,
+                  label: `${a.account_name} (${a.advertiser_id})`,
+                }))}
+            />
+          </Form.Item>
+          <Form.Item name="notes" label="备注（可选）">
+            <Input placeholder="例如：负责灵宠消消塔 + 花花妙屋腾讯投放" />
+          </Form.Item>
+        </Form>
+
+        {operatorAuthResult?.operator && (
+          <Alert
+            type="success"
+            showIcon
+            style={{ marginTop: 12 }}
+            message={`✅ 扫码链接已生成（投手：${operatorAuthResult.operator.operator_name || '已登记'} · 2 小时内有效）`}
+            description={
+              <Space direction="vertical" size={8} style={{ width: '100%', marginTop: 6 }}>
+                <Input.TextArea
+                  readOnly
+                  rows={3}
+                  value={operatorAuthResult.share_message || operatorAuthResult.authorize_url}
+                  style={{ fontSize: 12 }}
+                />
+                <Space wrap>
+                  <Button
+                    size="small"
+                    type="primary"
+                    icon={<CopyOutlined />}
+                    onClick={() => {
+                      const text = operatorAuthResult.share_message || operatorAuthResult.authorize_url;
+                      if (navigator.clipboard?.writeText) {
+                        void navigator.clipboard
+                          .writeText(text)
+                          .then(() => message.success('已复制发给投手的授权消息，直接粘贴到微信发给投手扫码即可！'))
+                          .catch(() => message.info('自动复制受限，请直接选中上方文本框复制发送'));
+                      } else {
+                        message.info('当前环境不支持一键剪贴板，请直接选中上方文本框复制发送');
+                      }
+                    }}
+                  >
+                    一键复制发给投手微信
+                  </Button>
+                  <Button
+                    size="small"
+                    icon={<LinkOutlined />}
+                    onClick={() => window.open(operatorAuthResult.authorize_url, '_blank', 'noopener')}
+                  >
+                    本机直接打开扫码页
+                  </Button>
+                </Space>
+              </Space>
+            }
+          />
+        )}
+
+        <Collapse
+          size="small"
+          ghost
+          style={{ marginTop: 10 }}
+          items={[
+            {
+              key: 'manual',
+              label: '备用通道：已有回调链接或 user_token？点此直接粘贴绑定',
+              children: (
+                <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                  <Input.TextArea
+                    rows={2}
+                    placeholder="粘贴包含 user_token=... 的完整回调 URL，或直接粘贴 128 位 user_token"
+                    value={operatorManualText}
+                    onChange={(e) => onChangeOperatorManualText(e.target.value)}
+                  />
+                  <Button size="small" loading={operatorSubmitting} onClick={() => void onManualBindOperator()}>
+                    加密绑定至 GameOS
+                  </Button>
+                </Space>
+              ),
+            },
+          ]}
+        />
       </Modal>
     </>
   );

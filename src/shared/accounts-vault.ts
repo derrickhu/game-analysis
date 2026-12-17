@@ -8,7 +8,7 @@
  *   3. 统一收口 4 大域资产：广告投放账户（OAuth2）、开放平台/系统密钥库、五平台官号矩阵、企业主体档案。
  */
 import type { WxChannelsAccountRecord } from './publishing';
-import type { UaAccountRecord } from './ua-ad-center';
+import type { UaAccountRecord, UaOperatorSessionRecord } from './ua-ad-center';
 
 export type VaultCredentialCategory =
   | 'ad_platform'
@@ -105,7 +105,7 @@ export interface StudioCompanyEntityRecord {
 
 export interface VaultAuditLogRecord {
   id: string;
-  domain: 'credential' | 'company' | 'ad_account';
+  domain: 'credential' | 'company' | 'ad_account' | 'operator';
   entity_id: string;
   entity_label: string;
   action: string;
@@ -123,6 +123,8 @@ export interface AccountsVaultOverviewResponse {
     ad_accounts_connected: number;
     ad_total_cash_cny: number;
     ad_total_incentive_cny: number;
+    operators_total: number;
+    operators_valid: number;
     vault_db_keys: number;
     env_runtime_keys: number;
     social_accounts_total: number;
@@ -130,6 +132,7 @@ export interface AccountsVaultOverviewResponse {
     companies_total: number;
   };
   ad_accounts: UaAccountRecord[];
+  operator_sessions: UaOperatorSessionRecord[];
   vault_credentials: VaultCredentialRecord[];
   social_accounts: WxChannelsAccountRecord[];
   companies: StudioCompanyEntityRecord[];
