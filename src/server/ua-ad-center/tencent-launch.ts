@@ -12,11 +12,15 @@ import { getGameDescriptor, resolveCanonicalGameKey } from '../../shared/games';
 import {
   MAX_SINGLE_CAMPAIGN_DAILY_BUDGET_CNY,
   MIN_DAILY_BUDGET_CNY,
+  classifyTencentAdgroupStatus,
+  classifyTencentCreativeStatus,
   evaluateCreativeRaceVerdict,
   validateAccountTotalBudgetCap,
   type UaCampaignRecord,
   type UaCreativeRaceItem,
   type UaOperatorSessionRecord,
+  type UaRemoteCreativeReviewItem,
+  type UaRemoteDeliverySnapshot,
 } from '../../shared/ua-ad-center';
 import { getMysqlPool, isMysqlMode } from '../db';
 import { replaceTencentAdsDailyReportRawRows, type TencentAdsDailyReportRawRow } from '../ltv-db';
@@ -998,6 +1002,8 @@ export async function pushCampaignToTencentAds(input: {
     note: noteText,
   });
 
+  clearTencentRemoteStatusCache(adgroupId);
+
   const [freshRows] = await pool.query<mysql.RowDataPacket[]>(
     `SELECT * FROM ua_campaigns WHERE id = ? LIMIT 1`,
     [camp.id],
@@ -1089,6 +1095,7 @@ export async function pauseTencentDynamicCreative(params: {
       note: `腾讯单创意止损下发失败（#${dcId}）：${err}`,
     };
   }
+  clearTencentRemoteStatusCache();
   return {
     synced_remote: true,
     mode: 'live_write',
@@ -1528,4 +1535,285 @@ export async function getCreativeRaceItems(options?: {
   }
 
   return items.sort((a, b) => b.spend_cny - a.spend_cny || b.impressions - a.impressions).slice(0, 40);
+}
+
+const REMOTE_STATUS_TTL_MS = 60_000;
+const remoteDeliveryCache = new Map<string, { expiresAt: number; data: UaRemoteDeliverySnapshot }>();
+
+export function clearTencentRemoteStatusCache(remoteCampaignId?: string): void {
+  if (!remoteCampaignId) {
+    remoteDeliveryCache.clear();
+    return;
+  }
+  const needle = String(remoteCampaignId).trim();
+  for (const key of Array.from(remoteDeliveryCache.keys())) {
+    if (key.endsWith(`:${needle}`)) remoteDeliveryCache.delete(key);
+  }
+}
+
+function mapTencentElementTypeLabel(elementType: string): string {
+  const s = String(elementType || '').toUpperCase();
+  if (s.includes('VIDEO')) return '视频';
+  if (s.includes('IMAGE')) return '封面/图片';
+  if (s.includes('TEXT')) return '文案';
+  if (s.includes('URL')) return '落地链接';
+  return s || '素材元素';
+}
+
+/**
+ * 实时只读拉取已推腾讯广告组与旗下动态创意的官方审核/投放状态（含 60s 内存缓存与元素级拒审/待审明细），
+ * 让负责人在 GameOS 界面直接感知“审核中 / 过审在投 / 拒审原因”，无需再切回 ad.qq.com。
+ */
+export async function fetchTencentCampaignRemoteDeliveries(
+  campaigns: UaCampaignRecord[],
+  options?: { force?: boolean },
+): Promise<Map<number, UaRemoteDeliverySnapshot>> {
+  const out = new Map<number, UaRemoteDeliverySnapshot>();
+  const targets = campaigns.filter(
+    (c) => c.platform === 'tencent_ads' && c.remote_campaign_id && c.account_id && c.status !== 'killed',
+  );
+  if (!targets.length) return out;
+
+  const now = Date.now();
+  const force = Boolean(options?.force);
+
+  // 按 account_id 分组减少令牌查询次数
+  const byAcc = new Map<number, UaCampaignRecord[]>();
+  for (const camp of targets) {
+    const cacheKey = `${camp.account_id}:${camp.remote_campaign_id}`;
+    const cached = !force ? remoteDeliveryCache.get(cacheKey) : undefined;
+    if (cached && cached.expiresAt > now) {
+      out.set(camp.id, cached.data);
+      continue;
+    }
+    const list = byAcc.get(camp.account_id!) || [];
+    list.push(camp);
+    byAcc.set(camp.account_id!, list);
+  }
+  if (byAcc.size === 0) return out;
+
+  await Promise.all(
+    Array.from(byAcc.entries()).map(async ([accId, camps]) => {
+      let tokenInfo: { accessToken: string; advertiserId: string };
+      try {
+        const resolved = await resolveWorkingTencentAccessToken(accId);
+        tokenInfo = { accessToken: resolved.accessToken, advertiserId: resolved.advertiserId };
+      } catch {
+        return;
+      }
+
+      const advId = tokenInfo.advertiserId;
+      if (!advId) return;
+
+      await Promise.all(
+        camps.map(async (camp) => {
+          const adgroupId = String(camp.remote_campaign_id || '').trim();
+          const cacheKey = `${accId}:${adgroupId}`;
+          try {
+            const [agRes, dcRes] = await Promise.all([
+              tadsRequest<{
+                list?: Array<{
+                  adgroup_id?: number | string;
+                  configured_status?: string;
+                  system_status?: string;
+                  daily_budget?: number;
+                  begin_date?: string;
+                  end_date?: string;
+                  bid_amount?: number;
+                }>;
+              }>({
+                method: 'GET',
+                endpoint: 'v3.0/adgroups/get',
+                accessToken: tokenInfo.accessToken,
+                query: {
+                  account_id: advId,
+                  filtering: JSON.stringify([{ field: 'adgroup_id', operator: 'EQUALS', values: [adgroupId] }]),
+                  fields: JSON.stringify([
+                    'adgroup_id',
+                    'configured_status',
+                    'system_status',
+                    'daily_budget',
+                    'begin_date',
+                    'end_date',
+                    'bid_amount',
+                  ]),
+                },
+              }),
+              tadsRequest<{
+                list?: Array<{
+                  dynamic_creative_id?: number | string;
+                  dynamic_creative_name?: string;
+                  configured_status?: string;
+                  system_status?: string;
+                  is_deleted?: boolean;
+                  creative_components?: { video?: Array<{ value?: { video_id?: string | number } }> };
+                }>;
+              }>({
+                method: 'GET',
+                endpoint: 'v3.0/dynamic_creatives/get',
+                accessToken: tokenInfo.accessToken,
+                query: {
+                  account_id: advId,
+                  filtering: JSON.stringify([{ field: 'adgroup_id', operator: 'EQUALS', values: [adgroupId] }]),
+                  fields: JSON.stringify([
+                    'dynamic_creative_id',
+                    'dynamic_creative_name',
+                    'configured_status',
+                    'system_status',
+                    'is_deleted',
+                    'creative_components',
+                  ]),
+                  page_size: '30',
+                },
+              }),
+            ]);
+
+            const ag = agRes.data?.list?.[0];
+            if (!ag) return;
+
+            const rawDcs = (dcRes.data?.list || []).filter((d) => !d.is_deleted && d.dynamic_creative_id);
+            const dcIdsToInspect = rawDcs
+              .filter((d) => {
+                const sys = String(d.system_status || '').toUpperCase();
+                return sys.includes('PENDING') || sys.includes('DENIED') || sys.includes('REJECT') || !sys;
+              })
+              .map((d) => Number(d.dynamic_creative_id) || d.dynamic_creative_id);
+
+            const reviewByDc = new Map<
+              string,
+              { pending: string[]; rejected: Array<{ element_type: string; reason: string }> }
+            >();
+            if (dcIdsToInspect.length > 0) {
+              try {
+                const revRes = await tadsRequest<{
+                  list?: Array<{
+                    dynamic_creative_id?: number | string;
+                    element_result_list?: Array<{
+                      element_type?: string;
+                      review_status?: string;
+                      element_reject_detail_info?: Array<{
+                        reject_reason?: string;
+                        reject_info_location?: string;
+                      }>;
+                    }>;
+                  }>;
+                }>({
+                  method: 'GET',
+                  endpoint: 'v3.0/dynamic_creative_review_results/get',
+                  accessToken: tokenInfo.accessToken,
+                  query: {
+                    account_id: advId,
+                    dynamic_creative_id_list: JSON.stringify(dcIdsToInspect),
+                  },
+                });
+                for (const item of revRes.data?.list || []) {
+                  const idKey = String(item.dynamic_creative_id || '');
+                  const pendingSet = new Set<string>();
+                  const rejectedList: Array<{ element_type: string; reason: string }> = [];
+                  for (const el of item.element_result_list || []) {
+                    const st = String(el.review_status || '').toUpperCase();
+                    const typeLabel = mapTencentElementTypeLabel(String(el.element_type || ''));
+                    if (st.includes('PENDING')) {
+                      pendingSet.add(typeLabel);
+                    } else if (st.includes('DENIED') || st.includes('REJECT')) {
+                      const reasons = (el.element_reject_detail_info || [])
+                        .map((x) => cleanStr(x.reject_reason || x.reject_info_location || '', 120))
+                        .filter(Boolean);
+                      rejectedList.push({
+                        element_type: typeLabel,
+                        reason: reasons.join('；') || '审核未通过（请核对视频/文案规范）',
+                      });
+                    }
+                  }
+                  reviewByDc.set(idKey, { pending: Array.from(pendingSet), rejected: rejectedList });
+                }
+              } catch {
+                // 元素级审核明细失败不影响主状态展示
+              }
+            }
+
+            const creatives: UaRemoteCreativeReviewItem[] = rawDcs
+              .map((dc) => {
+                const dcId = String(dc.dynamic_creative_id || '');
+                const rev = reviewByDc.get(dcId);
+                const cls = classifyTencentCreativeStatus({
+                  configuredStatus: String(dc.configured_status || ''),
+                  systemStatus: String(dc.system_status || ''),
+                  pendingElements: rev?.pending,
+                  rejectedElements: rev?.rejected,
+                });
+                return {
+                  dynamic_creative_id: dcId,
+                  name: cleanStr(dc.dynamic_creative_name, 160),
+                  video_id: String(dc.creative_components?.video?.[0]?.value?.video_id || ''),
+                  configured_status: String(dc.configured_status || ''),
+                  system_status: String(dc.system_status || ''),
+                  review_badge: cls.badge,
+                  review_label: cls.label,
+                  pending_elements: rev?.pending || [],
+                  rejected_elements: rev?.rejected || [],
+                };
+              })
+              .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+
+            const creativesApproved = creatives.filter((c) => c.review_badge === 'approved').length;
+            const creativesPending = creatives.filter((c) => c.review_badge === 'pending').length;
+            const creativesRejected = creatives.filter((c) => c.review_badge === 'rejected').length;
+
+            const agCls = classifyTencentAdgroupStatus({
+              configuredStatus: String(ag.configured_status || ''),
+              systemStatus: String(ag.system_status || ''),
+              creativesTotal: creatives.length,
+              creativesApproved,
+              creativesPending,
+              creativesRejected,
+            });
+
+            const snap: UaRemoteDeliverySnapshot = {
+              platform: 'tencent_ads',
+              remote_campaign_id: adgroupId,
+              configured_status: String(ag.configured_status || ''),
+              system_status: String(ag.system_status || ''),
+              delivery_badge: agCls.badge,
+              delivery_label: agCls.label,
+              daily_budget_cny: ag.daily_budget ? round2(Number(ag.daily_budget) / 100) : null,
+              begin_date: cleanStr(ag.begin_date, 16),
+              end_date: cleanStr(ag.end_date, 16),
+              bid_amount_fen: ag.bid_amount !== undefined && ag.bid_amount !== null ? Number(ag.bid_amount) : null,
+              creatives_total: creatives.length,
+              creatives_approved: creativesApproved,
+              creatives_pending: creativesPending,
+              creatives_rejected: creativesRejected,
+              creatives,
+              fetched_at: Date.now(),
+            };
+            remoteDeliveryCache.set(cacheKey, { expiresAt: Date.now() + REMOTE_STATUS_TTL_MS, data: snap });
+            out.set(camp.id, snap);
+          } catch (err) {
+            out.set(camp.id, {
+              platform: 'tencent_ads',
+              remote_campaign_id: adgroupId,
+              configured_status: '',
+              system_status: '',
+              delivery_badge: 'unknown',
+              delivery_label: '远端状态拉取超时',
+              daily_budget_cny: null,
+              begin_date: '',
+              end_date: '',
+              bid_amount_fen: null,
+              creatives_total: 0,
+              creatives_approved: 0,
+              creatives_pending: 0,
+              creatives_rejected: 0,
+              creatives: [],
+              fetched_at: Date.now(),
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }),
+      );
+    }),
+  );
+
+  return out;
 }

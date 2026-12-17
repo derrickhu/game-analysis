@@ -73,11 +73,12 @@ export function useUaAdCenter(params: {
     setApprovalPin('');
   }, []);
 
-  const loadOverview = useCallback(async () => {
+  const loadOverview = useCallback(async (forceRemote = false) => {
     setLoading(true);
     try {
       const qs = new URLSearchParams({ days: String(windowDays) });
       if (filterGame && filterGame !== 'all') qs.set('game_key', filterGame);
+      if (forceRemote) qs.set('refresh_remote', '1');
       const data = await fetchJson<UaCenterOverviewResponse & { error?: string }>(`/api/ua/overview?${qs.toString()}`);
       if (!data?.ok) throw new Error(data?.error || '加载 AI 投放中心失败');
       setOverview(data);

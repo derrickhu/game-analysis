@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  classifyTencentAdgroupStatus,
+  classifyTencentCreativeStatus,
   evaluateCreativeRaceVerdict,
   mapAttributionEventToUaPostback,
   shouldRetryFailedPostback,
@@ -305,4 +307,49 @@ test('腾讯全链路闭环静态守卫：1视频1独立动态创意、jump_info
 
   assert.equal(sanitizeTencentAdName('灵宠消消塔_智龙迷城v12_A/B/C三片测款', 45), '灵宠消消塔_智龙迷城v12_A_B_C三片测款');
   assert.equal(sanitizeTencentAdName('  [测试] 6连×16.8! / 7×6  ', 45), '测试_6连_16_8_7_6');
+});
+
+test('腾讯远端审核状态归类器：精准识别审核中/视频待审/过审投放中/拒审/暂停', () => {
+  const pendingCr = classifyTencentCreativeStatus({
+    configuredStatus: 'AD_STATUS_NORMAL',
+    systemStatus: 'DYNAMIC_CREATIVE_STATUS_PENDING',
+    pendingElements: ['视频'],
+  });
+  assert.equal(pendingCr.badge, 'pending');
+  assert.equal(pendingCr.label, '视频待审');
+
+  const approvedCr = classifyTencentCreativeStatus({
+    configuredStatus: 'AD_STATUS_NORMAL',
+    systemStatus: 'DYNAMIC_CREATIVE_STATUS_NORMAL',
+  });
+  assert.equal(approvedCr.badge, 'approved');
+
+  const rejectedCr = classifyTencentCreativeStatus({
+    configuredStatus: 'AD_STATUS_NORMAL',
+    systemStatus: 'DYNAMIC_CREATIVE_STATUS_DENIED',
+    rejectedElements: [{ element_type: '视频', reason: '画面含夸大宣传' }],
+  });
+  assert.equal(rejectedCr.badge, 'rejected');
+
+  const pendingAg = classifyTencentAdgroupStatus({
+    configuredStatus: 'AD_STATUS_NORMAL',
+    systemStatus: 'ADGROUP_STATUS_CREATIVE_STATUS_PENDING',
+    creativesTotal: 3,
+    creativesApproved: 0,
+    creativesPending: 3,
+    creativesRejected: 0,
+  });
+  assert.equal(pendingAg.badge, 'pending');
+  assert.equal(pendingAg.label, '腾讯审核中（3/3 条待审）');
+
+  const liveAg = classifyTencentAdgroupStatus({
+    configuredStatus: 'AD_STATUS_NORMAL',
+    systemStatus: 'ADGROUP_STATUS_NORMAL',
+    creativesTotal: 3,
+    creativesApproved: 3,
+    creativesPending: 0,
+    creativesRejected: 0,
+  });
+  assert.equal(liveAg.badge, 'approved');
+  assert.equal(liveAg.label, '过审投放中（3/3过审）');
 });

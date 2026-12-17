@@ -24,7 +24,7 @@ import { toShanghaiDateKey } from '../time';
 import { ensureUaAdCenterTables, loadAccountCredentials } from './accounts';
 import { syncApprovedCampaignToRemote, type RemoteCampaignSyncResult } from './adapters';
 import { encryptCredentialsPayload, verifyApprovalPin } from './crypto';
-import { resolveActiveTencentUserToken } from './tencent-launch';
+import { clearTencentRemoteStatusCache, resolveActiveTencentUserToken } from './tencent-launch';
 import {
   VALID_BID,
   VALID_FUNDING,
@@ -492,6 +492,9 @@ export async function transitionUaCampaign(params: {
     const [after] = await conn.query<mysql.RowDataPacket[]>(`SELECT * FROM ua_campaigns WHERE id = ?`, [params.id]);
     await conn.commit();
     const updated = mapCampaignRow(after[0]);
+    if (updated.platform === 'tencent_ads' && updated.remote_campaign_id) {
+      clearTencentRemoteStatusCache(updated.remote_campaign_id);
+    }
 
     await recordUaAuditLog({
       entity_type: 'campaign',

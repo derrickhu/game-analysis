@@ -16,6 +16,7 @@ import {
   buildUaOauthAuthorizeUrl,
   captureHourlySpendSnapshots,
   cleanUaPlatform,
+  clearTencentRemoteStatusCache,
   completeUaOauthCallback,
   createUaCampaignDraft,
   deleteTencentOperatorSession,
@@ -165,10 +166,11 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
   // 1) 驾驶舱全景数据（KPI、账户、计划、日趋势、AI 待批决策、素材晋升池、oCPX 回传健康度、接入清单）
   app.get('/api/ua/overview', async (request, reply) => {
     try {
-      const q = (request.query || {}) as { days?: string; game_key?: string };
+      const q = (request.query || {}) as { days?: string; game_key?: string; refresh_remote?: string };
       const data = await getUaCenterOverview({
         days: q.days ? Number(q.days) : 14,
         gameKey: q.game_key || undefined,
+        refreshRemote: q.refresh_remote === '1' || q.refresh_remote === 'true',
       });
       return data;
     } catch (error) {
@@ -504,6 +506,7 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
         syncOceanEngineLiveMetrics(days),
         syncTencentCreativeDailyMetrics(days).catch(() => ({ accounts_scanned: 0, rows_upserted: 0 })),
       ]);
+      clearTencentRemoteStatusCache();
       const [attrEnrich] = await Promise.all([
         enrichUaMetricsWithAttribution(days),
         captureHourlySpendSnapshots().catch(() => ({ captured: 0 })),

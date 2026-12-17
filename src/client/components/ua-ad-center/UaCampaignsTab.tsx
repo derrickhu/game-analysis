@@ -1,14 +1,16 @@
-import { Alert, Button, Card, Col, Empty, Row, Space, Table, Tag, Typography } from 'antd';
+import { Alert, Button, Card, Col, Empty, Row, Space, Table, Tag, Tooltip, Typography } from 'antd';
 import {
   ArrowRightOutlined,
   AuditOutlined,
   CheckCircleOutlined,
+  ClockCircleOutlined,
   CloseCircleOutlined,
   CloudUploadOutlined,
   FireOutlined,
   IdcardOutlined,
   PauseCircleOutlined,
   PlayCircleOutlined,
+  ReloadOutlined,
   RobotOutlined,
   StopOutlined,
   ThunderboltOutlined,
@@ -24,11 +26,36 @@ import {
   type UaCreativeRaceVerdict,
   type UaDecisionRecord,
   type UaOperatorSessionRecord,
+  type UaRemoteReviewBadge,
 } from '../../../shared/ua-ad-center';
 import { GameIcon } from '../GameIcon';
 import { CAMPAIGN_STATUS_TAG, DECISION_TAG, HEALTH_TAG, fmtCny, fmtPct } from './format';
 
 const { Text } = Typography;
+
+const REMOTE_BADGE_COLOR: Record<UaRemoteReviewBadge, string> = {
+  pending: 'processing',
+  approved: 'success',
+  rejected: 'error',
+  paused: 'default',
+  ended: 'default',
+  unknown: 'default',
+};
+
+const REMOTE_BADGE_ICON: Record<UaRemoteReviewBadge, string> = {
+  pending: '⏳',
+  approved: '✅',
+  rejected: '🚨',
+  paused: '⏸',
+  ended: '📅',
+  unknown: 'ℹ️',
+};
+
+function shortCreativeTagName(name: string, id: string): string {
+  const m = name.match(/_([A-Z])_\d{4}$/);
+  if (m) return `${m[1]}版 #${id.slice(-4)}`;
+  return `#${id.slice(-5)}`;
+}
 
 const CREATIVE_VERDICT_TAG: Record<UaCreativeRaceVerdict, { label: string; color: string }> = {
   winner: { label: '🏆 赢家基因', color: 'success' },
@@ -50,6 +77,7 @@ interface Props {
   onTransitionCampaign: (camp: UaCampaignRecord, action: 'approve_launch' | 'pause' | 'kill') => void;
   onOpenScaleModal: (camp: UaCampaignRecord) => void;
   onPushRemoteTencent: (camp: UaCampaignRecord) => void;
+  onRefreshRemoteStatus?: () => void;
 }
 
 export function UaCampaignsTab({
@@ -65,11 +93,18 @@ export function UaCampaignsTab({
   onTransitionCampaign,
   onOpenScaleModal,
   onPushRemoteTencent,
+  onRefreshRemoteStatus,
 }: Props) {
   const navigate = useNavigate();
   const validTencentOp = operators.find((o) => o.is_valid);
   const hasUnpushedTencentDraft = campaigns.some(
     (c) => c.platform === 'tencent_ads' && !c.remote_campaign_id && c.status !== 'killed',
+  );
+  const remoteAuditAlerts = campaigns.filter(
+    (c) =>
+      c.status === 'active' &&
+      c.remote_delivery &&
+      (c.remote_delivery.delivery_badge === 'pending' || c.remote_delivery.delivery_badge === 'rejected'),
   );
   const campaignCols: ColumnsType<UaCampaignRecord> = [
     {
@@ -98,23 +133,71 @@ export function UaCampaignsTab({
                 {r.funding_source === 'incentive_credit' ? '微信180天广告金' : r.funding_source === 'mixed' ? '混合资金' : '现金'}
               </Tag>
             </Space>
+            {r.remote_delivery && r.remote_delivery.creatives.length > 0 && (
+              <Space size={4} wrap style={{ marginTop: 2 }}>
+                {r.remote_delivery.creatives.map((cr) => {
+                  const tip = [
+                    `${cr.name} (创意ID ${cr.dynamic_creative_id})`,
+                    cr.video_id ? `视频ID ${cr.video_id}` : '',
+                    `远端状态：${cr.system_status || cr.configured_status}`,
+                    cr.pending_elements.length ? `待审元素：${cr.pending_elements.join('、')}（其余文案/封面/组件已过审）` : '',
+                    cr.rejected_elements.length
+                      ? `拒审原因：${cr.rejected_elements.map((e) => `${e.element_type}: ${e.reason}`).join('；')}`
+                      : '',
+                  ]
+                    .filter(Boolean)
+                    .join('\n');
+                  return (
+                    <Tooltip key={cr.dynamic_creative_id} title={<span style={{ whiteSpace: 'pre-line' }}>{tip}</span>}>
+                      <Tag
+                        color={REMOTE_BADGE_COLOR[cr.review_badge]}
+                        style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 5px', cursor: 'help' }}
+                      >
+                        {REMOTE_BADGE_ICON[cr.review_badge]} {shortCreativeTagName(cr.name, cr.dynamic_creative_id)} ·{' '}
+                        {cr.review_label}
+                      </Tag>
+                    </Tooltip>
+                  );
+                })}
+              </Space>
+            )}
           </Space>
         );
       },
     },
     {
-      title: '状态 / 健康度',
+      title: '状态 / 远端审核',
       key: 'status',
-      width: 135,
+      width: 175,
       render: (_, r) => {
         const st = CAMPAIGN_STATUS_TAG[r.status] || { label: r.status, color: 'default' };
         const ht = r.metrics ? HEALTH_TAG[r.metrics.health_tag] : null;
+        const rd = r.remote_delivery;
+        const remoteTip = rd
+          ? [
+              `远端广告组 #${rd.remote_campaign_id}`,
+              `官方状态：${rd.system_status || rd.configured_status || '—'}`,
+              rd.begin_date && rd.end_date ? `物理排期：${rd.begin_date} ~ ${rd.end_date}` : '',
+              rd.bid_amount_fen !== null ? `当前出价：¥${(rd.bid_amount_fen / 100).toFixed(2)}/次` : '',
+              `同步时间：${new Date(rd.fetched_at).toLocaleTimeString('zh-CN', { hour12: false })}`,
+              rd.error ? `异常：${rd.error}` : '',
+            ]
+              .filter(Boolean)
+              .join('\n')
+          : '';
         return (
           <Space direction="vertical" size={4}>
             <Tag color={st.color} style={{ margin: 0 }}>
               {st.label}
             </Tag>
-            {r.status === 'active' && ht && (
+            {rd && (
+              <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{remoteTip}</span>}>
+                <Tag color={REMOTE_BADGE_COLOR[rd.delivery_badge]} style={{ margin: 0, fontSize: 11, cursor: 'help' }}>
+                  {REMOTE_BADGE_ICON[rd.delivery_badge]} {rd.delivery_label}
+                </Tag>
+              </Tooltip>
+            )}
+            {r.status === 'active' && ht && (!rd || rd.delivery_badge === 'approved') && (
               <Tag color={ht.color} style={{ margin: 0, fontSize: 11 }}>
                 {ht.label}
               </Tag>
@@ -347,6 +430,54 @@ export function UaCampaignsTab({
           }
         />
       )}
+      {remoteAuditAlerts.map((camp) => {
+        const rd = camp.remote_delivery!;
+        const isRejected = rd.delivery_badge === 'rejected';
+        const rejectedDetails = rd.creatives
+          .flatMap((c) => c.rejected_elements.map((e) => `${shortCreativeTagName(c.name, c.dynamic_creative_id)} ${e.element_type}: ${e.reason}`))
+          .join('；');
+        const pendingElems = Array.from(new Set(rd.creatives.flatMap((c) => c.pending_elements)));
+        return (
+          <Alert
+            key={`remote-audit-${camp.id}`}
+            type={isRejected ? 'error' : 'info'}
+            showIcon
+            icon={isRejected ? <CloseCircleOutlined /> : <ClockCircleOutlined />}
+            message={
+              isRejected
+                ? `🚨 腾讯广告审核拒审：${camp.campaign_name}（广告组 #${rd.remote_campaign_id}）`
+                : `⏳ 腾讯广告官方审核中：${camp.campaign_name}（广告组 #${rd.remote_campaign_id} · ¥${(rd.daily_budget_cny ?? camp.daily_budget_cny).toFixed(0)}/天 · 排期 ${rd.begin_date || '—'} ~ ${rd.end_date || '—'}）`
+            }
+            description={
+              <Space direction="vertical" size={6} style={{ width: '100%' }}>
+                <Text style={{ fontSize: 12 }}>
+                  {isRejected
+                    ? `拒审明细：${rejectedDetails || '请检查素材或文案规范后重新提审'}`
+                    : `${pendingElems.length ? `文案/封面/组件均已过审，当前仅「${pendingElems.join('、')}」待审` : '广告组已开启，等待创意审核通过后自动起投'}（白天通常 15–60 分钟；23:00 后夜间通常 30–120 分钟或次日 09:00–10:30 完成，期间 ¥0 消耗）`}
+                </Text>
+                <Space size={6} wrap>
+                  {rd.creatives.map((cr) => (
+                    <Tag key={cr.dynamic_creative_id} color={REMOTE_BADGE_COLOR[cr.review_badge]} style={{ margin: 0 }}>
+                      {REMOTE_BADGE_ICON[cr.review_badge]} {shortCreativeTagName(cr.name, cr.dynamic_creative_id)}（ID{' '}
+                      {cr.dynamic_creative_id}）· {cr.review_label}
+                    </Tag>
+                  ))}
+                  <Text type="secondary" style={{ fontSize: 11 }}>
+                    实测同步：{new Date(rd.fetched_at).toLocaleTimeString('zh-CN', { hour12: false })}
+                  </Text>
+                </Space>
+              </Space>
+            }
+            action={
+              onRefreshRemoteStatus ? (
+                <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={onRefreshRemoteStatus}>
+                  刷新审核状态
+                </Button>
+              ) : undefined
+            }
+          />
+        );
+      })}
       {pendingDecisions.length > 0 && (
         <Card
           size="small"

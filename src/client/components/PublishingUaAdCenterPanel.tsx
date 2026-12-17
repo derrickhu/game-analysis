@@ -54,7 +54,7 @@ export function PublishingUaAdCenterPanel({
         onRunScan={() => void state.handleRunScan()}
         onSyncLiveMetrics={() => void state.handleSyncLiveMetrics()}
         onOpenCsvModal={() => state.setCsvModalOpen(true)}
-        onReload={() => void state.loadOverview()}
+        onReload={() => void state.loadOverview(true)}
       />
 
       {state.subTab === 'campaigns' && (
@@ -84,6 +84,7 @@ export function PublishingUaAdCenterPanel({
           onPushRemoteTencent={(camp) =>
             state.openConfirmAction({ kind: 'push_remote_tencent', campaign: camp, launchActive: false })
           }
+          onRefreshRemoteStatus={() => void state.loadOverview(true)}
         />
       )}
 

@@ -24,6 +24,7 @@ import { isApprovalPinRequired, verifyApprovalPin } from './crypto';
 import { aggregateCampaignMetrics, computeCampaignHourlyBurnMap } from './metrics-sync';
 import { loadPostbackHealthAndRecent } from './postbacks';
 import {
+  fetchTencentCampaignRemoteDeliveries,
   getCreativeRaceItems,
   listTencentOperatorSessions,
   pauseTencentDynamicCreative,
@@ -218,6 +219,7 @@ async function buildPromotableCreatives(
 export async function getUaCenterOverview(options?: {
   days?: number;
   gameKey?: string;
+  refreshRemote?: boolean;
 }): Promise<UaCenterOverviewResponse> {
   await ensureUaAdCenterTables();
   const pool = await getMysqlPool();
@@ -283,13 +285,22 @@ export async function getUaCenterOverview(options?: {
     slot.d7_revenue_cny = round2(slot.d7_revenue_cny + m.d7_revenue_cny);
   }
 
-  const [promotableCreatives, postbackData, auditLogs, operatorSessions, creativeRace] = await Promise.all([
-    buildPromotableCreatives(campaigns, accounts),
-    loadPostbackHealthAndRecent(),
-    listUaAuditLogs(25).catch(() => []),
-    listTencentOperatorSessions().catch(() => []),
-    getCreativeRaceItems({ days: windowDays, gameKey: filterGame || undefined }).catch(() => []),
-  ]);
+  const [promotableCreatives, postbackData, auditLogs, operatorSessions, creativeRace, remoteDeliveries] =
+    await Promise.all([
+      buildPromotableCreatives(campaigns, accounts),
+      loadPostbackHealthAndRecent(),
+      listUaAuditLogs(25).catch(() => []),
+      listTencentOperatorSessions().catch(() => []),
+      getCreativeRaceItems({ days: windowDays, gameKey: filterGame || undefined }).catch(() => []),
+      fetchTencentCampaignRemoteDeliveries(campaigns, { force: Boolean(options?.refreshRemote) }).catch(
+        () => new Map(),
+      ),
+    ]);
+
+  for (const camp of campaigns) {
+    const rd = remoteDeliveries.get(camp.id);
+    if (rd) camp.remote_delivery = rd;
+  }
 
   const summary = computeUaDualLedgerSummary({
     windowDays,

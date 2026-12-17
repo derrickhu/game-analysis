@@ -297,6 +297,42 @@ export interface UaCampaignRecord {
   updated_at: number;
   // 聚合实时表现（由 overview 自动关联）
   metrics?: UaCampaignMetricsSummary;
+  // 远端广告平台实时审核与投放态快照（如腾讯广告 ADGROUP_STATUS_CREATIVE_STATUS_PENDING / 3条动态创意逐条审核状态）
+  remote_delivery?: UaRemoteDeliverySnapshot | null;
+}
+
+export type UaRemoteReviewBadge = 'pending' | 'approved' | 'rejected' | 'paused' | 'ended' | 'unknown';
+
+export interface UaRemoteCreativeReviewItem {
+  dynamic_creative_id: string;
+  name: string;
+  video_id: string;
+  configured_status: string;
+  system_status: string;
+  review_badge: UaRemoteReviewBadge;
+  review_label: string;
+  pending_elements: string[];
+  rejected_elements: Array<{ element_type: string; reason: string }>;
+}
+
+export interface UaRemoteDeliverySnapshot {
+  platform: UaPlatform;
+  remote_campaign_id: string;
+  configured_status: string;
+  system_status: string;
+  delivery_badge: UaRemoteReviewBadge;
+  delivery_label: string;
+  daily_budget_cny: number | null;
+  begin_date: string;
+  end_date: string;
+  bid_amount_fen: number | null;
+  creatives_total: number;
+  creatives_approved: number;
+  creatives_pending: number;
+  creatives_rejected: number;
+  creatives: UaRemoteCreativeReviewItem[];
+  fetched_at: number;
+  error?: string;
 }
 
 export interface UaCampaignMetricsSummary {
@@ -1394,4 +1430,95 @@ export function evaluateCreativeRaceVerdict(input: {
     verdict: 'learning',
     suggestion: `平稳投放中（CTR ${ctr !== null ? (ctr * 100).toFixed(2) + '%' : '—'} · 实耗 ¥${spend.toFixed(1)}），继续积累 48h 数据供 AI 赛马对比`,
   };
+}
+
+/**
+ * 将腾讯广告 v3.0 单条动态创意的 configured_status / system_status / 元素审核明细归类为可读审核徽章。
+ */
+export function classifyTencentCreativeStatus(params: {
+  configuredStatus: string;
+  systemStatus: string;
+  pendingElements?: string[];
+  rejectedElements?: Array<{ element_type: string; reason: string }>;
+}): { badge: UaRemoteReviewBadge; label: string } {
+  const cfg = String(params.configuredStatus || '').toUpperCase();
+  const sys = String(params.systemStatus || '').toUpperCase();
+  const pending = params.pendingElements || [];
+  const rejected = params.rejectedElements || [];
+
+  if (cfg === 'AD_STATUS_SUSPEND' || sys.includes('SUSPEND')) {
+    return { badge: 'paused', label: '已暂停' };
+  }
+  if (rejected.length > 0 || sys.includes('DENIED') || sys.includes('REJECT')) {
+    return { badge: 'rejected', label: '审核拒审' };
+  }
+  if (sys.includes('PENDING') || pending.length > 0) {
+    const detail = pending.length > 0 ? `${pending.join('/')}待审` : '审核中';
+    return { badge: 'pending', label: detail };
+  }
+  if (sys.includes('NORMAL') || sys.includes('DELIVERING') || sys.includes('APPROVED')) {
+    return { badge: 'approved', label: '过审在投' };
+  }
+  if (sys.includes('NOT_IN_DELIVERY') || sys.includes('FROZEN') || sys.includes('END')) {
+    return { badge: 'ended', label: '非投放时段' };
+  }
+  return { badge: 'unknown', label: sys || '状态同步中' };
+}
+
+/**
+ * 将腾讯广告 v3.0 广告组 system_status + 旗下动态创意审核统计归类为计划级可读交付/审核状态。
+ */
+export function classifyTencentAdgroupStatus(params: {
+  configuredStatus: string;
+  systemStatus: string;
+  creativesTotal: number;
+  creativesApproved: number;
+  creativesPending: number;
+  creativesRejected: number;
+}): { badge: UaRemoteReviewBadge; label: string } {
+  const cfg = String(params.configuredStatus || '').toUpperCase();
+  const sys = String(params.systemStatus || '').toUpperCase();
+  const { creativesTotal, creativesApproved, creativesPending, creativesRejected } = params;
+
+  if (cfg === 'AD_STATUS_SUSPEND' || sys === 'ADGROUP_STATUS_SUSPEND') {
+    return { badge: 'paused', label: '远端已暂停' };
+  }
+  if (sys.includes('NOT_IN_DELIVERY_TIME') || sys.includes('ENDED')) {
+    return { badge: 'ended', label: '非投放时段/已到期' };
+  }
+  if (
+    sys.includes('CREATIVE_STATUS_REJECT') ||
+    sys.includes('DENIED') ||
+    (creativesTotal > 0 && creativesRejected > 0 && creativesApproved === 0 && creativesPending === 0)
+  ) {
+    return {
+      badge: 'rejected',
+      label: creativesTotal > 0 ? `创意拒审（${creativesRejected}/${creativesTotal}）` : '审核拒审',
+    };
+  }
+  if (
+    sys.includes('PENDING') ||
+    sys.includes('AUDIT') ||
+    (creativesTotal > 0 && creativesApproved === 0 && creativesPending > 0)
+  ) {
+    return {
+      badge: 'pending',
+      label:
+        creativesTotal > 0
+          ? `腾讯审核中（${creativesPending}/${creativesTotal} 条待审）`
+          : '腾讯官方审核中',
+    };
+  }
+  if (sys.includes('NORMAL') || sys.includes('DELIVERING') || creativesApproved > 0) {
+    const suffix =
+      creativesTotal > 0
+        ? creativesPending > 0
+          ? `（${creativesApproved}过审/${creativesPending}待审）`
+          : creativesRejected > 0
+            ? `（${creativesApproved}过审/${creativesRejected}拒审）`
+            : `（${creativesApproved}/${creativesTotal}过审）`
+        : '';
+    return { badge: 'approved', label: `过审投放中${suffix}` };
+  }
+  return { badge: 'unknown', label: sys || '状态同步中' };
 }
