@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import {
   evaluateCreativeRaceVerdict,
@@ -14,7 +16,9 @@ import {
   isEncryptedCredentialsBlob,
   maskCredentialsForClient,
   normalizeTencentUserToken,
+  pauseTencentDynamicCreative,
   pickRecommendedUaPlatform,
+  pushCampaignToTencentAds,
 } from '../ua-ad-center';
 
 test('AES-256-GCM 凭证静态加密支持随机 IV、防篡改与历史明文向下兼容', () => {
@@ -235,4 +239,58 @@ test('evaluateCreativeRaceVerdict 单素材赛马引擎严格区分 learning / w
     recent_ctr: 0.015,
   });
   assert.equal(fatigue.verdict, 'fatigue');
+});
+
+test('腾讯实盘写总闸双锁守卫：未开启 UA_ENABLE_REMOTE_API_WRITE 时强拦截一键立即开跑且单创意止损保持安全观察态', async () => {
+  const prevWrite = process.env.UA_ENABLE_REMOTE_API_WRITE;
+  const prevPin = process.env.UA_APPROVAL_PIN;
+  try {
+    delete process.env.UA_ENABLE_REMOTE_API_WRITE;
+    delete process.env.UA_APPROVAL_PIN;
+
+    await assert.rejects(
+      () =>
+        pushCampaignToTencentAds({
+          campaignId: 1,
+          confirmed: true,
+          launchActive: true,
+        }),
+      /安全总闸拦截.*UA_ENABLE_REMOTE_API_WRITE=1/,
+    );
+
+    const obs = await pauseTencentDynamicCreative({
+      advertiserId: '80675251',
+      dynamicCreativeId: '9447640947',
+      actor: 'tester',
+    });
+    assert.equal(obs.synced_remote, false);
+    assert.equal(obs.mode, 'observe_only');
+    assert.ok(obs.note.includes('UA_ENABLE_REMOTE_API_WRITE=1'));
+  } finally {
+    if (prevWrite === undefined) delete process.env.UA_ENABLE_REMOTE_API_WRITE;
+    else process.env.UA_ENABLE_REMOTE_API_WRITE = prevWrite;
+    if (prevPin === undefined) delete process.env.UA_APPROVAL_PIN;
+    else process.env.UA_APPROVAL_PIN = prevPin;
+  }
+});
+
+test('腾讯全链路闭环静态守卫：1视频1独立动态创意、jump_info+floating_zone、单创意止损执行、广告组级消耗不双算', () => {
+  const launchSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/ua-ad-center/tencent-launch.ts'), 'utf8');
+  assert.equal(launchSrc.includes('discoverAdvertiserCreativeTemplate'), true);
+  assert.equal(launchSrc.includes('jump_info: [{ value: miniGameJump }]'), true);
+  assert.equal(launchSrc.includes('creativeComponents.floating_zone'), true);
+  assert.equal(launchSrc.includes('dynamic_creative_ids: string[]'), true);
+  assert.equal(launchSrc.includes("endpoint: 'v3.0/dynamic_creatives/update'"), true);
+  assert.equal(launchSrc.includes("level: 'REPORT_LEVEL_ADGROUP'"), true);
+
+  const autopilotSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/ua-ad-center/autopilot.ts'), 'utf8');
+  assert.equal(autopilotSrc.includes("rec.decision_type === 'kill_underperformer'"), true);
+  assert.equal(autopilotSrc.includes('pauseTencentDynamicCreative'), true);
+
+  const metricsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/ua-ad-center/metrics-sync.ts'), 'utf8');
+  assert.equal(metricsSrc.includes("campaign_name LIKE '腾讯广告账户_%'"), true);
+
+  const modalsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/client/components/ua-ad-center/UaModals.tsx'), 'utf8');
+  assert.equal(modalsSrc.includes('disabled={!remoteWriteEnabled}'), true);
+  assert.equal(modalsSrc.includes("'kill_underperformer'"), true);
 });

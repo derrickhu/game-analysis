@@ -20,10 +20,14 @@ import { toShanghaiDateKey } from '../time';
 import { getWxChannelsOverview } from '../wx-channels-db';
 import { ensureUaAdCenterTables } from './accounts';
 import { createUaCampaignDraft, generateAiCampaignDraft, transitionUaCampaign } from './campaigns';
-import { isApprovalPinRequired } from './crypto';
+import { isApprovalPinRequired, verifyApprovalPin } from './crypto';
 import { aggregateCampaignMetrics, computeCampaignHourlyBurnMap } from './metrics-sync';
 import { loadPostbackHealthAndRecent } from './postbacks';
-import { getCreativeRaceItems, listTencentOperatorSessions } from './tencent-launch';
+import {
+  getCreativeRaceItems,
+  listTencentOperatorSessions,
+  pauseTencentDynamicCreative,
+} from './tencent-launch';
 import {
   addDays,
   cleanNum,
@@ -610,8 +614,23 @@ export async function reviewUaDecision(params: {
         created_by: actor,
       });
       execNote = `已生成测试计划草案 #${camp.id}（${camp.campaign_name} · PAUSED 待启动）`;
-    } else if (rec.decision_type === 'refresh_creative') {
-      execNote = '已确认素材换代工单，请前往内容管线为该计划重做 3 个前 5 秒新钩子变体';
+    } else if (rec.decision_type === 'kill_underperformer') {
+      if (!verifyApprovalPin(params.approval_pin)) {
+        throw new Error('审批二次口令（UA_APPROVAL_PIN）校验失败，拒绝执行单创意止损动作');
+      }
+      const advId = cleanStr(rec.proposed_action.advertiser_id, 64);
+      const dcId = cleanStr(rec.proposed_action.remote_dynamic_creative_id, 64);
+      const pauseRes = await pauseTencentDynamicCreative({
+        advertiserId: advId,
+        dynamicCreativeId: dcId,
+        actor,
+      });
+      if (pauseRes.mode === 'live_write' && !pauseRes.synced_remote) {
+        throw new Error(`🚨 腾讯单创意止损下发失败（已 Fail-Closed 回滚待审批态）：${pauseRes.remote_error || pauseRes.note}`);
+      }
+      execNote = pauseRes.note;
+    } else if (rec.decision_type === 'creative_fatigue' || rec.decision_type === 'refresh_creative') {
+      execNote = '已确认素材换代工单，请前往内容管线基于当前赢家基因生成 3 个前 5 秒新钩子变体并加入测款池';
     }
   } catch (err) {
     // 若执行失败（如撞上预算硬顶或 24h 扩量冷却），回滚回 pending 避免单据卡死

@@ -39,6 +39,7 @@ import {
   runUaAutopilotScan,
   syncAllConnectedUaAccounts,
   syncOceanEngineLiveMetrics,
+  syncTencentAdgroupDailyMetrics,
   syncTencentAdsRawToUaMetrics,
   syncTencentCreativeDailyMetrics,
 } from './ua-ad-center';
@@ -477,6 +478,7 @@ export function startScheduler(): void {
   const uaDailyCron = process.env.UA_AUTOPILOT_DAILY_CRON || '25 9 * * *';
   cron.schedule(uaDailyCron, () => {
     runLoggedTask('scheduler/ua-daily-sync', async () => {
+      await syncTencentAdgroupDailyMetrics(14).catch(() => ({ accounts_scanned: 0, rows_saved: 0 }));
       const [tencentSync, oceanSync] = await Promise.all([
         syncTencentAdsRawToUaMetrics(14),
         syncOceanEngineLiveMetrics(14),
@@ -500,6 +502,7 @@ export function startScheduler(): void {
       if (!active) return;
       const today = toShanghaiDateKey(Date.now());
       await ingestTencentAdsBusinessInputs({ fromDate: today, toDate: today }).catch(() => undefined);
+      await syncTencentAdgroupDailyMetrics(2).catch(() => ({ accounts_scanned: 0, rows_saved: 0 }));
       await Promise.all([
         syncTencentAdsRawToUaMetrics(2),
         syncOceanEngineLiveMetrics(2),

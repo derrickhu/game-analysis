@@ -134,17 +134,20 @@ export function UaModals({
           </Descriptions>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 10px', background: 'rgba(148,163,184,0.08)', borderRadius: 8 }}>
             <Text style={{ fontSize: 12 }}>
-              创建完成后是否立即开启投放？（关闭则建为 <b>PAUSED 暂停态</b>，安全零扣费）
+              {remoteWriteEnabled
+                ? <>创建完成后是否立即开启投放？（关闭则建为 <b>PAUSED 暂停态</b>，安全零扣费）</>
+                : <>安全锁定：服务端未开启实盘写总闸，仅允许建为 <b>PAUSED 暂停态（¥0 消耗）</b>，绝不自动花钱</>}
             </Text>
             <Switch
-              checked={launchActive}
+              checked={remoteWriteEnabled ? launchActive : false}
+              disabled={!remoteWriteEnabled}
               checkedChildren="立即开跑"
-              unCheckedChildren="先建暂停态"
+              unCheckedChildren="锁定暂停态"
               onChange={(checked) =>
                 onChangePendingConfirmAction({
                   kind: 'push_remote_tencent',
                   campaign,
-                  launchActive: checked,
+                  launchActive: remoteWriteEnabled ? checked : false,
                 })
               }
             />
@@ -233,7 +236,7 @@ export function UaModals({
       ? true
       : pendingConfirmAction.kind === 'campaign_transition'
         ? pendingConfirmAction.action !== 'pause'
-        : ['kill', 'scale_budget'].includes(pendingConfirmAction.decision.decision_type));
+        : ['kill', 'scale_budget', 'kill_underperformer'].includes(pendingConfirmAction.decision.decision_type));
 
   const confirmDisabled = !confirmChecked || (confirmNeedsPin && !approvalPin.trim());
   return (

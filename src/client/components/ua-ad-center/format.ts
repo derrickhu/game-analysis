@@ -30,7 +30,9 @@ export const HEALTH_TAG: Record<string, { label: string; color: string }> = {
 export const DECISION_TAG: Record<string, { label: string; color: string }> = {
   emergency_pause: { label: '异常熔断', color: 'error' },
   kill: { label: '48h 止损', color: 'error' },
+  kill_underperformer: { label: '单创意止损', color: 'error' },
   scale_budget: { label: '安全扩量', color: 'success' },
   refresh_creative: { label: '素材换代', color: 'warning' },
+  creative_fatigue: { label: '创意衰退', color: 'warning' },
   promote_creative: { label: '素材晋升', color: 'purple' },
 };

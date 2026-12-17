@@ -235,6 +235,25 @@ export async function syncTencentAdsRawToUaMetrics(days = 14): Promise<{
   let synced = 0;
   let totalSpend = 0;
 
+  // 若某个 (date_key, game_key) 已存在广告组级（REPORT_LEVEL_ADGROUP）精确消耗，清除旧账户级汇总行防双算
+  const adgroupSlots = new Set<string>();
+  for (const r of dedupedRows) {
+    if (cleanStr(r.report_level, 64) === 'REPORT_LEVEL_ADGROUP' && cleanStr(r.date_key, 16) && cleanStr(r.game_key, 64)) {
+      adgroupSlots.add(`${cleanStr(r.date_key, 16)}|${resolveCanonicalGameKey(cleanStr(r.game_key, 64))}`);
+    }
+  }
+  for (const slot of adgroupSlots) {
+    const [dKey, gKey] = slot.split('|');
+    await pool
+      .query(
+        `DELETE FROM ua_ad_daily_metrics
+          WHERE metric_date = ? AND platform = 'tencent_ads' AND game_key = ?
+            AND campaign_id IS NULL AND campaign_name LIKE '腾讯广告账户_%' AND source = 'api_sync'`,
+        [dKey, gKey],
+      )
+      .catch(() => undefined);
+  }
+
   for (const r of dedupedRows) {
     const dateKey = cleanStr(r.date_key, 16);
     const rawGame = cleanStr(r.game_key, 64);

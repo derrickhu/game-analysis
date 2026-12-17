@@ -28,7 +28,9 @@ export type UaDecisionType =
   | 'scale_budget'
   | 'refresh_creative'
   | 'emergency_pause'
-  | 'promote_creative';
+  | 'promote_creative'
+  | 'kill_underperformer'
+  | 'creative_fatigue';
 
 export type UaDecisionSeverity = 'p0' | 'p1' | 'p2';
 export type UaDecisionStatus = 'pending' | 'approved' | 'rejected' | 'executed';

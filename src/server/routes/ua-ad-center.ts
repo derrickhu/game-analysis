@@ -34,6 +34,7 @@ import {
   reviewUaDecision,
   runUaAutopilotScan,
   syncOceanEngineLiveMetrics,
+  syncTencentAdgroupDailyMetrics,
   syncTencentAdsRawToUaMetrics,
   syncTencentCreativeDailyMetrics,
   syncUaAccountLive,
@@ -497,6 +498,7 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
         ok: false,
         error: err instanceof Error ? err.message : String(err),
       }));
+      await syncTencentAdgroupDailyMetrics(days).catch(() => ({ accounts_scanned: 0, rows_saved: 0 }));
       const [tencentSync, oceanSync, creativeSync] = await Promise.all([
         syncTencentAdsRawToUaMetrics(days),
         syncOceanEngineLiveMetrics(days),
