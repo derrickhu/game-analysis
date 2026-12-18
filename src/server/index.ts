@@ -28,6 +28,7 @@ import { registerAiSemanticRoutes } from './routes/ai-semantic';
 import { registerPublishingRoutes } from './routes/publishing';
 import { registerUaAdCenterRoutes } from './routes/ua-ad-center';
 import { registerAccountsVaultRoutes } from './routes/accounts-vault';
+import { registerIdentityHealthRoutes } from './routes/identity-health';
 import { registerPlayerFeedbackRoutes } from './routes/player-feedback';
 import { ensureAnalyticsSchema } from './analytics-db';
 import { ensureLtvTables } from './ltv-db';
@@ -205,6 +206,7 @@ async function start(): Promise<void> {
   await registerPublishingRoutes(app);
   await registerUaAdCenterRoutes(app);
   await registerAccountsVaultRoutes(app);
+  await registerIdentityHealthRoutes(app);
   await registerPlayerFeedbackRoutes(app);
 
   const distDir = path.join(config.rootDir, 'dist');

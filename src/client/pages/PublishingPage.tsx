@@ -38,12 +38,10 @@ import type { ColumnsType } from 'antd/es/table';
 import dayjs, { type Dayjs } from 'dayjs';
 
 import { ALL_GAMES } from '../../shared/games';
-import { evaluateChannelSessionHealth } from '../../shared/channel-session-health';
 import {
   CHANNEL_GROUP_META,
   CHANNEL_GROUP_ORDER,
   PUBLISHER_PLATFORM_META,
-  PUBLISHER_PLATFORM_ORDER,
   type ChannelCostRecord,
   type ChannelGroup,
   type GiftCodeAttributionRecord,
@@ -61,6 +59,7 @@ import {
 } from '../../shared/publishing';
 import type { PublishingPillarKey } from '../../shared/publishing-executive-summary';
 import { GameIcon } from '../components/GameIcon';
+import { OfficialAccountDataPanel } from '../components/OfficialAccountDataPanel';
 import { PublishingAcquisitionPanel, type AcquisitionSubTab } from '../components/PublishingAcquisitionPanel';
 import { PublishingUaAdCenterPanel } from '../components/PublishingUaAdCenterPanel';
 import { PublishingChannelsAutoPanel } from '../components/PublishingChannelsAutoPanel';
@@ -287,9 +286,7 @@ export function PublishingPage() {
   );
 
   const handleQuickRenewPlatform = useCallback((plat: PublisherPlatform) => {
-    setContentSubTab('dispatch');
-    setRenewPlatform(plat);
-    setPillar('content');
+    window.dispatchEvent(new CustomEvent('gameos:open-identity-guard', { detail: { platform: plat } }));
   }, []);
 
   const handleDrillGame = useCallback((targetGameKey: string, targetTab?: string) => {
@@ -923,9 +920,9 @@ export function PublishingPage() {
                     value={pillar}
                     onChange={(val) => setPillar(val as PublishingPillarKey)}
                     options={[
-                      { label: '📊 发行指挥舱', value: 'overview' },
-                      { label: '🧱 素材母库', value: 'creatives' },
-                      { label: '🎬 官号分发', value: 'content' },
+                      { label: '📊 发行大盘', value: 'overview' },
+                      { label: '📈 官号数据', value: 'content' },
+                      { label: '🧱 素材库', value: 'creatives' },
                       { label: '🤝 达人/CPS', value: 'creators' },
                       { label: '🎯 AI 投放', value: 'acquisition' },
                     ]}
@@ -1006,108 +1003,6 @@ export function PublishingPage() {
             </Space>
           </Col>
         </Row>
-
-        {/* 全局实时发行状态雷达条（跨 5 大板块常驻：一眼看执行器、5 平台剩余有效期与临期/失效一键续期） */}
-        {channelsOverview && (
-          <div
-            style={{
-              marginTop: 10,
-              paddingTop: 10,
-              borderTop: '1px solid rgba(148, 163, 184, 0.16)',
-              display: 'flex',
-              flexWrap: 'wrap',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 8,
-            }}
-          >
-            <Space wrap size={6}>
-              <Tag color={channelsOverview.runner_online ? 'success' : 'error'} style={{ margin: 0 }}>
-                {channelsOverview.runner_online ? '● 本机执行器在线' : '● 本机执行器离线'}
-              </Tag>
-              {PUBLISHER_PLATFORM_ORDER.map((plat) => {
-                const meta = PUBLISHER_PLATFORM_META[plat];
-                const acc = channelsOverview.accounts.find((a) => a.platform === plat);
-                const health =
-                  acc?.session_health ||
-                  evaluateChannelSessionHealth({
-                    platform: plat,
-                    session_alive: Boolean(acc?.session_alive),
-                    cookie_ttl_summary: acc?.cookie_ttl_summary,
-                    last_login_at: acc?.last_login_at,
-                    last_synced_at: acc?.last_synced_at,
-                    last_error: acc?.last_error,
-                    next_scheduled_job_at: acc?.next_scheduled_job_at,
-                    queued_jobs_count: acc?.queued_jobs_count,
-                  });
-                const tagColor =
-                  health.status === 'healthy'
-                    ? 'success'
-                    : health.status === 'expiring_soon'
-                      ? 'warning'
-                      : health.status === 'expired'
-                        ? 'error'
-                        : 'default';
-                const label =
-                  health.status === 'expired'
-                    ? `${meta.shortLabel} 已失效 · 点此续期`
-                    : health.status === 'expiring_soon'
-                      ? `${meta.shortLabel} ${health.countdown_text} · 提前续期`
-                      : `${meta.shortLabel} ${health.countdown_text}`;
-                return (
-                  <Tooltip
-                    key={plat}
-                    title={`${health.renew_advice}（点击直达扫码续期）`}
-                  >
-                    <Tag
-                      color={tagColor}
-                      style={{ margin: 0, cursor: 'pointer', fontSize: 11 }}
-                      onClick={() => handleQuickRenewPlatform(plat)}
-                    >
-                      {health.status === 'expired' ? '⚠️ ' : health.status === 'expiring_soon' ? '⏳ ' : ''}
-                      {label}
-                    </Tag>
-                  </Tooltip>
-                );
-              })}
-            </Space>
-            <Space wrap size={8}>
-              {(() => {
-                const pendingCnt = channelsOverview.jobs.filter(
-                  (j) => j.action === 'publish_video' && j.status === 'pending_review',
-                ).length;
-                const queuedCnt = channelsOverview.jobs.filter(
-                  (j) => j.action === 'publish_video' && (j.status === 'queued' || j.status === 'running' || j.status === 'awaiting_scan'),
-                ).length;
-                const failedCnt = channelsOverview.jobs.filter(
-                  (j) => j.action === 'publish_video' && j.status === 'failed',
-                ).length;
-                return (
-                  <Tag
-                    color={failedCnt > 0 ? 'error' : 'processing'}
-                    style={{ margin: 0, cursor: 'pointer', fontSize: 11 }}
-                    onClick={() => {
-                      setContentSubTab('queue');
-                      setPillar('content');
-                    }}
-                  >
-                    📋 发布队列：排期中 {queuedCnt}{failedCnt > 0 ? ` · 失败 ${failedCnt}` : ''} · 待审 {pendingCnt}
-                  </Tag>
-                );
-              })()}
-              <Button
-                size="small"
-                type="link"
-                icon={<ExportOutlined />}
-                href="https://www.luckygua.cn/game-analysis/creator-kit"
-                target="_blank"
-                style={{ padding: 0, height: 'auto', fontSize: 12 }}
-              >
-                公开达人总站
-              </Button>
-            </Space>
-          </div>
-        )}
       </Card>
 
       {/* 支柱 1：发行指挥舱（5 秒看懂全局、曝光-归因脉冲、6 基因赛马、15 游变现-曝光优先级） */}
@@ -1198,19 +1093,25 @@ export function PublishingPage() {
         />
       )}
 
-      {/* 支柱 3：内容管线（统一的内容资产 → 多渠道传播 → 数据复盘 → 买量与达人复用） */}
+      {/* 支柱 2：官号核心数据（AI 全自动养号托管 · 纯数据展示，旧手工发布控制台默认折叠隐藏） */}
       {pillar === 'content' && (
-        <Space direction="vertical" size={14} style={{ width: '100%' }}>
-          <Card size="small">
-            <Row justify="space-between" align="middle" gutter={[12, 8]}>
-              <Col>
+        <OfficialAccountDataPanel
+          channelsOverview={channelsOverview}
+          loading={loading}
+          onRefresh={() => {
+            void loadGlobalChannelsStatus();
+            void loadPortfolio();
+          }}
+          manualFallbackNode={
+            <Space direction="vertical" size={14} style={{ width: '100%' }}>
+              <Card size="small">
                 <Segmented
                   value={contentSubTab}
                   onChange={(v) => setContentSubTab(v as 'dispatch' | 'queue' | 'assets' | 'posts')}
                   options={[
-                    { label: '🎬 内容传播工作台', value: 'dispatch' },
+                    { label: '🎬 手动传播控制台', value: 'dispatch' },
                     {
-                      label: `📋 发布队列 (${
+                      label: `📋 队列明细 (${
                         (channelsOverview?.jobs || []).filter(
                           (j) =>
                             j.action === 'publish_video' &&
@@ -1219,148 +1120,133 @@ export function PublishingPage() {
                       })`,
                       value: 'queue',
                     },
-                    { label: `🧬 素材审阅与创意基因 (${creatives.length})`, value: 'assets' },
+                    { label: `🧬 素材审阅 (${creatives.length})`, value: 'assets' },
                     {
-                      label: `📺 作品播放 ↔ 搜一搜对照 (${portfolio?.realtime_pulse?.recent_posts_48h?.length ?? 0})`,
+                      label: `📺 播放 ↔ 搜一搜对照 (${portfolio?.realtime_pulse?.recent_posts_48h?.length ?? 0})`,
                       value: 'posts',
                     },
                   ]}
                 />
-              </Col>
-              <Col>
-                <Space size={8}>
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    本页为「素材母库」的上层官号分发轨
-                  </Text>
-                  <Button
-                    size="small"
-                    type="link"
-                    style={{ padding: 0, fontSize: 12 }}
-                    onClick={() => setPillar('creatives')}
-                  >
-                    进入 🧱 统一素材母库 →
-                  </Button>
-                </Space>
-              </Col>
-            </Row>
-          </Card>
-
-          {contentSubTab === 'dispatch' && (
-            <PublishingChannelsAutoPanel
-              gameKey={gameKey}
-              onSelectGame={setGameKey}
-              onContentChanged={async () => {
-                await Promise.all([loadAll(), loadGlobalChannelsStatus()]);
-              }}
-              initialRenewPlatform={renewPlatform}
-              onHandledRenewPlatform={() => setRenewPlatform(null)}
-              onOpenQueue={() => setContentSubTab('queue')}
-            />
-          )}
-
-          {contentSubTab === 'queue' && (
-            <PublishingQueuePanel
-              onRenewPlatform={handleQuickRenewPlatform}
-              onQueueChanged={() => {
-                void loadGlobalChannelsStatus();
-              }}
-            />
-          )}
-
-          {contentSubTab === 'assets' && (
-            <Space direction="vertical" size={16} style={{ width: '100%' }}>
-              <Card
-                size="small"
-                title={`🎬 ${currentGameDisplayName} · 高清素材审阅台 (${previewableCreativeCount} 条可预览)`}
-                extra={
-                  <Space wrap>
-                    <Select
-                      size="small"
-                      value={gameKey}
-                      onChange={setGameKey}
-                      style={{ width: 168 }}
-                      showSearch
-                      optionFilterProp="label"
-                      options={ALL_GAMES.map((g) => ({ value: g.gameKey, label: g.displayName }))}
-                    />
-                    <Button
-                      size="small"
-                      icon={<ExportOutlined />}
-                      href={`https://726f-rosa-env-d7grf78r5dbd37323-1414200063.tcb.qcloud.la/publishing/review/${encodeURIComponent(gameKey)}/index.html`}
-                      target="_blank"
-                    >
-                      审阅大厅
-                    </Button>
-                  </Space>
-                }
-              >
-                <PublishingCreativeReviewPanel gameKey={gameKey} creatives={creatives} onUpdated={loadAll} />
               </Card>
 
-              <Card
-                size="small"
-                title={`🧬 ${currentGameDisplayName} · 创意基因与买量表现库 (${creatives.length})`}
-                extra={
-                  <Space wrap>
-                    <Button size="small" icon={<CloudUploadOutlined />} onClick={() => setCreativeImportOpen(true)}>
-                      批量导入 JSON
-                    </Button>
-                    <Button
-                      size="small"
-                      type="primary"
-                      icon={<PlusOutlined />}
-                      onClick={() => {
-                        creativeForm.setFieldsValue({
-                          channel_group: 'paid_ua',
-                          format: 'video_9x16',
-                          status: 'fresh',
-                        });
-                        setCreativeModalOpen(true);
-                      }}
-                    >
-                      登记创意基因
-                    </Button>
-                  </Space>
-                }
-              >
-                <Text type="secondary" style={{ display: 'block', marginBottom: 10, fontSize: 12 }}>
-                  同一支素材的 <code>creative_id</code> 同时对齐自然传播与付费买量（<code>utm_content</code>），跑赢的基因可直接标记为「赢家基因」用于买量放量。
-                </Text>
-                <Table
-                  rowKey="creative_id"
-                  columns={creativeCols}
-                  dataSource={digest?.creative_rankings || []}
-                  loading={loading}
-                  pagination={{ pageSize: 12, hideOnSinglePage: true }}
-                  size="small"
-                  scroll={{ x: 1020 }}
+              {contentSubTab === 'dispatch' && (
+                <PublishingChannelsAutoPanel
+                  gameKey={gameKey}
+                  onSelectGame={setGameKey}
+                  onContentChanged={async () => {
+                    await Promise.all([loadAll(), loadGlobalChannelsStatus()]);
+                  }}
+                  initialRenewPlatform={renewPlatform}
+                  onHandledRenewPlatform={() => setRenewPlatform(null)}
+                  onOpenQueue={() => setContentSubTab('queue')}
                 />
-              </Card>
-            </Space>
-          )}
+              )}
 
-          {contentSubTab === 'posts' && (
-            <Card
-              size="small"
-              title="近期各渠道已发作品播放 ↔ 同期微信主动搜一搜新增对照"
-              extra={
-                <Button size="small" icon={<ReloadOutlined />} loading={portfolioLoading} onClick={() => void loadPortfolio()}>
-                  刷新回流
-                </Button>
-              }
-            >
-              <Table
-                rowKey={(r) => `${r.platform}_${r.feed_id || r.title}`}
-                size="small"
-                columns={recentPostCols}
-                dataSource={portfolio?.realtime_pulse?.recent_posts_48h || []}
-                loading={portfolioLoading}
-                pagination={{ pageSize: 12, hideOnSinglePage: true }}
-                scroll={{ x: 840 }}
-              />
-            </Card>
-          )}
-        </Space>
+              {contentSubTab === 'queue' && (
+                <PublishingQueuePanel
+                  onRenewPlatform={handleQuickRenewPlatform}
+                  onQueueChanged={() => {
+                    void loadGlobalChannelsStatus();
+                  }}
+                />
+              )}
+
+              {contentSubTab === 'assets' && (
+                <Space direction="vertical" size={16} style={{ width: '100%' }}>
+                  <Card
+                    size="small"
+                    title={`🎬 ${currentGameDisplayName} · 高清素材审阅台 (${previewableCreativeCount} 条可预览)`}
+                    extra={
+                      <Space wrap>
+                        <Select
+                          size="small"
+                          value={gameKey}
+                          onChange={setGameKey}
+                          style={{ width: 168 }}
+                          showSearch
+                          optionFilterProp="label"
+                          options={ALL_GAMES.map((g) => ({ value: g.gameKey, label: g.displayName }))}
+                        />
+                        <Button
+                          size="small"
+                          icon={<ExportOutlined />}
+                          href={`https://726f-rosa-env-d7grf78r5dbd37323-1414200063.tcb.qcloud.la/publishing/review/${encodeURIComponent(gameKey)}/index.html`}
+                          target="_blank"
+                        >
+                          审阅大厅
+                        </Button>
+                      </Space>
+                    }
+                  >
+                    <PublishingCreativeReviewPanel gameKey={gameKey} creatives={creatives} onUpdated={loadAll} />
+                  </Card>
+
+                  <Card
+                    size="small"
+                    title={`🧬 ${currentGameDisplayName} · 创意基因与买量表现库 (${creatives.length})`}
+                    extra={
+                      <Space wrap>
+                        <Button size="small" icon={<CloudUploadOutlined />} onClick={() => setCreativeImportOpen(true)}>
+                          批量导入 JSON
+                        </Button>
+                        <Button
+                          size="small"
+                          type="primary"
+                          icon={<PlusOutlined />}
+                          onClick={() => {
+                            creativeForm.setFieldsValue({
+                              channel_group: 'paid_ua',
+                              format: 'video_9x16',
+                              status: 'fresh',
+                            });
+                            setCreativeModalOpen(true);
+                          }}
+                        >
+                          登记创意基因
+                        </Button>
+                      </Space>
+                    }
+                  >
+                    <Text type="secondary" style={{ display: 'block', marginBottom: 10, fontSize: 12 }}>
+                      同一支素材的 <code>creative_id</code> 同时对齐自然传播与付费买量（<code>utm_content</code>），跑赢的基因可直接标记为「赢家基因」用于买量放量。
+                    </Text>
+                    <Table
+                      rowKey="creative_id"
+                      columns={creativeCols}
+                      dataSource={digest?.creative_rankings || []}
+                      loading={loading}
+                      pagination={{ pageSize: 12, hideOnSinglePage: true }}
+                      size="small"
+                      scroll={{ x: 1020 }}
+                    />
+                  </Card>
+                </Space>
+              )}
+
+              {contentSubTab === 'posts' && (
+                <Card
+                  size="small"
+                  title="近期各渠道已发作品播放 ↔ 同期微信主动搜一搜新增对照"
+                  extra={
+                    <Button size="small" icon={<ReloadOutlined />} loading={portfolioLoading} onClick={() => void loadPortfolio()}>
+                      刷新回流
+                    </Button>
+                  }
+                >
+                  <Table
+                    rowKey={(r) => `${r.platform}_${r.feed_id || r.title}`}
+                    size="small"
+                    columns={recentPostCols}
+                    dataSource={portfolio?.realtime_pulse?.recent_posts_48h || []}
+                    loading={portfolioLoading}
+                    pagination={{ pageSize: 12, hideOnSinglePage: true }}
+                    scroll={{ x: 840 }}
+                  />
+                </Card>
+              )}
+            </Space>
+          }
+        />
       )}
 
       {/* 上下文单游深挖视图（点击任意游戏行进入，仅 3 个清晰标签，零嵌套套娃） */}

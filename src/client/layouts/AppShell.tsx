@@ -7,6 +7,7 @@ import { AmbientCanvas } from '../components/AmbientCanvas';
 import { BrandMark } from '../components/BrandMark';
 import { CommandPalette } from '../components/CommandPalette';
 import { CompanionPet } from '../components/CompanionPet';
+import { GlobalIdentityGuard } from '../components/GlobalIdentityGuard';
 import { MoodSwitcher } from '../components/MoodSwitcher';
 import { useAppearance } from '../context/AppearanceContext';
 import { TopLevelTabs } from './TopLevelTabs';
@@ -41,6 +42,7 @@ export function AppShell({ children, dense = false, headerRight }: AppShellProps
         </div>
         <div className="app-header-right">
           {headerRight}
+          <GlobalIdentityGuard />
           <button
             type="button"
             className="app-cmdk-btn"

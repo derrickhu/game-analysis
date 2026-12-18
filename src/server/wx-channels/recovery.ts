@@ -24,6 +24,7 @@ import {
 } from './schema';
 import {
   computeGoldenHourSlotMs,
+  defaultStaggerHoursForPlatform,
   evaluatePublishDuplicateGuard,
   formatCstDateTime,
   isAuthSessionFailureError,
@@ -109,8 +110,8 @@ export async function recoverOfflinePublishingJobsForPlatform(
   const accKey = cleanAccountKey(accountKey || defaultAccountKeyForPlatform(plat));
   const now = Date.now();
   const baseStaggerHours = Math.max(1, Math.min(24, Number(opts?.staggerHours) || 4));
-  // 小红书反 AI 托管风控保护：补发间隔至少 8 小时（每日最多 1–2 篇）
-  const staggerHours = plat === 'xiaohongshu' ? Math.max(baseStaggerHours, 8) : baseStaggerHours;
+  // 按五平台官号养号节奏设置最小安全间隔（抖音≥22h、快手≥6h、小红书≥10h、B站≥24h、视频号≥4h）
+  const staggerHours = Math.max(baseStaggerHours, defaultStaggerHoursForPlatform(plat));
   const lookbackMs = Math.max(1, Math.min(14, Number(opts?.lookbackDays) || 7)) * 86_400_000;
   const failedCutoff = now - lookbackMs;
 

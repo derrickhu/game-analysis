@@ -8,14 +8,18 @@
  * 用法：
  *   node scripts/publishing-daily-audit.mjs
  *   node scripts/publishing-daily-audit.mjs --write-log
+ *   node scripts/publishing-daily-audit.mjs --write-log --notify
  */
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 const WRITE_LOG = process.argv.includes('--write-log');
+const SEND_NOTIFY = process.argv.includes('--notify');
 
 const BASE_URL = process.env.GAMEOS_BASE_URL || 'https://www.luckygua.cn/game-analysis';
 const CFG_PATH = '/Users/huyi/dk_proj/babySaver/miniprogram/utils/config.js';
@@ -94,6 +98,90 @@ const UA_THRESHOLDS = {
   bilibili: 300,
 };
 
+function loadNotifyWebhookUrl() {
+  if (process.env.GAMEOS_NOTIFY_WEBHOOK_URL) return process.env.GAMEOS_NOTIFY_WEBHOOK_URL.trim();
+  const candidates = [
+    path.join(os.homedir(), '.config', 'gameos', 'notify.env'),
+    path.join(REPO_ROOT, '.env'),
+  ];
+  for (const f of candidates) {
+    if (!fs.existsSync(f)) continue;
+    const raw = fs.readFileSync(f, 'utf-8');
+    const m = raw.match(/^\s*GAMEOS_NOTIFY_WEBHOOK_URL\s*=\s*(.+?)\s*$/m);
+    if (m) return m[1].replace(/^['"]|['"]$/g, '').trim();
+  }
+  return '';
+}
+
+async function sendOutOfUiNotifications({ title, summaryLine, markdownBody, urgentCount }) {
+  const results = [];
+  // 1) macOS 原生系统通知中心（零配置开箱即用，无需打开网页即可看到）
+  if (process.platform === 'darwin') {
+    try {
+      const safeTitle = title.replace(/["\\]/g, ' ');
+      const safeBody = summaryLine.replace(/["\\]/g, ' ');
+      const sound = urgentCount > 0 ? ' sound name "Glass"' : '';
+      execFileSync('osascript', [
+        '-e',
+        `display notification "${safeBody}" with title "${safeTitle}"${sound}`,
+      ]);
+      results.push('macOS通知中心:已发送');
+    } catch (err) {
+      results.push(`macOS通知中心:失败(${err instanceof Error ? err.message : String(err)})`);
+    }
+  }
+
+  // 2) 可选手机端 Webhook 推送（自动兼容企业微信 / 飞书 / 钉钉 / Bark / Server酱）
+  const webhook = loadNotifyWebhookUrl();
+  if (webhook) {
+    try {
+      let resp;
+      if (/api\.day\.app/i.test(webhook)) {
+        const base = webhook.replace(/\/+$/, '');
+        resp = await fetch(`${base}/${encodeURIComponent(title)}/${encodeURIComponent(summaryLine)}?group=GameOS`, {
+          method: 'GET',
+        });
+      } else if (/qyapi\.weixin\.qq\.com/i.test(webhook)) {
+        resp = await fetch(webhook, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ msgtype: 'markdown', markdown: { content: markdownBody.slice(0, 3900) } }),
+        });
+      } else if (/open\.feishu\.cn/i.test(webhook)) {
+        resp = await fetch(webhook, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ msg_type: 'text', content: { text: `${title}\n${summaryLine}\n\n${markdownBody.slice(0, 2800)}` } }),
+        });
+      } else if (/oapi\.dingtalk\.com/i.test(webhook)) {
+        resp = await fetch(webhook, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ msgtype: 'markdown', markdown: { title, text: markdownBody.slice(0, 3800) } }),
+        });
+      } else if (/sctapi\.ftqq\.com/i.test(webhook)) {
+        resp = await fetch(webhook, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title, desp: markdownBody.slice(0, 8000) }),
+        });
+      } else {
+        resp = await fetch(webhook, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title, summary: summaryLine, markdown: markdownBody }),
+        });
+      }
+      results.push(`Webhook推送:HTTP ${resp.status}`);
+    } catch (err) {
+      results.push(`Webhook推送:失败(${err instanceof Error ? err.message : String(err)})`);
+    }
+  } else {
+    results.push('手机Webhook:未配置(写入 ~/.config/gameos/notify.env 的 GAMEOS_NOTIFY_WEBHOOK_URL 即可直推企微/飞书/Bark)');
+  }
+  return results;
+}
+
 function fmtNum(n) {
   return Number(n || 0).toLocaleString('zh-CN');
 }
@@ -117,7 +205,7 @@ async function main() {
   const creatives = creativesResp.items || creativesResp.creatives || [];
 
   const pendingJobs = jobs.filter((j) => j.status === 'pending_review');
-  const activeJobs = jobs.filter((j) => ['queued', 'scheduled', 'uploading', 'waiting_qr'].includes(j.status));
+  const activeJobs = jobs.filter((j) => ['queued', 'running', 'scheduled', 'uploading', 'awaiting_scan'].includes(j.status));
   const failedRecent = jobs.filter((j) => j.status === 'failed').slice(0, 6);
 
   // Count jobs & pending by platform
@@ -213,10 +301,10 @@ async function main() {
     lines.push('- ✅ 五平台官号 Cookie 均健康（剩余有效期均 ≥ 48h）。');
   }
   lines.push(
-    `- **【待审排期队列】** 当前共有 **${pendingJobs.length}** 条 \`pending_review\` 草稿待老板拍板，**${activeJobs.length}** 条运行/已排期中（严守 Draft-Only 红线，不越权自动发表）。`,
+    `- **【AI 自动发片队列】** 当前共有 **${activeJobs.length}** 条黄金时段排期任务由 AI 全自动执行中（待审滞留 ${pendingJobs.length} 条）。`,
   );
-  if (pendingJobs.length < 5) {
-    lines.push('- ⚠️ **断粮预警**：待审池不足 5 条，今日应按高变现缺口新产 1–2 支 100 分 S 级视频补齐 3 天滚动库存！');
+  if (activeJobs.length < 5) {
+    lines.push('- ⚠️ **自动补货提醒**：未来 48h 排期库存不足 5 条，AI 应优先按高变现缺口新产 1–2 支 100 分 S 级视频并直接错峰排期！');
   }
   lines.push('');
 
@@ -310,6 +398,26 @@ async function main() {
     const outFile = path.join(outDir, `${today}.md`);
     fs.writeFileSync(outFile, report, 'utf-8');
     console.error(`[OK] Wrote daily publishing ops log -> ${outFile}`);
+  }
+
+  if (SEND_NOTIFY) {
+    const totalPlaysAll = allPosts.reduce((s, p) => s + p.plays, 0);
+    const urgentNames = urgentRenewals.map((a) => PLATFORM_LABEL[a.platform] || a.platform).join('、');
+    const title =
+      urgentRenewals.length > 0
+        ? `🔴 GameOS 身份提醒 (${urgentRenewals.length}个待刷)`
+        : `📊 GameOS 发行晨报 (${today})`;
+    const summaryLine =
+      urgentRenewals.length > 0
+        ? `${urgentNames} 身份临期/失效，打开 GameOS 首页立即弹码刷完自动恢复！五平台总播 ${fmtNum(totalPlaysAll)} · AI排期 ${activeJobs.length} 条`
+        : `五平台身份全健康 · 总播 ${fmtNum(totalPlaysAll)} · AI自动排期 ${activeJobs.length} 条 · 可买量爆款 ${uaCandidates.length} 条`;
+    const notifyRes = await sendOutOfUiNotifications({
+      title,
+      summaryLine,
+      markdownBody: report,
+      urgentCount: urgentRenewals.length,
+    });
+    console.error(`[NOTIFY] ${notifyRes.join(' | ')}`);
   }
 }
 

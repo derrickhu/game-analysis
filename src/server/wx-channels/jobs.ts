@@ -19,7 +19,7 @@ import { getMysqlPool } from '../db';
 import { generateTier0PlatformCopy } from '../publishing-copywriter';
 import { deletePromoCreative, ensureCreativeHubRecordForMedia } from '../publishing-db';
 import { recordPublishedJobReceipt } from '../social-post-ledger';
-import { checkServerPublishDuplicateGuard } from './recovery';
+import { checkServerPublishDuplicateGuard, recoverOfflinePublishingJobsForPlatform } from './recovery';
 import {
   cleanAccountKey,
   cleanMediaType,
@@ -1013,6 +1013,28 @@ export async function updateWxChannelsJobProgress(
   if (updated && updated.action === 'publish_video' && updated.status === 'succeeded') {
     await recordPublishedJobReceipt(pool, updated, now).catch(() => {});
     return getWxChannelsJob(input.id);
+  }
+  // 扫码登录 / 主动续期成功后：立即自动捞回并按平台养号节奏重排全部受阻/掉线任务，真正做到「刷完身份后面全自动恢复」
+  if (
+    updated &&
+    (updated.action === 'bind_login' || updated.action === 'sync_account') &&
+    updated.status === 'succeeded'
+  ) {
+    try {
+      const rec = await recoverOfflinePublishingJobsForPlatform(updated.platform, updated.account_key);
+      const totalRecovered = rec.recovered_failed + rec.restaggered_overdue;
+      if (totalRecovered > 0) {
+        const suffix = ` · 已自动恢复 ${totalRecovered} 条后续任务按黄金时段续跑`;
+        const nextStep = cleanStr(`${updated.step_text || '身份刷新成功'}${suffix}`, 255);
+        await pool.query(
+          `UPDATE wx_channels_publish_jobs SET step_text = ?, updated_at = ? WHERE id = ?`,
+          [nextStep, Date.now(), updated.id],
+        );
+        return getWxChannelsJob(input.id);
+      }
+    } catch {
+      // ignore recovery side-effect failure so login receipt always returns cleanly
+    }
   }
   // 若发片单因登录态失效/扫码超时失败，自动将该平台账号标为离线（避免后续定时排期接连撞墙失败），
   // 仅当账号近期 30 秒内未刚完成新扫码登录时才降级，防止覆盖并发续期结果。

@@ -81,12 +81,36 @@ export function isQueuedJobReadyToClaim(
 }
 
 /**
- * 识别因平台登录态过期 / 扫码超时导致的发片失败（区别于视频违规、缺素材等业务错误）。
+ * 五平台养号最小错峰间隔（小时）：
+ * - 抖音新号冷启抢救期：严格 1 条/天（≥22h）；
+ * - 快手：≥6h 防连续投稿触发 10 分钟安全验证超时；
+ * - 小红书：≥10h 防「AI托管笔记」限流；
+ * - B 站：≥24h 保持低频高质机制实测；
+ * - 微信视频号：≥4h 兼顾午休与晚间双高峰。
+ */
+export function defaultStaggerHoursForPlatform(platform: PublisherPlatform): number {
+  switch (platform) {
+    case 'douyin':
+      return 22;
+    case 'kuaishou':
+      return 6;
+    case 'xiaohongshu':
+      return 10;
+    case 'bilibili':
+      return 24;
+    case 'wx_channels':
+    default:
+      return 4;
+  }
+}
+
+/**
+ * 识别因平台登录态过期 / 扫码超时 / 安全验证超时导致的发片失败（区别于视频违规、缺素材等业务错误）。
  */
 export function isAuthSessionFailureError(errorMessage: string): boolean {
   const err = String(errorMessage || '').trim();
   if (!err) return false;
-  return /扫码超时|登录态失效|登录态已失效|登录已失效|重新扫码|未登录|请先扫码|请扫码|in_flight_auth_recovery|会话过期|cookie.*过期|cookie.*失效|session.*expired|auth.*expired|请重新登录/i.test(
+  return /扫码超时|安全验证超时|短信验证超时|验证超时|登录态失效|登录态已失效|登录已失效|重新扫码|未登录|请先扫码|请扫码|in_flight_auth_recovery|会话过期|cookie.*过期|cookie.*失效|session.*expired|auth.*expired|请重新登录/i.test(
     err,
   );
 }
