@@ -376,7 +376,7 @@ async function tadsRequest<T = Record<string, unknown>>(params: {
   return (await res.json()) as { code?: number; message?: string; message_cn?: string; data?: T };
 }
 
-async function resolveWorkingTencentAccessToken(accountId: number): Promise<{
+export async function resolveWorkingTencentAccessToken(accountId: number): Promise<{
   advertiserId: string;
   accessToken: string;
   userActionSetId: string;

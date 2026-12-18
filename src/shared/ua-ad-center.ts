@@ -526,6 +526,54 @@ export interface UaAuditLogRecord {
   created_at: number;
 }
 
+export interface UaLiveHourlyPoint {
+  hour: number;
+  label: string;
+  spend_cny: number;
+  impressions: number;
+  clicks: number;
+  ctr: number | null;
+  conversions: number;
+}
+
+export interface UaLiveGameFunnel {
+  game_key: string;
+  platform: 'wechat' | 'douyin';
+  date_key: string;
+  boot_users: number;
+  first_screen_users: number;
+  first_screen_rate: number | null;
+  battle_enter_users: number;
+  first_touch_users: number;
+  first_touch_rate: number | null;
+  level1_clear_users: number;
+  level1_clear_rate: number | null;
+  rewarded_ad_users: number;
+  rewarded_ad_shows: number;
+  estimated_d0_ad_rev_cny: number;
+  ad_exposure_rate: number | null;
+}
+
+export interface UaLivePulseSnapshot {
+  date_key: string;
+  current_hour_cst: number;
+  fetched_at: number;
+  today_spend_cny: number;
+  today_daily_budget_cny: number;
+  today_budget_burn_pct: number | null;
+  today_impressions: number;
+  today_clicks: number;
+  today_ctr: number | null;
+  today_platform_conversions: number;
+  today_attributed_new_users: number;
+  today_cpi_cny: number | null;
+  today_est_d0_ad_rev_cny: number;
+  today_rewarded_ad_shows: number;
+  today_est_d0_roas: number | null;
+  hourly_series: UaLiveHourlyPoint[];
+  game_funnels: UaLiveGameFunnel[];
+}
+
 export interface UaCenterOverviewResponse {
   ok: true;
   generated_at: number;
@@ -555,6 +603,8 @@ export interface UaCenterOverviewResponse {
   operator_sessions?: UaOperatorSessionRecord[];
   /** 单条视频/动态创意级真实数据赛马与 AI 进化建议 */
   creative_race?: UaCreativeRaceItem[];
+  /** 今日实时分时消耗脉搏 + 游戏内 4 层承接与即时激励变现快照（供小程序与 Web 实时监盘） */
+  live_pulse?: UaLivePulseSnapshot;
 }
 
 export interface AiCampaignDraftInput {
@@ -1205,7 +1255,12 @@ export function computeUaDualLedgerSummary(params: {
     total_clicks: Math.round(clicks),
     avg_ctr: impressions > 0 ? round4(clicks / impressions) : null,
     attributed_new_users: Math.round(newUsers),
-    avg_cpi_cny: newUsers > 0 && effectiveSpend > 0 ? round2(effectiveSpend / newUsers) : null,
+    avg_cpi_cny:
+      newUsers > 0 && effectiveSpend > 0
+        ? effectiveSpend / newUsers < 0.05
+          ? round4(effectiveSpend / newUsers)
+          : round2(effectiveSpend / newUsers)
+        : null,
     d1_revenue_cny: round2(d1Rev),
     d7_revenue_cny: round2(d7Rev),
     naked_cash_d1_roas: effectiveSpend > 0 ? round4(d1Rev / effectiveSpend) : null,

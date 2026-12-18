@@ -30,6 +30,7 @@ import {
   pauseTencentDynamicCreative,
 } from './tencent-launch';
 import { fetchOceanCampaignRemoteDeliveries } from './ocean-launch';
+import { buildUaLivePulseSnapshot } from './live-pulse';
 import {
   addDays,
   cleanNum,
@@ -294,6 +295,7 @@ export async function getUaCenterOverview(options?: {
     creativeRace,
     tencentDeliveries,
     oceanDeliveries,
+    livePulse,
   ] = await Promise.all([
     buildPromotableCreatives(campaigns, accounts),
     loadPostbackHealthAndRecent(),
@@ -306,6 +308,11 @@ export async function getUaCenterOverview(options?: {
     fetchOceanCampaignRemoteDeliveries(campaigns, { force: Boolean(options?.refreshRemote) }).catch(
       () => new Map(),
     ),
+    buildUaLivePulseSnapshot({
+      campaigns,
+      metrics,
+      force: Boolean(options?.refreshRemote),
+    }).catch(() => undefined),
   ]);
 
   for (const camp of campaigns) {
@@ -339,6 +346,7 @@ export async function getUaCenterOverview(options?: {
     audit_logs: auditLogs,
     operator_sessions: operatorSessions,
     creative_race: creativeRace,
+    ...(livePulse ? { live_pulse: livePulse } : {}),
   };
 }
 

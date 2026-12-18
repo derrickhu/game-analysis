@@ -705,7 +705,8 @@ export function aggregateCampaignMetrics(
 
   // 严格区分 GameOS 真实归因新增与平台自报转化，不虚标归因新增
   const ctr = imp > 0 ? round4(clk / imp) : null;
-  const cpi = attrNew > 0 && spend > 0 ? round2(spend / attrNew) : null;
+  const rawCpi = attrNew > 0 && spend > 0 ? spend / attrNew : null;
+  const cpi = rawCpi !== null ? (rawCpi < 0.05 ? round4(rawCpi) : round2(rawCpi)) : null;
   const nakedD1 = spend > 0 ? round4(d1Rev / spend) : null;
   const nakedD7 = spend > 0 ? round4(d7Rev / spend) : null;
   // 真实现金回报：仅当实际使用了激励广告金冲抵部分消耗（cashSpend < spend）时高于总消耗 ROAS，绝不虚构 1.5x 乘数

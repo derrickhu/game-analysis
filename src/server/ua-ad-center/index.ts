@@ -8,3 +8,4 @@ export * from './postbacks';
 export * from './autopilot';
 export * from './tencent-launch';
 export * from './ocean-launch';
+export * from './live-pulse';
