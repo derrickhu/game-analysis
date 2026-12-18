@@ -1456,7 +1456,12 @@ export function classifyTencentCreativeStatus(params: {
     const detail = pending.length > 0 ? `${pending.join('/')}待审` : '审核中';
     return { badge: 'pending', label: detail };
   }
-  if (sys.includes('NORMAL') || sys.includes('DELIVERING') || sys.includes('APPROVED')) {
+  if (
+    (sys.includes('ACTIVE') && !sys.includes('INACTIVE')) ||
+    sys.includes('NORMAL') ||
+    sys.includes('DELIVERING') ||
+    sys.includes('APPROVED')
+  ) {
     return { badge: 'approved', label: '过审在投' };
   }
   if (sys.includes('NOT_IN_DELIVERY') || sys.includes('FROZEN') || sys.includes('END')) {
@@ -1509,7 +1514,12 @@ export function classifyTencentAdgroupStatus(params: {
           : '腾讯官方审核中',
     };
   }
-  if (sys.includes('NORMAL') || sys.includes('DELIVERING') || creativesApproved > 0) {
+  if (
+    (sys.includes('ACTIVE') && !sys.includes('INACTIVE')) ||
+    sys.includes('NORMAL') ||
+    sys.includes('DELIVERING') ||
+    creativesApproved > 0
+  ) {
     const suffix =
       creativesTotal > 0
         ? creativesPending > 0

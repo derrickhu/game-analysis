@@ -352,4 +352,22 @@ test('腾讯远端审核状态归类器：精准识别审核中/视频待审/过
   });
   assert.equal(liveAg.badge, 'approved');
   assert.equal(liveAg.label, '过审投放中（3/3过审）');
+
+  const activeCr = classifyTencentCreativeStatus({
+    configuredStatus: 'AD_STATUS_NORMAL',
+    systemStatus: 'DYNAMIC_CREATIVE_STATUS_ACTIVE',
+  });
+  assert.equal(activeCr.badge, 'approved');
+  assert.equal(activeCr.label, '过审在投');
+
+  const partialActiveAg = classifyTencentAdgroupStatus({
+    configuredStatus: 'AD_STATUS_NORMAL',
+    systemStatus: 'ADGROUP_STATUS_PARTIAL_ACTIVE',
+    creativesTotal: 3,
+    creativesApproved: 3,
+    creativesPending: 0,
+    creativesRejected: 0,
+  });
+  assert.equal(partialActiveAg.badge, 'approved');
+  assert.equal(partialActiveAg.label, '过审投放中（3/3过审）');
 });
