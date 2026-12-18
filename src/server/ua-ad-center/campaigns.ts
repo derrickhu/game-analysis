@@ -294,8 +294,9 @@ export async function createUaCampaignDraft(input: CreateUaCampaignInput): Promi
 
 export async function transitionUaCampaign(params: {
   id: number;
-  action: 'approve_launch' | 'pause' | 'kill' | 'scale_budget';
+  action: 'approve_launch' | 'pause' | 'kill' | 'scale_budget' | 'update_bid';
   next_budget_cny?: number;
+  next_bid_amount_fen?: number;
   expected_current_budget_cny?: number;
   confirmed?: boolean;
   approval_pin?: string;
@@ -305,11 +306,14 @@ export async function transitionUaCampaign(params: {
 }): Promise<{ campaign: UaCampaignRecord; remote_sync: RemoteCampaignSyncResult }> {
   await ensureUaAdCenterTables();
   if (!params.confirmed) {
-    throw new Error('财务安全拦截：所有计划启停、关停与预算变更均须经显式人工二次确认（confirmed=true）');
+    throw new Error('财务安全拦截：所有计划启停、关停、出价与预算变更均须经显式人工二次确认（confirmed=true）');
   }
-  // 涉及开投或加预算的高危资金动作强制校验审批二次口令（若服务端配置了 UA_APPROVAL_PIN）
+  // 涉及开投、加预算、调出价或关停的高危资金动作强制校验审批二次口令（若服务端配置了 UA_APPROVAL_PIN）
   if (
-    (params.action === 'approve_launch' || params.action === 'scale_budget' || params.action === 'kill') &&
+    (params.action === 'approve_launch' ||
+      params.action === 'scale_budget' ||
+      params.action === 'update_bid' ||
+      params.action === 'kill') &&
     !verifyApprovalPin(params.approval_pin)
   ) {
     throw new Error('审批二次口令（UA_APPROVAL_PIN）校验失败，拒绝执行高危投放动作');
@@ -324,9 +328,10 @@ export async function transitionUaCampaign(params: {
   let existing: UaCampaignRecord;
   let nextStatus: UaCampaignStatus;
   let nextBudget: number;
+  let nextBidFen: number | undefined;
   let nextLastScaled: number | null;
   let nextLaunched: number | null;
-  let remoteAction: 'activate' | 'pause' | 'kill' | 'scale_budget' = 'pause';
+  let remoteAction: 'activate' | 'pause' | 'kill' | 'scale_budget' | 'update_bid' = 'pause';
   let remoteSync: RemoteCampaignSyncResult;
 
   try {
@@ -412,6 +417,14 @@ export async function transitionUaCampaign(params: {
         nextLastScaled = now;
       }
       remoteAction = 'scale_budget';
+    } else if (params.action === 'update_bid') {
+      if (existing.status === 'killed') throw new Error('已止损关停的计划不可调价');
+      const bidFen = Math.round(cleanNum(params.next_bid_amount_fen, 0));
+      if (!Number.isFinite(bidFen) || bidFen < 1 || bidFen > 200) {
+        throw new Error('出价护栏拦截：单次调价必须在 1~200 分（¥0.01~¥2.00）安全范围内');
+      }
+      nextBidFen = bidFen;
+      remoteAction = 'update_bid';
     }
 
     const accInfo = await loadAccountCredentials(existing.account_id);
@@ -425,6 +438,7 @@ export async function transitionUaCampaign(params: {
       action: remoteAction,
       remoteCampaignId: existing.remote_campaign_id,
       dailyBudgetCny: nextBudget,
+      bidAmountFen: nextBidFen,
       credentials: accInfo.credentials,
       userToken: activeOp?.userToken || null,
     });
@@ -505,6 +519,7 @@ export async function transitionUaCampaign(params: {
       after: {
         status: updated.status,
         daily_budget_cny: updated.daily_budget_cny,
+        ...(nextBidFen !== undefined ? { bid_amount_fen: nextBidFen } : {}),
         synced_remote: remoteSync.synced_remote,
         remote_mode: remoteSync.mode,
         confirmed: true,

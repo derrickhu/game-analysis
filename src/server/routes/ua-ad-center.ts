@@ -325,8 +325,9 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
       const { id } = request.params as { id: string };
       const numericId = parsePositiveIntId(id, '投放计划');
       const body = (request.body || {}) as {
-        action: 'approve_launch' | 'pause' | 'kill' | 'scale_budget';
+        action: 'approve_launch' | 'pause' | 'kill' | 'scale_budget' | 'update_bid';
         next_budget_cny?: number;
+        next_bid_amount_fen?: number;
         expected_current_budget_cny?: number;
         confirmed?: boolean;
         approval_pin?: string;
@@ -337,6 +338,7 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
         id: numericId,
         action: body.action,
         next_budget_cny: body.next_budget_cny,
+        next_bid_amount_fen: body.next_bid_amount_fen,
         expected_current_budget_cny: body.expected_current_budget_cny,
         confirmed: Boolean(body.confirmed),
         approval_pin: body.approval_pin,

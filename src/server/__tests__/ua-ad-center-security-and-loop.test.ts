@@ -370,4 +370,10 @@ test('腾讯远端审核状态归类器：精准识别审核中/视频待审/过
   });
   assert.equal(partialActiveAg.badge, 'approved');
   assert.equal(partialActiveAg.label, '过审投放中（3/3过审）');
+
+  const campsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/ua-ad-center/campaigns.ts'), 'utf8');
+  const adaptersSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/ua-ad-center/adapters.ts'), 'utf8');
+  assert.equal(campsSrc.includes("params.action === 'update_bid'"), true);
+  assert.equal(campsSrc.includes('bidFen < 1 || bidFen > 200'), true);
+  assert.equal(adaptersSrc.includes("if (params.action === 'update_bid')"), true);
 });

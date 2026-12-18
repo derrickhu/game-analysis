@@ -946,9 +946,10 @@ export interface RemoteCampaignSyncResult {
 export async function syncApprovedCampaignToRemote(params: {
   platform: UaPlatform;
   advertiserId?: string;
-  action: 'activate' | 'pause' | 'kill' | 'scale_budget';
+  action: 'activate' | 'pause' | 'kill' | 'scale_budget' | 'update_bid';
   remoteCampaignId: string;
   dailyBudgetCny: number;
+  bidAmountFen?: number;
   credentials: UaCredentialsPayload | null;
   /** 腾讯广告 15 天实名认证令牌（存在时自动附带，防止 11101 拦截） */
   userToken?: string | null;
@@ -995,6 +996,13 @@ export async function syncApprovedCampaignToRemote(params: {
       if (params.action === 'activate') body.configured_status = 'AD_STATUS_NORMAL';
       else if (params.action === 'pause' || params.action === 'kill') body.configured_status = 'AD_STATUS_SUSPEND';
       if (params.action === 'scale_budget') body.daily_budget = Math.round(params.dailyBudgetCny * 100);
+      if (params.action === 'update_bid') {
+        const bidFen = Math.round(Number(params.bidAmountFen || 0));
+        if (!Number.isFinite(bidFen) || bidFen < 1 || bidFen > 500) {
+          return { ok: false, message: '出价超出安全护栏范围（需在 1~500 分即 ¥0.01~¥5.00 内）' };
+        }
+        body.bid_amount = bidFen;
+      }
 
       const res = await fetch(url, {
         method: 'POST',
@@ -1077,9 +1085,13 @@ export async function syncApprovedCampaignToRemote(params: {
             creativeSummary = `；动态创意联动检查异常(${dcErr instanceof Error ? dcErr.message : String(dcErr)})`;
           }
         }
+        const msg =
+          params.action === 'update_bid'
+            ? `已实时下发腾讯广告计划 ${params.remoteCampaignId} 出价调整（出价 ¥${(Math.round(Number(params.bidAmountFen || 0)) / 100).toFixed(2)}/次 · 日预算 ¥${params.dailyBudgetCny} 保持不变）`
+            : `已实时下发腾讯广告计划 ${params.remoteCampaignId}（${params.action} · 日预算 ¥${params.dailyBudgetCny}${creativeSummary}）`;
         return {
           ok: true,
-          message: `已实时下发腾讯广告计划 ${params.remoteCampaignId}（${params.action} · 日预算 ¥${params.dailyBudgetCny}${creativeSummary}）`,
+          message: msg,
         };
       }
       const errMsg = json.message_cn || json.message || `code=${json.code}`;
@@ -1091,6 +1103,9 @@ export async function syncApprovedCampaignToRemote(params: {
     }
 
     if (params.platform === 'ocean_engine') {
+      if (params.action === 'update_bid') {
+        return { ok: false, message: '巨量引擎单组出价调整接口暂未接入，请先在巨量后台操作' };
+      }
       // 巨量广告升级版 OpenAPI v3.0 广告（promotion）状态 / 预算更新接口（替代已下线的 v2 ad/update）
       const isStatus = params.action !== 'scale_budget';
       const url = isStatus
