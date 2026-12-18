@@ -4,16 +4,17 @@
  */
 import crypto from 'node:crypto';
 import { getGameDescriptor, resolveCanonicalGameKey } from '../../shared/games';
-import type {
-  UaCampaignRecord,
-  UaDailyMetricRecord,
-  UaLiveGameFunnel,
-  UaLiveGamePlatformSlot,
-  UaLiveGamePulseItem,
-  UaLiveHourlyPoint,
-  UaLivePulseSlice,
-  UaLivePulseSnapshot,
-  UaRemoteReviewBadge,
+import {
+  formatUaBidSummary,
+  type UaCampaignRecord,
+  type UaDailyMetricRecord,
+  type UaLiveGameFunnel,
+  type UaLiveGamePlatformSlot,
+  type UaLiveGamePulseItem,
+  type UaLiveHourlyPoint,
+  type UaLivePulseSlice,
+  type UaLivePulseSnapshot,
+  type UaRemoteReviewBadge,
 } from '../../shared/ua-ad-center';
 import { queryGameFactTable } from '../fact-tables';
 import { getOcpxGateStatus } from '../publishing-db';
@@ -497,6 +498,41 @@ export function assembleUaLivePulseSnapshot(params: {
     const rewardedShows = funnel ? funnel.rewarded_ad_shows : 0;
     const alert = pickSlotAlert(gCamps);
 
+    // 汇总该游戏在此平台的实盘出价（优先在投计划，其次已推远端待启/暂停计划）
+    const bidSourceCamps = (activeCamps.length ? activeCamps : gCamps).filter(
+      (c) => c.remote_delivery && c.remote_delivery.bid_amount_fen !== null && c.remote_delivery.bid_amount_fen > 0,
+    );
+    let activeBidCny: number | null = null;
+    let activeBidSummary = '';
+    let activeBidGoalLabel = '';
+    let activeExpectedRoi: number | null = null;
+    if (bidSourceCamps.length > 0) {
+      const primary = bidSourceCamps[0];
+      const rd = primary.remote_delivery!;
+      const meta = formatUaBidSummary({
+        bidAmountFen: rd.bid_amount_fen,
+        optimizationGoal: rd.optimization_goal,
+        deepConversionGoal: rd.deep_conversion_goal,
+        expectedRoi: rd.expected_roi,
+        deepBidAmountFen: rd.deep_bid_amount_fen,
+        fallbackBidStrategy: primary.bid_strategy,
+      });
+      activeBidCny = meta.bid_cny;
+      activeBidGoalLabel = rd.optimization_goal_label || meta.goal_label;
+      activeExpectedRoi = rd.expected_roi ?? null;
+      if (bidSourceCamps.length === 1) {
+        activeBidSummary = rd.bid_summary || meta.summary;
+      } else {
+        const bids = bidSourceCamps.map((c) => round2(Number(c.remote_delivery!.bid_amount_fen) / 100));
+        const minB = Math.min(...bids);
+        const maxB = Math.max(...bids);
+        activeBidSummary =
+          minB === maxB
+            ? rd.bid_summary || meta.summary
+            : `${activeBidGoalLabel ? `${activeBidGoalLabel} ` : ''}¥${minB.toFixed(2)}~¥${maxB.toFixed(2)}`;
+      }
+    }
+
     return {
       platform: hp,
       has_campaigns: gCamps.length > 0 || winSpend > 0,
@@ -521,6 +557,10 @@ export function assembleUaLivePulseSnapshot(params: {
       est_d0_roas: todaySpend > 0 && estD0Rev > 0 ? round4(estD0Rev / todaySpend) : null,
       alert_badge: alert.badge,
       alert_label: alert.label,
+      active_bid_cny: activeBidCny,
+      active_bid_summary: activeBidSummary || undefined,
+      active_bid_goal_label: activeBidGoalLabel || undefined,
+      active_expected_roi: activeExpectedRoi,
       hourly_series: hourlySeries,
     };
   };
@@ -638,7 +678,7 @@ export async function buildUaLivePulseSnapshot(params: {
   const today = toShanghaiDateKey(now);
   const currentHour = getShanghaiHour(now);
   const cacheKey = `${today}:${params.campaigns
-    .map((c) => `${c.id}:${c.status}:${c.daily_budget_cny}:${c.remote_delivery?.delivery_badge || ''}`)
+    .map((c) => `${c.id}:${c.status}:${c.daily_budget_cny}:${c.remote_delivery?.delivery_badge || ''}:${c.remote_delivery?.bid_amount_fen ?? ''}`)
     .join(',')}`;
 
   if (!params.force && livePulseCache && livePulseCache.key === cacheKey && livePulseCache.expiresAt > now) {

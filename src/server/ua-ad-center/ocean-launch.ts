@@ -11,6 +11,7 @@ import type mysql from 'mysql2/promise';
 import { getGameDescriptor } from '../../shared/games';
 import {
   classifyOceanPromotionStatus,
+  formatUaBidSummary,
   type UaCampaignRecord,
   type UaRemoteDeliverySnapshot,
 } from '../../shared/ua-ad-center';
@@ -324,6 +325,8 @@ export async function fetchOceanCampaignRemoteDeliveries(
             status_second?: string[];
             budget?: number;
             bid?: number;
+            deep_cpabid?: number;
+            roi_goal?: number;
           }>;
         }>({
           method: 'GET',
@@ -351,6 +354,21 @@ export async function fetchOceanCampaignRemoteDeliveries(
             statusSecond: row.status_second,
             status: row.status,
           });
+          const bidAmountFen = row.bid !== undefined && row.bid !== null ? Math.round(Number(row.bid) * 100) : null;
+          const deepBidFen =
+            row.deep_cpabid !== undefined && row.deep_cpabid !== null && Number(row.deep_cpabid) > 0
+              ? Math.round(Number(row.deep_cpabid) * 100)
+              : null;
+          const expectedRoi =
+            row.roi_goal !== undefined && row.roi_goal !== null && Number(row.roi_goal) > 0
+              ? Number(row.roi_goal)
+              : null;
+          const bidMeta = formatUaBidSummary({
+            bidAmountFen,
+            expectedRoi,
+            deepBidAmountFen: deepBidFen,
+            fallbackBidStrategy: camp.bid_strategy,
+          });
           const snap: UaRemoteDeliverySnapshot = {
             platform: 'ocean_engine',
             remote_campaign_id: pid,
@@ -361,7 +379,11 @@ export async function fetchOceanCampaignRemoteDeliveries(
             daily_budget_cny: row.budget !== undefined ? round2(Number(row.budget)) : camp.daily_budget_cny,
             begin_date: '',
             end_date: '',
-            bid_amount_fen: row.bid !== undefined ? Math.round(Number(row.bid) * 100) : null,
+            bid_amount_fen: bidAmountFen,
+            optimization_goal_label: bidMeta.goal_label || undefined,
+            expected_roi: expectedRoi,
+            deep_bid_amount_fen: deepBidFen,
+            bid_summary: bidMeta.summary || undefined,
             creatives_total: camp.creative_ids.length,
             creatives_approved: cls.badge === 'approved' ? camp.creative_ids.length : 0,
             creatives_pending: cls.badge === 'pending' ? camp.creative_ids.length : 0,

@@ -24,6 +24,7 @@ import {
   MIN_DAILY_BUDGET_CNY,
   UA_PLATFORM_META,
   UA_PLATFORM_ORDER,
+  formatUaBidSummary,
   type AiCampaignDraftSpec,
   type UaAccountRecord,
   type UaCampaignRecord,
@@ -62,6 +63,12 @@ interface Props {
   onChangeScaleBudget: (v: number) => void;
   onCloseScaleModal: () => void;
   onConfirmScale: () => void;
+  // Bid modal
+  bidModalCamp: UaCampaignRecord | null;
+  bidNextCny: number;
+  onChangeBidNextCny: (v: number) => void;
+  onCloseBidModal: () => void;
+  onConfirmBid: () => void;
   // Unified Financial Approval Confirm Modal
   campaigns: UaCampaignRecord[];
   remoteWriteEnabled: boolean;
@@ -100,6 +107,11 @@ export function UaModals({
   onChangeScaleBudget,
   onCloseScaleModal,
   onConfirmScale,
+  bidModalCamp,
+  bidNextCny,
+  onChangeBidNextCny,
+  onCloseBidModal,
+  onConfirmBid,
   remoteWriteEnabled,
   approvalPinRequired,
   pendingConfirmAction,
@@ -192,12 +204,13 @@ export function UaModals({
       );
     }
     if (pendingConfirmAction.kind === 'campaign_transition') {
-      const { campaign, action, nextBudget } = pendingConfirmAction;
+      const { campaign, action, nextBudget, nextBidAmountFen } = pendingConfirmAction;
       const acc = accounts.find((a) => a.id === campaign.account_id);
       const gameName = ALL_GAMES.find((g) => g.gameKey === campaign.game_key)?.displayName || campaign.game_key;
       const actionLabelMap: Record<typeof action, string> = {
         approve_launch: '批复启动投放',
         scale_budget: '安全调整日预算',
+        update_bid: '调整远端实盘出价',
         pause: '暂停投放',
         kill: '永久止损关停（不可重启）',
       };
@@ -205,10 +218,18 @@ export function UaModals({
         action === 'scale_budget' && nextBudget !== undefined && campaign.daily_budget_cny > 0
           ? (((nextBudget - campaign.daily_budget_cny) / campaign.daily_budget_cny) * 100).toFixed(1)
           : null;
+      const curBidMeta = formatUaBidSummary({
+        bidAmountFen: campaign.remote_delivery?.bid_amount_fen ?? null,
+        optimizationGoal: campaign.remote_delivery?.optimization_goal,
+        deepConversionGoal: campaign.remote_delivery?.deep_conversion_goal,
+        expectedRoi: campaign.remote_delivery?.expected_roi,
+        deepBidAmountFen: campaign.remote_delivery?.deep_bid_amount_fen,
+        fallbackBidStrategy: campaign.bid_strategy,
+      });
       return (
         <Descriptions size="small" bordered column={1}>
           <Descriptions.Item label="审批动作">
-            <Tag color={action === 'kill' ? 'error' : action === 'approve_launch' || action === 'scale_budget' ? 'gold' : 'blue'}>
+            <Tag color={action === 'kill' ? 'error' : action === 'approve_launch' || action === 'scale_budget' || action === 'update_bid' ? 'gold' : 'blue'}>
               {actionLabelMap[action]}
             </Tag>
           </Descriptions.Item>
@@ -222,6 +243,17 @@ export function UaModals({
                 ? '混合资金（含现金）'
                 : '纯现金预算'}
           </Descriptions.Item>
+          {action === 'update_bid' && nextBidAmountFen !== undefined ? (
+            <Descriptions.Item label="实盘出价变更">
+              <b>
+                {curBidMeta.bid_cny !== null ? `¥${curBidMeta.bid_cny.toFixed(2)}` : '未知'} → ¥
+                {(nextBidAmountFen / 100).toFixed(2)} / {curBidMeta.unit_label}
+              </b>
+              {curBidMeta.goal_label ? `（优化目标：${curBidMeta.goal_label}）` : ''}
+            </Descriptions.Item>
+          ) : curBidMeta.summary ? (
+            <Descriptions.Item label="当前实盘出价">{curBidMeta.summary}</Descriptions.Item>
+          ) : null}
           <Descriptions.Item label="日预算影响">
             {action === 'scale_budget' && nextBudget !== undefined
               ? `¥${campaign.daily_budget_cny.toFixed(2)} → ¥${nextBudget.toFixed(2)} / 天（${Number(deltaPct) >= 0 ? '+' : ''}${deltaPct}%）`
@@ -510,6 +542,78 @@ export function UaModals({
             </div>
           </Space>
         )}
+      </Modal>
+
+      <Modal
+        title={`🎯 调整远端实盘出价 · ${bidModalCamp?.campaign_name || ''}`}
+        open={Boolean(bidModalCamp)}
+        onCancel={onCloseBidModal}
+        onOk={onConfirmBid}
+        okText="下一步：进入资金二次审批确认"
+      >
+        {bidModalCamp && (() => {
+          const gName = ALL_GAMES.find((g) => g.gameKey === bidModalCamp.game_key)?.displayName || bidModalCamp.game_key;
+          const rd = bidModalCamp.remote_delivery;
+          const curMeta = formatUaBidSummary({
+            bidAmountFen: rd?.bid_amount_fen ?? null,
+            optimizationGoal: rd?.optimization_goal,
+            deepConversionGoal: rd?.deep_conversion_goal,
+            expectedRoi: rd?.expected_roi,
+            deepBidAmountFen: rd?.deep_bid_amount_fen,
+            fallbackBidStrategy: bidModalCamp.bid_strategy,
+          });
+          const curCny = curMeta.bid_cny ?? 0.15;
+          const clampCny = (v: number) => Math.max(0.01, Math.min(2.0, Math.round(v * 100) / 100));
+          return (
+            <Space direction="vertical" size={12} style={{ width: '100%' }}>
+              <Descriptions size="small" bordered column={1}>
+                <Descriptions.Item label="对应游戏 / 渠道">
+                  <Space size={6}>
+                    <Tag color="geekblue" style={{ margin: 0 }}>{gName}</Tag>
+                    <span>{UA_PLATFORM_META[bidModalCamp.platform]?.shortLabel}</span>
+                    {bidModalCamp.remote_campaign_id && (
+                      <Text type="secondary" style={{ fontSize: 12 }}>#{bidModalCamp.remote_campaign_id}</Text>
+                    )}
+                  </Space>
+                </Descriptions.Item>
+                <Descriptions.Item label="当前实盘出价">
+                  <Text strong style={{ color: '#0284c7' }}>
+                    {curMeta.summary || '暂未同步'}
+                  </Text>
+                </Descriptions.Item>
+                <Descriptions.Item label="当前日预算">
+                  ¥{(rd?.daily_budget_cny ?? bidModalCamp.daily_budget_cny).toFixed(0)} / 天（调出价不改变日预算上限）
+                </Descriptions.Item>
+              </Descriptions>
+              <Alert
+                type="info"
+                showIcon
+                message="实盘护栏：单次出价需在 ¥0.01 ~ ¥2.00 安全范围内；确认后实时写入腾讯广告 v3.0 广告组并记录审计日志。"
+              />
+              <Space wrap align="center">
+                <Text>新出价（¥ / {curMeta.unit_label}）：</Text>
+                <InputNumber
+                  min={0.01}
+                  max={2.0}
+                  step={0.01}
+                  precision={2}
+                  value={bidNextCny}
+                  onChange={(v) => onChangeBidNextCny(clampCny(Number(v || 0.01)))}
+                  style={{ width: 130 }}
+                />
+                {[-0.02, -0.01, 0.01, 0.02, 0.05].map((delta) => (
+                  <Button
+                    key={delta}
+                    size="small"
+                    onClick={() => onChangeBidNextCny(clampCny(curCny + delta))}
+                  >
+                    {delta > 0 ? `+¥${delta.toFixed(2)}` : `-¥${Math.abs(delta).toFixed(2)}`}
+                  </Button>
+                ))}
+              </Space>
+            </Space>
+          );
+        })()}
       </Modal>
 
       <Modal

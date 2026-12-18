@@ -3,10 +3,14 @@ import assert from 'node:assert/strict';
 
 import {
   buildUaMultiGameDailySeries,
+  formatUaBidSummary,
+  mapUaOptimizationGoalLabel,
+  type UaCampaignRecord,
   type UaDailyMetricRecord,
   type UaLiveGamePlatformSlot,
   type UaLivePulseSnapshot,
 } from '../../shared/ua-ad-center';
+import { assembleUaLivePulseSnapshot } from '../ua-ad-center/live-pulse';
 
 function makeMetric(overrides: Partial<UaDailyMetricRecord> = {}): UaDailyMetricRecord {
   return {
@@ -330,4 +334,102 @@ test('buildUaMultiGameDailySeries live-reconciles today against live_pulse witho
   assert.equal(result.daily_series[1].spend_cny, 85.5);
   assert.equal(result.daily_by_platform.wechat[1].spend_cny, 25.5);
   assert.equal(result.daily_by_platform.douyin[1].spend_cny, 60);
+});
+
+test('formatUaBidSummary formats single bid, dual ROI bid, and unpushed drafts accurately', () => {
+  const adIncome = formatUaBidSummary({
+    bidAmountFen: 15,
+    optimizationGoal: 'OPTIMIZATIONGOAL_MOBILE_APP_AD_INCOME',
+  });
+  assert.equal(adIncome.bid_cny, 0.15);
+  assert.equal(adIncome.goal_label, '广告变现');
+  assert.equal(adIncome.is_dual_bid, false);
+  assert.equal(adIncome.summary, '广告变现 ¥0.15/次');
+
+  const dualRoi = formatUaBidSummary({
+    bidAmountFen: 10,
+    optimizationGoal: 'OPTIMIZATIONGOAL_APP_REGISTER',
+    deepConversionGoal: 'GOAL_1DAY_MONETIZATION_ROAS',
+    expectedRoi: 0.6,
+  });
+  assert.equal(dualRoi.bid_cny, 0.1);
+  assert.equal(dualRoi.is_dual_bid, true);
+  assert.equal(dualRoi.deep_goal_label, '首日ROI 60%');
+  assert.equal(dualRoi.summary, '双出价：注册 ¥0.10 + 首日ROI 60%');
+
+  const draft = formatUaBidSummary({
+    bidAmountFen: null,
+    fallbackBidStrategy: 'IAA_D1_ROI',
+  });
+  assert.equal(draft.bid_cny, null);
+  assert.equal(draft.summary, '');
+  assert.equal(mapUaOptimizationGoalLabel('IAA_D1_ROI').label, '首日ROI双出价');
+});
+
+test('assembleUaLivePulseSnapshot surfaces active game bid summary per platform in by_game matrix', () => {
+  const now = Date.now();
+  const baseCamp: UaCampaignRecord = {
+    id: 1,
+    account_id: 3,
+    platform: 'tencent_ads',
+    game_key: 'petTower',
+    campaign_name: '灵宠消消塔_测款',
+    remote_campaign_id: '178854290190',
+    pool_type: 'test_pool',
+    funding_source: 'cash',
+    bid_strategy: 'KEY_ACTION_AD_VIEW',
+    target_cpi_cny: 1.5,
+    target_d1_roas: 0.35,
+    daily_budget_cny: 50,
+    creative_ids: [],
+    targeting: {},
+    status: 'active',
+    ocpx_gate_snapshot: null,
+    notes: '',
+    last_scaled_at: null,
+    launched_at: now - 3600_000,
+    created_by: 'ai',
+    approved_by: 'boss',
+    approved_at: now - 3600_000,
+    created_at: now - 7200_000,
+    updated_at: now,
+    remote_delivery: {
+      platform: 'tencent_ads',
+      remote_campaign_id: '178854290190',
+      configured_status: 'AD_STATUS_NORMAL',
+      system_status: 'ADGROUP_STATUS_PARTIAL_ACTIVE',
+      delivery_badge: 'approved',
+      delivery_label: '过审投放中（3/3过审）',
+      daily_budget_cny: 50,
+      begin_date: '2026-12-17',
+      end_date: '2026-12-20',
+      bid_amount_fen: 15,
+      optimization_goal: 'OPTIMIZATIONGOAL_MOBILE_APP_AD_INCOME',
+      optimization_goal_label: '广告变现',
+      bid_summary: '广告变现 ¥0.15/次',
+      creatives_total: 3,
+      creatives_approved: 3,
+      creatives_pending: 0,
+      creatives_rejected: 0,
+      creatives: [],
+      fetched_at: now,
+    },
+  };
+
+  const snap = assembleUaLivePulseSnapshot({
+    today: '2026-12-19',
+    currentHour: 0,
+    nowMs: now,
+    campaigns: [baseCamp],
+    metrics: [],
+    rawHourly: [],
+    gameFunnels: [],
+  });
+
+  const pet = snap.by_game?.find((g) => g.game_key === 'petTower');
+  assert.ok(pet);
+  assert.equal(pet.wechat.active_bid_cny, 0.15);
+  assert.equal(pet.wechat.active_bid_goal_label, '广告变现');
+  assert.equal(pet.wechat.active_bid_summary, '广告变现 ¥0.15/次');
+  assert.equal(pet.douyin.active_bid_cny, null);
 });

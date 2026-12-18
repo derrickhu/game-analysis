@@ -347,6 +347,20 @@ export interface UaRemoteDeliverySnapshot {
   begin_date: string;
   end_date: string;
   bid_amount_fen: number | null;
+  /** 远端出价模式（如 BID_MODE_OCPM） */
+  bid_mode?: string;
+  /** 远端优化目标（如 OPTIMIZATIONGOAL_MOBILE_APP_AD_INCOME / OPTIMIZATIONGOAL_APP_REGISTER） */
+  optimization_goal?: string;
+  /** 远端优化目标中文简称（如 广告变现 / 小游戏注册） */
+  optimization_goal_label?: string;
+  /** 深度转化目标（如 GOAL_1DAY_MONETIZATION_ROAS） */
+  deep_conversion_goal?: string;
+  /** 深度转化期望 ROI（如 0.6 表示 60%） */
+  expected_roi?: number | null;
+  /** 深度转化出价（分） */
+  deep_bid_amount_fen?: number | null;
+  /** 面向操盘手的一行实盘出价摘要（如 广告变现 ¥0.15/次 或 双出价：注册 ¥0.10 + 首日ROI 60%） */
+  bid_summary?: string;
   creatives_total: number;
   creatives_approved: number;
   creatives_pending: number;
@@ -617,6 +631,14 @@ export interface UaLiveGamePlatformSlot {
   est_d0_roas: number | null;
   alert_badge: UaRemoteReviewBadge | null;
   alert_label: string;
+  /** 当前在投/主计划实盘出价（元），便于多游战况矩阵与轨道卡片一眼直达 */
+  active_bid_cny?: number | null;
+  /** 当前实盘出价一行摘要（如 广告变现 ¥0.15/次） */
+  active_bid_summary?: string;
+  /** 当前实盘优化目标中文简称（如 广告变现 / 小游戏注册） */
+  active_bid_goal_label?: string;
+  /** 当前深度转化 ROI 目标（如 0.6 表示 60%） */
+  active_expected_roi?: number | null;
   hourly_series: UaLiveHourlyPoint[];
 }
 
@@ -1992,5 +2014,119 @@ export function buildUaMultiGameDailySeries(params: {
       douyin: finalizeDailySeries(dates, dyTotalMap),
     },
     daily_by_game: dailyByGame,
+  };
+}
+
+export interface UaBidSummaryResult {
+  bid_cny: number | null;
+  goal_label: string;
+  unit_label: string;
+  deep_goal_label: string;
+  summary: string;
+  is_dual_bid: boolean;
+}
+
+/**
+ * 将腾讯广告 v3.0 / 巨量引擎 v3.0 优化目标或本地 bid_strategy 映射为可读中文短标签。
+ */
+export function mapUaOptimizationGoalLabel(rawGoal?: string | null): { label: string; unit: string } {
+  const g = String(rawGoal || '').trim().toUpperCase();
+  if (!g) return { label: '', unit: '次' };
+  if (g.includes('AD_INCOME') || g.includes('AD_VIEW') || g.includes('MONETIZATION')) {
+    return { label: '广告变现', unit: '次' };
+  }
+  if (g.includes('REGISTER')) return { label: '小游戏注册', unit: '人' };
+  if (g.includes('ACTIVATE')) return { label: '激活', unit: '人' };
+  if (g.includes('RETENTION')) return { label: '次留', unit: '人' };
+  if (g.includes('PURCHASE') || g.includes('PAY')) return { label: '付费', unit: '次' };
+  if (g === 'IAA_D1_ROI') return { label: '首日ROI双出价', unit: '人' };
+  if (g === 'IAA_D7_ROI') return { label: '7日ROI双出价', unit: '人' };
+  if (g.includes('CLICK')) return { label: '点击', unit: '次' };
+  return { label: g.replace(/^OPTIMIZATIONGOAL_/, '').slice(0, 24), unit: '次' };
+}
+
+function mapDeepGoalLabel(rawDeepGoal?: string | null, expectedRoi?: number | null): string {
+  const g = String(rawDeepGoal || '').trim().toUpperCase();
+  const hasRoi = expectedRoi !== null && expectedRoi !== undefined && Number.isFinite(expectedRoi) && expectedRoi > 0;
+  const roiPct = hasRoi ? `${Number((expectedRoi! * 100).toFixed(1)).toString()}%` : '';
+  if (g.includes('7DAY') && g.includes('ROAS')) return hasRoi ? `7日ROI ${roiPct}` : '7日ROI';
+  if (g.includes('1DAY') && g.includes('ROAS')) return hasRoi ? `首日ROI ${roiPct}` : '首日ROI';
+  if (g.includes('ROAS') || g.includes('ROI')) return hasRoi ? `ROI ${roiPct}` : 'ROI';
+  if (hasRoi) return `ROI ${roiPct}`;
+  if (g.includes('AD_INCOME') || g.includes('MONETIZATION')) return '广告变现';
+  if (g.includes('RETENTION')) return '次留';
+  if (g.includes('PURCHASE') || g.includes('PAY')) return '付费';
+  return '';
+}
+
+/**
+ * 统一格式化实盘出价摘要，供后端 remote_delivery / live_pulse 及前端全页面直接展示。
+ */
+export function formatUaBidSummary(params: {
+  bidAmountFen?: number | null;
+  optimizationGoal?: string | null;
+  deepConversionGoal?: string | null;
+  expectedRoi?: number | null;
+  deepBidAmountFen?: number | null;
+  fallbackBidStrategy?: string | null;
+}): UaBidSummaryResult {
+  const hasBid =
+    params.bidAmountFen !== null &&
+    params.bidAmountFen !== undefined &&
+    Number.isFinite(Number(params.bidAmountFen)) &&
+    Number(params.bidAmountFen) > 0;
+  const bidCny = hasBid ? r2(Number(params.bidAmountFen) / 100) : null;
+  const goalInfo = mapUaOptimizationGoalLabel(params.optimizationGoal || params.fallbackBidStrategy);
+  const deepRoi =
+    params.expectedRoi !== null && params.expectedRoi !== undefined && Number.isFinite(Number(params.expectedRoi)) && Number(params.expectedRoi) > 0
+      ? Number(params.expectedRoi)
+      : null;
+  const deepBidCny =
+    params.deepBidAmountFen !== null &&
+    params.deepBidAmountFen !== undefined &&
+    Number.isFinite(Number(params.deepBidAmountFen)) &&
+    Number(params.deepBidAmountFen) > 0
+      ? r2(Number(params.deepBidAmountFen) / 100)
+      : null;
+
+  let deepLabel = mapDeepGoalLabel(params.deepConversionGoal, deepRoi);
+  if (!deepLabel && deepBidCny !== null) {
+    deepLabel = `深度 ¥${deepBidCny.toFixed(2)}`;
+  } else if (deepLabel && deepBidCny !== null && !deepRoi) {
+    deepLabel = `${deepLabel} ¥${deepBidCny.toFixed(2)}`;
+  }
+
+  const isDualBid = Boolean(deepLabel);
+  if (bidCny === null) {
+    return {
+      bid_cny: null,
+      goal_label: goalInfo.label,
+      unit_label: goalInfo.unit,
+      deep_goal_label: deepLabel,
+      summary: deepLabel ? `${goalInfo.label ? `${goalInfo.label} · ` : ''}${deepLabel}` : '',
+      is_dual_bid: isDualBid,
+    };
+  }
+
+  const priceStr = `¥${bidCny.toFixed(2)}`;
+  if (isDualBid) {
+    const shortGoal = goalInfo.label === '小游戏注册' ? '注册' : goalInfo.label;
+    return {
+      bid_cny: bidCny,
+      goal_label: goalInfo.label,
+      unit_label: goalInfo.unit,
+      deep_goal_label: deepLabel,
+      summary: `双出价：${shortGoal ? `${shortGoal} ` : ''}${priceStr} + ${deepLabel}`,
+      is_dual_bid: true,
+    };
+  }
+
+  return {
+    bid_cny: bidCny,
+    goal_label: goalInfo.label,
+    unit_label: goalInfo.unit,
+    deep_goal_label: '',
+    summary: goalInfo.label ? `${goalInfo.label} ${priceStr}/${goalInfo.unit}` : `${priceStr}/${goalInfo.unit}`,
+    is_dual_bid: false,
   };
 }

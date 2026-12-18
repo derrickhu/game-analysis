@@ -107,6 +107,12 @@ export function PublishingUaAdCenterPanel({
             state.setScaleModalCamp(camp);
             state.setScaleNextBudget(Math.round(camp.daily_budget_cny * 1.25));
           }}
+          onOpenBidModal={(camp) => {
+            const curFen = camp.remote_delivery?.bid_amount_fen;
+            const curCny = curFen !== null && curFen !== undefined && curFen > 0 ? Math.round(curFen) / 100 : 0.15;
+            state.setBidModalCamp(camp);
+            state.setBidNextCny(curCny);
+          }}
           onPushRemoteTencent={(camp) =>
             state.openConfirmAction({ kind: 'push_remote_tencent', campaign: camp, launchActive: false })
           }
@@ -181,6 +187,23 @@ export function PublishingUaAdCenterPanel({
               campaign: target,
               action: 'scale_budget',
               nextBudget: state.scaleNextBudget,
+            });
+          }
+        }}
+        bidModalCamp={state.bidModalCamp}
+        bidNextCny={state.bidNextCny}
+        onChangeBidNextCny={state.setBidNextCny}
+        onCloseBidModal={() => state.setBidModalCamp(null)}
+        onConfirmBid={() => {
+          if (state.bidModalCamp) {
+            const target = state.bidModalCamp;
+            const nextBidFen = Math.max(1, Math.min(200, Math.round(state.bidNextCny * 100)));
+            state.setBidModalCamp(null);
+            state.openConfirmAction({
+              kind: 'campaign_transition',
+              campaign: target,
+              action: 'update_bid',
+              nextBidAmountFen: nextBidFen,
             });
           }
         }}

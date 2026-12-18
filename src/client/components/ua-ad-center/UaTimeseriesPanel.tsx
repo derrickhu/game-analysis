@@ -878,6 +878,21 @@ export function UaTimeseriesPanel({
             ? { label: 'D1 ROAS', val: dailyD1Rev / spendVal }
             : null;
 
+      const wxBid = liveG?.wechat.active_bid_summary || '';
+      const dyBid = liveG?.douyin.active_bid_summary || '';
+      const bidHint =
+        filterPlatform === 'wechat'
+          ? wxBid
+          : filterPlatform === 'douyin'
+            ? dyBid
+            : wxBid && dyBid
+              ? `微 ${wxBid} · 抖 ${dyBid}`
+              : wxBid
+                ? `微 ${wxBid}`
+                : dyBid
+                  ? `抖 ${dyBid}`
+                  : '';
+
       return {
         gameKey: gk,
         displayName: liveG?.display_name || dailyG?.display_name || gk,
@@ -892,6 +907,7 @@ export function UaTimeseriesPanel({
         cpiVal,
         revVal,
         dailyRoas,
+        bidHint,
         sparkValues,
       };
     });
@@ -1243,6 +1259,9 @@ export function UaTimeseriesPanel({
                         <div style={{ color: mutedInk }}>
                           新增 {card.newVal} · CPI {fmtCpiValue(card.cpiVal)}
                         </div>
+                        {card.bidHint && (
+                          <div style={{ color: '#0284c7', fontWeight: 600 }}>出价：{card.bidHint}</div>
+                        )}
                         {granularity === 'hourly' ? (
                           <div style={{ color: positiveInk }}>今日回血 {fmtCny(card.revVal)}</div>
                         ) : card.dailyRoas ? (

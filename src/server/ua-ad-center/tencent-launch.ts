@@ -15,6 +15,7 @@ import {
   classifyTencentAdgroupStatus,
   classifyTencentCreativeStatus,
   evaluateCreativeRaceVerdict,
+  formatUaBidSummary,
   validateAccountTotalBudgetCap,
   type UaCampaignRecord,
   type UaCreativeRaceItem,
@@ -1664,35 +1665,47 @@ export async function fetchTencentCampaignRemoteDeliveries(
           const adgroupId = String(camp.remote_campaign_id || '').trim();
           const cacheKey = `${accId}:${adgroupId}`;
           try {
-            const [agRes, dcRes] = await Promise.all([
-              tadsRequest<{
-                list?: Array<{
-                  adgroup_id?: number | string;
-                  configured_status?: string;
-                  system_status?: string;
-                  daily_budget?: number;
-                  begin_date?: string;
-                  end_date?: string;
-                  bid_amount?: number;
-                }>;
-              }>({
+            type TencentAdgroupRow = {
+              adgroup_id?: number | string;
+              configured_status?: string;
+              system_status?: string;
+              daily_budget?: number;
+              begin_date?: string;
+              end_date?: string;
+              bid_amount?: number;
+              bid_mode?: string;
+              optimization_goal?: string;
+              deep_conversion_spec?: {
+                deep_conversion_type?: string;
+                deep_conversion_worth_spec?: { goal?: string; expected_roi?: number };
+                deep_conversion_behavior_spec?: { goal?: string; bid_amount?: number };
+              };
+            };
+            const fetchAdgroupWithFields = (fields: string[]) =>
+              tadsRequest<{ list?: TencentAdgroupRow[] }>({
                 method: 'GET',
                 endpoint: 'v3.0/adgroups/get',
                 accessToken: tokenInfo.accessToken,
                 query: {
                   account_id: advId,
                   filtering: JSON.stringify([{ field: 'adgroup_id', operator: 'EQUALS', values: [adgroupId] }]),
-                  fields: JSON.stringify([
-                    'adgroup_id',
-                    'configured_status',
-                    'system_status',
-                    'daily_budget',
-                    'begin_date',
-                    'end_date',
-                    'bid_amount',
-                  ]),
+                  fields: JSON.stringify(fields),
                 },
-              }),
+              });
+
+            const [agResPrimary, dcRes] = await Promise.all([
+              fetchAdgroupWithFields([
+                'adgroup_id',
+                'configured_status',
+                'system_status',
+                'daily_budget',
+                'begin_date',
+                'end_date',
+                'bid_amount',
+                'bid_mode',
+                'optimization_goal',
+                'deep_conversion_spec',
+              ]),
               tadsRequest<{
                 list?: Array<{
                   dynamic_creative_id?: number | string;
@@ -1721,6 +1734,19 @@ export async function fetchTencentCampaignRemoteDeliveries(
                 },
               }),
             ]);
+
+            const agRes =
+              agResPrimary.code === 0 && agResPrimary.data?.list?.length
+                ? agResPrimary
+                : await fetchAdgroupWithFields([
+                    'adgroup_id',
+                    'configured_status',
+                    'system_status',
+                    'daily_budget',
+                    'begin_date',
+                    'end_date',
+                    'bid_amount',
+                  ]);
 
             const ag = agRes.data?.list?.[0];
             if (!ag) return;
@@ -1823,6 +1849,35 @@ export async function fetchTencentCampaignRemoteDeliveries(
               creativesRejected,
             });
 
+            const bidAmountFen =
+              ag.bid_amount !== undefined && ag.bid_amount !== null ? Number(ag.bid_amount) : null;
+            const optGoal = cleanStr(ag.optimization_goal, 64);
+            const worthSpec = ag.deep_conversion_spec?.deep_conversion_worth_spec;
+            const behaviorSpec = ag.deep_conversion_spec?.deep_conversion_behavior_spec;
+            const deepGoal = cleanStr(worthSpec?.goal || behaviorSpec?.goal || '', 64);
+            const expectedRoi =
+              worthSpec?.expected_roi !== undefined &&
+              worthSpec?.expected_roi !== null &&
+              Number.isFinite(Number(worthSpec.expected_roi)) &&
+              Number(worthSpec.expected_roi) > 0
+                ? Number(worthSpec.expected_roi)
+                : null;
+            const deepBidFen =
+              behaviorSpec?.bid_amount !== undefined &&
+              behaviorSpec?.bid_amount !== null &&
+              Number.isFinite(Number(behaviorSpec.bid_amount)) &&
+              Number(behaviorSpec.bid_amount) > 0
+                ? Number(behaviorSpec.bid_amount)
+                : null;
+            const bidMeta = formatUaBidSummary({
+              bidAmountFen,
+              optimizationGoal: optGoal || undefined,
+              deepConversionGoal: deepGoal || undefined,
+              expectedRoi,
+              deepBidAmountFen: deepBidFen,
+              fallbackBidStrategy: camp.bid_strategy,
+            });
+
             const snap: UaRemoteDeliverySnapshot = {
               platform: 'tencent_ads',
               remote_campaign_id: adgroupId,
@@ -1833,7 +1888,14 @@ export async function fetchTencentCampaignRemoteDeliveries(
               daily_budget_cny: ag.daily_budget ? round2(Number(ag.daily_budget) / 100) : null,
               begin_date: cleanStr(ag.begin_date, 16),
               end_date: cleanStr(ag.end_date, 16),
-              bid_amount_fen: ag.bid_amount !== undefined && ag.bid_amount !== null ? Number(ag.bid_amount) : null,
+              bid_amount_fen: bidAmountFen,
+              bid_mode: cleanStr(ag.bid_mode, 32) || undefined,
+              optimization_goal: optGoal || undefined,
+              optimization_goal_label: bidMeta.goal_label || undefined,
+              deep_conversion_goal: deepGoal || undefined,
+              expected_roi: expectedRoi,
+              deep_bid_amount_fen: deepBidFen,
+              bid_summary: bidMeta.summary || undefined,
               creatives_total: creatives.length,
               creatives_approved: creativesApproved,
               creatives_pending: creativesPending,

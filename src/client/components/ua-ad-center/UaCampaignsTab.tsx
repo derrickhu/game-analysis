@@ -6,6 +6,7 @@ import {
   ClockCircleOutlined,
   CloseCircleOutlined,
   CloudUploadOutlined,
+  DollarOutlined,
   FireOutlined,
   IdcardOutlined,
   PauseCircleOutlined,
@@ -20,6 +21,8 @@ import { useNavigate } from 'react-router-dom';
 import { ALL_GAMES } from '../../../shared/games';
 import {
   UA_PLATFORM_META,
+  formatUaBidSummary,
+  mapUaOptimizationGoalLabel,
   type UaAccountRecord,
   type UaAuditLogRecord,
   type UaCampaignRecord,
@@ -114,6 +117,7 @@ interface Props {
   onReviewDecision: (dec: UaDecisionRecord, decision: 'approve' | 'reject') => void;
   onTransitionCampaign: (camp: UaCampaignRecord, action: 'approve_launch' | 'pause' | 'kill') => void;
   onOpenScaleModal: (camp: UaCampaignRecord) => void;
+  onOpenBidModal: (camp: UaCampaignRecord) => void;
   onPushRemoteTencent: (camp: UaCampaignRecord) => void;
   onPushRemoteOcean: (camp: UaCampaignRecord) => void;
   onRefreshRemoteStatus?: () => void;
@@ -146,6 +150,7 @@ export function UaCampaignsTab({
   onReviewDecision,
   onTransitionCampaign,
   onOpenScaleModal,
+  onOpenBidModal,
   onPushRemoteTencent,
   onPushRemoteOcean,
   onRefreshRemoteStatus,
@@ -187,6 +192,11 @@ export function UaCampaignsTab({
             今日 {fmtCny(slot.today_spend_cny)}
             {slot.daily_budget_cny > 0 ? ` / ¥${slot.daily_budget_cny.toFixed(0)}` : ''}
           </Text>
+          {slot.active_bid_summary && (
+            <Tag color="cyan" style={{ margin: 0, fontSize: 11, fontVariantNumeric: 'tabular-nums' }}>
+              出价：{slot.active_bid_summary}
+            </Tag>
+          )}
         </Space>
         <Text type="secondary" style={{ fontSize: 11 }}>
           新增 {slot.window_new_users} · CPI {slot.cpi_cny !== null ? `¥${slot.cpi_cny.toFixed(slot.cpi_cny < 0.05 ? 3 : 2)}` : '—'} · 回血{' '}
@@ -276,6 +286,9 @@ export function UaCampaignsTab({
               </Text>
             </Space>
             <Space size={4} wrap>
+              <Tag color="geekblue" style={{ margin: 0, fontSize: 11, fontWeight: 600 }}>
+                {g?.displayName || r.game_key}
+              </Tag>
               <Tag color={pm?.color} style={{ margin: 0, fontSize: 11 }}>
                 {pm?.shortLabel || r.platform}
               </Tag>
@@ -389,7 +402,11 @@ export function UaCampaignsTab({
               `远端广告组 #${rd.remote_campaign_id}`,
               `官方状态：${rd.system_status || rd.configured_status || '—'}`,
               rd.begin_date && rd.end_date ? `物理排期：${rd.begin_date} ~ ${rd.end_date}` : '',
-              rd.bid_amount_fen !== null ? `当前出价：¥${(rd.bid_amount_fen / 100).toFixed(2)}/次` : '',
+              rd.bid_summary
+                ? `实盘出价：${rd.bid_summary}`
+                : rd.bid_amount_fen !== null
+                  ? `实盘出价：¥${(rd.bid_amount_fen / 100).toFixed(2)}/次`
+                  : '',
               `同步时间：${new Date(rd.fetched_at).toLocaleTimeString('zh-CN', { hour12: false })}`,
               rd.error ? `异常：${rd.error}` : '',
             ]
@@ -418,18 +435,61 @@ export function UaCampaignsTab({
       },
     },
     {
-      title: '日预算 / 目标线',
+      title: '实盘出价 / 日预算',
       key: 'budget',
-      width: 150,
+      width: 220,
       align: 'right',
-      render: (_, r) => (
-        <Space direction="vertical" size={0}>
-          <Text strong>¥{r.daily_budget_cny.toFixed(0)} / 天</Text>
-          <Text type="secondary" style={{ fontSize: 11 }}>
-            CPI ≤ ¥{r.target_cpi_cny.toFixed(2)} · D1 ≥ {(r.target_d1_roas * 100).toFixed(0)}%
-          </Text>
-        </Space>
-      ),
+      render: (_, r) => {
+        const rd = r.remote_delivery;
+        const bidMeta = formatUaBidSummary({
+          bidAmountFen: rd?.bid_amount_fen ?? null,
+          optimizationGoal: rd?.optimization_goal,
+          deepConversionGoal: rd?.deep_conversion_goal,
+          expectedRoi: rd?.expected_roi,
+          deepBidAmountFen: rd?.deep_bid_amount_fen,
+          fallbackBidStrategy: r.bid_strategy,
+        });
+        const liveBudget = rd?.daily_budget_cny ?? r.daily_budget_cny;
+        const fallbackGoal = mapUaOptimizationGoalLabel(r.bid_strategy).label;
+        const scheduleLabel =
+          rd?.begin_date && rd?.end_date ? `${rd.begin_date.slice(5)}~${rd.end_date.slice(5)}` : '';
+        return (
+          <Space direction="vertical" size={2} style={{ alignItems: 'flex-end', fontVariantNumeric: 'tabular-nums' }}>
+            {bidMeta.bid_cny !== null ? (
+              <Space size={4} wrap style={{ justifyContent: 'flex-end' }}>
+                <Tag
+                  color={bidMeta.is_dual_bid ? 'purple' : 'cyan'}
+                  style={{ margin: 0, fontSize: 12, fontWeight: 700, padding: '0 6px' }}
+                >
+                  出价 ¥{bidMeta.bid_cny.toFixed(2)}/{bidMeta.unit_label}
+                </Tag>
+                {(bidMeta.deep_goal_label || bidMeta.goal_label) && (
+                  <Tag style={{ margin: 0, fontSize: 11 }}>
+                    {bidMeta.deep_goal_label
+                      ? `${bidMeta.goal_label === '小游戏注册' ? '注册' : bidMeta.goal_label}+${bidMeta.deep_goal_label}`
+                      : bidMeta.goal_label}
+                  </Tag>
+                )}
+              </Space>
+            ) : (
+              <Tag style={{ margin: 0, fontSize: 11 }}>
+                {r.remote_campaign_id ? '出价同步中' : `草稿未推 · ${fallbackGoal || r.bid_strategy}`}
+              </Tag>
+            )}
+            <Text strong style={{ fontSize: 12 }}>
+              日预算 ¥{liveBudget.toFixed(0)}/天
+              {scheduleLabel && (
+                <Text type="secondary" style={{ fontSize: 11, fontWeight: 400, marginLeft: 4 }}>
+                  ({scheduleLabel})
+                </Text>
+              )}
+            </Text>
+            <Text type="secondary" style={{ fontSize: 11 }}>
+              风控线 CPI ≤ ¥{r.target_cpi_cny.toFixed(2)} · D1 ≥ {(r.target_d1_roas * 100).toFixed(0)}%
+            </Text>
+          </Space>
+        );
+      },
     },
     {
       title: '实耗 / 归因新增 / D1次留',
@@ -506,6 +566,11 @@ export function UaCampaignsTab({
               onClick={() => onTransitionCampaign(r, 'approve_launch')}
             >
               批复启动
+            </Button>
+          )}
+          {r.status !== 'killed' && r.platform === 'tencent_ads' && Boolean(r.remote_campaign_id) && (
+            <Button size="small" icon={<DollarOutlined />} onClick={() => onOpenBidModal(r)}>
+              调出价
             </Button>
           )}
           {r.status === 'active' && (

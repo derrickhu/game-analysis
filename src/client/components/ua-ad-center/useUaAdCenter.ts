@@ -40,8 +40,9 @@ export type PendingUaConfirmAction =
   | {
       kind: 'campaign_transition';
       campaign: UaCampaignRecord;
-      action: 'approve_launch' | 'pause' | 'kill' | 'scale_budget';
+      action: 'approve_launch' | 'pause' | 'kill' | 'scale_budget' | 'update_bid';
       nextBudget?: number;
+      nextBidAmountFen?: number;
     }
   | {
       kind: 'decision_approve';
@@ -95,6 +96,9 @@ export function useUaAdCenter(params: {
 
   const [scaleModalCamp, setScaleModalCamp] = useState<UaCampaignRecord | null>(null);
   const [scaleNextBudget, setScaleNextBudget] = useState<number>(250);
+
+  const [bidModalCamp, setBidModalCamp] = useState<UaCampaignRecord | null>(null);
+  const [bidNextCny, setBidNextCny] = useState<number>(0.15);
 
   // 金融级统一二级人工审批确认弹窗状态
   const [pendingConfirmAction, setPendingConfirmAction] = useState<PendingUaConfirmAction | null>(null);
@@ -320,9 +324,9 @@ export function useUaAdCenter(params: {
 
   const handleTransitionCampaign = async (
     camp: UaCampaignRecord,
-    action: 'approve_launch' | 'pause' | 'kill' | 'scale_budget',
+    action: 'approve_launch' | 'pause' | 'kill' | 'scale_budget' | 'update_bid',
     nextBudget?: number,
-    options?: { confirmed?: boolean; approvalPin?: string },
+    options?: { confirmed?: boolean; approvalPin?: string; nextBidAmountFen?: number },
   ) => {
     setSubmitting(true);
     try {
@@ -332,7 +336,8 @@ export function useUaAdCenter(params: {
           method: 'POST',
           body: JSON.stringify({
             action,
-            next_budget_cny: nextBudget,
+            next_budget_cny: action === 'scale_budget' ? nextBudget : undefined,
+            next_bid_amount_fen: action === 'update_bid' ? options?.nextBidAmountFen : undefined,
             expected_current_budget_cny: action === 'scale_budget' ? camp.daily_budget_cny : undefined,
             confirmed: Boolean(options?.confirmed),
             approval_pin: options?.approvalPin || undefined,
@@ -343,6 +348,7 @@ export function useUaAdCenter(params: {
       if (!res?.ok) throw new Error(res?.error || '计划状态更新失败');
       message.success(res.remote_sync?.note || '计划状态已更新');
       setScaleModalCamp(null);
+      setBidModalCamp(null);
       closeConfirmAction();
       await loadOverview(true);
     } catch (err) {
@@ -459,7 +465,11 @@ export function useUaAdCenter(params: {
         pendingConfirmAction.campaign,
         pendingConfirmAction.action,
         pendingConfirmAction.nextBudget,
-        { confirmed: true, approvalPin },
+        {
+          confirmed: true,
+          approvalPin,
+          nextBidAmountFen: pendingConfirmAction.nextBidAmountFen,
+        },
       );
     } else if (pendingConfirmAction.kind === 'decision_approve') {
       await handleReviewDecision(pendingConfirmAction.decision, 'approve', {
@@ -682,6 +692,10 @@ export function useUaAdCenter(params: {
     setScaleModalCamp,
     scaleNextBudget,
     setScaleNextBudget,
+    bidModalCamp,
+    setBidModalCamp,
+    bidNextCny,
+    setBidNextCny,
     pendingConfirmAction,
     setPendingConfirmAction,
     confirmChecked,
