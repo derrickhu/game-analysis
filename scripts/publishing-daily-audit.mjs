@@ -31,11 +31,20 @@ function loadPassword() {
 const AUTH_HEADER = 'Basic ' + Buffer.from(`ga:${loadPassword()}`).toString('base64');
 
 async function getJson(apiPath) {
-  const res = await fetch(`${BASE_URL}${apiPath}`, {
-    headers: { Authorization: AUTH_HEADER },
-  });
-  if (!res.ok) throw new Error(`GET ${apiPath} failed: HTTP ${res.status}`);
-  return res.json();
+  let lastErr;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch(`${BASE_URL}${apiPath}`, {
+        headers: { Authorization: AUTH_HEADER },
+      });
+      if (!res.ok) throw new Error(`GET ${apiPath} failed: HTTP ${res.status}`);
+      return await res.json();
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 3) await new Promise((r) => setTimeout(r, attempt * 1500));
+    }
+  }
+  throw lastErr;
 }
 
 function shanghaiDate(d = new Date()) {
