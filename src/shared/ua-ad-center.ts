@@ -1532,3 +1532,37 @@ export function classifyTencentAdgroupStatus(params: {
   }
   return { badge: 'unknown', label: sys || '状态同步中' };
 }
+
+/**
+ * 将巨量引擎升级版 OpenAPI v3.0 广告（promotion）的 status / status_first / status_second / opt_status
+ * 归类为与腾讯广告统一的可读交付与审核徽章，供 GameOS Web 与移动管理端一致展示。
+ */
+export function classifyOceanPromotionStatus(params: {
+  optStatus?: string;
+  statusFirst?: string;
+  statusSecond?: string[];
+  status?: string;
+}): { badge: UaRemoteReviewBadge; label: string } {
+  const opt = String(params.optStatus || '').toUpperCase();
+  const first = String(params.statusFirst || '').toUpperCase();
+  const raw = String(params.status || '').toUpperCase();
+  const seconds = (params.statusSecond || []).map((s) => String(s || '').toUpperCase());
+  const all = [first, raw, ...seconds].join(' ');
+
+  if (opt === 'DISABLE' || all.includes('DISABLE') || all.includes('FROZEN') || all.includes('DELETE')) {
+    return { badge: 'paused', label: '远端已暂停' };
+  }
+  if (all.includes('AUDIT_DENY') || all.includes('REJECT') || all.includes('DISAPPROV')) {
+    return { badge: 'rejected', label: '巨量审核拒审' };
+  }
+  if (all.includes('AUDIT') || all.includes('PENDING') || all.includes('REVIEW')) {
+    return { badge: 'pending', label: '巨量官方审核中' };
+  }
+  if (all.includes('TIME_DONE') || all.includes('TIME_NO_REACH') || all.includes('BUDGET_EXCEED')) {
+    return { badge: 'ended', label: '非投放时段/已达预算' };
+  }
+  if (all.includes('DELIVERY_OK') || all.includes('ENABLE') || first === 'PROMOTION_STATUS_ENABLE') {
+    return { badge: 'approved', label: '过审投放中' };
+  }
+  return { badge: 'unknown', label: raw || first || '状态同步中' };
+}

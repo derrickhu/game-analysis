@@ -29,6 +29,7 @@ import {
   listTencentOperatorSessions,
   pauseTencentDynamicCreative,
 } from './tencent-launch';
+import { fetchOceanCampaignRemoteDeliveries } from './ocean-launch';
 import {
   addDays,
   cleanNum,
@@ -285,20 +286,30 @@ export async function getUaCenterOverview(options?: {
     slot.d7_revenue_cny = round2(slot.d7_revenue_cny + m.d7_revenue_cny);
   }
 
-  const [promotableCreatives, postbackData, auditLogs, operatorSessions, creativeRace, remoteDeliveries] =
-    await Promise.all([
-      buildPromotableCreatives(campaigns, accounts),
-      loadPostbackHealthAndRecent(),
-      listUaAuditLogs(25).catch(() => []),
-      listTencentOperatorSessions().catch(() => []),
-      getCreativeRaceItems({ days: windowDays, gameKey: filterGame || undefined }).catch(() => []),
-      fetchTencentCampaignRemoteDeliveries(campaigns, { force: Boolean(options?.refreshRemote) }).catch(
-        () => new Map(),
-      ),
-    ]);
+  const [
+    promotableCreatives,
+    postbackData,
+    auditLogs,
+    operatorSessions,
+    creativeRace,
+    tencentDeliveries,
+    oceanDeliveries,
+  ] = await Promise.all([
+    buildPromotableCreatives(campaigns, accounts),
+    loadPostbackHealthAndRecent(),
+    listUaAuditLogs(25).catch(() => []),
+    listTencentOperatorSessions().catch(() => []),
+    getCreativeRaceItems({ days: windowDays, gameKey: filterGame || undefined }).catch(() => []),
+    fetchTencentCampaignRemoteDeliveries(campaigns, { force: Boolean(options?.refreshRemote) }).catch(
+      () => new Map(),
+    ),
+    fetchOceanCampaignRemoteDeliveries(campaigns, { force: Boolean(options?.refreshRemote) }).catch(
+      () => new Map(),
+    ),
+  ]);
 
   for (const camp of campaigns) {
-    const rd = remoteDeliveries.get(camp.id);
+    const rd = tencentDeliveries.get(camp.id) || oceanDeliveries.get(camp.id);
     if (rd) camp.remote_delivery = rd;
   }
 

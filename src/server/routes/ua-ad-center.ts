@@ -26,9 +26,11 @@ import {
   generateAiCampaignDraft,
   getUaCenterOverview,
   importUaCsvMetrics,
+  inspectOceanEngineAccountReadiness,
   listTencentOperatorSessions,
   listUaAuditLogs,
   normalizeTencentUserToken,
+  pushCampaignToOceanEngine,
   pushCampaignToTencentAds,
   recordAndDispatchPostback,
   retryFailedUaPostbacks,
@@ -817,18 +819,50 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
       );
   });
 
-  // 16) 一键闭环推送草稿计划至腾讯广告（自动传片/复用 + 建广告组 + 挂动态创意；默认建暂停态 ¥0 消耗）
+  // 16) 巨量引擎只读投放就绪度体检（主体解封态、余额、抖音小游戏资产与既有项目，严格零写零消耗）
+  app.get('/api/ua/ocean/readiness/:accountId', async (request, reply) => {
+    try {
+      const accountId = parsePositiveIntId((request.params as { accountId: string }).accountId, '巨量账户');
+      const q = (request.query || {}) as { game_key?: string };
+      const report = await inspectOceanEngineAccountReadiness(accountId, q.game_key || undefined);
+      return report;
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  // 17) 一键闭环推送草稿计划至远端广告平台（按平台自动分发至腾讯广告或巨量引擎 v3.0；默认建暂停态 ¥0 消耗）
   app.post('/api/ua/campaigns/:id/push-remote', async (request, reply) => {
     try {
       const id = parsePositiveIntId((request.params as { id: string }).id, '计划');
       const body = (request.body || {}) as {
+        platform?: UaPlatform;
         confirmed?: boolean;
         approval_pin?: string;
         launch_active?: boolean;
         bid_amount_fen?: number;
+        bid_amount_cny?: number;
+        roi_goal?: number;
         ad_descriptions?: string[];
+        ad_titles?: string[];
         actor?: string;
       };
+      if (body.platform === 'ocean_engine') {
+        const result = await pushCampaignToOceanEngine({
+          campaignId: id,
+          confirmed: Boolean(body.confirmed),
+          approvalPin: body.approval_pin,
+          launchActive: Boolean(body.launch_active),
+          bidAmountCny: body.bid_amount_cny,
+          roiGoal: body.roi_goal,
+          adTitles: body.ad_titles || body.ad_descriptions,
+          actor: body.actor,
+        });
+        return result;
+      }
       const result = await pushCampaignToTencentAds({
         campaignId: id,
         confirmed: Boolean(body.confirmed),
@@ -836,6 +870,37 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
         launchActive: Boolean(body.launch_active),
         bidAmountFen: body.bid_amount_fen,
         adDescriptions: body.ad_descriptions,
+        actor: body.actor,
+      });
+      return result;
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/api/ua/campaigns/:id/push-remote-ocean', async (request, reply) => {
+    try {
+      const id = parsePositiveIntId((request.params as { id: string }).id, '计划');
+      const body = (request.body || {}) as {
+        confirmed?: boolean;
+        approval_pin?: string;
+        launch_active?: boolean;
+        bid_amount_cny?: number;
+        roi_goal?: number;
+        ad_titles?: string[];
+        actor?: string;
+      };
+      const result = await pushCampaignToOceanEngine({
+        campaignId: id,
+        confirmed: Boolean(body.confirmed),
+        approvalPin: body.approval_pin,
+        launchActive: Boolean(body.launch_active),
+        bidAmountCny: body.bid_amount_cny,
+        roiGoal: body.roi_goal,
+        adTitles: body.ad_titles,
         actor: body.actor,
       });
       return result;

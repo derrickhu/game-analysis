@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  classifyOceanPromotionStatus,
   classifyTencentAdgroupStatus,
   classifyTencentCreativeStatus,
   evaluateCreativeRaceVerdict,
@@ -373,7 +374,16 @@ test('腾讯远端审核状态归类器：精准识别审核中/视频待审/过
 
   const campsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/ua-ad-center/campaigns.ts'), 'utf8');
   const adaptersSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/ua-ad-center/adapters.ts'), 'utf8');
+  const oceanLaunchSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/ua-ad-center/ocean-launch.ts'), 'utf8');
   assert.equal(campsSrc.includes("params.action === 'update_bid'"), true);
   assert.equal(campsSrc.includes('bidFen < 1 || bidFen > 200'), true);
   assert.equal(adaptersSrc.includes("if (params.action === 'update_bid')"), true);
+  assert.equal(oceanLaunchSrc.includes("operation: 'ENABLE' | 'DISABLE' = input.launchActive ? 'ENABLE' : 'DISABLE'"), true);
+  assert.equal(oceanLaunchSrc.includes('verifyApprovalPin(input.approvalPin)'), true);
+  assert.equal(oceanLaunchSrc.includes('!readiness.account_enabled'), true);
+
+  assert.equal(classifyOceanPromotionStatus({ optStatus: 'DISABLE' }).badge, 'paused');
+  assert.equal(classifyOceanPromotionStatus({ optStatus: 'ENABLE', statusSecond: ['AUDIT'] }).badge, 'pending');
+  assert.equal(classifyOceanPromotionStatus({ optStatus: 'ENABLE', statusSecond: ['AUDIT_DENY'] }).badge, 'rejected');
+  assert.equal(classifyOceanPromotionStatus({ optStatus: 'ENABLE', statusFirst: 'PROMOTION_STATUS_ENABLE', statusSecond: ['DELIVERY_OK'] }).badge, 'approved');
 });

@@ -25,6 +25,7 @@ import { ensureUaAdCenterTables, loadAccountCredentials } from './accounts';
 import { syncApprovedCampaignToRemote, type RemoteCampaignSyncResult } from './adapters';
 import { encryptCredentialsPayload, verifyApprovalPin } from './crypto';
 import { clearTencentRemoteStatusCache, resolveActiveTencentUserToken } from './tencent-launch';
+import { clearOceanRemoteStatusCache } from './ocean-launch';
 import {
   VALID_BID,
   VALID_FUNDING,
@@ -508,6 +509,8 @@ export async function transitionUaCampaign(params: {
     const updated = mapCampaignRow(after[0]);
     if (updated.platform === 'tencent_ads' && updated.remote_campaign_id) {
       clearTencentRemoteStatusCache(updated.remote_campaign_id);
+    } else if (updated.platform === 'ocean_engine' && updated.remote_campaign_id) {
+      clearOceanRemoteStatusCache(updated.remote_campaign_id);
     }
 
     await recordUaAuditLog({

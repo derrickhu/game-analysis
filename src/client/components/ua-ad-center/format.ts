@@ -40,6 +40,7 @@ export const DECISION_TAG: Record<string, { label: string; color: string }> = {
 const AUDIT_ACTION_META: Record<string, { label: string; color: string }> = {
   'campaign:create_draft': { label: '📝 新建计划草稿', color: 'default' },
   'campaign:push_remote_tencent_adgroup': { label: '📤 推腾讯建组', color: 'blue' },
+  'campaign:push_remote_ocean_promotion': { label: '📤 推巨量建单', color: 'cyan' },
   'campaign:approve_launch': { label: '🚀 批复启动', color: 'success' },
   'campaign:scale_budget': { label: '💰 调整预算', color: 'gold' },
   'campaign:update_bid': { label: '🎯 调整出价', color: 'cyan' },
