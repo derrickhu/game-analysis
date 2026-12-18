@@ -141,6 +141,7 @@ export function PublishingPage() {
   const [digest, setDigest] = useState<PublishingDigestResponse | null>(null);
   const [cpsOverview, setCpsOverview] = useState<WxCpsOverviewResponse | null>(null);
   const [channelsOverview, setChannelsOverview] = useState<WxChannelsOverviewResponse | null>(null);
+  const [allStudioCreatives, setAllStudioCreatives] = useState<PromoCreativeRecord[]>([]);
   const [creatives, setCreatives] = useState<PromoCreativeRecord[]>([]);
   const [costs, setCosts] = useState<ChannelCostRecord[]>([]);
   const [giftCodes, setGiftCodes] = useState<GiftCodeAttributionRecord[]>([]);
@@ -216,9 +217,7 @@ export function PublishingPage() {
           `/api/publishing/gift-codes?game_key=${encodeURIComponent(gameKey)}`,
         ),
         fetchJson<WxCpsOverviewResponse>(`/api/publishing/cps/overview?${qs}`).catch(() => null),
-        fetchJson<WxChannelsOverviewResponse>(
-          `/api/publishing/channels/overview?game_key=${encodeURIComponent(gameKey)}`,
-        ).catch(() => null),
+        fetchJson<WxChannelsOverviewResponse>('/api/publishing/channels/overview').catch(() => null),
       ]);
       setDigest(digestRes);
       setCreatives(creativeRes.creatives || []);
@@ -235,8 +234,14 @@ export function PublishingPage() {
 
   const loadGlobalChannelsStatus = useCallback(async () => {
     try {
-      const chRes = await fetchJson<WxChannelsOverviewResponse>('/api/publishing/channels/overview');
+      const [chRes, allCrRes] = await Promise.all([
+        fetchJson<WxChannelsOverviewResponse>('/api/publishing/channels/overview'),
+        fetchJson<{ ok: boolean; creatives?: PromoCreativeRecord[]; items?: PromoCreativeRecord[] }>(
+          '/api/publishing/creatives',
+        ).catch(() => null),
+      ]);
       if (chRes?.ok) setChannelsOverview(chRes);
+      if (allCrRes?.ok) setAllStudioCreatives(allCrRes.creatives || allCrRes.items || []);
     } catch {
       // ignore background status fetch failure
     }
@@ -1097,6 +1102,7 @@ export function PublishingPage() {
       {pillar === 'content' && (
         <OfficialAccountDataPanel
           channelsOverview={channelsOverview}
+          allCreatives={allStudioCreatives}
           loading={loading}
           onRefresh={() => {
             void loadGlobalChannelsStatus();
