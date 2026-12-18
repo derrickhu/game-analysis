@@ -666,6 +666,17 @@ export async function discoverOceanEngineChildAdvertisers(params: {
 
 export interface OceanEngineDailyReportItem {
   metric_date: string;
+  promotion_id?: string;
+  project_id?: string;
+  spend_cny: number;
+  impressions: number;
+  clicks: number;
+  conversions: number;
+}
+
+export interface OceanEngineHourlyReportItem {
+  hour: number;
+  promotion_id?: string;
   project_id?: string;
   spend_cny: number;
   impressions: number;
@@ -675,8 +686,9 @@ export interface OceanEngineDailyReportItem {
 
 /**
  * 拉取巨量引擎广告主分日消耗/曝光/点击/转化报表：
- * 优先按巨量广告升级版 OpenAPI v3.0 自定义报表（`GET /open_api/v3.0/report/custom/get/`）尝试按项目维度
- * (`stat_time_day`, `cdp_project_id`) 拉取以防多款抖音小游戏共用公司主户时串账；若维度不受支持再降级账户日维度，
+ * 优先按巨量广告升级版 OpenAPI v3.0 自定义报表（`GET /open_api/v3.0/report/custom/get/`）尝试按广告+项目维度
+ * (`stat_time_day`, `cdp_promotion_id`, `cdp_project_id`) 拉取以防多款抖音小游戏共用公司主户时串账；
+ * 若组合维度不受支持再依次降级 `cdp_promotion_id` → `cdp_project_id` → 账户日维度，
  * 若遇历史老账户仅开通 v2 报表权限再降级 `/open_api/2/report/advertiser/get/`。
  */
 export async function fetchOceanEngineDailyAdvertiserReport(params: {
@@ -686,19 +698,16 @@ export async function fetchOceanEngineDailyAdvertiserReport(params: {
   endDate: string;
 }): Promise<{
   ok: boolean;
-  granularity: 'project' | 'advertiser';
+  granularity: 'promotion' | 'project' | 'advertiser';
   rows: OceanEngineDailyReportItem[];
   token_expired?: boolean;
   message: string;
 }> {
-  const callV3 = async (useDatetimeSuffix: boolean, includeProjectDim: boolean) => {
+  const callV3 = async (useDatetimeSuffix: boolean, dimensions: string[]) => {
     const u = new URL('https://api.oceanengine.com/open_api/v3.0/report/custom/get/');
     u.searchParams.set('advertiser_id', params.advertiserId);
     u.searchParams.set('data_topic', 'BASIC_DATA');
-    u.searchParams.set(
-      'dimensions',
-      JSON.stringify(includeProjectDim ? ['stat_time_day', 'cdp_project_id'] : ['stat_time_day']),
-    );
+    u.searchParams.set('dimensions', JSON.stringify(dimensions));
     u.searchParams.set('metrics', JSON.stringify(['stat_cost', 'show_cnt', 'click_cnt', 'convert_cnt']));
     u.searchParams.set('filters', '[]');
     u.searchParams.set(
@@ -729,6 +738,7 @@ export async function fetchOceanEngineDailyAdvertiserReport(params: {
           metrics?: Record<string, unknown>;
           stat_time_day?: string;
           stat_datetime?: string;
+          cdp_promotion_id?: string | number;
           cdp_project_id?: string | number;
           stat_cost?: number | string;
           show_cnt?: number | string;
@@ -740,18 +750,23 @@ export async function fetchOceanEngineDailyAdvertiserReport(params: {
   };
 
   try {
-    let granularity: 'project' | 'advertiser' = 'project';
-    let v3 = await callV3(false, true);
-    if (v3.code !== 0 && /time|format|date|40002/i.test(`${v3.message || ''} ${v3.code ?? ''}`)) {
-      v3 = await callV3(true, true);
-    }
-    if (v3.code !== 0 && !/token|auth|expire|40105|40102/i.test(`${v3.message || ''} ${v3.code ?? ''}`)) {
-      // 项目维度暂不支持或报错时回退到账户维度
-      granularity = 'advertiser';
-      v3 = await callV3(false, false);
+    const attempts: Array<{ granularity: 'promotion' | 'project' | 'advertiser'; dims: string[] }> = [
+      { granularity: 'promotion', dims: ['stat_time_day', 'cdp_promotion_id', 'cdp_project_id'] },
+      { granularity: 'promotion', dims: ['stat_time_day', 'cdp_promotion_id'] },
+      { granularity: 'project', dims: ['stat_time_day', 'cdp_project_id'] },
+      { granularity: 'advertiser', dims: ['stat_time_day'] },
+    ];
+    let granularity: 'promotion' | 'project' | 'advertiser' = 'promotion';
+    let v3: Awaited<ReturnType<typeof callV3>> = { code: -1, message: 'not_called' };
+
+    for (const plan of attempts) {
+      granularity = plan.granularity;
+      v3 = await callV3(false, plan.dims);
       if (v3.code !== 0 && /time|format|date|40002/i.test(`${v3.message || ''} ${v3.code ?? ''}`)) {
-        v3 = await callV3(true, false);
+        v3 = await callV3(true, plan.dims);
       }
+      if (v3.code === 0) break;
+      if (/token|auth|expire|40105|40102/i.test(`${v3.message || ''} ${v3.code ?? ''}`)) break;
     }
 
     if (v3.code === 0) {
@@ -771,6 +786,9 @@ export async function fetchOceanEngineDailyAdvertiserReport(params: {
             ? `${rawDate.slice(0, 4)}-${rawDate.slice(4, 6)}-${rawDate.slice(6, 8)}`
             : rawDate.slice(0, 10);
           if (!/^\d{4}-\d{2}-\d{2}$/.test(normalized)) return null;
+          const promoRaw = String(
+            dims.cdp_promotion_id ?? (item as { cdp_promotion_id?: string | number }).cdp_promotion_id ?? '',
+          ).trim();
           const projRaw = String(
             dims.cdp_project_id ?? (item as { cdp_project_id?: string | number }).cdp_project_id ?? '',
           ).trim();
@@ -782,6 +800,7 @@ export async function fetchOceanEngineDailyAdvertiserReport(params: {
           );
           return {
             metric_date: normalized,
+            ...(promoRaw ? { promotion_id: promoRaw } : {}),
             ...(projRaw ? { project_id: projRaw } : {}),
             spend_cny: Math.round((Number.isFinite(cost) ? cost : 0) * 100) / 100,
             impressions: Math.max(0, Math.round(Number.isFinite(show) ? show : 0)),
@@ -859,6 +878,117 @@ export async function fetchOceanEngineDailyAdvertiserReport(params: {
       })
       .filter((x): x is NonNullable<typeof x> => Boolean(x));
     return { ok: true, granularity: 'advertiser', rows, message: `成功拉取 ${rows.length} 天巨量 v2 分日消耗数据` };
+  } catch (err) {
+    return {
+      ok: false,
+      granularity: 'advertiser',
+      rows: [],
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * 拉取巨量引擎今日分时实时报表（OpenAPI v3.0 `stat_time_hour` + `cdp_promotion_id` / `cdp_project_id`），
+ * 与腾讯广告 `v3.0/hourly_reports/get` 同口径支撑多游戏 × 双平台实时脉搏图。
+ */
+export async function fetchOceanEngineTodayHourlyReport(params: {
+  accessToken: string;
+  advertiserId: string;
+  today: string;
+}): Promise<{
+  ok: boolean;
+  granularity: 'promotion' | 'project' | 'advertiser';
+  rows: OceanEngineHourlyReportItem[];
+  message: string;
+}> {
+  const callHourly = async (dimensions: string[], useDatetimeSuffix: boolean) => {
+    const u = new URL('https://api.oceanengine.com/open_api/v3.0/report/custom/get/');
+    u.searchParams.set('advertiser_id', params.advertiserId);
+    u.searchParams.set('data_topic', 'BASIC_DATA');
+    u.searchParams.set('dimensions', JSON.stringify(dimensions));
+    u.searchParams.set('metrics', JSON.stringify(['stat_cost', 'show_cnt', 'click_cnt', 'convert_cnt']));
+    u.searchParams.set('filters', '[]');
+    u.searchParams.set('start_time', useDatetimeSuffix ? `${params.today} 00:00:00` : params.today);
+    u.searchParams.set('end_time', useDatetimeSuffix ? `${params.today} 23:59:59` : params.today);
+    u.searchParams.set('order_by', JSON.stringify([{ field: 'stat_time_hour', type: 'ASC' }]));
+    u.searchParams.set('page', '1');
+    u.searchParams.set('page_size', '200');
+    const res = await fetch(u, {
+      headers: { 'Access-Token': params.accessToken },
+      signal: AbortSignal.timeout(10_000),
+    });
+    return (await res.json()) as {
+      code?: number;
+      message?: string;
+      data?: {
+        rows?: Array<{ dimensions?: Record<string, unknown>; metrics?: Record<string, unknown> }>;
+        list?: Array<Record<string, unknown>>;
+      };
+    };
+  };
+
+  try {
+    const attempts: Array<{ granularity: 'promotion' | 'project' | 'advertiser'; dims: string[] }> = [
+      { granularity: 'promotion', dims: ['stat_time_hour', 'cdp_promotion_id'] },
+      { granularity: 'project', dims: ['stat_time_hour', 'cdp_project_id'] },
+      { granularity: 'advertiser', dims: ['stat_time_hour'] },
+    ];
+    let granularity: 'promotion' | 'project' | 'advertiser' = 'promotion';
+    let json: Awaited<ReturnType<typeof callHourly>> = { code: -1, message: 'not_called' };
+
+    for (const plan of attempts) {
+      granularity = plan.granularity;
+      json = await callHourly(plan.dims, true);
+      if (json.code !== 0 && /time|format|date|40002/i.test(`${json.message || ''} ${json.code ?? ''}`)) {
+        json = await callHourly(plan.dims, false);
+      }
+      if (json.code === 0) break;
+      if (/token|auth|expire|40105|40102/i.test(`${json.message || ''} ${json.code ?? ''}`)) break;
+    }
+
+    if (json.code !== 0) {
+      return {
+        ok: false,
+        granularity: 'advertiser',
+        rows: [],
+        message: json.message || `code=${json.code}`,
+      };
+    }
+
+    const rawItems = json.data?.rows || json.data?.list || [];
+    const rows: OceanEngineHourlyReportItem[] = [];
+    for (const raw of rawItems) {
+      const dims = ((raw as { dimensions?: Record<string, unknown> }).dimensions || raw) as Record<string, unknown>;
+      const mets = ((raw as { metrics?: Record<string, unknown> }).metrics || raw) as Record<string, unknown>;
+      const hourStr = String(dims.stat_time_hour || dims.stat_datetime || '').trim();
+      // 兼容 "2026-12-18 14:00:00"、"2026-12-18 14"、"14"
+      let hour = -1;
+      const m = hourStr.match(/\b(\d{1,2})(?::\d{2}(?::\d{2})?)?$/);
+      if (m) hour = Number(m[1]);
+      if (!Number.isFinite(hour) || hour < 0 || hour > 23) continue;
+      const promoRaw = String(dims.cdp_promotion_id ?? '').trim();
+      const projRaw = String(dims.cdp_project_id ?? '').trim();
+      const cost = Number(mets.stat_cost ?? 0);
+      const show = Number(mets.show_cnt ?? 0);
+      const click = Number(mets.click_cnt ?? 0);
+      const conv = Number(mets.convert_cnt ?? 0);
+      rows.push({
+        hour,
+        ...(promoRaw ? { promotion_id: promoRaw } : {}),
+        ...(projRaw ? { project_id: projRaw } : {}),
+        spend_cny: Math.round((Number.isFinite(cost) ? cost : 0) * 100) / 100,
+        impressions: Math.max(0, Math.round(Number.isFinite(show) ? show : 0)),
+        clicks: Math.max(0, Math.round(Number.isFinite(click) ? click : 0)),
+        conversions: Math.max(0, Math.round(Number.isFinite(conv) ? conv : 0)),
+      });
+    }
+    return {
+      ok: true,
+      granularity,
+      rows,
+      message: `成功拉取 ${rows.length} 条巨量今日分时脉搏（粒度：${granularity}）`,
+    };
   } catch (err) {
     return {
       ok: false,
@@ -1108,10 +1238,58 @@ export async function syncApprovedCampaignToRemote(params: {
       }
       // 巨量广告升级版 OpenAPI v3.0 广告（promotion）状态 / 预算更新接口（替代已下线的 v2 ad/update）
       const isStatus = params.action !== 'scale_budget';
+      const promoId = Number(params.remoteCampaignId) || params.remoteCampaignId;
+
+      // 关键防坑闭环：推巨量草稿时项目与广告均为 DISABLE，激活广告前先自动探测并开启其父项目（project/status/update），
+      // 防止出现“广告 ENABLE 但父项目仍 DISABLE 导致 0 曝光空挂”！
+      let projectSyncNote = '';
+      if (params.action === 'activate') {
+        try {
+          const listQs = new URLSearchParams({
+            advertiser_id: advId,
+            filtering: JSON.stringify({ ids: [Number(promoId) || promoId] }),
+            page: '1',
+            page_size: '5',
+          });
+          const listRes = await fetch(`https://api.oceanengine.com/open_api/v3.0/promotion/list/?${listQs.toString()}`, {
+            headers: { 'Access-Token': accessToken },
+            signal: AbortSignal.timeout(10_000),
+          });
+          const listJson = (await listRes.json()) as {
+            code?: number;
+            data?: { list?: Array<{ project_id?: number | string }> };
+          };
+          const parentProjectId = listJson.data?.list?.[0]?.project_id;
+          if (parentProjectId) {
+            const pRes = await fetch('https://api.oceanengine.com/open_api/v3.0/project/status/update/', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'Access-Token': accessToken },
+              body: JSON.stringify({
+                advertiser_id: Number(advId) || advId,
+                data: [{ project_id: Number(parentProjectId) || parentProjectId, opt_status: 'ENABLE' }],
+              }),
+              signal: AbortSignal.timeout(10_000),
+            });
+            const pJson = (await pRes.json()) as {
+              code?: number;
+              message?: string;
+              data?: { errors?: Array<{ error_message?: string }> };
+            };
+            const pSubErr = pJson.data?.errors?.[0]?.error_message;
+            if (pJson.code === 0 && !pSubErr) {
+              projectSyncNote = `；已同步开启父项目 #${parentProjectId}`;
+            } else {
+              projectSyncNote = `；父项目 #${parentProjectId} 联动提示：${pSubErr || pJson.message || `code=${pJson.code}`}`;
+            }
+          }
+        } catch {
+          // non-fatal, proceed to promotion status update
+        }
+      }
+
       const url = isStatus
         ? 'https://api.oceanengine.com/open_api/v3.0/promotion/status/update/'
         : 'https://api.oceanengine.com/open_api/v3.0/promotion/budget/update/';
-      const promoId = Number(params.remoteCampaignId) || params.remoteCampaignId;
       const body = isStatus
         ? {
             advertiser_id: Number(advId) || advId,
@@ -1141,7 +1319,7 @@ export async function syncApprovedCampaignToRemote(params: {
       if (json.code === 0 && !subErr) {
         return {
           ok: true,
-          message: `已实时下发巨量引擎 v3.0 广告 ${params.remoteCampaignId}（${params.action} · 日预算 ¥${params.dailyBudgetCny}）`,
+          message: `已实时下发巨量引擎 v3.0 广告 ${params.remoteCampaignId}（${params.action} · 日预算 ¥${params.dailyBudgetCny}${projectSyncNote}）`,
         };
       }
       const errMsg = subErr || json.message || `code=${json.code}`;

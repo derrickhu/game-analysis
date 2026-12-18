@@ -12,6 +12,7 @@ import {
   validateAccountTotalBudgetCap,
 } from '../../shared/ua-ad-center';
 import {
+  assembleUaLivePulseSnapshot,
   buildTencentUserAuthorizeUrl,
   buildUaOauthAuthorizeUrl,
   decryptCredentialsPayload,
@@ -386,4 +387,115 @@ test('腾讯远端审核状态归类器：精准识别审核中/视频待审/过
   assert.equal(classifyOceanPromotionStatus({ optStatus: 'ENABLE', statusSecond: ['AUDIT'] }).badge, 'pending');
   assert.equal(classifyOceanPromotionStatus({ optStatus: 'ENABLE', statusSecond: ['AUDIT_DENY'] }).badge, 'rejected');
   assert.equal(classifyOceanPromotionStatus({ optStatus: 'ENABLE', statusFirst: 'PROMOTION_STATUS_ENABLE', statusSecond: ['DELIVERY_OK'] }).badge, 'approved');
+  assert.equal(oceanLaunchSrc.includes('Array.isArray(infoRes.data)'), true);
+  assert.equal(adaptersSrc.includes('project/status/update/'), true);
+});
+
+test('assembleUaLivePulseSnapshot 按多游戏 × 双平台（微信/抖音）精确拆账与分时隔离', () => {
+  const mkCamp = (partial: Record<string, unknown>) => ({
+    id: 1,
+    account_id: 1,
+    platform: 'tencent_ads',
+    game_key: 'petTower',
+    campaign_name: 'test',
+    remote_campaign_id: '100',
+    pool_type: 'test_pool',
+    funding_source: 'cash',
+    bid_strategy: 'KEY_ACTION_AD_VIEW',
+    target_cpi_cny: 1.2,
+    target_d1_roas: 0.35,
+    daily_budget_cny: 50,
+    creative_ids: [],
+    targeting: {},
+    status: 'active',
+    ocpx_gate_snapshot: null,
+    notes: '',
+    last_scaled_at: null,
+    launched_at: null,
+    created_by: 'test',
+    approved_by: '',
+    approved_at: null,
+    created_at: 1,
+    updated_at: 1,
+    ...partial,
+  });
+
+  const snap = assembleUaLivePulseSnapshot({
+    today: '2026-12-18',
+    currentHour: 14,
+    nowMs: 1797600000000,
+    campaigns: [
+      mkCamp({ id: 1, platform: 'tencent_ads', game_key: 'petTower', status: 'active', daily_budget_cny: 50 }),
+      mkCamp({ id: 2, platform: 'ocean_engine', game_key: 'petTower', status: 'active', daily_budget_cny: 80 }),
+      mkCamp({ id: 3, platform: 'tencent_ads', game_key: 'huahua', status: 'active', daily_budget_cny: 100 }),
+      mkCamp({ id: 4, platform: 'ocean_engine', game_key: 'huahua', status: 'draft', daily_budget_cny: 60 }),
+    ] as never,
+    metrics: [
+      {
+        id: 1, metric_date: '2026-12-18', platform: 'tencent_ads', account_id: 3, campaign_id: 1,
+        campaign_name: 'pet_wx', game_key: 'petTower', creative_id: '', spend_cny: 12, cash_spend_cny: 12,
+        incentive_spend_cny: 0, impressions: 1000, clicks: 80, platform_conversions: 40, attributed_new_users: 30,
+        d1_retained_users: 8, d1_revenue_cny: 4.5, d7_revenue_cny: 4.5, source: 'api_sync', updated_at: 1,
+      },
+      {
+        id: 2, metric_date: '2026-12-18', platform: 'ocean_engine', account_id: 5, campaign_id: 2,
+        campaign_name: 'pet_dy', game_key: 'petTower', creative_id: '', spend_cny: 25, cash_spend_cny: 25,
+        incentive_spend_cny: 0, impressions: 2200, clicks: 110, platform_conversions: 55, attributed_new_users: 50,
+        d1_retained_users: 15, d1_revenue_cny: 10, d7_revenue_cny: 10, source: 'api_sync', updated_at: 1,
+      },
+      {
+        id: 3, metric_date: '2026-12-18', platform: 'tencent_ads', account_id: 1, campaign_id: 3,
+        campaign_name: 'hua_wx', game_key: 'huahua', creative_id: '', spend_cny: 30, cash_spend_cny: 30,
+        incentive_spend_cny: 0, impressions: 1500, clicks: 60, platform_conversions: 25, attributed_new_users: 20,
+        d1_retained_users: 7, d1_revenue_cny: 9, d7_revenue_cny: 9, source: 'api_sync', updated_at: 1,
+      },
+    ],
+    rawHourly: [
+      { hour: 10, hostPlatform: 'wechat', gameKey: 'petTower', spend_cny: 12, impressions: 1000, clicks: 80, conversions: 40 },
+      { hour: 11, hostPlatform: 'douyin', gameKey: 'petTower', spend_cny: 25, impressions: 2200, clicks: 110, conversions: 55 },
+      { hour: 12, hostPlatform: 'wechat', gameKey: 'huahua', spend_cny: 30, impressions: 1500, clicks: 60, conversions: 25 },
+    ],
+    gameFunnels: [
+      {
+        game_key: 'petTower', platform: 'wechat', date_key: '2026-12-18', boot_users: 50, first_screen_users: 45,
+        first_screen_rate: 0.9, battle_enter_users: 40, first_touch_users: 30, first_touch_rate: 0.75,
+        level1_clear_users: 12, level1_clear_rate: 0.3, rewarded_ad_users: 10, rewarded_ad_shows: 30,
+        estimated_d0_ad_rev_cny: 4.5, ad_exposure_rate: 0.85,
+      },
+      {
+        game_key: 'petTower', platform: 'douyin', date_key: '2026-12-18', boot_users: 60, first_screen_users: 55,
+        first_screen_rate: 0.92, battle_enter_users: 50, first_touch_users: 42, first_touch_rate: 0.84,
+        level1_clear_users: 20, level1_clear_rate: 0.4, rewarded_ad_users: 16, rewarded_ad_shows: 48,
+        estimated_d0_ad_rev_cny: 9.8, ad_exposure_rate: 0.9,
+      },
+      {
+        game_key: 'huahua', platform: 'wechat', date_key: '2026-12-18', boot_users: 40, first_screen_users: 38,
+        first_screen_rate: 0.95, battle_enter_users: 35, first_touch_users: 32, first_touch_rate: 0.91,
+        level1_clear_users: 18, level1_clear_rate: 0.51, rewarded_ad_users: 12, rewarded_ad_shows: 40,
+        estimated_d0_ad_rev_cny: 8.2, ad_exposure_rate: 0.92,
+      },
+    ],
+  });
+
+  assert.equal(snap.today_spend_cny, 67);
+  assert.equal(snap.by_platform?.wechat.today_spend_cny, 42);
+  assert.equal(snap.by_platform?.wechat.today_daily_budget_cny, 150);
+  assert.equal(snap.by_platform?.douyin.today_spend_cny, 25);
+  assert.equal(snap.by_platform?.douyin.today_daily_budget_cny, 80);
+  assert.equal(snap.by_game?.length, 2);
+
+  const pet = snap.by_game?.find((g) => g.game_key === 'petTower');
+  const hua = snap.by_game?.find((g) => g.game_key === 'huahua');
+  assert.ok(pet && hua);
+  assert.equal(pet.wechat.today_spend_cny, 12);
+  assert.equal(pet.douyin.today_spend_cny, 25);
+  assert.equal(pet.alert_text, '双端在投');
+  assert.equal(hua.wechat.today_spend_cny, 30);
+  assert.equal(hua.douyin.active_count, 0);
+  assert.equal(hua.douyin.draft_count, 1);
+  assert.equal(hua.alert_text, '微信在投');
+  // 小时分流严禁跨平台/跨游戏串账
+  assert.equal(pet.wechat.hourly_series.find((h) => h.hour === 11)?.spend_cny, 0);
+  assert.equal(pet.douyin.hourly_series.find((h) => h.hour === 11)?.spend_cny, 25);
+  assert.equal(hua.wechat.hourly_series.find((h) => h.hour === 12)?.spend_cny, 30);
 });

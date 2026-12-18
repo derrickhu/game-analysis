@@ -6,11 +6,35 @@ import type {
   UaCampaignRecord,
   UaCenterOverviewResponse,
   UaDecisionRecord,
+  UaDualLedgerSummary,
   UaPlatform,
   UaPromotableCreativeItem,
 } from '../../../shared/ua-ad-center';
 import { fetchJson } from '../../fetchJson';
 import type { UaCenterTabKey } from './format';
+
+export type UaPlatformFilter = 'all' | 'wechat' | 'douyin';
+
+export interface OceanReadinessClientReport {
+  ok: boolean;
+  account_id: number;
+  advertiser_id: string;
+  advertiser_name: string;
+  advertiser_status: string;
+  account_enabled: boolean;
+  cash_balance_cny: number;
+  micro_games: Array<{
+    instance_id: string;
+    app_id: string;
+    name: string;
+    audit_status: string;
+  }>;
+  recent_projects_count: number;
+  recent_promotions_count: number;
+  ready_to_push: boolean;
+  blockers: string[];
+  checked_at: number;
+}
 
 export type PendingUaConfirmAction =
   | {
@@ -27,7 +51,18 @@ export type PendingUaConfirmAction =
       kind: 'push_remote_tencent';
       campaign: UaCampaignRecord;
       launchActive: boolean;
+    }
+  | {
+      kind: 'push_remote_ocean';
+      campaign: UaCampaignRecord;
+      launchActive: boolean;
     };
+
+export function matchesPlatformFilter(platform: UaPlatform | string, filter: UaPlatformFilter): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'douyin') return platform === 'ocean_engine';
+  return platform === 'tencent_ads' || platform === 'wx_mp_boost';
+}
 
 export function useUaAdCenter(params: {
   windowDays: number;
@@ -37,12 +72,17 @@ export function useUaAdCenter(params: {
   const { windowDays, selectedGameKey, onRefreshParent } = params;
   const [subTab, setSubTab] = useState<UaCenterTabKey>('campaigns');
   const [filterGame, setFilterGame] = useState<string>('all');
+  const [filterPlatform, setFilterPlatform] = useState<UaPlatformFilter>('all');
   const [overview, setOverview] = useState<UaCenterOverviewResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [syncingLive, setSyncingLive] = useState(false);
   const [drainingQueue, setDrainingQueue] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+
+  // OceanEngine readiness probe state (keyed by account_id)
+  const [oceanReadiness, setOceanReadiness] = useState<Record<number, OceanReadinessClientReport>>({});
+  const [checkingOceanId, setCheckingOceanId] = useState<number | null>(null);
 
   // Modals & Forms
   const [draftModalOpen, setDraftModalOpen] = useState(false);
@@ -73,6 +113,33 @@ export function useUaAdCenter(params: {
     setApprovalPin('');
   }, []);
 
+  const handleCheckOceanReadiness = useCallback(async (accountId: number, opts?: { silent?: boolean; gameKey?: string }) => {
+    setCheckingOceanId(accountId);
+    try {
+      const qs = opts?.gameKey && opts.gameKey !== 'all' ? `?game_key=${encodeURIComponent(opts.gameKey)}` : '';
+      const res = await fetchJson<OceanReadinessClientReport & { error?: string }>(
+        `/api/ua/ocean/readiness/${accountId}${qs}`,
+      );
+      if (!res?.ok) throw new Error(res?.error || '巨量就绪度体检失败');
+      setOceanReadiness((prev) => ({ ...prev, [accountId]: res }));
+      if (!opts?.silent) {
+        if (res.ready_to_push) {
+          message.success(
+            `巨量主户 ${res.advertiser_id} 已解封就绪（${res.advertiser_status} · 现金 ¥${res.cash_balance_cny.toFixed(2)} · 已绑 ${res.micro_games.length} 款抖音小游戏）`,
+          );
+        } else {
+          message.warning(res.blockers[0] || `巨量主户状态 ${res.advertiser_status}，请检查阻塞项`);
+        }
+      }
+    } catch (err) {
+      if (!opts?.silent) {
+        message.error(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setCheckingOceanId(null);
+    }
+  }, []);
+
   const loadOverview = useCallback(async (forceRemote = false) => {
     setLoading(true);
     try {
@@ -92,6 +159,14 @@ export function useUaAdCenter(params: {
   useEffect(() => {
     void loadOverview();
   }, [loadOverview]);
+
+  // 自动静默体检首条已连通巨量广告户，便于进入页面一眼看清巨量主体解封与绑定小游戏状态
+  useEffect(() => {
+    const oceanAcc = (overview?.accounts || []).find((a) => a.platform === 'ocean_engine' && a.status === 'connected');
+    if (oceanAcc && !oceanReadiness[oceanAcc.id] && checkingOceanId !== oceanAcc.id) {
+      void handleCheckOceanReadiness(oceanAcc.id, { silent: true });
+    }
+  }, [overview?.accounts, oceanReadiness, checkingOceanId, handleCheckOceanReadiness]);
 
   const handleRunScan = async () => {
     setScanning(true);
@@ -134,7 +209,7 @@ export function useUaAdCenter(params: {
       message.success(
         `实时数据同步完成：腾讯消耗 ${res.tencent_sync?.synced_rows ?? 0} 行（¥${(res.tencent_sync?.total_spend_cny ?? 0).toFixed(2)}）${oceanPart}；真实归因次留/收入回填 ${res.attribution_enrich?.updated_rows ?? 0} 行`,
       );
-      await loadOverview();
+      await loadOverview(true);
     } catch (err) {
       message.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -196,7 +271,7 @@ export function useUaAdCenter(params: {
             game_key: vals.game_key || selectedGameKey || 'songjiang',
             platform: vals.platform || 'tencent_ads',
             pool_type: vals.pool_type || 'test_pool',
-            funding_source: vals.funding_source || 'incentive_credit',
+            funding_source: vals.funding_source || (vals.platform === 'ocean_engine' ? 'cash' : 'incentive_credit'),
             daily_budget_cny: vals.daily_budget_cny || 200,
             creative_ids: vals.creative_ids || [],
           }),
@@ -269,7 +344,7 @@ export function useUaAdCenter(params: {
       message.success(res.remote_sync?.note || '计划状态已更新');
       setScaleModalCamp(null);
       closeConfirmAction();
-      await loadOverview();
+      await loadOverview(true);
     } catch (err) {
       message.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -325,6 +400,7 @@ export function useUaAdCenter(params: {
       }>(`/api/ua/campaigns/${camp.id}/push-remote`, {
         method: 'POST',
         body: JSON.stringify({
+          platform: 'tencent_ads',
           confirmed: confirmOpts.confirmed,
           approval_pin: confirmOpts.approvalPin || undefined,
           launch_active: launchActive,
@@ -333,7 +409,41 @@ export function useUaAdCenter(params: {
       if (!res?.ok) throw new Error(res?.error || '推送腾讯建组失败');
       message.success(res.note || `已成功推送腾讯广告组 ${res.adgroup_id || ''}`);
       closeConfirmAction();
-      await loadOverview();
+      await loadOverview(true);
+      onRefreshParent?.();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handlePushCampaignToOcean = async (
+    camp: UaCampaignRecord,
+    launchActive: boolean,
+    confirmOpts: { confirmed: boolean; approvalPin?: string },
+  ) => {
+    setSubmitting(true);
+    try {
+      const res = await fetchJson<{
+        ok: boolean;
+        project_id?: string;
+        promotion_id?: string;
+        operation?: string;
+        note?: string;
+        error?: string;
+      }>(`/api/ua/campaigns/${camp.id}/push-remote-ocean`, {
+        method: 'POST',
+        body: JSON.stringify({
+          confirmed: confirmOpts.confirmed,
+          approval_pin: confirmOpts.approvalPin || undefined,
+          launch_active: launchActive,
+        }),
+      });
+      if (!res?.ok) throw new Error(res?.error || '推送巨量 v3.0 建单失败');
+      message.success(res.note || `已成功推送巨量广告 ${res.promotion_id || ''}`);
+      closeConfirmAction();
+      await loadOverview(true);
       onRefreshParent?.();
     } catch (err) {
       message.error(err instanceof Error ? err.message : String(err));
@@ -362,19 +472,26 @@ export function useUaAdCenter(params: {
         pendingConfirmAction.launchActive,
         { confirmed: true, approvalPin },
       );
+    } else if (pendingConfirmAction.kind === 'push_remote_ocean') {
+      await handlePushCampaignToOcean(
+        pendingConfirmAction.campaign,
+        pendingConfirmAction.launchActive,
+        { confirmed: true, approvalPin },
+      );
     }
   };
 
-  const handlePromoteCreative = async (item: UaPromotableCreativeItem) => {
+  const handlePromoteCreative = async (item: UaPromotableCreativeItem, overridePlatform?: UaPlatform) => {
     try {
+      const targetPlatform = overridePlatform || item.recommended_platform;
       const matchedAcc = (overview?.accounts || []).find(
         (a) =>
-          a.platform === item.recommended_platform &&
+          a.platform === targetPlatform &&
           a.status === 'connected' &&
           (a.account_name.includes(item.display_name) || a.platform === 'ocean_engine'),
       );
       const fundingSource =
-        item.recommended_platform === 'tencent_ads' && (matchedAcc?.incentive_credit_cny || 0) >= 50
+        targetPlatform === 'tencent_ads' && (matchedAcc?.incentive_credit_cny || 0) >= 50
           ? 'incentive_credit'
           : 'cash';
       const res = await fetchJson<{ ok: boolean; error?: string }>('/api/ua/creatives/promote', {
@@ -382,7 +499,8 @@ export function useUaAdCenter(params: {
         body: JSON.stringify({
           game_key: item.game_key,
           creative_id: item.creative_id,
-          platform: item.recommended_platform,
+          platform: targetPlatform,
+          account_id: matchedAcc?.id || null,
           funding_source: fundingSource,
           daily_budget_cny: 100,
         }),
@@ -405,6 +523,9 @@ export function useUaAdCenter(params: {
       if (!res?.ok) throw new Error(res?.error || '账户验活同步失败');
       if (res.probe?.ok) message.success(res.probe.message);
       else message.warning(res.probe?.message || '同步完成（请检查 Token 有效性）');
+      if (acc.platform === 'ocean_engine') {
+        void handleCheckOceanReadiness(acc.id, { silent: true });
+      }
       await loadOverview();
     } catch (err) {
       message.error(err instanceof Error ? err.message : String(err));
@@ -454,23 +575,100 @@ export function useUaAdCenter(params: {
     }
   };
 
-  const pendingDecisions = useMemo(
-    () => (overview?.decisions || []).filter((d) => d.status === 'pending'),
-    [overview?.decisions],
+  const filteredCampaigns = useMemo(
+    () => (overview?.campaigns || []).filter((c) => matchesPlatformFilter(c.platform, filterPlatform)),
+    [overview?.campaigns, filterPlatform],
   );
+
+  const pendingDecisions = useMemo(
+    () =>
+      (overview?.decisions || []).filter(
+        (d) => d.status === 'pending' && matchesPlatformFilter(d.platform, filterPlatform),
+      ),
+    [overview?.decisions, filterPlatform],
+  );
+
+  const filteredCreativeRace = useMemo(
+    () => (overview?.creative_race || []).filter((r) => matchesPlatformFilter(r.platform, filterPlatform)),
+    [overview?.creative_race, filterPlatform],
+  );
+
+  const filteredAccounts = useMemo(
+    () => (overview?.accounts || []).filter((a) => matchesPlatformFilter(a.platform, filterPlatform)),
+    [overview?.accounts, filterPlatform],
+  );
+
+  const filteredSummary = useMemo<UaDualLedgerSummary | undefined>(() => {
+    if (!overview?.summary) return undefined;
+    if (filterPlatform === 'all') return overview.summary;
+    let totalSpend = 0;
+    let cashSpend = 0;
+    let incSpend = 0;
+    let imp = 0;
+    let clk = 0;
+    let newU = 0;
+    let d1Rev = 0;
+    let d7Rev = 0;
+    for (const c of filteredCampaigns) {
+      const m = c.metrics;
+      if (!m) continue;
+      totalSpend += m.spend_cny || 0;
+      cashSpend += m.cash_spend_cny || 0;
+      incSpend += m.incentive_spend_cny || 0;
+      imp += m.impressions || 0;
+      clk += m.clicks || 0;
+      newU += m.attributed_new_users || 0;
+      d1Rev += m.d1_revenue_cny || 0;
+      d7Rev += m.d7_revenue_cny || 0;
+    }
+    const r2 = (v: number) => Math.round(v * 100) / 100;
+    const r4 = (v: number) => Math.round(v * 10000) / 10000;
+    return {
+      window_days: overview.summary.window_days,
+      total_spend_cny: r2(totalSpend),
+      cash_spend_cny: r2(cashSpend),
+      incentive_spend_cny: r2(incSpend),
+      total_impressions: Math.round(imp),
+      total_clicks: Math.round(clk),
+      avg_ctr: imp > 0 ? r4(clk / imp) : null,
+      attributed_new_users: Math.round(newU),
+      avg_cpi_cny: newU > 0 && totalSpend > 0 ? (totalSpend / newU < 0.05 ? r4(totalSpend / newU) : r2(totalSpend / newU)) : null,
+      d1_revenue_cny: r2(d1Rev),
+      d7_revenue_cny: r2(d7Rev),
+      naked_cash_d1_roas: totalSpend > 0 ? r4(d1Rev / totalSpend) : null,
+      naked_cash_d7_roas: totalSpend > 0 ? r4(d7Rev / totalSpend) : null,
+      blended_d7_roas_with_incentive: cashSpend > 0 ? r4(d7Rev / cashSpend) : null,
+      active_campaigns_count: filteredCampaigns.filter((c) => c.status === 'active').length,
+      draft_campaigns_count: filteredCampaigns.filter((c) => c.status === 'draft' || c.status === 'approved_paused').length,
+      pending_decisions_count: pendingDecisions.length,
+      p0_alerts_count: pendingDecisions.filter((d) => d.severity === 'p0').length,
+      connected_accounts_count: filteredAccounts.filter((a) => a.status === 'connected').length,
+      total_incentive_balance_cny: r2(filteredAccounts.reduce((s, a) => s + (a.incentive_credit_cny || 0), 0)),
+      total_cash_balance_cny: r2(filteredAccounts.reduce((s, a) => s + (a.cash_balance_cny || 0), 0)),
+    };
+  }, [overview?.summary, filterPlatform, filteredCampaigns, pendingDecisions, filteredAccounts]);
 
   return {
     subTab,
     setSubTab,
     filterGame,
     setFilterGame,
+    filterPlatform,
+    setFilterPlatform,
     overview,
+    filteredSummary,
+    filteredCampaigns,
+    filteredCreativeRace,
+    filteredAccounts,
     loading,
     scanning,
     syncingLive,
     drainingQueue,
     submitting,
     pendingDecisions,
+    oceanReadiness,
+    checkingOceanId,
+    handleCheckOceanReadiness,
     draftModalOpen,
     setDraftModalOpen,
     aiPreview,

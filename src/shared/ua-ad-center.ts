@@ -554,6 +554,72 @@ export interface UaLiveGameFunnel {
   ad_exposure_rate: number | null;
 }
 
+export interface UaLivePulseSlice {
+  today_spend_cny: number;
+  today_daily_budget_cny: number;
+  today_budget_burn_pct: number | null;
+  today_impressions: number;
+  today_clicks: number;
+  today_ctr: number | null;
+  today_platform_conversions: number;
+  today_attributed_new_users: number;
+  today_cpi_cny: number | null;
+  today_est_d0_ad_rev_cny: number;
+  today_rewarded_ad_shows: number;
+  today_est_d0_roas: number | null;
+  active_campaigns_count: number;
+  draft_campaigns_count: number;
+  hourly_series: UaLiveHourlyPoint[];
+}
+
+export interface UaLiveGamePlatformSlot {
+  platform: 'wechat' | 'douyin';
+  has_campaigns: boolean;
+  active_count: number;
+  draft_count: number;
+  paused_count: number;
+  daily_budget_cny: number;
+  today_spend_cny: number;
+  window_spend_cny: number;
+  today_impressions: number;
+  today_clicks: number;
+  today_ctr: number | null;
+  today_new_users: number;
+  window_new_users: number;
+  cpi_cny: number | null;
+  d1_roas: number | null;
+  d7_roas: number | null;
+  est_d0_ad_rev_cny: number;
+  rewarded_ad_shows: number;
+  level1_clear_users: number;
+  level1_clear_rate: number | null;
+  est_d0_roas: number | null;
+  alert_badge: UaRemoteReviewBadge | null;
+  alert_label: string;
+  hourly_series: UaLiveHourlyPoint[];
+}
+
+export interface UaLiveGamePulseItem {
+  game_key: string;
+  display_name: string;
+  active_count: number;
+  draft_count: number;
+  today_spend_cny: number;
+  window_spend_cny: number;
+  today_daily_budget_cny: number;
+  today_impressions: number;
+  today_clicks: number;
+  today_new_users: number;
+  window_new_users: number;
+  today_est_d0_ad_rev_cny: number;
+  has_alert: boolean;
+  alert_tone: 'red' | 'amber' | 'green' | 'muted';
+  alert_text: string;
+  wechat: UaLiveGamePlatformSlot;
+  douyin: UaLiveGamePlatformSlot;
+  hourly_series: UaLiveHourlyPoint[];
+}
+
 export interface UaLivePulseSnapshot {
   date_key: string;
   current_hour_cst: number;
@@ -572,6 +638,13 @@ export interface UaLivePulseSnapshot {
   today_est_d0_roas: number | null;
   hourly_series: UaLiveHourlyPoint[];
   game_funnels: UaLiveGameFunnel[];
+  /** 分平台（微信腾讯 vs 抖音巨量）今日实时消耗、预算、回血与分时脉搏 */
+  by_platform?: {
+    wechat: UaLivePulseSlice;
+    douyin: UaLivePulseSlice;
+  };
+  /** 多游戏 × 双平台（微/抖）实时战况矩阵，供小程序与 Web 一屏扫清全部游戏 */
+  by_game?: UaLiveGamePulseItem[];
 }
 
 export interface UaCenterOverviewResponse {

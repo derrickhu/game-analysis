@@ -15,14 +15,18 @@ import {
   type UaPlatform,
 } from '../../../shared/ua-ad-center';
 import { fmtCny } from './format';
+import type { OceanReadinessClientReport } from './useUaAdCenter';
 
 const { Text } = Typography;
 
 interface Props {
   accounts: UaAccountRecord[];
   operators: UaOperatorSessionRecord[];
+  oceanReadiness?: Record<number, OceanReadinessClientReport>;
+  checkingOceanId?: number | null;
   onSyncAccountLive: (acc: UaAccountRecord) => void;
   onStartOauth: (platform: UaPlatform, accountId?: number) => void;
+  onCheckOceanReadiness?: (accountId: number) => void;
 }
 
 const ROLE_LABEL: Record<string, string> = {
@@ -34,8 +38,11 @@ const ROLE_LABEL: Record<string, string> = {
 export function UaAccountsTab({
   accounts,
   operators,
+  oceanReadiness,
+  checkingOceanId,
   onSyncAccountLive,
   onStartOauth,
+  onCheckOceanReadiness,
 }: Props) {
   const navigate = useNavigate();
   const validOpsCount = operators.filter((o) => o.is_valid).length;
@@ -153,6 +160,7 @@ export function UaAccountsTab({
             {accounts.map((acc) => {
               const pm = UA_PLATFORM_META[acc.platform];
               const supportsOauth = acc.platform === 'tencent_ads' || acc.platform === 'ocean_engine';
+              const oeRep = acc.platform === 'ocean_engine' ? oceanReadiness?.[acc.id] : undefined;
               return (
                 <Col xs={24} md={12} key={acc.id}>
                   <Card size="small" style={{ borderColor: 'rgba(148,163,184,0.22)' }}>
@@ -183,6 +191,16 @@ export function UaAccountsTab({
                           </Tag>
                         </Space>
                         <Space size={4}>
+                          {acc.platform === 'ocean_engine' && onCheckOceanReadiness && (
+                            <Button
+                              size="small"
+                              type="link"
+                              loading={checkingOceanId === acc.id}
+                              onClick={() => onCheckOceanReadiness(acc.id)}
+                            >
+                              就绪体检
+                            </Button>
+                          )}
                           {supportsOauth && (
                             <Tooltip title="快速发起官方 OAuth2 授权 / 续期">
                               <Button
@@ -211,6 +229,18 @@ export function UaAccountsTab({
                         现金余 <b>{fmtCny(acc.cash_balance_cny)}</b> ｜ 赠款/微信激励广告金余{' '}
                         <b style={{ color: '#10b981' }}>{fmtCny(acc.incentive_credit_cny)}</b>
                       </Text>
+                      {oeRep && (
+                        <Space size={4} wrap>
+                          <Tag color={oeRep.ready_to_push ? 'success' : 'warning'} style={{ margin: 0, fontSize: 11 }}>
+                            主体：{oeRep.advertiser_status}
+                          </Tag>
+                          {oeRep.micro_games.map((mg) => (
+                            <Tag key={mg.instance_id} color="cyan" style={{ margin: 0, fontSize: 11 }}>
+                              抖音小游戏：{mg.name}
+                            </Tag>
+                          ))}
+                        </Space>
+                      )}
                     </Space>
                   </Card>
                 </Col>

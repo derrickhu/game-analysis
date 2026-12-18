@@ -295,7 +295,6 @@ export async function getUaCenterOverview(options?: {
     creativeRace,
     tencentDeliveries,
     oceanDeliveries,
-    livePulse,
   ] = await Promise.all([
     buildPromotableCreatives(campaigns, accounts),
     loadPostbackHealthAndRecent(),
@@ -308,17 +307,18 @@ export async function getUaCenterOverview(options?: {
     fetchOceanCampaignRemoteDeliveries(campaigns, { force: Boolean(options?.refreshRemote) }).catch(
       () => new Map(),
     ),
-    buildUaLivePulseSnapshot({
-      campaigns,
-      metrics,
-      force: Boolean(options?.refreshRemote),
-    }).catch(() => undefined),
   ]);
 
   for (const camp of campaigns) {
     const rd = tencentDeliveries.get(camp.id) || oceanDeliveries.get(camp.id);
     if (rd) camp.remote_delivery = rd;
   }
+
+  const livePulse = await buildUaLivePulseSnapshot({
+    campaigns,
+    metrics,
+    force: Boolean(options?.refreshRemote),
+  }).catch(() => undefined);
 
   const summary = computeUaDualLedgerSummary({
     windowDays,

@@ -20,11 +20,14 @@ import { useNavigate } from 'react-router-dom';
 import { ALL_GAMES } from '../../../shared/games';
 import {
   UA_PLATFORM_META,
+  type UaAccountRecord,
   type UaAuditLogRecord,
   type UaCampaignRecord,
   type UaCreativeRaceItem,
   type UaCreativeRaceVerdict,
   type UaDecisionRecord,
+  type UaLiveGamePlatformSlot,
+  type UaLiveGamePulseItem,
   type UaOperatorSessionRecord,
   type UaRemoteReviewBadge,
 } from '../../../shared/ua-ad-center';
@@ -39,6 +42,7 @@ import {
   formatAuditActor,
   formatAuditTime,
 } from './format';
+import type { OceanReadinessClientReport } from './useUaAdCenter';
 
 const { Text } = Typography;
 
@@ -76,32 +80,48 @@ const CREATIVE_VERDICT_TAG: Record<UaCreativeRaceVerdict, { label: string; color
 interface Props {
   loading: boolean;
   campaigns: UaCampaignRecord[];
+  accounts: UaAccountRecord[];
+  gameMatrix: UaLiveGamePulseItem[];
+  filterGame: string;
   activeCount: number;
   draftCount: number;
   pendingDecisions: UaDecisionRecord[];
   auditLogs: UaAuditLogRecord[];
   operators: UaOperatorSessionRecord[];
   creativeRace: UaCreativeRaceItem[];
+  oceanReadiness: Record<number, OceanReadinessClientReport>;
+  checkingOceanId: number | null;
+  onSelectGameFilter: (gameKey: string) => void;
+  onCheckOceanReadiness: (accountId: number) => void;
   onReviewDecision: (dec: UaDecisionRecord, decision: 'approve' | 'reject') => void;
   onTransitionCampaign: (camp: UaCampaignRecord, action: 'approve_launch' | 'pause' | 'kill') => void;
   onOpenScaleModal: (camp: UaCampaignRecord) => void;
   onPushRemoteTencent: (camp: UaCampaignRecord) => void;
+  onPushRemoteOcean: (camp: UaCampaignRecord) => void;
   onRefreshRemoteStatus?: () => void;
 }
 
 export function UaCampaignsTab({
   loading,
   campaigns,
+  accounts,
+  gameMatrix,
+  filterGame,
   activeCount,
   draftCount,
   pendingDecisions,
   auditLogs,
   operators,
   creativeRace,
+  oceanReadiness,
+  checkingOceanId,
+  onSelectGameFilter,
+  onCheckOceanReadiness,
   onReviewDecision,
   onTransitionCampaign,
   onOpenScaleModal,
   onPushRemoteTencent,
+  onPushRemoteOcean,
   onRefreshRemoteStatus,
 }: Props) {
   const navigate = useNavigate();
@@ -109,12 +129,110 @@ export function UaCampaignsTab({
   const hasUnpushedTencentDraft = campaigns.some(
     (c) => c.platform === 'tencent_ads' && !c.remote_campaign_id && c.status !== 'killed',
   );
+  const oceanAccounts = accounts.filter((a) => a.platform === 'ocean_engine');
+  const primaryOceanAcc = oceanAccounts.find((a) => a.status === 'connected') || oceanAccounts[0];
+  const primaryOceanReport = primaryOceanAcc ? oceanReadiness[primaryOceanAcc.id] : undefined;
   const remoteAuditAlerts = campaigns.filter(
     (c) =>
       c.status === 'active' &&
       c.remote_delivery &&
       (c.remote_delivery.delivery_badge === 'pending' || c.remote_delivery.delivery_badge === 'rejected'),
   );
+
+  const renderPlatformMatrixCell = (slot: UaLiveGamePlatformSlot) => {
+    if (!slot.has_campaigns && slot.today_spend_cny <= 0 && slot.window_spend_cny <= 0) {
+      return <Text type="secondary" style={{ fontSize: 12 }}>未开投</Text>;
+    }
+    const badgeColor =
+      slot.alert_badge === 'rejected'
+        ? 'error'
+        : slot.alert_badge === 'pending'
+          ? 'processing'
+          : slot.active_count > 0
+            ? 'success'
+            : 'gold';
+    return (
+      <Space direction="vertical" size={2} style={{ width: '100%' }}>
+        <Space size={6} wrap>
+          <Tag color={badgeColor} style={{ margin: 0, fontSize: 11 }}>
+            {slot.alert_label}
+          </Tag>
+          <Text strong style={{ fontSize: 12 }}>
+            今日 {fmtCny(slot.today_spend_cny)}
+            {slot.daily_budget_cny > 0 ? ` / ¥${slot.daily_budget_cny.toFixed(0)}` : ''}
+          </Text>
+        </Space>
+        <Text type="secondary" style={{ fontSize: 11 }}>
+          新增 {slot.window_new_users} · CPI {slot.cpi_cny !== null ? `¥${slot.cpi_cny.toFixed(slot.cpi_cny < 0.05 ? 3 : 2)}` : '—'} · 回血{' '}
+          <span style={{ color: '#10b981' }}>{fmtCny(slot.est_d0_ad_rev_cny)}</span>
+          {slot.est_d0_roas !== null ? ` (${fmtPct(slot.est_d0_roas)})` : ''}
+        </Text>
+      </Space>
+    );
+  };
+
+  const matrixCols: ColumnsType<UaLiveGamePulseItem> = [
+    {
+      title: '游戏',
+      key: 'game',
+      width: 210,
+      render: (_, r) => (
+        <Space size={8}>
+          <GameIcon gameKey={r.game_key} name={r.display_name} className="pub-game-icon" />
+          <Space direction="vertical" size={1}>
+            <Space size={4}>
+              <Text strong style={{ fontSize: 13 }}>{r.display_name}</Text>
+              <Tag
+                color={
+                  r.alert_tone === 'red'
+                    ? 'error'
+                    : r.alert_tone === 'amber'
+                      ? 'warning'
+                      : r.alert_tone === 'green'
+                        ? 'success'
+                        : 'default'
+                }
+                style={{ margin: 0, fontSize: 10 }}
+              >
+                {r.alert_text}
+              </Tag>
+            </Space>
+            <Text type="secondary" style={{ fontSize: 11 }}>
+              今日合计 {fmtCny(r.today_spend_cny)} · 窗口 {fmtCny(r.window_spend_cny)}
+            </Text>
+          </Space>
+        </Space>
+      ),
+    },
+    {
+      title: '微信 · 腾讯广告',
+      key: 'wechat',
+      render: (_, r) => renderPlatformMatrixCell(r.wechat),
+    },
+    {
+      title: '抖音 · 巨量引擎',
+      key: 'douyin',
+      render: (_, r) => renderPlatformMatrixCell(r.douyin),
+    },
+    {
+      title: '视角',
+      key: 'focus',
+      width: 95,
+      align: 'right',
+      render: (_, r) => {
+        const isFocused = filterGame === r.game_key;
+        return (
+          <Button
+            size="small"
+            type={isFocused ? 'default' : 'link'}
+            onClick={() => onSelectGameFilter(isFocused ? 'all' : r.game_key)}
+          >
+            {isFocused ? '看全游' : '聚焦 ›'}
+          </Button>
+        );
+      },
+    },
+  ];
   const campaignCols: ColumnsType<UaCampaignRecord> = [
     {
       title: '计划 / 游戏 / 池位',
@@ -283,6 +401,17 @@ export function UaCampaignsTab({
               onClick={() => onPushRemoteTencent(r)}
             >
               推腾讯建组
+            </Button>
+          )}
+          {r.platform === 'ocean_engine' && !r.remote_campaign_id && r.status !== 'killed' && (
+            <Button
+              size="small"
+              type="primary"
+              ghost
+              icon={<CloudUploadOutlined />}
+              onClick={() => onPushRemoteOcean(r)}
+            >
+              推巨量建单
             </Button>
           )}
           {(r.status === 'draft' || r.status === 'approved_paused' || r.status === 'paused') && (
@@ -482,13 +611,88 @@ export function UaCampaignsTab({
           type="success"
           showIcon
           message={`✅ 腾讯广告闭环投手「${validTencentOp?.operator_name || '已实名投手'}」实名已生效（剩 ${validTencentOp?.days_remaining ?? 15} 天）`}
-          description="现在可直接在下方对草稿计划点「🚀 推腾讯建组」，全自动在 GameOS 内传片建组并接入 48h 单素材级 AI 赛马优化。"
+          description="现在可直接在下方对腾讯草稿计划点「推腾讯建组」，全自动传片建组并接入 48h 单素材级 AI 赛马优化。"
           action={
             <Button size="small" icon={<IdcardOutlined />} onClick={() => navigate('/accounts?tab=operators')}>
               去账号中心管理 / 续期 <ArrowRightOutlined />
             </Button>
           }
         />
+      )}
+      {primaryOceanAcc && (
+        <Alert
+          type={
+            primaryOceanReport
+              ? primaryOceanReport.ready_to_push
+                ? 'success'
+                : 'warning'
+              : 'info'
+          }
+          showIcon
+          message={
+            primaryOceanReport
+              ? primaryOceanReport.ready_to_push
+                ? `✅ 抖音·巨量引擎主户（${primaryOceanReport.advertiser_id}）已解封就绪 · 现金 ¥${primaryOceanReport.cash_balance_cny.toFixed(2)} · 已绑 ${primaryOceanReport.micro_games.length} 款抖音小游戏`
+                : `⏳ 抖音·巨量引擎主户（${primaryOceanReport.advertiser_id}）待就绪：${primaryOceanReport.advertiser_status} · 现金 ¥${primaryOceanReport.cash_balance_cny.toFixed(2)}`
+              : `📡 抖音·巨量引擎主户（${primaryOceanAcc.advertiser_id}）现金 ¥${primaryOceanAcc.cash_balance_cny.toFixed(2)}，正在体检主体状态与抖音小游戏资产…`
+          }
+          description={
+            primaryOceanReport ? (
+              <Space direction="vertical" size={4} style={{ width: '100%' }}>
+                {primaryOceanReport.blockers.length > 0 && (
+                  <Text style={{ fontSize: 12 }}>{primaryOceanReport.blockers.join('；')}</Text>
+                )}
+                <Space size={6} wrap>
+                  <Text type="secondary" style={{ fontSize: 12 }}>已关联抖音小游戏资产：</Text>
+                  {primaryOceanReport.micro_games.length > 0 ? (
+                    primaryOceanReport.micro_games.map((mg) => (
+                      <Tag key={mg.instance_id} color={mg.audit_status === 'AUDIT_ACCEPTED' ? 'cyan' : 'gold'} style={{ margin: 0, fontSize: 11 }}>
+                        {mg.name} ({mg.app_id}) · {mg.audit_status === 'AUDIT_ACCEPTED' ? '已过审' : mg.audit_status}
+                      </Tag>
+                    ))
+                  ) : (
+                    <Text type="secondary" style={{ fontSize: 12 }}>暂未拉到小游戏实例</Text>
+                  )}
+                </Space>
+              </Space>
+            ) : undefined
+          }
+          action={
+            <Button
+              size="small"
+              icon={<ReloadOutlined />}
+              loading={checkingOceanId === primaryOceanAcc.id}
+              onClick={() => onCheckOceanReadiness(primaryOceanAcc.id)}
+            >
+              巨量就绪体检
+            </Button>
+          }
+        />
+      )}
+      {gameMatrix.length > 0 && (
+        <Card
+          size="small"
+          title={
+            <Space>
+              <span>多游戏 × 双平台（微信 / 抖音）实时战况矩阵</span>
+              <Tag color="geekblue" style={{ margin: 0 }}>{gameMatrix.length} 款游戏</Tag>
+              {filterGame !== 'all' && (
+                <Button size="small" type="link" onClick={() => onSelectGameFilter('all')}>
+                  返回全部游戏
+                </Button>
+              )}
+            </Space>
+          }
+        >
+          <Table<UaLiveGamePulseItem>
+            size="small"
+            rowKey="game_key"
+            columns={matrixCols}
+            dataSource={gameMatrix}
+            pagination={false}
+            scroll={{ x: 760 }}
+          />
+        </Card>
       )}
       {remoteAuditAlerts.map((camp) => {
         const rd = camp.remote_delivery!;

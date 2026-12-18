@@ -320,9 +320,10 @@ export async function syncOceanEngineLiveMetrics(days = 14): Promise<{
     `SELECT * FROM ua_ad_accounts WHERE platform = 'ocean_engine' AND advertiser_id <> ''`,
   );
   const [campRows] = await pool.query<mysql.RowDataPacket[]>(
-    `SELECT id, game_key, account_id, remote_campaign_id, campaign_name FROM ua_campaigns WHERE platform = 'ocean_engine'`,
+    `SELECT id, game_key, account_id, remote_campaign_id, campaign_name, targeting_json, notes FROM ua_campaigns WHERE platform = 'ocean_engine'`,
   );
   const campByRemoteId = new Map<string, { id: number; game_key: string; campaign_name: string }>();
+  const campByProjectId = new Map<string, { id: number; game_key: string; campaign_name: string }>();
   const gamesByAcc = new Map<number, Map<string, { id: number; game_key: string; campaign_name: string }>>();
   for (const c of campRows) {
     const aid = Number(c.account_id || 0);
@@ -333,6 +334,18 @@ export async function syncOceanEngineLiveMetrics(days = 14): Promise<{
     };
     const rid = cleanStr(c.remote_campaign_id, 128);
     if (rid) campByRemoteId.set(rid, info);
+    let projId = '';
+    try {
+      const t = typeof c.targeting_json === 'string' ? JSON.parse(c.targeting_json) : c.targeting_json;
+      if (t && typeof t === 'object' && t.ocean_project_id) projId = String(t.ocean_project_id).trim();
+    } catch {
+      // ignore
+    }
+    if (!projId && typeof c.notes === 'string') {
+      const m = c.notes.match(/project_id=(\d+)/);
+      if (m) projId = m[1];
+    }
+    if (projId) campByProjectId.set(projId, info);
     if (aid > 0) {
       const gMap = gamesByAcc.get(aid) || new Map();
       if (!gMap.has(info.game_key)) gMap.set(info.game_key, info);
@@ -388,12 +401,13 @@ export async function syncOceanEngineLiveMetrics(days = 14): Promise<{
     // 只有当该巨量主户名下仅映射唯一一款游戏时，账户级汇总消耗才可安全归属；多款游戏共用主户且未返回项目维度时一律标 unmapped 防串账
     const singleAccGame = accGames && accGames.size === 1 ? Array.from(accGames.values())[0] : null;
     for (const r of report.rows) {
-      const byProj = r.project_id ? campByRemoteId.get(r.project_id) : undefined;
-      const linkedCamp = byProj || (report.granularity === 'advertiser' ? singleAccGame : null);
+      const byPromo = r.promotion_id ? campByRemoteId.get(r.promotion_id) : undefined;
+      const byProj = !byPromo && r.project_id ? (campByProjectId.get(r.project_id) || campByRemoteId.get(r.project_id)) : undefined;
+      const linkedCamp = byPromo || byProj || (report.granularity === 'advertiser' ? singleAccGame : null);
       const gameKey = linkedCamp?.game_key || 'unmapped';
       const campName =
         linkedCamp?.campaign_name ||
-        (r.project_id ? `巨量项目 ${r.project_id}` : `巨量引擎 AD-${advId}`);
+        (r.promotion_id ? `巨量广告 ${r.promotion_id}` : r.project_id ? `巨量项目 ${r.project_id}` : `巨量引擎 AD-${advId}`);
       totalSpend += r.spend_cny;
       await pool.query(
         `INSERT INTO ua_ad_daily_metrics (

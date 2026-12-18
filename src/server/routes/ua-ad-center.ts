@@ -850,7 +850,16 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
         ad_titles?: string[];
         actor?: string;
       };
-      if (body.platform === 'ocean_engine') {
+      let targetPlatform = body.platform;
+      if (!targetPlatform) {
+        const pool = await (await import('../db')).getMysqlPool();
+        const [rows] = await pool.query<Array<{ platform?: string }> & import('mysql2/promise').RowDataPacket[]>(
+          `SELECT platform FROM ua_campaigns WHERE id = ? LIMIT 1`,
+          [id],
+        );
+        if (rows[0]?.platform) targetPlatform = cleanUaPlatform(rows[0].platform);
+      }
+      if (targetPlatform === 'ocean_engine') {
         const result = await pushCampaignToOceanEngine({
           campaignId: id,
           confirmed: Boolean(body.confirmed),

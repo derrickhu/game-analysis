@@ -25,27 +25,35 @@ export function PublishingUaAdCenterPanel({
   onRefreshParent,
 }: Props) {
   const state = useUaAdCenter({ windowDays, selectedGameKey, onRefreshParent });
-  const sum = state.overview?.summary;
+  const sum = state.filteredSummary || state.overview?.summary;
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       <UaOverviewHeader
         windowDays={windowDays}
         overview={state.overview}
+        summary={sum}
         loading={state.loading}
         scanning={state.scanning}
         syncingLive={state.syncingLive}
         subTab={state.subTab}
         filterGame={state.filterGame}
+        filterPlatform={state.filterPlatform}
         onChangeSubTab={state.setSubTab}
         onChangeFilterGame={state.setFilterGame}
+        onChangeFilterPlatform={state.setFilterPlatform}
         onOpenDraftModal={() => {
+          const defaultPlat = state.filterPlatform === 'douyin' ? 'ocean_engine' : 'tencent_ads';
+          const defaultAcc = (state.overview?.accounts || []).find(
+            (a) => a.platform === defaultPlat && a.status === 'connected',
+          );
           state.draftForm.setFieldsValue({
-            game_key: selectedGameKey || 'songjiang',
-            platform: 'tencent_ads',
+            game_key: (state.filterGame !== 'all' ? state.filterGame : selectedGameKey) || 'petTower',
+            platform: defaultPlat,
+            account_id: defaultAcc?.id || undefined,
             pool_type: 'test_pool',
-            funding_source: 'incentive_credit',
-            daily_budget_cny: 200,
+            funding_source: defaultPlat === 'ocean_engine' ? 'cash' : 'incentive_credit',
+            daily_budget_cny: defaultPlat === 'ocean_engine' ? 50 : 200,
             creative_ids: [],
           });
           state.setAiPreview(null);
@@ -60,13 +68,20 @@ export function PublishingUaAdCenterPanel({
       {state.subTab === 'campaigns' && (
         <UaCampaignsTab
           loading={state.loading}
-          campaigns={state.overview?.campaigns || []}
+          campaigns={state.filteredCampaigns}
+          accounts={state.overview?.accounts || []}
+          gameMatrix={state.overview?.live_pulse?.by_game || []}
+          filterGame={state.filterGame}
           activeCount={sum?.active_campaigns_count ?? 0}
           draftCount={sum?.draft_campaigns_count ?? 0}
           pendingDecisions={state.pendingDecisions}
           auditLogs={state.overview?.audit_logs || []}
           operators={state.overview?.operator_sessions || []}
-          creativeRace={state.overview?.creative_race || []}
+          creativeRace={state.filteredCreativeRace}
+          oceanReadiness={state.oceanReadiness}
+          checkingOceanId={state.checkingOceanId}
+          onSelectGameFilter={state.setFilterGame}
+          onCheckOceanReadiness={(accId) => void state.handleCheckOceanReadiness(accId)}
           onReviewDecision={(dec, d) => {
             if (d === 'approve') {
               state.openConfirmAction({ kind: 'decision_approve', decision: dec });
@@ -83,6 +98,9 @@ export function PublishingUaAdCenterPanel({
           }}
           onPushRemoteTencent={(camp) =>
             state.openConfirmAction({ kind: 'push_remote_tencent', campaign: camp, launchActive: false })
+          }
+          onPushRemoteOcean={(camp) =>
+            state.openConfirmAction({ kind: 'push_remote_ocean', campaign: camp, launchActive: false })
           }
           onRefreshRemoteStatus={() => void state.loadOverview(true)}
         />
@@ -107,10 +125,13 @@ export function PublishingUaAdCenterPanel({
 
       {state.subTab === 'accounts' && (
         <UaAccountsTab
-          accounts={state.overview?.accounts || []}
+          accounts={state.filteredAccounts}
           operators={state.overview?.operator_sessions || []}
+          oceanReadiness={state.oceanReadiness}
+          checkingOceanId={state.checkingOceanId}
           onSyncAccountLive={(acc) => void state.handleSyncAccountLive(acc)}
           onStartOauth={(plat, accId) => void state.handleStartOauth(plat, accId)}
+          onCheckOceanReadiness={(accId) => void state.handleCheckOceanReadiness(accId)}
         />
       )}
 

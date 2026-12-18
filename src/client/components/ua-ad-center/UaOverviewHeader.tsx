@@ -10,21 +10,25 @@ import {
 } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import { ALL_GAMES } from '../../../shared/games';
-import type { UaCenterOverviewResponse } from '../../../shared/ua-ad-center';
+import type { UaCenterOverviewResponse, UaDualLedgerSummary } from '../../../shared/ua-ad-center';
 import { fmtCny, fmtPct, type UaCenterTabKey } from './format';
+import type { UaPlatformFilter } from './useUaAdCenter';
 
 const { Text, Title } = Typography;
 
 interface Props {
   windowDays: number;
   overview: UaCenterOverviewResponse | null;
+  summary?: UaDualLedgerSummary;
   loading: boolean;
   scanning: boolean;
   syncingLive: boolean;
   subTab: UaCenterTabKey;
   filterGame: string;
+  filterPlatform: UaPlatformFilter;
   onChangeSubTab: (tab: UaCenterTabKey) => void;
   onChangeFilterGame: (gameKey: string) => void;
+  onChangeFilterPlatform: (platform: UaPlatformFilter) => void;
   onOpenDraftModal: () => void;
   onRunScan: () => void;
   onSyncLiveMetrics: () => void;
@@ -35,13 +39,16 @@ interface Props {
 export function UaOverviewHeader({
   windowDays,
   overview,
+  summary,
   loading,
   scanning,
   syncingLive,
   subTab,
   filterGame,
+  filterPlatform,
   onChangeSubTab,
   onChangeFilterGame,
+  onChangeFilterPlatform,
   onOpenDraftModal,
   onRunScan,
   onSyncLiveMetrics,
@@ -49,7 +56,9 @@ export function UaOverviewHeader({
   onReload,
 }: Props) {
   const navigate = useNavigate();
-  const sum = overview?.summary;
+  const sum = summary || overview?.summary;
+  const wxLive = overview?.live_pulse?.by_platform?.wechat;
+  const dyLive = overview?.live_pulse?.by_platform?.douyin;
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
@@ -120,7 +129,10 @@ export function UaOverviewHeader({
               valueStyle={{ color: '#f8fafc', fontSize: 22 }}
             />
             <Text type="secondary" style={{ fontSize: 11 }}>
-              现金 {fmtCny(sum?.cash_spend_cny)} · 微信180天广告金 {fmtCny(sum?.incentive_spend_cny)}
+              现金 {fmtCny(sum?.cash_spend_cny)} · 广告金 {fmtCny(sum?.incentive_spend_cny)}
+              {wxLive || dyLive
+                ? ` ｜ 今日微 ${fmtCny(wxLive?.today_spend_cny ?? 0)} · 抖 ${fmtCny(dyLive?.today_spend_cny ?? 0)}`
+                : ''}
             </Text>
           </Card>
         </Col>
@@ -210,10 +222,17 @@ export function UaOverviewHeader({
           </Col>
           {subTab !== 'legacy_sources' && (
             <Col>
-              <Space size={8}>
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  按游戏筛选：
-                </Text>
+              <Space size={8} wrap>
+                <Segmented
+                  size="small"
+                  value={filterPlatform}
+                  onChange={(v) => onChangeFilterPlatform(v as UaPlatformFilter)}
+                  options={[
+                    { value: 'all', label: '双端全盘' },
+                    { value: 'wechat', label: `微信·腾讯 (${wxLive?.active_campaigns_count ?? 0})` },
+                    { value: 'douyin', label: `抖音·巨量 (${dyLive?.active_campaigns_count ?? 0})` },
+                  ]}
+                />
                 <Select
                   size="small"
                   value={filterGame}
@@ -221,7 +240,10 @@ export function UaOverviewHeader({
                   style={{ width: 170 }}
                   options={[
                     { value: 'all', label: '全工作室全部游戏' },
-                    ...ALL_GAMES.map((g) => ({ value: g.gameKey, label: g.displayName })),
+                    ...ALL_GAMES.map((g) => ({
+                      value: g.gameKey,
+                      label: g.douyinAppId ? `${g.displayName} [微+抖]` : `${g.displayName} [微]`,
+                    })),
                   ]}
                 />
               </Space>

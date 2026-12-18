@@ -107,8 +107,10 @@ export function UaModals({
 }: Props) {
   const renderConfirmSummary = () => {
     if (!pendingConfirmAction) return null;
-    if (pendingConfirmAction.kind === 'push_remote_tencent') {
+    if (pendingConfirmAction.kind === 'push_remote_tencent' || pendingConfirmAction.kind === 'push_remote_ocean') {
       const { campaign, launchActive } = pendingConfirmAction;
+      const isOcean = pendingConfirmAction.kind === 'push_remote_ocean';
+      const platName = isOcean ? '巨量引擎 v3.0（抖音）' : '腾讯广告（微信）';
       const acc = accounts.find((a) => a.id === campaign.account_id);
       const gameName = ALL_GAMES.find((g) => g.gameKey === campaign.game_key)?.displayName || campaign.game_key;
       return (
@@ -116,13 +118,15 @@ export function UaModals({
           <Descriptions size="small" bordered column={1}>
             <Descriptions.Item label="远端动作">
               <Tag color={launchActive ? 'error' : 'blue'}>
-                {launchActive ? '🚀 推送腾讯建组并立即开跑（会消耗预算）' : '🛡️ 推送腾讯建组（暂停草稿态，¥0 消耗）'}
+                {launchActive
+                  ? `🚀 推送${platName}建单并立即开跑（会消耗预算）`
+                  : `🛡️ 推送${platName}建单（暂停草稿态，¥0 消耗）`}
               </Tag>
             </Descriptions.Item>
             <Descriptions.Item label="计划 / 游戏">
               {campaign.campaign_name}（{gameName}）
             </Descriptions.Item>
-            <Descriptions.Item label="目标腾讯广告户">
+            <Descriptions.Item label={isOcean ? '目标巨量广告户' : '目标腾讯广告户'}>
               {acc ? `${acc.account_name}（${acc.advertiser_id} · 现金 ¥${acc.cash_balance_cny.toFixed(2)}）` : '未关联'}
             </Descriptions.Item>
             <Descriptions.Item label="日预算">
@@ -135,7 +139,7 @@ export function UaModals({
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 10px', background: 'rgba(148,163,184,0.08)', borderRadius: 8 }}>
             <Text style={{ fontSize: 12 }}>
               {remoteWriteEnabled
-                ? <>创建完成后是否立即开启投放？（关闭则建为 <b>PAUSED 暂停态</b>，安全零扣费）</>
+                ? <>创建完成后是否立即开启投放？（关闭则建为 <b>{isOcean ? 'DISABLE 暂停态' : 'PAUSED 暂停态'}</b>，安全零扣费）</>
                 : <>安全锁定：服务端未开启实盘写总闸，仅允许建为 <b>PAUSED 暂停态（¥0 消耗）</b>，绝不自动花钱</>}
             </Text>
             <Switch
@@ -145,7 +149,7 @@ export function UaModals({
               unCheckedChildren="锁定暂停态"
               onChange={(checked) =>
                 onChangePendingConfirmAction({
-                  kind: 'push_remote_tencent',
+                  kind: pendingConfirmAction.kind,
                   campaign,
                   launchActive: remoteWriteEnabled ? checked : false,
                 })
@@ -232,7 +236,7 @@ export function UaModals({
   const confirmNeedsPin =
     approvalPinRequired &&
     pendingConfirmAction !== null &&
-    (pendingConfirmAction.kind === 'push_remote_tencent'
+    (pendingConfirmAction.kind === 'push_remote_tencent' || pendingConfirmAction.kind === 'push_remote_ocean'
       ? true
       : pendingConfirmAction.kind === 'campaign_transition'
         ? pendingConfirmAction.action !== 'pause'
@@ -258,14 +262,38 @@ export function UaModals({
           </Button>,
         ]}
       >
-        <Form form={draftForm} layout="vertical" size="small">
+        <Form
+          form={draftForm}
+          layout="vertical"
+          size="small"
+          onValuesChange={(changed, allVals) => {
+            if (changed.platform || changed.game_key) {
+              const nextPlat = allVals.platform || 'tencent_ads';
+              const nextGame = allVals.game_key || '';
+              const gDesc = ALL_GAMES.find((g) => g.gameKey === nextGame);
+              const matchedAcc = accounts.find(
+                (a) =>
+                  a.platform === nextPlat &&
+                  a.status === 'connected' &&
+                  (nextPlat === 'ocean_engine' || (gDesc && a.account_name.includes(gDesc.displayName))),
+              );
+              const patch: Record<string, unknown> = {};
+              if (changed.platform === 'ocean_engine') patch.funding_source = 'cash';
+              if (matchedAcc) patch.account_id = matchedAcc.id;
+              if (Object.keys(patch).length > 0) draftForm.setFieldsValue(patch);
+            }
+          }}
+        >
           <Row gutter={12}>
             <Col span={12}>
               <Form.Item name="game_key" label="投放游戏" rules={[{ required: true }]}>
                 <Select
                   showSearch
                   optionFilterProp="label"
-                  options={ALL_GAMES.map((g) => ({ value: g.gameKey, label: `${g.displayName} (${g.gameKey})` }))}
+                  options={ALL_GAMES.map((g) => ({
+                    value: g.gameKey,
+                    label: `${g.displayName} ${g.douyinAppId ? '[微+抖]' : '[微]'} (${g.gameKey})`,
+                  }))}
                 />
               </Form.Item>
             </Col>
@@ -476,7 +504,7 @@ export function UaModals({
         <Space direction="vertical" size={12} style={{ width: '100%' }}>
           <Alert
             type={
-              pendingConfirmAction?.kind === 'push_remote_tencent'
+              pendingConfirmAction?.kind === 'push_remote_tencent' || pendingConfirmAction?.kind === 'push_remote_ocean'
                 ? pendingConfirmAction.launchActive
                   ? 'error'
                   : 'info'
@@ -486,13 +514,17 @@ export function UaModals({
             }
             showIcon
             message={
-              pendingConfirmAction?.kind === 'push_remote_tencent'
+              pendingConfirmAction?.kind === 'push_remote_ocean'
                 ? pendingConfirmAction.launchActive
-                  ? '🚨 将真实调用腾讯广告 API 创建广告组+动态创意并【立即开启投放】，开启后将按日预算产生实际消耗！'
-                  : '🛡️ 将真实调用腾讯广告 API 上传视频并创建【暂停态（PAUSED）】广告组与动态创意，当前不会产生任何扣费，随时可在 GameOS 核对后一键启动。'
-                : remoteWriteEnabled
-                  ? '🚨 当前已开启【实盘远端写模式】：确认后将真实调用腾讯广告 / 巨量引擎 API 变更线上状态或预算，如远端下发失败将 Fail-Closed 阻断本地变更。'
-                  : '🛡️ 当前处于【安全观察台账模式】：服务端远端写总闸（UA_ENABLE_REMOTE_API_WRITE）未开启，本次确认仅记录审批并更新 GameOS 台账，不会触发广告平台扣费。'
+                  ? '🚨 将真实调用巨量引擎 v3.0 API 上传视频、建项目与广告并【立即开启投放】，开启后将按日预算产生实际消耗！'
+                  : '🛡️ 将真实调用巨量引擎 v3.0 API 上传视频并创建【暂停态（DISABLE）】项目与广告，当前 ¥0 消耗，随时可在 GameOS 核对后一键启动。'
+                : pendingConfirmAction?.kind === 'push_remote_tencent'
+                  ? pendingConfirmAction.launchActive
+                    ? '🚨 将真实调用腾讯广告 API 创建广告组+动态创意并【立即开启投放】，开启后将按日预算产生实际消耗！'
+                    : '🛡️ 将真实调用腾讯广告 API 上传视频并创建【暂停态（PAUSED）】广告组与动态创意，当前不会产生任何扣费，随时可在 GameOS 核对后一键启动。'
+                  : remoteWriteEnabled
+                    ? '🚨 当前已开启【实盘远端写模式】：确认后将真实调用腾讯广告 / 巨量引擎 API 变更线上状态或预算，如远端下发失败将 Fail-Closed 阻断本地变更。'
+                    : '🛡️ 当前处于【安全观察台账模式】：服务端远端写总闸（UA_ENABLE_REMOTE_API_WRITE）未开启，本次确认仅记录审批并更新 GameOS 台账，不会触发广告平台扣费。'
             }
           />
           {renderConfirmSummary()}

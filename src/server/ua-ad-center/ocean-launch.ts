@@ -48,10 +48,10 @@ export function sanitizeOceanAdName(raw: string, maxLen = 40): string {
     .replace(/\s+/g, '_')
     .replace(/_+/g, '_')
     .replace(/^_|_$/g, '');
-  return (cleaned || '灵宠消消塔_测款').slice(0, maxLen);
+  return (cleaned || '小游戏_巨量测款').slice(0, maxLen);
 }
 
-async function resolveWorkingOceanAccessToken(accountId: number): Promise<{
+export async function resolveWorkingOceanAccessToken(accountId: number): Promise<{
   accessToken: string;
   advertiserId: string;
 }> {
@@ -165,8 +165,9 @@ export async function inspectOceanEngineAccountReadiness(
   const { accessToken, advertiserId } = await resolveWorkingOceanAccessToken(accountId);
   const targetAppId = gameKey ? getGameDescriptor(gameKey)?.douyinAppId || '' : '';
 
+  type OceanAdvInfoItem = { id?: number | string; name?: string; status?: string };
   const [infoRes, fundRes, microRes, assetRes, projRes, promoRes] = await Promise.all([
-    oceanRequest<{ list?: Array<{ id?: number | string; name?: string; status?: string }> }>({
+    oceanRequest<OceanAdvInfoItem[] | { list?: OceanAdvInfoItem[] }>({
       method: 'GET',
       url: 'https://ad.oceanengine.com/open_api/2/advertiser/info/',
       accessToken,
@@ -216,7 +217,9 @@ export async function inspectOceanEngineAccountReadiness(
     }).catch(() => ({ code: -1, data: { list: [] } }) as OceanApiResponse<{ list?: [] }>),
   ]);
 
-  const advInfo = infoRes.data?.list?.[0];
+  // 巨量 /open_api/2/advertiser/info/ 返回的 data 通常是直接数组 [{ id, name, status }]，同时兼容 { list: [...] }
+  const infoList = Array.isArray(infoRes.data) ? infoRes.data : infoRes.data?.list;
+  const advInfo = Array.isArray(infoList) ? infoList[0] : undefined;
   const advStatus = cleanStr(advInfo?.status || (infoRes.code === 0 ? 'UNKNOWN' : `API_ERR_${infoRes.code}`), 64);
   const accountEnabled = advStatus === 'STATUS_ENABLE';
   const cashBalance = round2(
@@ -478,7 +481,7 @@ export async function pushCampaignToOceanEngine(input: {
     throw new Error(`计划 #${camp.id} 已关联巨量广告 ID ${camp.remote_campaign_id}，避免重复建单`);
   }
 
-  // 严格复核账户硬顶与巨量主体解封状态（Fail-Closed）
+  // 严格复核账户硬顶与巨量主体解封状态（Fail-Closed，多游戏共享巨量户时校验累计在投预算总硬顶）
   const [accRows] = await pool.query<mysql.RowDataPacket[]>(
     `SELECT daily_budget_cap_cny FROM ua_ad_accounts WHERE id = ? LIMIT 1`,
     [camp.account_id],
@@ -486,6 +489,20 @@ export async function pushCampaignToOceanEngine(input: {
   const accountCap = Number(accRows[0]?.daily_budget_cap_cny || 100);
   if (camp.daily_budget_cny > accountCap) {
     throw new Error(`计划日预算 ¥${camp.daily_budget_cny} 超过该巨量户日硬顶 ¥${accountCap}，已拦截`);
+  }
+  if (input.launchActive) {
+    const [activeRows] = await pool.query<mysql.RowDataPacket[]>(
+      `SELECT COALESCE(SUM(daily_budget_cny), 0) AS total_budget
+         FROM ua_campaigns
+        WHERE account_id = ? AND status = 'active' AND id <> ?`,
+      [camp.account_id, camp.id],
+    );
+    const otherActiveSum = Number(activeRows[0]?.total_budget || 0);
+    if (otherActiveSum + camp.daily_budget_cny > accountCap + 0.001) {
+      throw new Error(
+        `多游戏共享巨量户累计日预算将达 ¥${(otherActiveSum + camp.daily_budget_cny).toFixed(0)}（其他在投 ¥${otherActiveSum.toFixed(0)} + 本计划 ¥${camp.daily_budget_cny.toFixed(0)}），超过账户日硬顶 ¥${accountCap}，已拦截`,
+      );
+    }
   }
 
   const readiness = await inspectOceanEngineAccountReadiness(camp.account_id, camp.game_key);
@@ -621,14 +638,22 @@ export async function pushCampaignToOceanEngine(input: {
   }
   const promotionId = String(promoRes.data.promotion_id);
 
-  // 4) 回写 GameOS 计划与审计流水
+  // 4) 回写 GameOS 计划与审计流水（同步把 project_id 与 micro_game instance_id 写入 targeting_json，确保多游戏分账与启停闭环）
   const now = Date.now();
   const nextStatus = operation === 'ENABLE' ? 'active' : 'approved_paused';
+  const mergedTargeting = {
+    ...(camp.targeting || {}),
+    ocean_project_id: projectId,
+    ocean_promotion_id: promotionId,
+    ocean_micro_game_instance_id: String(matchedMicroGame.instance_id),
+    ocean_micro_game_app_id: douyinAppId,
+  };
   const noteText = `闭环推巨量 v3.0 建单成功：project_id=${projectId}, promotion_id=${promotionId}，挂载 ${uploadedVideos.length} 条视频，远端态=${operation}（日预算 ¥${camp.daily_budget_cny}）`;
   await pool.query(
     `UPDATE ua_campaigns
         SET remote_campaign_id = ?,
             status = ?,
+            targeting_json = ?,
             approved_by = ?,
             approved_at = COALESCE(approved_at, ?),
             launched_at = CASE WHEN ? = 'active' THEN COALESCE(launched_at, ?) ELSE launched_at END,
@@ -638,6 +663,7 @@ export async function pushCampaignToOceanEngine(input: {
     [
       promotionId,
       nextStatus,
+      JSON.stringify(mergedTargeting),
       cleanStr(input.actor || '负责人', 64),
       now,
       nextStatus,
