@@ -5,6 +5,7 @@ import type mysql from 'mysql2/promise';
 import { ALL_GAMES, getGameDescriptor, resolveCanonicalGameKey } from '../../shared/games';
 import {
   UA_CHANNEL_ONBOARDING_SPECS,
+  buildUaMultiGameDailySeries,
   computeUaDualLedgerSummary,
   evaluateCampaignForDecisions,
   type UaAccountRecord,
@@ -262,29 +263,9 @@ export async function getUaCenterOverview(options?: {
     return camp;
   });
 
-  const dayMap = new Map<
-    string,
-    { date: string; cash_spend_cny: number; incentive_spend_cny: number; attributed_new_users: number; d1_revenue_cny: number; d7_revenue_cny: number }
-  >();
+  const dates: string[] = [];
   for (let i = 0; i < windowDays; i += 1) {
-    const d = addDays(fromDate, i);
-    dayMap.set(d, {
-      date: d,
-      cash_spend_cny: 0,
-      incentive_spend_cny: 0,
-      attributed_new_users: 0,
-      d1_revenue_cny: 0,
-      d7_revenue_cny: 0,
-    });
-  }
-  for (const m of metrics) {
-    const slot = dayMap.get(m.metric_date);
-    if (!slot) continue;
-    slot.cash_spend_cny = round2(slot.cash_spend_cny + m.cash_spend_cny);
-    slot.incentive_spend_cny = round2(slot.incentive_spend_cny + m.incentive_spend_cny);
-    slot.attributed_new_users += m.attributed_new_users;
-    slot.d1_revenue_cny = round2(slot.d1_revenue_cny + m.d1_revenue_cny);
-    slot.d7_revenue_cny = round2(slot.d7_revenue_cny + m.d7_revenue_cny);
+    dates.push(addDays(fromDate, i));
   }
 
   const [
@@ -320,6 +301,14 @@ export async function getUaCenterOverview(options?: {
     force: Boolean(options?.refreshRemote),
   }).catch(() => undefined);
 
+  const dailyBundle = buildUaMultiGameDailySeries({
+    dates,
+    metrics,
+    campaigns,
+    livePulse,
+    resolveGameName: (gk) => getGameDescriptor(gk)?.displayName || gk,
+  });
+
   const summary = computeUaDualLedgerSummary({
     windowDays,
     metrics,
@@ -337,7 +326,9 @@ export async function getUaCenterOverview(options?: {
     summary,
     accounts,
     campaigns,
-    daily_series: Array.from(dayMap.values()),
+    daily_series: dailyBundle.daily_series,
+    daily_by_platform: dailyBundle.daily_by_platform,
+    daily_by_game: dailyBundle.daily_by_game,
     decisions,
     promotable_creatives: promotableCreatives,
     postback_health: postbackData.health,

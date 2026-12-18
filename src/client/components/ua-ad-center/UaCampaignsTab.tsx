@@ -25,9 +25,12 @@ import {
   type UaCampaignRecord,
   type UaCreativeRaceItem,
   type UaCreativeRaceVerdict,
+  type UaDailyGameSeries,
+  type UaDailySeriesPoint,
   type UaDecisionRecord,
   type UaLiveGamePlatformSlot,
   type UaLiveGamePulseItem,
+  type UaLivePulseSnapshot,
   type UaOperatorSessionRecord,
   type UaRemoteReviewBadge,
 } from '../../../shared/ua-ad-center';
@@ -42,7 +45,8 @@ import {
   formatAuditActor,
   formatAuditTime,
 } from './format';
-import type { OceanReadinessClientReport } from './useUaAdCenter';
+import { UaTimeseriesPanel } from './UaTimeseriesPanel';
+import type { OceanReadinessClientReport, UaPlatformFilter } from './useUaAdCenter';
 
 const { Text } = Typography;
 
@@ -78,11 +82,17 @@ const CREATIVE_VERDICT_TAG: Record<UaCreativeRaceVerdict, { label: string; color
 };
 
 interface Props {
+  windowDays: number;
   loading: boolean;
+  livePulse?: UaLivePulseSnapshot;
+  dailySeries: UaDailySeriesPoint[];
+  dailyByPlatform?: { wechat: UaDailySeriesPoint[]; douyin: UaDailySeriesPoint[] };
+  dailyByGame?: UaDailyGameSeries[];
   campaigns: UaCampaignRecord[];
   accounts: UaAccountRecord[];
   gameMatrix: UaLiveGamePulseItem[];
   filterGame: string;
+  filterPlatform: UaPlatformFilter;
   activeCount: number;
   draftCount: number;
   pendingDecisions: UaDecisionRecord[];
@@ -102,11 +112,17 @@ interface Props {
 }
 
 export function UaCampaignsTab({
+  windowDays,
   loading,
+  livePulse,
+  dailySeries,
+  dailyByPlatform,
+  dailyByGame,
   campaigns,
   accounts,
   gameMatrix,
   filterGame,
+  filterPlatform,
   activeCount,
   draftCount,
   pendingDecisions,
@@ -588,6 +604,44 @@ export function UaCampaignsTab({
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      <UaTimeseriesPanel
+        windowDays={windowDays}
+        livePulse={livePulse}
+        dailySeries={dailySeries}
+        dailyByPlatform={dailyByPlatform}
+        dailyByGame={dailyByGame}
+        filterGame={filterGame}
+        filterPlatform={filterPlatform}
+        loading={loading}
+        onSelectGameFilter={onSelectGameFilter}
+        onRefresh={onRefreshRemoteStatus}
+      />
+
+      {gameMatrix.length > 0 && (
+        <Card
+          size="small"
+          title={
+            <Space>
+              <span>多游戏 × 双平台（微信 / 抖音）实时战况矩阵</span>
+              <Tag color="geekblue" style={{ margin: 0 }}>{gameMatrix.length} 款游戏</Tag>
+              {filterGame !== 'all' && (
+                <Button size="small" type="link" onClick={() => onSelectGameFilter('all')}>
+                  返回全部游戏
+                </Button>
+              )}
+            </Space>
+          }
+        >
+          <Table<UaLiveGamePulseItem>
+            size="small"
+            rowKey="game_key"
+            columns={matrixCols}
+            dataSource={gameMatrix}
+            pagination={false}
+            scroll={{ x: 760 }}
+          />
+        </Card>
+      )}
       {!validTencentOp && hasUnpushedTencentDraft && (
         <Alert
           type="warning"
@@ -668,31 +722,6 @@ export function UaCampaignsTab({
             </Button>
           }
         />
-      )}
-      {gameMatrix.length > 0 && (
-        <Card
-          size="small"
-          title={
-            <Space>
-              <span>多游戏 × 双平台（微信 / 抖音）实时战况矩阵</span>
-              <Tag color="geekblue" style={{ margin: 0 }}>{gameMatrix.length} 款游戏</Tag>
-              {filterGame !== 'all' && (
-                <Button size="small" type="link" onClick={() => onSelectGameFilter('all')}>
-                  返回全部游戏
-                </Button>
-              )}
-            </Space>
-          }
-        >
-          <Table<UaLiveGamePulseItem>
-            size="small"
-            rowKey="game_key"
-            columns={matrixCols}
-            dataSource={gameMatrix}
-            pagination={false}
-            scroll={{ x: 760 }}
-          />
-        </Card>
       )}
       {remoteAuditAlerts.map((camp) => {
         const rd = camp.remote_delivery!;

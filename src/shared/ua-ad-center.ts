@@ -647,6 +647,40 @@ export interface UaLivePulseSnapshot {
   by_game?: UaLiveGamePulseItem[];
 }
 
+export interface UaDailySeriesPoint {
+  date: string;
+  spend_cny: number;
+  cash_spend_cny: number;
+  incentive_spend_cny: number;
+  impressions: number;
+  clicks: number;
+  ctr: number | null;
+  platform_conversions: number;
+  attributed_new_users: number;
+  cpi_cny: number | null;
+  d1_revenue_cny: number;
+  d7_revenue_cny: number;
+  d1_roas: number | null;
+  d7_roas: number | null;
+}
+
+export interface UaDailyGameSeries {
+  game_key: string;
+  display_name: string;
+  total_spend_cny: number;
+  total_new_users: number;
+  total_impressions: number;
+  total_clicks: number;
+  avg_cpi_cny: number | null;
+  d1_roas: number | null;
+  d7_roas: number | null;
+  series: UaDailySeriesPoint[];
+  by_platform: {
+    wechat: UaDailySeriesPoint[];
+    douyin: UaDailySeriesPoint[];
+  };
+}
+
 export interface UaCenterOverviewResponse {
   ok: true;
   generated_at: number;
@@ -658,14 +692,14 @@ export interface UaCenterOverviewResponse {
   summary: UaDualLedgerSummary;
   accounts: UaAccountRecord[];
   campaigns: UaCampaignRecord[];
-  daily_series: Array<{
-    date: string;
-    cash_spend_cny: number;
-    incentive_spend_cny: number;
-    attributed_new_users: number;
-    d1_revenue_cny: number;
-    d7_revenue_cny: number;
-  }>;
+  daily_series: UaDailySeriesPoint[];
+  /** 分平台（微信腾讯 vs 抖音巨量）日级时序，供双端并行趋势对照 */
+  daily_by_platform?: {
+    wechat: UaDailySeriesPoint[];
+    douyin: UaDailySeriesPoint[];
+  };
+  /** 多游戏并行日级时序（每款游戏含总序列与微信/抖音分端序列），供多游戏同时开投趋势对比 */
+  daily_by_game?: UaDailyGameSeries[];
   decisions: UaDecisionRecord[];
   promotable_creatives: UaPromotableCreativeItem[];
   postback_health: UaPostbackHealthSummary;
@@ -1693,4 +1727,247 @@ export function classifyOceanPromotionStatus(params: {
     return { badge: 'approved', label: '过审投放中' };
   }
   return { badge: 'unknown', label: raw || first || '状态同步中' };
+}
+
+function r2(n: number): number {
+  return Math.round((Number(n) || 0) * 100) / 100;
+}
+
+function r4(n: number): number {
+  return Math.round((Number(n) || 0) * 10_000) / 10_000;
+}
+
+function hostPlatOfUa(platform: UaPlatform | string): 'wechat' | 'douyin' {
+  return platform === 'ocean_engine' ? 'douyin' : 'wechat';
+}
+
+interface RawDailyBucket {
+  date: string;
+  cash_spend_cny: number;
+  incentive_spend_cny: number;
+  impressions: number;
+  clicks: number;
+  platform_conversions: number;
+  attributed_new_users: number;
+  d1_revenue_cny: number;
+  d7_revenue_cny: number;
+}
+
+function makeEmptyDailyMap(dates: string[]): Map<string, RawDailyBucket> {
+  const m = new Map<string, RawDailyBucket>();
+  for (const date of dates) {
+    m.set(date, {
+      date,
+      cash_spend_cny: 0,
+      incentive_spend_cny: 0,
+      impressions: 0,
+      clicks: 0,
+      platform_conversions: 0,
+      attributed_new_users: 0,
+      d1_revenue_cny: 0,
+      d7_revenue_cny: 0,
+    });
+  }
+  return m;
+}
+
+function finalizeDailySeries(dates: string[], map: Map<string, RawDailyBucket>): UaDailySeriesPoint[] {
+  return dates.map((date) => {
+    const b = map.get(date)!;
+    const cash = r2(b.cash_spend_cny);
+    const inc = r2(b.incentive_spend_cny);
+    const spend = r2(cash + inc);
+    const imp = Math.max(0, Math.round(b.impressions));
+    const clk = Math.max(0, Math.round(b.clicks));
+    const conv = Math.max(0, Math.round(b.platform_conversions));
+    const newU = Math.max(0, Math.round(b.attributed_new_users));
+    const d1Rev = r2(b.d1_revenue_cny);
+    const d7Rev = r2(b.d7_revenue_cny);
+    return {
+      date,
+      spend_cny: spend,
+      cash_spend_cny: cash,
+      incentive_spend_cny: inc,
+      impressions: imp,
+      clicks: clk,
+      ctr: imp > 0 ? r4(clk / imp) : null,
+      platform_conversions: conv,
+      attributed_new_users: newU,
+      cpi_cny: spend > 0 && newU > 0 ? r2(spend / newU) : null,
+      d1_revenue_cny: d1Rev,
+      d7_revenue_cny: d7Rev,
+      d1_roas: spend > 0 && d1Rev > 0 ? r4(d1Rev / spend) : null,
+      d7_roas: spend > 0 && d7Rev > 0 ? r4(d7Rev / spend) : null,
+    };
+  });
+}
+
+function addMetricToBucket(b: RawDailyBucket, m: UaDailyMetricRecord): void {
+  const cash = Math.max(0, Number(m.cash_spend_cny || 0));
+  const inc = Math.max(0, Number(m.incentive_spend_cny || 0));
+  const total = Math.max(0, Number(m.spend_cny || 0));
+  if (cash + inc > 0) {
+    b.cash_spend_cny += cash;
+    b.incentive_spend_cny += inc;
+  } else if (total > 0) {
+    b.cash_spend_cny += total;
+  }
+  b.impressions += Math.max(0, Math.round(Number(m.impressions || 0)));
+  b.clicks += Math.max(0, Math.round(Number(m.clicks || 0)));
+  b.platform_conversions += Math.max(0, Math.round(Number(m.platform_conversions || 0)));
+  b.attributed_new_users += Math.max(0, Math.round(Number(m.attributed_new_users || 0)));
+  b.d1_revenue_cny += Math.max(0, Number(m.d1_revenue_cny || 0));
+  b.d7_revenue_cny += Math.max(0, Number(m.d7_revenue_cny || 0));
+}
+
+/**
+ * 构建「多游戏并行 × 微信/抖音双端」完整日级投放时序，并用今日 live_pulse 实时校准当天最新点位，
+ * 确保总盘趋势、分平台趋势与多游戏对比趋势口径完全一致。
+ */
+export function buildUaMultiGameDailySeries(params: {
+  dates: string[];
+  metrics: UaDailyMetricRecord[];
+  campaigns?: Array<{ game_key: string; platform: UaPlatform; status: string }>;
+  livePulse?: UaLivePulseSnapshot;
+  resolveGameName: (gameKey: string) => string;
+}): {
+  daily_series: UaDailySeriesPoint[];
+  daily_by_platform: { wechat: UaDailySeriesPoint[]; douyin: UaDailySeriesPoint[] };
+  daily_by_game: UaDailyGameSeries[];
+} {
+  const dates = params.dates;
+  const gameBuckets = new Map<string, { wechat: Map<string, RawDailyBucket>; douyin: Map<string, RawDailyBucket> }>();
+  const ensureGame = (gameKey: string) => {
+    let g = gameBuckets.get(gameKey);
+    if (!g) {
+      g = { wechat: makeEmptyDailyMap(dates), douyin: makeEmptyDailyMap(dates) };
+      gameBuckets.set(gameKey, g);
+    }
+    return g;
+  };
+
+  for (const c of params.campaigns || []) {
+    if (c.status === 'killed') continue;
+    if (c.game_key) ensureGame(c.game_key);
+  }
+  for (const g of params.livePulse?.by_game || []) {
+    if (g.game_key) ensureGame(g.game_key);
+  }
+  for (const m of params.metrics || []) {
+    const g = ensureGame(m.game_key);
+    const plat = hostPlatOfUa(m.platform);
+    const slot = g[plat].get(m.metric_date);
+    if (slot) addMetricToBucket(slot, m);
+  }
+
+  // 当天点位使用 live_pulse 实时校准（当腾讯/巨量实时分时已产生新消耗而日报尚未落地时避免今日柱子滞后）
+  const liveDate = params.livePulse?.date_key || '';
+  if (liveDate && dates.includes(liveDate)) {
+    for (const gp of params.livePulse?.by_game || []) {
+      const g = ensureGame(gp.game_key);
+      for (const plat of ['wechat', 'douyin'] as const) {
+        const slot = g[plat].get(liveDate);
+        const liveSlot = gp[plat];
+        if (!slot || !liveSlot) continue;
+        const dbSpend = r2(slot.cash_spend_cny + slot.incentive_spend_cny);
+        const liveSpend = r2(Math.max(0, Number(liveSlot.today_spend_cny || 0)));
+        if (liveSpend > dbSpend) {
+          const delta = r2(liveSpend - dbSpend);
+          if (slot.incentive_spend_cny > 0 && slot.cash_spend_cny === 0) {
+            slot.incentive_spend_cny = r2(slot.incentive_spend_cny + delta);
+          } else {
+            slot.cash_spend_cny = r2(slot.cash_spend_cny + delta);
+          }
+        }
+        slot.impressions = Math.max(slot.impressions, Math.round(Number(liveSlot.today_impressions || 0)));
+        slot.clicks = Math.max(slot.clicks, Math.round(Number(liveSlot.today_clicks || 0)));
+        slot.attributed_new_users = Math.max(
+          slot.attributed_new_users,
+          Math.round(Number(liveSlot.today_new_users || 0)),
+        );
+        const liveHourlyConv = (liveSlot.hourly_series || []).reduce(
+          (sum, h) => sum + Math.max(0, Math.round(Number(h.conversions || 0))),
+          0,
+        );
+        slot.platform_conversions = Math.max(slot.platform_conversions, liveHourlyConv);
+      }
+    }
+  }
+
+  const totalMap = makeEmptyDailyMap(dates);
+  const wxTotalMap = makeEmptyDailyMap(dates);
+  const dyTotalMap = makeEmptyDailyMap(dates);
+  const dailyByGame: UaDailyGameSeries[] = [];
+
+  for (const [gameKey, pair] of gameBuckets.entries()) {
+    const gTotalMap = makeEmptyDailyMap(dates);
+    for (const date of dates) {
+      const w = pair.wechat.get(date)!;
+      const d = pair.douyin.get(date)!;
+      const gt = gTotalMap.get(date)!;
+      const tt = totalMap.get(date)!;
+      const wxt = wxTotalMap.get(date)!;
+      const dyt = dyTotalMap.get(date)!;
+
+      for (const [src, dstList] of [
+        [w, [gt, tt, wxt]],
+        [d, [gt, tt, dyt]],
+      ] as const) {
+        for (const dst of dstList) {
+          dst.cash_spend_cny += src.cash_spend_cny;
+          dst.incentive_spend_cny += src.incentive_spend_cny;
+          dst.impressions += src.impressions;
+          dst.clicks += src.clicks;
+          dst.platform_conversions += src.platform_conversions;
+          dst.attributed_new_users += src.attributed_new_users;
+          dst.d1_revenue_cny += src.d1_revenue_cny;
+          dst.d7_revenue_cny += src.d7_revenue_cny;
+        }
+      }
+    }
+
+    const gSeries = finalizeDailySeries(dates, gTotalMap);
+    const wxSeries = finalizeDailySeries(dates, pair.wechat);
+    const dySeries = finalizeDailySeries(dates, pair.douyin);
+
+    const totalSpend = r2(gSeries.reduce((s, x) => s + x.spend_cny, 0));
+    const totalNew = gSeries.reduce((s, x) => s + x.attributed_new_users, 0);
+    const totalImp = gSeries.reduce((s, x) => s + x.impressions, 0);
+    const totalClk = gSeries.reduce((s, x) => s + x.clicks, 0);
+    const totalD1Rev = r2(gSeries.reduce((s, x) => s + x.d1_revenue_cny, 0));
+    const totalD7Rev = r2(gSeries.reduce((s, x) => s + x.d7_revenue_cny, 0));
+
+    dailyByGame.push({
+      game_key: gameKey,
+      display_name: params.resolveGameName(gameKey),
+      total_spend_cny: totalSpend,
+      total_new_users: totalNew,
+      total_impressions: totalImp,
+      total_clicks: totalClk,
+      avg_cpi_cny: totalSpend > 0 && totalNew > 0 ? r2(totalSpend / totalNew) : null,
+      d1_roas: totalSpend > 0 && totalD1Rev > 0 ? r4(totalD1Rev / totalSpend) : null,
+      d7_roas: totalSpend > 0 && totalD7Rev > 0 ? r4(totalD7Rev / totalSpend) : null,
+      series: gSeries,
+      by_platform: {
+        wechat: wxSeries,
+        douyin: dySeries,
+      },
+    });
+  }
+
+  dailyByGame.sort(
+    (a, b) =>
+      b.total_spend_cny - a.total_spend_cny ||
+      b.total_new_users - a.total_new_users ||
+      b.total_impressions - a.total_impressions,
+  );
+
+  return {
+    daily_series: finalizeDailySeries(dates, totalMap),
+    daily_by_platform: {
+      wechat: finalizeDailySeries(dates, wxTotalMap),
+      douyin: finalizeDailySeries(dates, dyTotalMap),
+    },
+    daily_by_game: dailyByGame,
+  };
 }

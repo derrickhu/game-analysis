@@ -67,11 +67,17 @@ export function PublishingUaAdCenterPanel({
 
       {state.subTab === 'campaigns' && (
         <UaCampaignsTab
+          windowDays={windowDays}
           loading={state.loading}
+          livePulse={state.overview?.live_pulse}
+          dailySeries={state.overview?.daily_series || []}
+          dailyByPlatform={state.overview?.daily_by_platform}
+          dailyByGame={state.overview?.daily_by_game}
           campaigns={state.filteredCampaigns}
           accounts={state.overview?.accounts || []}
           gameMatrix={state.overview?.live_pulse?.by_game || []}
           filterGame={state.filterGame}
+          filterPlatform={state.filterPlatform}
           activeCount={sum?.active_campaigns_count ?? 0}
           draftCount={sum?.draft_campaigns_count ?? 0}
           pendingDecisions={state.pendingDecisions}
