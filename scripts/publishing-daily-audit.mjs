@@ -255,11 +255,13 @@ async function main() {
     .sort((a, b) => b.plays - a.plays)
     .slice(0, 12);
 
-  // Urgent cookie/session alerts
+  // 仅真正已失效（掉线）或存在卡码阻断才发紧急刷码提醒；仍在线的临期账号不打扰
+  const awaitingPlats = new Set(
+    jobs.filter((j) => j.status === 'awaiting_scan').map((j) => j.platform),
+  );
   const urgentRenewals = accounts.filter((a) => {
     const st = a.session_health?.status;
-    const rem = Number(a.session_health?.remaining_hours ?? 999);
-    return !a.session_alive || st === 'expired' || st === 'expiring_soon' || rem < 48;
+    return !a.session_alive || st === 'expired' || st === 'unbound' || awaitingPlats.has(a.platform);
   });
 
   // Top monetizing games (14d rev per 100 new users)
@@ -298,7 +300,7 @@ async function main() {
       );
     }
   } else {
-    lines.push('- ✅ 五平台官号 Cookie 均健康（剩余有效期均 ≥ 48h）。');
+    lines.push('- ✅ 五平台官号身份均在线健康，无需扫码操作。');
   }
   lines.push(
     `- **【AI 自动发片队列】** 当前共有 **${activeJobs.length}** 条黄金时段排期任务由 AI 全自动执行中（待审滞留 ${pendingJobs.length} 条）。`,

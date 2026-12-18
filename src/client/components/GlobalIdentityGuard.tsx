@@ -71,8 +71,8 @@ export function GlobalIdentityGuard() {
 
       const awaitingItems = (data.platforms || []).filter((p) => p.active_scan_job?.status === 'awaiting_scan');
       const awaitingKey = awaitingItems.map((p) => p.active_scan_job?.id).join(',');
+      // 仅真正已失效（掉线）或正在卡扫码/短信阻断才自动首屏弹窗；快过期/临期（仍在线）一律不打扰
       const hasHardUrgent = data.summary.awaiting_scan_count > 0 || data.summary.expired_count > 0;
-      const hasAnyUrgent = data.summary.urgent_count > 0;
 
       // 若出现新的正在卡码等待扫码任务，立即无条件弹出并自动锁定该任务
       if (awaitingItems.length > 0 && awaitingKey !== lastAwaitingIdsRef.current) {
@@ -86,11 +86,9 @@ export function GlobalIdentityGuard() {
         return;
       }
 
-      if (opts?.allowAutoPop && !autoPoppedRef.current && hasAnyUrgent) {
+      if (opts?.allowAutoPop && !autoPoppedRef.current && hasHardUrgent) {
         const snoozeUntil = readSnoozeUntil();
-        const now = Date.now();
-        // 已失效/卡码时忽略常规暂缓，确保第一时间看到；临期预警尊重 4 小时暂缓
-        if (hasHardUrgent || now >= snoozeUntil) {
+        if (Date.now() >= snoozeUntil) {
           autoPoppedRef.current = true;
           setModalOpen(true);
         }
@@ -154,7 +152,15 @@ export function GlobalIdentityGuard() {
           message.success(banner, 5);
           setActiveJobId(null);
           setSmsCode('');
-          await loadHealth({ allowAutoPop: false });
+          const refreshed = await fetchJson<IdentityHealthResponse>('/api/identity/health').catch(() => null);
+          if (refreshed) {
+            setHealth(refreshed);
+            if (refreshed.summary.urgent_count === 0) {
+              window.setTimeout(() => setModalOpen(false), 1200);
+            }
+          } else {
+            await loadHealth({ allowAutoPop: false });
+          }
         } else if (resp.job.status === 'failed' || resp.job.status === 'cancelled') {
           await loadHealth({ allowAutoPop: false });
         }
@@ -245,8 +251,8 @@ export function GlobalIdentityGuard() {
       (health?.platforms || []).filter(
         (p) =>
           p.active_scan_job?.status === 'awaiting_scan' ||
+          !p.session_alive ||
           p.health.status === 'expired' ||
-          p.health.status === 'expiring_soon' ||
           p.health.status === 'unbound',
       ),
     [health],
@@ -259,7 +265,7 @@ export function GlobalIdentityGuard() {
 
   const summary = health?.summary;
   const hasHardAlert = (summary?.expired_count || 0) > 0 || (summary?.awaiting_scan_count || 0) > 0;
-  const hasAnyAlert = (summary?.urgent_count || 0) > 0;
+  const hasAnyAlert = hasHardAlert;
 
   const activePlatformMeta = activeJob
     ? PUBLISHER_PLATFORM_META[activeJob.platform] || PUBLISHER_PLATFORM_META.wx_channels

@@ -192,15 +192,16 @@ export async function registerIdentityHealthRoutes(app: FastifyInstance): Promis
 
     items.sort((a, b) => a.urgency_rank - b.urgency_rank);
 
-    const healthyCount = items.filter((i) => i.health.status === 'healthy' && !i.active_scan_job).length;
-    const expiringSoonCount = items.filter((i) => i.health.status === 'expiring_soon').length;
-    const expiredCount = items.filter((i) => i.health.status === 'expired' || i.health.status === 'unbound').length;
+    const healthyCount = items.filter((i) => i.session_alive && i.active_scan_job?.status !== 'awaiting_scan').length;
+    const expiringSoonCount = items.filter((i) => i.session_alive && i.health.status === 'expiring_soon').length;
+    const expiredCount = items.filter((i) => !i.session_alive || i.health.status === 'expired' || i.health.status === 'unbound').length;
     const awaitingScanCount = items.filter((i) => i.active_scan_job?.status === 'awaiting_scan').length;
+    // 仅真正已失效 / 未绑定 / 正在卡扫码阻断才计入 urgent_count；临期/快过期（仍在线）不弹窗打扰
     const urgentCount = items.filter(
       (i) =>
         i.active_scan_job?.status === 'awaiting_scan' ||
+        !i.session_alive ||
         i.health.status === 'expired' ||
-        i.health.status === 'expiring_soon' ||
         i.health.status === 'unbound',
     ).length;
 

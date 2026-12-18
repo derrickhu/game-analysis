@@ -173,6 +173,7 @@ export function OfficialAccountDataPanel({
         platform: plat,
         meta,
         nickname: acc?.nickname || '未绑定',
+        sessionAlive: Boolean(acc?.session_alive),
         plays,
         avgPlays,
         fans,
@@ -208,7 +209,7 @@ export function OfficialAccountDataPanel({
     ).length;
 
     const uaWinnersCount = postsList.filter((p) => p.uaTier === 'top' || p.uaTier === 'high').length;
-    const healthyCount = cards.filter((c) => c.health.status === 'healthy').length;
+    const healthyCount = cards.filter((c) => c.sessionAlive).length;
 
     return {
       platformCards: cards,
@@ -448,19 +449,14 @@ export function OfficialAccountDataPanel({
       {/* 五平台官号单号数据矩阵 */}
       <Row gutter={[12, 12]}>
         {platformCards.map((c) => {
-          const isWarn = c.health.status === 'expiring_soon';
-          const isErr = c.health.status === 'expired' || c.health.status === 'unbound';
+          const isErr = !c.sessionAlive || c.health.status === 'expired' || c.health.status === 'unbound';
           return (
             <Col key={c.platform} xs={24} sm={12} lg={8} xl={4} style={{ flex: '1 1 200px' }}>
               <Card
                 size="small"
                 style={{
                   height: '100%',
-                  borderColor: isErr
-                    ? 'rgba(248, 113, 113, 0.5)'
-                    : isWarn
-                      ? 'rgba(251, 191, 36, 0.45)'
-                      : undefined,
+                  borderColor: isErr ? 'rgba(248, 113, 113, 0.5)' : undefined,
                 }}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
@@ -473,11 +469,11 @@ export function OfficialAccountDataPanel({
                     </Text>
                   </Space>
                   <Tag
-                    color={isErr ? 'error' : isWarn ? 'warning' : 'success'}
+                    color={isErr ? 'error' : 'success'}
                     style={{ margin: 0, cursor: 'pointer', fontSize: 11 }}
                     onClick={() => openGlobalIdentityGuard(c.platform)}
                   >
-                    {isErr ? '已失效·刷码' : isWarn ? '临期·刷码' : c.health.countdown_text}
+                    {isErr ? '已失效·刷码' : '在线'}
                   </Tag>
                 </div>
 
