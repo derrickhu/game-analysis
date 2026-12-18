@@ -864,13 +864,35 @@ export async function pushCampaignToTencentAds(input: {
     },
   };
 
-  const agRes = await tadsRequest<{ adgroup_id?: number | string }>({
+  let agRes = await tadsRequest<{ adgroup_id?: number | string }>({
     method: 'POST',
     endpoint: 'v3.0/adgroups/add',
     accessToken: acc.accessToken,
     userToken: op.userToken,
     jsonBody: agBody,
   });
+  let effectiveBidModeLabel = useRoiDoubleBid && expectedRoi
+    ? `双出价=注册${(bidAmount / 100).toFixed(2)}元+首日ROI ${(expectedRoi * 100).toFixed(1)}%`
+    : `出价=${(bidAmount / 100).toFixed(2)}元`;
+  if (agRes.code === 1800409 && useRoiDoubleBid) {
+    // 腾讯广告 v3.0 OpenAPI 部分直客户暂未开放 GOAL_1DAY_MONETIZATION_ROAS（仅新场景化 Web 端支持），
+    // 自动降级为极低保本价 OPTIMIZATIONGOAL_MOBILE_APP_AD_INCOME + 30天老客排除，先建暂停态并把 3 条素材送审过夜。
+    const fallbackBidFen = Math.max(1, Math.min(15, input.bidAmountFen || 12));
+    const fallbackBody: Record<string, unknown> = {
+      ...agBody,
+      optimization_goal: 'OPTIMIZATIONGOAL_MOBILE_APP_AD_INCOME',
+      bid_amount: fallbackBidFen,
+    };
+    delete fallbackBody.deep_conversion_spec;
+    agRes = await tadsRequest<{ adgroup_id?: number | string }>({
+      method: 'POST',
+      endpoint: 'v3.0/adgroups/add',
+      accessToken: acc.accessToken,
+      userToken: op.userToken,
+      jsonBody: fallbackBody,
+    });
+    effectiveBidModeLabel = `保本低价广告变现出价=${(fallbackBidFen / 100).toFixed(2)}元（v3.0 API 1800409 自动降级，可在 Web 端新场景化叠加首日ROI ${(expectedRoi ? (expectedRoi * 100).toFixed(0) : '60')}%）`;
+  }
   if (agRes.code !== 0 || !agRes.data?.adgroup_id) {
     const err = agRes.message_cn || agRes.message || `code=${agRes.code}`;
     if (agRes.code === 11101 || agRes.code === 11102 || agRes.code === 11103) {
@@ -1004,10 +1026,7 @@ export async function pushCampaignToTencentAds(input: {
   // 4) 回写 GameOS 计划与审计日志
   const now = Date.now();
   const nextStatus = configuredStatus === 'AD_STATUS_NORMAL' ? 'active' : 'approved_paused';
-  const bidSummary = useRoiDoubleBid && expectedRoi
-    ? `，双出价=注册${(bidAmount / 100).toFixed(2)}元+首日ROI ${(expectedRoi * 100).toFixed(1)}%`
-    : `，出价=${(bidAmount / 100).toFixed(2)}元`;
-  const noteText = `经投手「${op.operatorName}」闭环推腾讯建组成功：adgroup_id=${adgroupId}${dynamicCreativeIds.length ? `, dynamic_creative_ids=[${dynamicCreativeIds.join(',')}]` : ''}，独立挂载 ${dynamicCreativeIds.length}/${uploadedVideos.length} 条动态创意${bidSummary}，远端状态=${configuredStatus}${dcWarn}`;
+  const noteText = `经投手「${op.operatorName}」闭环推腾讯建组成功：adgroup_id=${adgroupId}${dynamicCreativeIds.length ? `, dynamic_creative_ids=[${dynamicCreativeIds.join(',')}]` : ''}，独立挂载 ${dynamicCreativeIds.length}/${uploadedVideos.length} 条动态创意，${effectiveBidModeLabel}，远端状态=${configuredStatus}${dcWarn}`;
   await pool.query(
     `UPDATE ua_campaigns
         SET remote_campaign_id = ?,
