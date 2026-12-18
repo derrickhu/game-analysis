@@ -23,6 +23,7 @@ import {
   type UaAccountRecord,
   type UaAuditLogRecord,
   type UaCampaignRecord,
+  type UaCreativeAssetIndexItem,
   type UaCreativeRaceItem,
   type UaCreativeRaceVerdict,
   type UaDailyGameSeries,
@@ -46,6 +47,11 @@ import {
   formatAuditTime,
 } from './format';
 import { UaTimeseriesPanel } from './UaTimeseriesPanel';
+import {
+  buildCampaignVideoPlaylist,
+  type UaVideoPreviewPlaylistItem,
+  type UaVideoPreviewState,
+} from './UaVideoPreviewModal';
 import type { OceanReadinessClientReport, UaPlatformFilter } from './useUaAdCenter';
 
 const { Text } = Typography;
@@ -99,8 +105,10 @@ interface Props {
   auditLogs: UaAuditLogRecord[];
   operators: UaOperatorSessionRecord[];
   creativeRace: UaCreativeRaceItem[];
+  creativeIndex?: Record<string, UaCreativeAssetIndexItem>;
   oceanReadiness: Record<number, OceanReadinessClientReport>;
   checkingOceanId: number | null;
+  onPreviewVideos?: (preview: UaVideoPreviewState) => void;
   onSelectGameFilter: (gameKey: string) => void;
   onCheckOceanReadiness: (accountId: number) => void;
   onReviewDecision: (dec: UaDecisionRecord, decision: 'approve' | 'reject') => void;
@@ -129,8 +137,10 @@ export function UaCampaignsTab({
   auditLogs,
   operators,
   creativeRace,
+  creativeIndex = {},
   oceanReadiness,
   checkingOceanId,
+  onPreviewVideos,
   onSelectGameFilter,
   onCheckOceanReadiness,
   onReviewDecision,
@@ -276,34 +286,92 @@ export function UaCampaignsTab({
                 {r.funding_source === 'incentive_credit' ? '微信180天广告金' : r.funding_source === 'mixed' ? '混合资金' : '现金'}
               </Tag>
             </Space>
-            {r.remote_delivery && r.remote_delivery.creatives.length > 0 && (
-              <Space size={4} wrap style={{ marginTop: 2 }}>
-                {r.remote_delivery.creatives.map((cr) => {
-                  const tip = [
-                    `${cr.name} (创意ID ${cr.dynamic_creative_id})`,
-                    cr.video_id ? `视频ID ${cr.video_id}` : '',
-                    `远端状态：${cr.system_status || cr.configured_status}`,
-                    cr.pending_elements.length ? `待审元素：${cr.pending_elements.join('、')}（其余文案/封面/组件已过审）` : '',
-                    cr.rejected_elements.length
-                      ? `拒审原因：${cr.rejected_elements.map((e) => `${e.element_type}: ${e.reason}`).join('；')}`
-                      : '',
-                  ]
-                    .filter(Boolean)
-                    .join('\n');
-                  return (
-                    <Tooltip key={cr.dynamic_creative_id} title={<span style={{ whiteSpace: 'pre-line' }}>{tip}</span>}>
-                      <Tag
-                        color={REMOTE_BADGE_COLOR[cr.review_badge]}
-                        style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 5px', cursor: 'help' }}
+            {(() => {
+              const playlist = buildCampaignVideoPlaylist(r, creativeIndex, creativeRace);
+              const openAtKey = (targetKey: string, fallbackIdx: number) => {
+                if (!onPreviewVideos || playlist.length === 0) return;
+                const found = playlist.findIndex((it) => it.key === targetKey || it.remote_creative_id === targetKey || it.creative_id === targetKey);
+                onPreviewVideos({
+                  items: playlist,
+                  activeIndex: found >= 0 ? found : Math.min(fallbackIdx, playlist.length - 1),
+                  contextTitle: r.campaign_name,
+                });
+              };
+              if (r.remote_delivery && r.remote_delivery.creatives.length > 0) {
+                return (
+                  <Space size={4} wrap style={{ marginTop: 2 }}>
+                    {r.remote_delivery.creatives.map((cr, idx) => {
+                      const canPlay = Boolean(
+                        onPreviewVideos &&
+                          playlist.some(
+                            (it) =>
+                              it.key === cr.dynamic_creative_id ||
+                              it.remote_creative_id === cr.dynamic_creative_id ||
+                              (cr.creative_id && it.creative_id === cr.creative_id),
+                          ),
+                      );
+                      const tip = [
+                        `${cr.title || cr.name} (创意ID ${cr.dynamic_creative_id})`,
+                        cr.creative_id ? `素材库索引：${cr.creative_id}` : '',
+                        cr.video_id ? `视频ID ${cr.video_id}` : '',
+                        `远端状态：${cr.system_status || cr.configured_status}`,
+                        cr.pending_elements.length ? `待审元素：${cr.pending_elements.join('、')}（其余文案/封面/组件已过审）` : '',
+                        cr.rejected_elements.length
+                          ? `拒审原因：${cr.rejected_elements.map((e) => `${e.element_type}: ${e.reason}`).join('；')}`
+                          : '',
+                        canPlay ? '▶ 点击直接在线播放视频（不下载）' : '',
+                      ]
+                        .filter(Boolean)
+                        .join('\n');
+                      return (
+                        <Tooltip key={cr.dynamic_creative_id} title={<span style={{ whiteSpace: 'pre-line' }}>{tip}</span>}>
+                          <Tag
+                            color={REMOTE_BADGE_COLOR[cr.review_badge]}
+                            onClick={canPlay ? () => openAtKey(cr.dynamic_creative_id, idx) : undefined}
+                            style={{
+                              margin: 0,
+                              fontSize: 10,
+                              lineHeight: '17px',
+                              padding: '0 6px',
+                              cursor: canPlay ? 'pointer' : 'help',
+                            }}
+                          >
+                            {canPlay ? '▶ ' : `${REMOTE_BADGE_ICON[cr.review_badge]} `}
+                            {shortCreativeTagName(cr.name, cr.dynamic_creative_id)} · {cr.review_label}
+                          </Tag>
+                        </Tooltip>
+                      );
+                    })}
+                  </Space>
+                );
+              }
+              if (playlist.length > 0) {
+                return (
+                  <Space size={4} wrap style={{ marginTop: 2 }}>
+                    {playlist.map((it, idx) => (
+                      <Tooltip
+                        key={it.key}
+                        title={`素材库索引：${it.creative_id}\n${it.title}\n▶ 点击直接在线播放视频（不下载）`}
                       >
-                        {REMOTE_BADGE_ICON[cr.review_badge]} {shortCreativeTagName(cr.name, cr.dynamic_creative_id)} ·{' '}
-                        {cr.review_label}
-                      </Tag>
-                    </Tooltip>
-                  );
-                })}
-              </Space>
-            )}
+                        <Tag
+                          color="geekblue"
+                          onClick={
+                            onPreviewVideos
+                              ? () => onPreviewVideos({ items: playlist, activeIndex: idx, contextTitle: r.campaign_name })
+                              : undefined
+                          }
+                          style={{ margin: 0, fontSize: 10, lineHeight: '17px', padding: '0 6px', cursor: 'pointer' }}
+                        >
+                          ▶ {it.variantLabel || `视频${idx + 1}`}
+                          {it.version_tag ? ` · ${it.version_tag}` : ''}
+                        </Tag>
+                      </Tooltip>
+                    ))}
+                  </Space>
+                );
+              }
+              return null;
+            })()}
           </Space>
         );
       },
@@ -546,10 +614,52 @@ export function UaCampaignsTab({
                 {r.creative_id}
               </Tag>
             </Tooltip>
-            {r.preview_url && (
-              <a href={r.preview_url} target="_blank" rel="noreferrer" style={{ fontSize: 11 }}>
-                ▶ 预览
-              </a>
+            {r.preview_url && onPreviewVideos && (
+              <Button
+                type="link"
+                size="small"
+                icon={<PlayCircleOutlined />}
+                style={{ padding: '0 4px', height: 20, fontSize: 11 }}
+                onClick={() => {
+                  const sameGame = creativeRace.filter((x) => x.game_key === r.game_key && Boolean(x.preview_url));
+                  const playlist: UaVideoPreviewPlaylistItem[] = sameGame.map((x, i) => {
+                    const asset = creativeIndex[x.creative_id];
+                    return {
+                      key: x.remote_dynamic_creative_id || x.creative_id,
+                      variantLabel: `${String.fromCharCode(65 + (i % 26))}版`,
+                      creative_id: x.creative_id,
+                      game_key: x.game_key,
+                      display_name: x.display_name,
+                      title: x.title || asset?.title || x.creative_id,
+                      preview_url: x.preview_url,
+                      cover_url: asset?.cover_url,
+                      version_tag: asset?.version_tag,
+                      remote_creative_id: x.remote_dynamic_creative_id,
+                      organic_plays: asset?.organic_plays,
+                      organic_engagement_rate: asset?.organic_engagement_rate ?? null,
+                      impressions: x.impressions,
+                      clicks: x.clicks,
+                      ctr: x.ctr,
+                      spend_cny: x.spend_cny,
+                      conversions: x.conversions,
+                      cpa_cny: x.cpa_cny,
+                      ai_verdict: x.ai_verdict,
+                      ai_suggestion: x.ai_suggestion,
+                    };
+                  });
+                  const activeIndex = Math.max(
+                    0,
+                    playlist.findIndex((it) => it.key === (r.remote_dynamic_creative_id || r.creative_id)),
+                  );
+                  onPreviewVideos({
+                    items: playlist,
+                    activeIndex,
+                    contextTitle: `${r.display_name} · 单素材赛马在线播放`,
+                  });
+                }}
+              >
+                在线播放
+              </Button>
             )}
           </Space>
         </Space>
@@ -749,12 +859,39 @@ export function UaCampaignsTab({
                     : `${pendingElems.length ? `文案/封面/组件均已过审，当前仅「${pendingElems.join('、')}」待审` : '广告组已开启，等待创意审核通过后自动起投'}（白天通常 15–60 分钟；23:00 后夜间通常 30–120 分钟或次日 09:00–10:30 完成，期间 ¥0 消耗）`}
                 </Text>
                 <Space size={6} wrap>
-                  {rd.creatives.map((cr) => (
-                    <Tag key={cr.dynamic_creative_id} color={REMOTE_BADGE_COLOR[cr.review_badge]} style={{ margin: 0 }}>
-                      {REMOTE_BADGE_ICON[cr.review_badge]} {shortCreativeTagName(cr.name, cr.dynamic_creative_id)}（ID{' '}
-                      {cr.dynamic_creative_id}）· {cr.review_label}
-                    </Tag>
-                  ))}
+                  {(() => {
+                    const alertPlaylist = buildCampaignVideoPlaylist(camp, creativeIndex, creativeRace);
+                    return rd.creatives.map((cr, idx) => {
+                      const matchedIdx = alertPlaylist.findIndex(
+                        (it) =>
+                          it.key === cr.dynamic_creative_id ||
+                          it.remote_creative_id === cr.dynamic_creative_id ||
+                          (cr.creative_id && it.creative_id === cr.creative_id),
+                      );
+                      const playable = Boolean(onPreviewVideos && matchedIdx >= 0);
+                      return (
+                        <Tag
+                          key={cr.dynamic_creative_id}
+                          color={REMOTE_BADGE_COLOR[cr.review_badge]}
+                          onClick={
+                            playable
+                              ? () =>
+                                  onPreviewVideos!({
+                                    items: alertPlaylist,
+                                    activeIndex: matchedIdx >= 0 ? matchedIdx : idx,
+                                    contextTitle: camp.campaign_name,
+                                  })
+                              : undefined
+                          }
+                          style={{ margin: 0, cursor: playable ? 'pointer' : 'default' }}
+                        >
+                          {playable ? '▶ ' : `${REMOTE_BADGE_ICON[cr.review_badge]} `}
+                          {shortCreativeTagName(cr.name, cr.dynamic_creative_id)}（ID {cr.dynamic_creative_id}）·{' '}
+                          {cr.review_label}
+                        </Tag>
+                      );
+                    });
+                  })()}
                   <Text type="secondary" style={{ fontSize: 11 }}>
                     实测同步：{new Date(rd.fetched_at).toLocaleTimeString('zh-CN', { hour12: false })}
                   </Text>

@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Space } from 'antd';
 import type { PublishingPortfolioResponse } from '../../shared/publishing';
 import { UaAccountsTab } from './ua-ad-center/UaAccountsTab';
@@ -7,6 +7,7 @@ import { UaCreativesPoolTab } from './ua-ad-center/UaCreativesPoolTab';
 import { UaModals } from './ua-ad-center/UaModals';
 import { UaOcpxTab } from './ua-ad-center/UaOcpxTab';
 import { UaOverviewHeader } from './ua-ad-center/UaOverviewHeader';
+import { UaVideoPreviewModal, type UaVideoPreviewState } from './ua-ad-center/UaVideoPreviewModal';
 import { useUaAdCenter } from './ua-ad-center/useUaAdCenter';
 export type { UaCenterTabKey } from './ua-ad-center/format';
 
@@ -26,6 +27,8 @@ export function PublishingUaAdCenterPanel({
 }: Props) {
   const state = useUaAdCenter({ windowDays, selectedGameKey, onRefreshParent });
   const sum = state.filteredSummary || state.overview?.summary;
+  const creativeIndex = state.overview?.creative_index || {};
+  const [videoPreview, setVideoPreview] = useState<UaVideoPreviewState | null>(null);
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
@@ -84,8 +87,10 @@ export function PublishingUaAdCenterPanel({
           auditLogs={state.overview?.audit_logs || []}
           operators={state.overview?.operator_sessions || []}
           creativeRace={state.filteredCreativeRace}
+          creativeIndex={creativeIndex}
           oceanReadiness={state.oceanReadiness}
           checkingOceanId={state.checkingOceanId}
+          onPreviewVideos={setVideoPreview}
           onSelectGameFilter={state.setFilterGame}
           onCheckOceanReadiness={(accId) => void state.handleCheckOceanReadiness(accId)}
           onReviewDecision={(dec, d) => {
@@ -117,6 +122,7 @@ export function PublishingUaAdCenterPanel({
           loading={state.loading}
           items={state.overview?.promotable_creatives || []}
           onPromote={(item) => void state.handlePromoteCreative(item)}
+          onPreviewVideos={setVideoPreview}
         />
       )}
 
@@ -149,6 +155,8 @@ export function PublishingUaAdCenterPanel({
         accounts={state.overview?.accounts || []}
         campaigns={state.overview?.campaigns || []}
         promotableCreatives={state.overview?.promotable_creatives || []}
+        creativeIndex={creativeIndex}
+        onPreviewVideos={setVideoPreview}
         draftModalOpen={state.draftModalOpen}
         aiPreview={state.aiPreview}
         aiPreviewLoading={state.aiPreviewLoading}
@@ -186,6 +194,12 @@ export function PublishingUaAdCenterPanel({
         onChangeApprovalPin={state.setApprovalPin}
         onCloseConfirmAction={state.closeConfirmAction}
         onExecuteConfirmedAction={() => void state.handleExecuteConfirmedAction()}
+      />
+
+      <UaVideoPreviewModal
+        preview={videoPreview}
+        onSelectIndex={(idx) => setVideoPreview((prev) => (prev ? { ...prev, activeIndex: idx } : prev))}
+        onClose={() => setVideoPreview(null)}
       />
     </Space>
   );

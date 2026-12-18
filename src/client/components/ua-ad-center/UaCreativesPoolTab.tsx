@@ -1,9 +1,10 @@
 import { Button, Card, Space, Table, Tag, Tooltip, Typography } from 'antd';
-import { FireOutlined, RocketOutlined } from '@ant-design/icons';
+import { FireOutlined, PlayCircleOutlined, RocketOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import { UA_PLATFORM_META, type UaPromotableCreativeItem } from '../../../shared/ua-ad-center';
 import { GameIcon } from '../GameIcon';
 import { fmtPct } from './format';
+import type { UaVideoPreviewState } from './UaVideoPreviewModal';
 
 const { Text } = Typography;
 
@@ -11,9 +12,10 @@ interface Props {
   loading: boolean;
   items: UaPromotableCreativeItem[];
   onPromote: (item: UaPromotableCreativeItem) => void;
+  onPreviewVideos?: (preview: UaVideoPreviewState) => void;
 }
 
-export function UaCreativesPoolTab({ loading, items, onPromote }: Props) {
+export function UaCreativesPoolTab({ loading, items, onPromote, onPreviewVideos }: Props) {
   const creativeCols: ColumnsType<UaPromotableCreativeItem> = [
     {
       title: '自然流素材 / 基因',
@@ -43,10 +45,40 @@ export function UaCreativesPoolTab({ loading, items, onPromote }: Props) {
                 {r.creative_id}
               </Tag>
             </Tooltip>
-            {r.preview_url && (
-              <a href={r.preview_url} target="_blank" rel="noreferrer" style={{ fontSize: 11 }}>
-                ▶ 预览成片
-              </a>
+            {r.preview_url && onPreviewVideos && (
+              <Button
+                type="link"
+                size="small"
+                icon={<PlayCircleOutlined />}
+                style={{ padding: '0 4px', height: 20, fontSize: 11 }}
+                onClick={() => {
+                  const sameGame = items.filter((x) => x.game_key === r.game_key && Boolean(x.preview_url));
+                  const playlist = sameGame.map((x, idx) => ({
+                    key: x.creative_id,
+                    variantLabel: `#${idx + 1}`,
+                    creative_id: x.creative_id,
+                    game_key: x.game_key,
+                    display_name: x.display_name,
+                    title: x.title,
+                    preview_url: x.preview_url,
+                    cover_url: x.cover_url,
+                    hook_type: x.hook_type,
+                    organic_plays: x.organic_plays,
+                    organic_engagement_rate: x.organic_engagement_rate,
+                  }));
+                  const activeIndex = Math.max(
+                    0,
+                    playlist.findIndex((it) => it.creative_id === r.creative_id),
+                  );
+                  onPreviewVideos({
+                    items: playlist,
+                    activeIndex,
+                    contextTitle: `${r.display_name} · 素材库成片在线预览`,
+                  });
+                }}
+              >
+                在线播放
+              </Button>
             )}
           </Space>
         </Space>

@@ -11,6 +11,7 @@ import {
   type UaAccountRecord,
   type UaCampaignRecord,
   type UaCenterOverviewResponse,
+  type UaCreativeAssetIndexItem,
   type UaDecisionRecord,
   type UaPlatform,
   type UaPromotableCreativeItem,
@@ -111,14 +112,18 @@ export function pickRecommendedUaPlatform(
 }
 
 /**
- * 构建「🔥 素材晋升池」：从 GameOS `promo_creatives` + 五平台实测播放中筛选最值得买量测款的爆款素材。
+ * 构建「🔥 素材晋升池」与全量「素材库索引表（creative_index）」：
+ * 所有素材实体仍沉淀在素材库（promo_creatives），AI 投放中心通过 creative_id 索引直连在线播放。
  */
-async function buildPromotableCreatives(
+async function buildPromotableCreativesAndIndex(
   campaigns: UaCampaignRecord[],
   accounts: UaAccountRecord[],
-): Promise<UaPromotableCreativeItem[]> {
+): Promise<{
+  promotableCreatives: UaPromotableCreativeItem[];
+  creativeIndex: Record<string, UaCreativeAssetIndexItem>;
+}> {
   const [creatives, channelsOv] = await Promise.all([
-    listPromoCreatives({ limit: 120 }).catch(() => []),
+    listPromoCreatives({ limit: 240 }).catch(() => []),
     getWxChannelsOverview().catch(() => null),
   ]);
 
@@ -143,11 +148,28 @@ async function buildPromotableCreatives(
   // 动态读取已配置抖音小游戏 AppID 的游戏列表，严禁硬编码 2 款
   const DOUYIN_LIVE_GAMES = new Set(ALL_GAMES.filter((g) => Boolean(g.douyinAppId)).map((g) => g.gameKey));
   const items: Array<UaPromotableCreativeItem & { _updatedAt: number }> = [];
+  const creativeIndex: Record<string, UaCreativeAssetIndexItem> = {};
 
   for (const cr of creatives) {
     if (!cr.preview_url || !/^https?:\/\//.test(cr.preview_url)) continue;
     const st = statsByCreative.get(cr.creative_id) || { plays: 0, engagements: 0 };
     const engRate = st.plays > 0 ? round4(st.engagements / st.plays) : null;
+    const desc = getGameDescriptor(cr.game_key);
+    const coverUrl = /^https?:\/\//.test(cr.asset_source_path || '') ? cr.asset_source_path : '';
+    creativeIndex[cr.creative_id] = {
+      creative_id: cr.creative_id,
+      game_key: cr.game_key,
+      display_name: desc?.displayName || cr.game_key,
+      title: cr.title || cr.creative_id,
+      version_tag: cleanStr(cr.version_tag, 32),
+      hook_type: cr.hook_type || 'gameplay_hook',
+      preview_url: cr.preview_url,
+      cover_url: coverUrl,
+      organic_plays: st.plays,
+      organic_engagements: st.engagements,
+      organic_engagement_rate: engRate,
+      created_at: Number(cr.created_at || 0),
+    };
     const isWinning = cr.status === 'winning';
 
     // 评分严格基于真实自然播放、真实互动率与人工/数据标记，绝不凭文件名 v10/v11 虚加分数
@@ -188,8 +210,6 @@ async function buildPromotableCreatives(
       DOUYIN_LIVE_GAMES,
     );
     if (accountHint) reasons.push(accountHint);
-    const desc = getGameDescriptor(cr.game_key);
-
     items.push({
       game_key: cr.game_key,
       display_name: desc?.displayName || cr.game_key,
@@ -198,7 +218,7 @@ async function buildPromotableCreatives(
       hook_type: cr.hook_type || 'gameplay_hook',
       visual_style: cr.visual_style || '',
       preview_url: cr.preview_url,
-      cover_url: /^https?:\/\//.test(cr.asset_source_path || '') ? cr.asset_source_path : '',
+      cover_url: coverUrl,
       organic_plays: st.plays,
       organic_engagements: st.engagements,
       organic_engagement_rate: engRate,
@@ -210,10 +230,12 @@ async function buildPromotableCreatives(
     });
   }
 
-  return items
+  const promotableCreatives = items
     .sort((a, b) => b.promotion_score - a.promotion_score || b.organic_plays - a.organic_plays || b._updatedAt - a._updatedAt)
     .slice(0, 48)
     .map(({ _updatedAt: _, ...rest }) => rest);
+
+  return { promotableCreatives, creativeIndex };
 }
 
 /**
@@ -269,15 +291,16 @@ export async function getUaCenterOverview(options?: {
   }
 
   const [
-    promotableCreatives,
+    creativesBundle,
     postbackData,
     auditLogs,
     operatorSessions,
     creativeRace,
     tencentDeliveries,
     oceanDeliveries,
+    mediaBindRows,
   ] = await Promise.all([
-    buildPromotableCreatives(campaigns, accounts),
+    buildPromotableCreativesAndIndex(campaigns, accounts),
     loadPostbackHealthAndRecent(),
     listUaAuditLogs(25).catch(() => []),
     listTencentOperatorSessions().catch(() => []),
@@ -288,11 +311,51 @@ export async function getUaCenterOverview(options?: {
     fetchOceanCampaignRemoteDeliveries(campaigns, { force: Boolean(options?.refreshRemote) }).catch(
       () => new Map(),
     ),
+    pool
+      .query<mysql.RowDataPacket[]>(
+        `SELECT creative_id, remote_video_id FROM ua_remote_media_bindings WHERE remote_video_id <> ''`,
+      )
+      .then(([rows]) => rows)
+      .catch(() => [] as mysql.RowDataPacket[]),
   ]);
+  const { promotableCreatives, creativeIndex } = creativesBundle;
+
+  const videoIdToCreativeId = new Map<string, string>();
+  for (const row of mediaBindRows) {
+    const vid = cleanStr(row.remote_video_id, 64);
+    const cid = cleanStr(row.creative_id, 128);
+    if (vid && cid) videoIdToCreativeId.set(vid, cid);
+  }
 
   for (const camp of campaigns) {
     const rd = tencentDeliveries.get(camp.id) || oceanDeliveries.get(camp.id);
-    if (rd) camp.remote_delivery = rd;
+    if (rd) {
+      for (let i = 0; i < rd.creatives.length; i += 1) {
+        const cr = rd.creatives[i];
+        let matchedCid = cr.video_id ? videoIdToCreativeId.get(cr.video_id) || '' : '';
+        if (!matchedCid) {
+          const letterMatch = cr.name.match(/_([A-Z])_\d{4}$/);
+          if (letterMatch) {
+            const idx = letterMatch[1].charCodeAt(0) - 65;
+            if (idx >= 0 && idx < camp.creative_ids.length) {
+              matchedCid = camp.creative_ids[idx];
+            }
+          }
+        }
+        if (!matchedCid && i < camp.creative_ids.length) {
+          matchedCid = camp.creative_ids[i];
+        }
+        const asset = matchedCid ? creativeIndex[matchedCid] : undefined;
+        if (asset) {
+          cr.creative_id = asset.creative_id;
+          cr.title = asset.title;
+          cr.preview_url = asset.preview_url;
+          cr.cover_url = asset.cover_url;
+          cr.version_tag = asset.version_tag;
+        }
+      }
+      camp.remote_delivery = rd;
+    }
   }
 
   const livePulse = await buildUaLivePulseSnapshot({
@@ -337,6 +400,7 @@ export async function getUaCenterOverview(options?: {
     audit_logs: auditLogs,
     operator_sessions: operatorSessions,
     creative_race: creativeRace,
+    creative_index: creativeIndex,
     ...(livePulse ? { live_pulse: livePulse } : {}),
   };
 }

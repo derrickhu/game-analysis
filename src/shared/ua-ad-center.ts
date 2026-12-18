@@ -313,6 +313,27 @@ export interface UaRemoteCreativeReviewItem {
   review_label: string;
   pending_elements: string[];
   rejected_elements: Array<{ element_type: string; reason: string }>;
+  /** 关联素材库索引（支持在 AI 投放中心点击 A/B/C 原地在线播放） */
+  creative_id?: string;
+  title?: string;
+  preview_url?: string;
+  cover_url?: string;
+  version_tag?: string;
+}
+
+export interface UaCreativeAssetIndexItem {
+  creative_id: string;
+  game_key: string;
+  display_name: string;
+  title: string;
+  version_tag: string;
+  hook_type: string;
+  preview_url: string;
+  cover_url: string;
+  organic_plays: number;
+  organic_engagements: number;
+  organic_engagement_rate: number | null;
+  created_at: number;
 }
 
 export interface UaRemoteDeliverySnapshot {
@@ -710,6 +731,8 @@ export interface UaCenterOverviewResponse {
   operator_sessions?: UaOperatorSessionRecord[];
   /** 单条视频/动态创意级真实数据赛马与 AI 进化建议 */
   creative_race?: UaCreativeRaceItem[];
+  /** 素材库直连索引（key = creative_id），供 AI 投放中心点击 A/B/C 版直接在线播放，无需跳出或下载 */
+  creative_index?: Record<string, UaCreativeAssetIndexItem>;
   /** 今日实时分时消耗脉搏 + 游戏内 4 层承接与即时激励变现快照（供小程序与 Web 实时监盘） */
   live_pulse?: UaLivePulseSnapshot;
 }

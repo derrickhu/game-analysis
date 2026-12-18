@@ -27,8 +27,10 @@ import {
   type AiCampaignDraftSpec,
   type UaAccountRecord,
   type UaCampaignRecord,
+  type UaCreativeAssetIndexItem,
   type UaPromotableCreativeItem,
 } from '../../../shared/ua-ad-center';
+import { buildCampaignVideoPlaylist, type UaVideoPreviewState } from './UaVideoPreviewModal';
 import type { PendingUaConfirmAction } from './useUaAdCenter';
 
 const { Text } = Typography;
@@ -39,6 +41,8 @@ interface Props {
   submitting: boolean;
   accounts: UaAccountRecord[];
   promotableCreatives: UaPromotableCreativeItem[];
+  creativeIndex?: Record<string, UaCreativeAssetIndexItem>;
+  onPreviewVideos?: (preview: UaVideoPreviewState) => void;
   // Draft modal
   draftModalOpen: boolean;
   aiPreview: AiCampaignDraftSpec | null;
@@ -78,6 +82,8 @@ export function UaModals({
   accounts,
   campaigns,
   promotableCreatives,
+  creativeIndex = {},
+  onPreviewVideos,
   draftModalOpen,
   aiPreview,
   aiPreviewLoading,
@@ -133,7 +139,33 @@ export function UaModals({
               <b>¥{campaign.daily_budget_cny} / 天</b>（受账户日总硬顶与 oCPX 现金安全闸门约束）
             </Descriptions.Item>
             <Descriptions.Item label="自动上传 / 复用视频素材">
-              {campaign.creative_ids.length} 条（{campaign.creative_ids.join(', ') || '无'}）
+              {(() => {
+                const playlist = buildCampaignVideoPlaylist(campaign, creativeIndex);
+                if (playlist.length > 0 && onPreviewVideos) {
+                  return (
+                    <Space size={6} wrap>
+                      <span>{campaign.creative_ids.length} 条：</span>
+                      {playlist.map((it, idx) => (
+                        <Tag
+                          key={it.key}
+                          color="blue"
+                          style={{ margin: 0, cursor: 'pointer' }}
+                          onClick={() =>
+                            onPreviewVideos({
+                              items: playlist,
+                              activeIndex: idx,
+                              contextTitle: campaign.campaign_name,
+                            })
+                          }
+                        >
+                          ▶ {it.variantLabel || `视频${idx + 1}`}（{it.creative_id}）
+                        </Tag>
+                      ))}
+                    </Space>
+                  );
+                }
+                return `${campaign.creative_ids.length} 条（${campaign.creative_ids.join(', ') || '无'}）`;
+              })()}
             </Descriptions.Item>
           </Descriptions>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 10px', background: 'rgba(148,163,184,0.08)', borderRadius: 8 }}>
