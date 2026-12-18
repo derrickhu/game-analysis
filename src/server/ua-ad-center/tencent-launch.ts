@@ -676,6 +676,7 @@ export async function pushCampaignToTencentAds(input: {
   approvalPin?: string;
   launchActive?: boolean;
   bidAmountFen?: number;
+  roiGoal?: number;
   adDescriptions?: string[];
   actor?: string;
 }): Promise<PushCampaignToTencentResult> {
@@ -792,15 +793,25 @@ export async function pushCampaignToTencentAds(input: {
   const today = toShanghaiDateKey(Date.now());
   // 测款池物理排期硬锁 3 天（防遗忘烧超），放量池 7 天
   const endDate = addDays(today, camp.pool_type === 'test_pool' ? 3 : 7);
-  const optGoal =
-    camp.bid_strategy === 'DIRECT_PLAY_REGISTER'
+  const useRoiDoubleBid =
+    camp.bid_strategy === 'IAA_D1_ROI' || (typeof input.roiGoal === 'number' && input.roiGoal > 0);
+  const expectedRoi = useRoiDoubleBid
+    ? Math.round(Math.max(0.25, Math.min(2.0, Number(input.roiGoal || camp.target_d1_roas || 0.6))) * 1000) / 1000
+    : null;
+  const optGoal = useRoiDoubleBid
+    ? 'OPTIMIZATIONGOAL_APP_REGISTER'
+    : camp.bid_strategy === 'DIRECT_PLAY_REGISTER'
       ? 'OPTIMIZATIONGOAL_MOBILE_APP_REGISTER'
       : 'OPTIMIZATIONGOAL_MOBILE_APP_AD_INCOME';
   const bidAmount = Math.max(
     1,
     Math.round(
       input.bidAmountFen ||
-        (optGoal === 'OPTIMIZATIONGOAL_MOBILE_APP_AD_INCOME' ? 4 : Math.max(100, camp.target_cpi_cny * 100)),
+        (useRoiDoubleBid
+          ? 10
+          : optGoal === 'OPTIMIZATIONGOAL_MOBILE_APP_AD_INCOME'
+            ? 4
+            : Math.max(100, camp.target_cpi_cny * 100)),
     ),
   );
 
@@ -828,6 +839,17 @@ export async function pushCampaignToTencentAds(input: {
     bid_scene: 'BID_SCENE_NORMAL_AVERAGE',
     bid_amount: bidAmount,
     optimization_goal: optGoal,
+    ...(useRoiDoubleBid && expectedRoi
+      ? {
+          deep_conversion_spec: {
+            deep_conversion_type: 'DEEP_CONVERSION_WORTH',
+            deep_conversion_worth_spec: {
+              goal: 'GOAL_1DAY_MONETIZATION_ROAS',
+              expected_roi: expectedRoi,
+            },
+          },
+        }
+      : {}),
     configured_status: configuredStatus,
     targeting: {
       age: [
@@ -835,6 +857,10 @@ export async function pushCampaignToTencentAds(input: {
         { min: 30, max: 39 },
         { min: 40, max: 49 },
       ],
+      excluded_converted_audience: {
+        excluded_dimension: 'EXCLUDED_DIMENSION_UID',
+        excluded_day: 'EXCLUDED_DAY_ONE_MONTH',
+      },
     },
   };
 
@@ -867,10 +893,16 @@ export async function pushCampaignToTencentAds(input: {
           '零氪紫蛋天雷出UR锋芒剑姬！一笔十连破天清场',
           '国风7×6大盘28.4倍爽搓，单手3分钟免下载即玩',
         ]
-      : [
-          `微信免下载直接玩《${displayName}》，单手3分钟爽一把`,
-          `零氪也能爽玩《${displayName}》，高燃实机即刻体验`,
-        ];
+      : camp.game_key === 'hotpot'
+        ? [
+            '工位摸鱼必玩！单手神勺连捞水果，微信免下载3分钟超解压',
+            '晚高峰果茶店爆单救场！同色飞杯震碎木箱，强迫症看了直呼过瘾',
+            '夜宵摊打赌破防的果切挑战！免下载点开直接切，看你能撑几关',
+          ]
+        : [
+            `微信免下载直接玩《${displayName}》，单手3分钟爽一把`,
+            `零氪也能爽玩《${displayName}》，高燃实机即刻体验`,
+          ];
   const finalDescs = (descriptions.length ? descriptions : fallbackDescs).slice(0, 3);
   const miniGameJump = {
     page_type: 'PAGE_TYPE_WECHAT_MINI_GAME',
@@ -972,7 +1004,10 @@ export async function pushCampaignToTencentAds(input: {
   // 4) 回写 GameOS 计划与审计日志
   const now = Date.now();
   const nextStatus = configuredStatus === 'AD_STATUS_NORMAL' ? 'active' : 'approved_paused';
-  const noteText = `经投手「${op.operatorName}」闭环推腾讯建组成功：adgroup_id=${adgroupId}${dynamicCreativeIds.length ? `, dynamic_creative_ids=[${dynamicCreativeIds.join(',')}]` : ''}，独立挂载 ${dynamicCreativeIds.length}/${uploadedVideos.length} 条动态创意，远端状态=${configuredStatus}${dcWarn}`;
+  const bidSummary = useRoiDoubleBid && expectedRoi
+    ? `，双出价=注册${(bidAmount / 100).toFixed(2)}元+首日ROI ${(expectedRoi * 100).toFixed(1)}%`
+    : `，出价=${(bidAmount / 100).toFixed(2)}元`;
+  const noteText = `经投手「${op.operatorName}」闭环推腾讯建组成功：adgroup_id=${adgroupId}${dynamicCreativeIds.length ? `, dynamic_creative_ids=[${dynamicCreativeIds.join(',')}]` : ''}，独立挂载 ${dynamicCreativeIds.length}/${uploadedVideos.length} 条动态创意${bidSummary}，远端状态=${configuredStatus}${dcWarn}`;
   await pool.query(
     `UPDATE ua_campaigns
         SET remote_campaign_id = ?,

@@ -878,6 +878,7 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
         approvalPin: body.approval_pin,
         launchActive: Boolean(body.launch_active),
         bidAmountFen: body.bid_amount_fen,
+        roiGoal: body.roi_goal,
         adDescriptions: body.ad_descriptions,
         actor: body.actor,
       });
