@@ -586,31 +586,85 @@ export async function captureHourlySpendSnapshots(): Promise<{ captured: number 
   );
   if (!rows.length) return { captured: 0 };
 
+  const [latestSnapRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT platform, game_key, campaign_name, cumulative_spend_cny, captured_at
+       FROM ua_hourly_spend_snapshots
+      WHERE snapshot_date = ? AND captured_at >= ?
+      ORDER BY captured_at DESC`,
+    [today, now - 12 * 60_000],
+  );
+  const latestByKey = new Map<string, number>();
+  for (const s of latestSnapRows) {
+    const k = `${cleanStr(s.platform, 32)}|${resolveCanonicalGameKey(cleanStr(s.game_key, 64))}|${cleanStr(s.campaign_name, 191)}`;
+    if (!latestByKey.has(k)) {
+      latestByKey.set(k, round2(Math.max(0, cleanNum(s.cumulative_spend_cny))));
+    }
+  }
+
+  let inserted = 0;
   for (const r of rows) {
+    const plat = cleanStr(r.platform, 32);
+    const gk = resolveCanonicalGameKey(cleanStr(r.game_key, 64));
+    const cname = cleanStr(r.campaign_name, 191);
+    const spend = round2(Math.max(0, cleanNum(r.spend_sum)));
+    const key = `${plat}|${gk}|${cname}`;
+    // 3 分钟高频巡检去重：若 12 分钟内刚落过同金额快照则跳过，避免空转膨胀快照表
+    if (latestByKey.has(key) && latestByKey.get(key) === spend) continue;
     await pool.query(
       `INSERT INTO ua_hourly_spend_snapshots
         (snapshot_date, platform, game_key, campaign_name, cumulative_spend_cny, captured_at)
        VALUES (?, ?, ?, ?, ?, ?)`,
-      [
-        today,
-        cleanStr(r.platform, 32),
-        resolveCanonicalGameKey(cleanStr(r.game_key, 64)),
-        cleanStr(r.campaign_name, 191),
-        round2(Math.max(0, cleanNum(r.spend_sum))),
-        now,
-      ],
+      [today, plat, gk, cname, spend, now],
     );
+    inserted += 1;
   }
   // 清理 7 天前历史小时快照，防止表无限膨胀
   await pool
     .query(`DELETE FROM ua_hourly_spend_snapshots WHERE captured_at < ?`, [now - 7 * 86_400_000])
     .catch(() => undefined);
 
-  return { captured: rows.length };
+  return { captured: inserted };
 }
 
 /**
- * 计算每个在投计划最近 1 小时（30~120 分钟窗）的真实消耗占比 `hourlyBurnRatio = deltaSpend / dailyBudget`。
+ * 统计每个在投计划今日（Asia/Shanghai 自然日）累计消耗（同时兼容 campaign_id 与 campaign_name 精确匹配）。
+ */
+export async function computeCampaignTodaySpendMap(
+  campaigns: UaCampaignRecord[],
+): Promise<Map<number, number>> {
+  const result = new Map<number, number>();
+  if (!isMysqlMode() || !campaigns.length) return result;
+  const activeCamps = campaigns.filter((c) => c.status === 'active');
+  if (!activeCamps.length) return result;
+
+  const pool = await getMysqlPool();
+  const today = toShanghaiDateKey(Date.now());
+  const [todayRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT campaign_id, platform, game_key, campaign_name, SUM(spend_cny) AS spend_sum
+       FROM ua_ad_daily_metrics
+      WHERE metric_date = ?
+      GROUP BY campaign_id, platform, game_key, campaign_name`,
+    [today],
+  );
+  const byCampId = new Map<number, number>();
+  const byNameKey = new Map<string, number>();
+  for (const r of todayRows) {
+    const spend = round2(Math.max(0, cleanNum(r.spend_sum)));
+    const cid = Number(r.campaign_id || 0);
+    if (cid > 0) byCampId.set(cid, round2((byCampId.get(cid) || 0) + spend));
+    const k = `${cleanStr(r.platform, 32)}|${resolveCanonicalGameKey(cleanStr(r.game_key, 64))}|${cleanStr(r.campaign_name, 191)}`;
+    byNameKey.set(k, round2((byNameKey.get(k) || 0) + spend));
+  }
+  for (const c of activeCamps) {
+    const k = `${c.platform}|${resolveCanonicalGameKey(c.game_key)}|${c.campaign_name}`;
+    const spend = Math.max(byCampId.get(c.id) || 0, byNameKey.get(k) || 0);
+    if (spend > 0) result.set(c.id, round2(spend));
+  }
+  return result;
+}
+
+/**
+ * 计算每个在投计划最近 1 小时（5~120 分钟窗，兼容 3 分钟高频巡检）的真实消耗占比 `hourlyBurnRatio = deltaSpend / dailyBudget`。
  */
 export async function computeCampaignHourlyBurnMap(
   campaigns: UaCampaignRecord[],
@@ -624,22 +678,11 @@ export async function computeCampaignHourlyBurnMap(
   const now = Date.now();
   const today = toShanghaiDateKey(now);
 
-  const [todayRows] = await pool.query<mysql.RowDataPacket[]>(
-    `SELECT platform, game_key, campaign_name, SUM(spend_cny) AS spend_sum
-       FROM ua_ad_daily_metrics
-      WHERE metric_date = ?
-      GROUP BY platform, game_key, campaign_name`,
-    [today],
-  );
-  const currentSpendMap = new Map<string, number>();
-  for (const r of todayRows) {
-    const k = `${cleanStr(r.platform, 32)}|${resolveCanonicalGameKey(cleanStr(r.game_key, 64))}|${cleanStr(r.campaign_name, 191)}`;
-    currentSpendMap.set(k, round2(Math.max(0, cleanNum(r.spend_sum))));
-  }
+  const todaySpendMap = await computeCampaignTodaySpendMap(activeCamps);
 
-  // 查找 30 分钟 ~ 120 分钟前距离 1 小时最近的快照
+  // 查找 5 分钟 ~ 120 分钟前距离 1 小时（或最早有效窗）的快照，防止 15 分钟突发爆耗被 30 分钟门槛漏检
   const minTs = now - 120 * 60_000;
-  const maxTs = now - 30 * 60_000;
+  const maxTs = now - 5 * 60_000;
   const [snapRows] = await pool.query<mysql.RowDataPacket[]>(
     `SELECT platform, game_key, campaign_name, cumulative_spend_cny, captured_at
        FROM ua_hourly_spend_snapshots
@@ -660,17 +703,17 @@ export async function computeCampaignHourlyBurnMap(
 
   for (const c of activeCamps) {
     const k = `${c.platform}|${resolveCanonicalGameKey(c.game_key)}|${c.campaign_name}`;
-    const curSpend = currentSpendMap.get(k);
-    if (curSpend === undefined) continue;
+    const curSpend = todaySpendMap.get(c.id);
+    if (curSpend === undefined || curSpend <= 0) continue;
     const prev = prevSnapMap.get(k);
     if (!prev) {
-      // 当日首次观测：若刚开投不足 2 小时就已烧掉 > 40% 日预算，直接按当前累计计算
-      if (c.launched_at && now - c.launched_at <= 2 * 3600_000 && curSpend > 0) {
+      // 当日首次出现消耗：无论上线几小时，只要单次突发消耗就超 40% 日预算，立即按本次消耗计算占比触发熔断
+      if (curSpend / c.daily_budget_cny > 0.4 || (c.launched_at && now - c.launched_at <= 2 * 3600_000)) {
         result.set(c.id, round4(curSpend / c.daily_budget_cny));
       }
       continue;
     }
-    const elapsedHours = Math.max(0.5, (now - prev.capturedAt) / 3600_000);
+    const elapsedHours = Math.max(0.25, (now - prev.capturedAt) / 3600_000);
     const deltaPerHour = Math.max(0, (curSpend - prev.spend) / elapsedHours);
     result.set(c.id, round4(deltaPerHour / c.daily_budget_cny));
   }

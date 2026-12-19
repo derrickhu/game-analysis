@@ -1145,6 +1145,9 @@ export interface CampaignAuditContext {
   campaign: UaCampaignRecord;
   metrics: UaCampaignMetricsSummary;
   hourlyBurnRatio?: number | null; // 最近 1h 消耗 / 日预算
+  todaySpendCny?: number | null; // 当日平台报表实耗
+  realtimeAccountSpendCny?: number | null; // 单活跃计划场景下：当日账户现金余额实时扣减额（零报表延迟兜底）
+  accountCashDropTodayCny?: number | null; // 账户级当日现金余额累计扣减额
   postbackSuccessRate?: number | null;
   accountDailyCapCny?: number | null;
   otherActiveBudgetsSumCny?: number | null;
@@ -1217,6 +1220,137 @@ export function evaluateCampaignForDecisions(ctx: CampaignAuditContext): Generat
       title: `🚨 [零转化空烧熔断] ${campaign.campaign_name} 已消耗 ¥${metrics.spend_cny.toFixed(0)} 但新增与转化均为 0`,
       reason: `已消耗 ¥${metrics.spend_cny.toFixed(2)}（触达零转化止损红线 ¥${zeroConvThreshold.toFixed(0)}），但平台转化与游戏归因新增均为 0，立即暂停止血并排查落地页、审核或归因链路。`,
       metrics_snapshot: { ...snapshot, zero_conv_threshold_cny: zeroConvThreshold },
+      proposed_action: { action: 'pause_campaign', campaign_id: campaign.id },
+    });
+    return out;
+  }
+
+  // 1c) P0 日预算防超播硬顶熔断（不受 24h 冷启限制）：
+  // 广告平台（尤其巨量 UBMax / 腾讯 AIM+）停投后存在 3–10 分钟在途延迟结算，
+  // 必须在实耗达到计划日预算 80%（或账户日硬顶 85%）时提前秒停，杜绝 ¥100 封顶被穿破到 ¥170+！
+  const effectiveTodaySpend = round2(
+    Math.max(ctx.todaySpendCny ?? 0, ctx.realtimeAccountSpendCny ?? 0),
+  );
+  const budgetSafeCeiling = round2(campaign.daily_budget_cny * 0.8);
+  if (campaign.daily_budget_cny > 0 && effectiveTodaySpend >= budgetSafeCeiling) {
+    out.push({
+      campaign_id: campaign.id,
+      game_key: campaign.game_key,
+      platform: campaign.platform,
+      decision_type: 'emergency_pause',
+      severity: 'p0',
+      title: `🚨 [日预算防超播熔断] ${campaign.campaign_name} 当日实耗 ¥${effectiveTodaySpend.toFixed(2)} 已达封顶 80%（¥${budgetSafeCeiling.toFixed(0)}）`,
+      reason: `当日实耗已达 ¥${effectiveTodaySpend.toFixed(2)}（计划封顶 ¥${campaign.daily_budget_cny.toFixed(0)}），为抵消平台 3–10 分钟延迟结算撞线风险，已提前自动锁停。`,
+      metrics_snapshot: {
+        ...snapshot,
+        effective_today_spend_cny: effectiveTodaySpend,
+        budget_safe_ceiling_cny: budgetSafeCeiling,
+      },
+      proposed_action: { action: 'pause_campaign', campaign_id: campaign.id },
+    });
+    return out;
+  }
+
+  if (
+    ctx.accountDailyCapCny &&
+    ctx.accountDailyCapCny > 0 &&
+    ctx.accountCashDropTodayCny !== null &&
+    ctx.accountCashDropTodayCny !== undefined &&
+    ctx.accountCashDropTodayCny >= round2(ctx.accountDailyCapCny * 0.85)
+  ) {
+    out.push({
+      campaign_id: campaign.id,
+      game_key: campaign.game_key,
+      platform: campaign.platform,
+      decision_type: 'emergency_pause',
+      severity: 'p0',
+      title: `🚨 [账户日硬顶熔断] 账户当日现金净扣 ¥${ctx.accountCashDropTodayCny.toFixed(2)} 触达日封顶 85%`,
+      reason: `账户现金余额今日已净扣 ¥${ctx.accountCashDropTodayCny.toFixed(2)}（账户日封顶 ¥${ctx.accountDailyCapCny.toFixed(0)}），立即自动暂停在投计划防超预算。`,
+      metrics_snapshot: {
+        ...snapshot,
+        account_cash_drop_today_cny: round2(ctx.accountCashDropTodayCny),
+        account_daily_cap_cny: ctx.accountDailyCapCny,
+      },
+      proposed_action: { action: 'pause_campaign', campaign_id: campaign.id },
+    });
+    return out;
+  }
+
+  // 1d) P0 天价 CPM 异常抢量秒杀（不受 24h 冷启限制）：
+  // 纯 IAA 小游戏正常信息流 CPM 为 ¥15–¥45；若消耗 ≥ ¥15 且曝光 ≥ 30 时 CPM > ¥100，必为冷启异常高价位/抢量失控。
+  if (metrics.spend_cny >= 15 && metrics.impressions >= 30) {
+    const cpm = round2((metrics.spend_cny / metrics.impressions) * 1000);
+    if (cpm > 100) {
+      out.push({
+        campaign_id: campaign.id,
+        game_key: campaign.game_key,
+        platform: campaign.platform,
+        decision_type: 'emergency_pause',
+        severity: 'p0',
+        title: `🚨 [天价CPM熔断] ${campaign.campaign_name} 实测 CPM ¥${cpm.toFixed(0)} 击穿 IAA 安全线 ¥100`,
+        reason: `仅获得 ${metrics.impressions} 次展示即消耗 ¥${metrics.spend_cny.toFixed(2)}（CPM ¥${cpm.toFixed(0)}，为正常 IAA 信息流的 3–15 倍），立即自动止损并排查通投版位/浅层出价。`,
+        metrics_snapshot: { ...snapshot, cpm_cny: cpm },
+        proposed_action: { action: 'pause_campaign', campaign_id: campaign.id },
+      });
+      return out;
+    }
+  }
+
+  // 1e) P0 联盟误触垃圾流 CTR 秒杀（不受 24h 冷启限制）：
+  // 正常短视频信息流 CTR 为 1.5%–5%；若消耗 ≥ ¥10 且曝光 ≥ 50 时 CTR > 25%，几乎 100% 为穿山甲/优量汇插屏强制跳转误触流。
+  if (metrics.spend_cny >= 10 && metrics.impressions >= 50 && metrics.ctr !== null && metrics.ctr > 0.25) {
+    out.push({
+      campaign_id: campaign.id,
+      game_key: campaign.game_key,
+      platform: campaign.platform,
+      decision_type: 'emergency_pause',
+      severity: 'p0',
+      title: `🚨 [联盟误触流熔断] ${campaign.campaign_name} CTR ${(metrics.ctr * 100).toFixed(1)}% 异常畸高（>25%）`,
+      reason: `消耗 ¥${metrics.spend_cny.toFixed(2)}（${metrics.impressions} 曝光）下 CTR 高达 ${(metrics.ctr * 100).toFixed(1)}%，疑似命中穿山甲/优量汇联盟误触插屏位，立即自动停投防垃圾流量吸血。`,
+      metrics_snapshot: { ...snapshot, ctr_hard_cap: 0.25 },
+      proposed_action: { action: 'pause_campaign', campaign_id: campaign.id },
+    });
+    return out;
+  }
+
+  // 1f) P0 纯 IAA 极端超成本 CPA 秒杀（不受 24h 冷启限制）：
+  // 消耗 ≥ ¥20 且已有 ≥ 5 个平台转化时，若单转化成本超过 max(¥1.50, 2.5×目标CPI)，说明模型已严重超成本抢人。
+  if (metrics.spend_cny >= 20 && metrics.platform_conversions >= 5) {
+    const platformCpa = round2(metrics.spend_cny / metrics.platform_conversions);
+    const cpaHardLimit = round2(Math.max(1.5, campaign.target_cpi_cny * 2.5));
+    if (platformCpa > cpaHardLimit) {
+      out.push({
+        campaign_id: campaign.id,
+        game_key: campaign.game_key,
+        platform: campaign.platform,
+        decision_type: 'emergency_pause',
+        severity: 'p0',
+        title: `🚨 [超成本CPA熔断] ${campaign.campaign_name} 单转化成本 ¥${platformCpa.toFixed(2)} 击穿红线 ¥${cpaHardLimit.toFixed(2)}`,
+        reason: `已耗 ¥${metrics.spend_cny.toFixed(2)} 仅换回 ${metrics.platform_conversions} 个转化（单价 ¥${platformCpa.toFixed(2)}），远超纯 IAA 承受上限 ¥${cpaHardLimit.toFixed(2)}，立即止血。`,
+        metrics_snapshot: { ...snapshot, platform_cpa_cny: platformCpa, cpa_hard_limit_cny: cpaHardLimit },
+        proposed_action: { action: 'pause_campaign', campaign_id: campaign.id },
+      });
+      return out;
+    }
+  }
+
+  // 1g) P0 低 ROI 血亏急刹（不受 24h 冷启限制）：
+  // 当单计划实耗已达 max(¥40, 50% 日预算) 且实时首日裸 ROAS 仍 < 10%，无需苦等 48h 直接止血。
+  const earlyBleedSpendThreshold = Math.max(40, round2(campaign.daily_budget_cny * 0.5));
+  if (
+    metrics.spend_cny >= earlyBleedSpendThreshold &&
+    metrics.naked_d1_roas !== null &&
+    metrics.naked_d1_roas < 0.1
+  ) {
+    out.push({
+      campaign_id: campaign.id,
+      game_key: campaign.game_key,
+      platform: campaign.platform,
+      decision_type: 'emergency_pause',
+      severity: 'p0',
+      title: `🚨 [低ROI血亏急刹] ${campaign.campaign_name} 已耗 ¥${metrics.spend_cny.toFixed(2)} 但裸首日 ROAS 仅 ${(metrics.naked_d1_roas * 100).toFixed(1)}%`,
+      reason: `实耗已达止损门槛 ¥${earlyBleedSpendThreshold.toFixed(0)}，但裸首日 ROAS 仅 ${(metrics.naked_d1_roas * 100).toFixed(1)}%（远低于 10% 止血线），立即自动暂停避免继续扩大亏损。`,
+      metrics_snapshot: { ...snapshot, early_bleed_spend_threshold_cny: earlyBleedSpendThreshold },
       proposed_action: { action: 'pause_campaign', campaign_id: campaign.id },
     });
     return out;

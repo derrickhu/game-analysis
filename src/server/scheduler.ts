@@ -37,6 +37,7 @@ import {
   hasActiveUaCampaigns,
   retryFailedUaPostbacks,
   runUaAutopilotScan,
+  syncActiveUaAccountBalances,
   syncAllConnectedUaAccounts,
   syncOceanEngineLiveMetrics,
   syncTencentAdgroupDailyMetrics,
@@ -494,25 +495,36 @@ export function startScheduler(): void {
     });
   }, { timezone: 'Asia/Shanghai' });
 
-  // 15) AI 投放中心小时级跑飞消耗哨兵（仅在存在在投 active 计划时触发：每小时 15 分同步当日消耗 + 记录小时快照 + 跑 P0 跑飞熔断巡检）
-  const uaHourlyBurnCron = process.env.UA_HOURLY_BURN_CRON || '15 * * * *';
-  cron.schedule(uaHourlyBurnCron, () => {
-    runLoggedTask('scheduler/ua-hourly-burn-guard', async () => {
-      const active = await hasActiveUaCampaigns();
-      if (!active) return;
-      const today = toShanghaiDateKey(Date.now());
-      await ingestTencentAdsBusinessInputs({ fromDate: today, toDate: today }).catch(() => undefined);
-      await syncTencentAdgroupDailyMetrics(2).catch(() => ({ accounts_scanned: 0, rows_saved: 0 }));
-      await Promise.all([
-        syncTencentAdsRawToUaMetrics(2),
-        syncOceanEngineLiveMetrics(2),
-        syncTencentCreativeDailyMetrics(2).catch(() => ({ accounts_scanned: 0, rows_upserted: 0 })),
-      ]);
-      await captureHourlySpendSnapshots().catch(() => undefined);
-      const scan = await runUaAutopilotScan();
-      console.log(
-        `[scheduler] ua_hourly_burn_guard: scanned=${scan.scanned_campaigns}, alerts_created=${scan.created_decisions}`,
-      );
+  // 15) AI 投放中心 3 分钟级跑飞消耗与 IAA 异常秒杀哨兵（仅在存在在投 active 计划时触发，无在投计划 0 外部请求；防重入锁）
+  // 同步活跃账户实时现金余额（零报表延迟）+ 当日消耗报表 + 快照 + P0 硬熔断（日预算80%缓冲/CPM>¥100/CTR>25%/CPA超成本/低ROI急刹）
+  const uaFastBurnCron = process.env.UA_HOURLY_BURN_CRON || '*/3 * * * *';
+  let uaBurnGuardRunning = false;
+  cron.schedule(uaFastBurnCron, () => {
+    if (uaBurnGuardRunning) return;
+    uaBurnGuardRunning = true;
+    runLoggedTask('scheduler/ua-fast-burn-guard', async () => {
+      try {
+        const active = await hasActiveUaCampaigns();
+        if (!active) return;
+        const today = toShanghaiDateKey(Date.now());
+        await syncActiveUaAccountBalances().catch(() => ({ synced: 0 }));
+        await ingestTencentAdsBusinessInputs({ fromDate: today, toDate: today }).catch(() => undefined);
+        await syncTencentAdgroupDailyMetrics(2).catch(() => ({ accounts_scanned: 0, rows_saved: 0 }));
+        await Promise.all([
+          syncTencentAdsRawToUaMetrics(2),
+          syncOceanEngineLiveMetrics(2),
+          syncTencentCreativeDailyMetrics(2).catch(() => ({ accounts_scanned: 0, rows_upserted: 0 })),
+        ]);
+        await captureHourlySpendSnapshots().catch(() => undefined);
+        const scan = await runUaAutopilotScan();
+        if (scan.created_decisions > 0) {
+          console.log(
+            `[scheduler] ua_fast_burn_guard: scanned=${scan.scanned_campaigns}, alerts_created=${scan.created_decisions}`,
+          );
+        }
+      } finally {
+        uaBurnGuardRunning = false;
+      }
     });
   }, { timezone: 'Asia/Shanghai' });
 

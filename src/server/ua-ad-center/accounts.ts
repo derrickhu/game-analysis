@@ -13,6 +13,7 @@ import {
 } from '../../shared/ua-ad-center';
 import { getMysqlPool, isMysqlMode } from '../db';
 import { getExternalApiToken, upsertExternalApiToken } from '../external-token-store';
+import { toShanghaiDateKey } from '../time';
 import {
   discoverOceanEngineChildAdvertisers,
   exchangeUaOauthCode,
@@ -464,6 +465,9 @@ export async function syncUaAccountLive(id: number): Promise<{
       id,
     ],
   );
+  if (probe.cash_balance_cny !== null && probe.cash_balance_cny !== undefined && Number.isFinite(probe.cash_balance_cny)) {
+    await recordAccountDailyCashBaseline(id, probe.cash_balance_cny, now).catch(() => undefined);
+  }
 
   // 自动回写 external_api_tokens（含关联游戏 key 与 global），保持旧腾讯拉数管线与投放中心 Token 单一真相源
   if (probe.refreshed_credentials?.access_token && existing.advertiser_id) {
@@ -492,6 +496,79 @@ export async function syncUaAccountLive(id: number): Promise<{
 /**
  * 定时任务：批量巡检所有已配置 API 凭证的投放账户（余额同步 + Token 自动续期）。
  */
+/**
+ * 记录账户当日现金余额基线（支持盘中充值自动抬升基线，不产生负扣减），用于 0 报表延迟实时净扣额熔断。
+ */
+export async function recordAccountDailyCashBaseline(
+  accountId: number,
+  cashBalanceCny: number,
+  nowMs = Date.now(),
+): Promise<void> {
+  if (!isMysqlMode() || !Number.isFinite(cashBalanceCny) || cashBalanceCny < 0) return;
+  await ensureUaAdCenterTables();
+  const pool = await getMysqlPool();
+  const today = toShanghaiDateKey(nowMs);
+  const cash = round2(cashBalanceCny);
+  await pool.query(
+    `INSERT INTO ua_account_daily_cash_baselines (account_id, baseline_date, opening_cash_cny, latest_cash_cny, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE
+       opening_cash_cny = IF(VALUES(latest_cash_cny) > latest_cash_cny, opening_cash_cny + (VALUES(latest_cash_cny) - latest_cash_cny), opening_cash_cny),
+       latest_cash_cny = VALUES(latest_cash_cny),
+       updated_at = VALUES(updated_at)`,
+    [accountId, today, cash, cash, nowMs],
+  );
+}
+
+/**
+ * 读取所有账户今日实时现金余额净扣减额（opening_cash_cny - latest_cash_cny）。
+ */
+export async function getTodayAccountCashDropMap(nowMs = Date.now()): Promise<Map<number, number>> {
+  const out = new Map<number, number>();
+  if (!isMysqlMode()) return out;
+  await ensureUaAdCenterTables();
+  const pool = await getMysqlPool();
+  const today = toShanghaiDateKey(nowMs);
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT account_id, opening_cash_cny, latest_cash_cny
+       FROM ua_account_daily_cash_baselines
+      WHERE baseline_date = ?`,
+    [today],
+  );
+  for (const r of rows) {
+    const aid = Number(r.account_id || 0);
+    if (aid <= 0) continue;
+    const drop = round2(Math.max(0, cleanNum(r.opening_cash_cny) - cleanNum(r.latest_cash_cny)));
+    out.set(aid, drop);
+  }
+  return out;
+}
+
+/**
+ * 仅对当前存在 active 在投计划的广告账户执行秒级实时余额同步（供 3 分钟跑飞哨兵零延迟扣费监控）。
+ */
+export async function syncActiveUaAccountBalances(): Promise<{ synced: number }> {
+  if (!isMysqlMode()) return { synced: 0 };
+  await ensureUaAdCenterTables();
+  const pool = await getMysqlPool();
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT DISTINCT a.id
+       FROM ua_ad_accounts a
+       INNER JOIN ua_campaigns c ON c.account_id = a.id
+      WHERE c.status = 'active' AND a.auth_mode = 'api_oauth'`,
+  );
+  let synced = 0;
+  for (const r of rows) {
+    try {
+      const res = await syncUaAccountLive(Number(r.id));
+      if (res.probe.ok) synced += 1;
+    } catch {
+      // 单账户拉取失败不阻塞其他账户
+    }
+  }
+  return { synced };
+}
+
 export async function syncAllConnectedUaAccounts(): Promise<{
   total: number;
   ok_count: number;

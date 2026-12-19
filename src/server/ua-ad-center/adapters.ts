@@ -1242,10 +1242,10 @@ export async function syncApprovedCampaignToRemote(params: {
       const isStatus = params.action !== 'scale_budget';
       const promoIdStr = String(params.remoteCampaignId || '').trim();
 
-      // 关键防坑闭环：推巨量草稿时项目与广告均为 DISABLE，激活广告前先自动探测并开启其父项目（project/status/update），
-      // 防止出现“广告 ENABLE 但父项目仍 DISABLE 导致 0 曝光空挂”！
-      let projectSyncNote = '';
-      if (params.action === 'activate') {
+      // 关键防坑闭环：
+      // 1) activate 时自动探测并开启父项目（防止广告 ENABLE 但父项目仍 DISABLE 导致 0 曝光空挂）；
+      // 2) pause / kill 时必须**先停广告再联动停父项目**（防止 UBMax 项目级预算在单元暂停后继续在途延迟扣费）！
+      const resolveOceanParentProjectId = async (): Promise<string> => {
         try {
           const listQs = new URLSearchParams({
             advertiser_id: advId,
@@ -1259,36 +1259,59 @@ export async function syncApprovedCampaignToRemote(params: {
           });
           const listJson = parseOceanJson<{
             code?: number;
-            data?: { list?: Array<{ project_id?: number | string }> };
+            data?: { list?: Array<{ promotion_id?: number | string; project_id?: number | string }> };
           }>(await listRes.text());
-          const parentProjectId = listJson.data?.list?.[0]?.project_id
-            ? String(listJson.data.list[0].project_id).trim()
-            : '';
-          if (parentProjectId) {
-            const pRes = await fetch('https://api.oceanengine.com/open_api/v3.0/project/status/update/', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', 'Access-Token': accessToken },
-              body: stringifyOceanJson({
-                advertiser_id: advId,
-                data: [{ project_id: parentProjectId, opt_status: 'ENABLE' }],
-              }),
-              signal: AbortSignal.timeout(10_000),
-            });
-            const pJson = parseOceanJson<{
-              code?: number;
-              message?: string;
-              data?: { errors?: Array<{ error_message?: string }> };
-            }>(await pRes.text());
-            const pSubErr = pJson.data?.errors?.[0]?.error_message;
-            if (pJson.code === 0 && !pSubErr) {
-              projectSyncNote = `；已同步开启父项目 #${parentProjectId}`;
-            } else {
-              projectSyncNote = `；父项目 #${parentProjectId} 联动提示：${pSubErr || pJson.message || `code=${pJson.code}`}`;
-            }
-          }
+          const directPid = listJson.data?.list?.[0]?.project_id;
+          if (directPid) return String(directPid).trim();
+          // 兼容兜底：部分 UBMax 广告 filtering.ids 无返回时无过滤拉近 50 条精确比对 promotion_id
+          const fbQs = new URLSearchParams({ advertiser_id: advId, page: '1', page_size: '50' });
+          const fbRes = await fetch(`https://api.oceanengine.com/open_api/v3.0/promotion/list/?${fbQs.toString()}`, {
+            headers: { 'Access-Token': accessToken },
+            signal: AbortSignal.timeout(10_000),
+          });
+          const fbJson = parseOceanJson<{
+            code?: number;
+            data?: { list?: Array<{ promotion_id?: number | string; project_id?: number | string }> };
+          }>(await fbRes.text());
+          const matched = (fbJson.data?.list || []).find((x) => String(x.promotion_id || '').trim() === promoIdStr);
+          return matched?.project_id ? String(matched.project_id).trim() : '';
         } catch {
-          // non-fatal, proceed to promotion status update
+          return '';
         }
+      };
+
+      const syncOceanParentProjectStatus = async (optStatus: 'ENABLE' | 'DISABLE'): Promise<string> => {
+        try {
+          const parentProjectId = await resolveOceanParentProjectId();
+          if (!parentProjectId) return '';
+          const pRes = await fetch('https://api.oceanengine.com/open_api/v3.0/project/status/update/', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Access-Token': accessToken },
+            body: stringifyOceanJson({
+              advertiser_id: advId,
+              data: [{ project_id: parentProjectId, opt_status: optStatus }],
+            }),
+            signal: AbortSignal.timeout(10_000),
+          });
+          const pJson = parseOceanJson<{
+            code?: number;
+            message?: string;
+            data?: { errors?: Array<{ error_message?: string }> };
+          }>(await pRes.text());
+          const pSubErr = pJson.data?.errors?.[0]?.error_message;
+          const verb = optStatus === 'ENABLE' ? '开启' : '双锁暂停';
+          if (pJson.code === 0 && !pSubErr) {
+            return `；已同步${verb}父项目 #${parentProjectId}`;
+          }
+          return `；父项目 #${parentProjectId} ${verb}提示：${pSubErr || pJson.message || `code=${pJson.code}`}`;
+        } catch {
+          return '';
+        }
+      };
+
+      let projectSyncNote = '';
+      if (params.action === 'activate') {
+        projectSyncNote = await syncOceanParentProjectStatus('ENABLE');
       }
 
       const url = isStatus
@@ -1320,6 +1343,9 @@ export async function syncApprovedCampaignToRemote(params: {
         data?: { errors?: Array<{ error_message?: string }> };
       }>(await res.text());
       const subErr = json.data?.errors?.[0]?.error_message;
+      if (params.action === 'pause' || params.action === 'kill') {
+        projectSyncNote = await syncOceanParentProjectStatus('DISABLE');
+      }
       if (json.code === 0 && !subErr) {
         return {
           ok: true,

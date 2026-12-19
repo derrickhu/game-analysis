@@ -316,31 +316,43 @@ export async function fetchOceanCampaignRemoteDeliveries(
       if (!promoIds.length) return;
 
       try {
-        const res = await oceanRequest<{
-          list?: Array<{
-            promotion_id?: number | string;
-            promotion_name?: string;
-            opt_status?: string;
-            status?: string;
-            status_first?: string;
-            status_second?: string[];
-            budget?: number;
-            bid?: number;
-            deep_cpabid?: number;
-            roi_goal?: number;
-          }>;
-        }>({
+        type OceanPromoRow = {
+          promotion_id?: number | string;
+          promotion_name?: string;
+          opt_status?: string;
+          status?: string;
+          status_first?: string;
+          status_second?: string[];
+          budget?: number;
+          bid?: number;
+          deep_cpabid?: number;
+          roi_goal?: number;
+        };
+        let res = await oceanRequest<{ list?: OceanPromoRow[] }>({
           method: 'GET',
           url: 'https://api.oceanengine.com/open_api/v3.0/promotion/list/',
           accessToken: tokenInfo.accessToken,
           query: {
             advertiser_id: tokenInfo.advertiserId,
-            filtering: stringifyOceanJson({ ids: promoIds }),
+            filtering: stringifyOceanJson({ ids: promoIds, status: 'ALL' }),
             page: '1',
             page_size: '50',
           },
         });
-        const byPromoId = new Map<string, NonNullable<NonNullable<typeof res.data>['list']>[number]>();
+        // 兜底：部分 UBMax 广告带 filtering.ids 查询时返回空，回退无过滤拉近 50 条按 promotion_id 精确匹配
+        if (res.code !== 0 || !(res.data?.list && res.data.list.length > 0)) {
+          res = await oceanRequest<{ list?: OceanPromoRow[] }>({
+            method: 'GET',
+            url: 'https://api.oceanengine.com/open_api/v3.0/promotion/list/',
+            accessToken: tokenInfo.accessToken,
+            query: {
+              advertiser_id: tokenInfo.advertiserId,
+              page: '1',
+              page_size: '50',
+            },
+          });
+        }
+        const byPromoId = new Map<string, OceanPromoRow>();
         for (const item of res.data?.list || []) {
           if (item.promotion_id) byPromoId.set(String(item.promotion_id), item);
         }

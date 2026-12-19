@@ -321,3 +321,101 @@ test('evaluateCampaignForDecisions triggers P0 emergency_pause on zero-conversio
   });
   assert.equal(safeEarly.length, 0);
 });
+
+test('evaluateCampaignForDecisions enforces P0 IAA hard fuses during 0-24h cold start (80% cap buffer, CPM>100, CTR>25%, CPA runaway, low-ROI bleed)', () => {
+  // 1) 80% daily budget buffer fuse catches OceanEngine UBMax before ¥100 cap is breached (even when report lags at ¥0!)
+  const preCapBuffer = evaluateCampaignForDecisions({
+    campaign: makeCampaign({ platform: 'ocean_engine', daily_budget_cny: 100, target_cpi_cny: 0.4 }),
+    metrics: makeMetrics({ hours_live: 1.5, spend_cny: 0, impressions: 0, clicks: 0, ctr: null, platform_conversions: 0 }),
+    realtimeAccountSpendCny: 82,
+  });
+  assert.equal(preCapBuffer.length, 1);
+  assert.equal(preCapBuffer[0].decision_type, 'emergency_pause');
+  assert.equal(preCapBuffer[0].severity, 'p0');
+  assert.match(preCapBuffer[0].title, /日预算防超播熔断/);
+
+  // 2) Runaway CPM > ¥100 kills ¥446 OceanEngine / ¥753 Tencent cold-start bleed at ¥16
+  const runawayCpm = evaluateCampaignForDecisions({
+    campaign: makeCampaign({ platform: 'ocean_engine', daily_budget_cny: 100, target_cpi_cny: 0.5 }),
+    metrics: makeMetrics({
+      hours_live: 1,
+      spend_cny: 18,
+      impressions: 40, // CPM = ¥450
+      clicks: 8,
+      ctr: 0.2,
+      platform_conversions: 15,
+      naked_d1_roas: 0.02,
+    }),
+  });
+  assert.equal(runawayCpm.length, 1);
+  assert.equal(runawayCpm[0].decision_type, 'emergency_pause');
+  assert.match(runawayCpm[0].title, /天价CPM熔断/);
+
+  // 3) Ad-network misclick CTR > 25% kills 67.7% Pangle / 38.1% YLH traffic at ¥12
+  const misclickCtr = evaluateCampaignForDecisions({
+    campaign: makeCampaign({ platform: 'tencent_ads', daily_budget_cny: 100, target_cpi_cny: 0.3 }),
+    metrics: makeMetrics({
+      hours_live: 1,
+      spend_cny: 12,
+      impressions: 200, // CPM = ¥60 (normal)
+      clicks: 76,
+      ctr: 0.38, // > 25% misclick!
+      platform_conversions: 40,
+      naked_d1_roas: 0.05,
+    }),
+  });
+  assert.equal(misclickCtr.length, 1);
+  assert.equal(misclickCtr[0].decision_type, 'emergency_pause');
+  assert.match(misclickCtr[0].title, /联盟误触流熔断/);
+
+  // 4) Runaway CPA > max(1.5, 2.5*target) kills ¥2.18/user bleed at ¥22
+  const runawayCpa = evaluateCampaignForDecisions({
+    campaign: makeCampaign({ platform: 'tencent_ads', daily_budget_cny: 100, target_cpi_cny: 0.3 }),
+    metrics: makeMetrics({
+      hours_live: 2,
+      spend_cny: 22,
+      impressions: 400, // CPM = ¥55
+      clicks: 16,
+      ctr: 0.04,
+      platform_conversions: 10, // CPA = ¥2.20 > ¥1.50
+      naked_d1_roas: 0.01,
+    }),
+  });
+  assert.equal(runawayCpa.length, 1);
+  assert.equal(runawayCpa[0].decision_type, 'emergency_pause');
+  assert.match(runawayCpa[0].title, /超成本CPA熔断/);
+
+  // 5) Low-ROI bleed (<10% ROAS after ¥50 on ¥100 budget) stops without waiting 48h
+  const lowRoasBleed = evaluateCampaignForDecisions({
+    campaign: makeCampaign({ platform: 'tencent_ads', daily_budget_cny: 100, target_cpi_cny: 0.5 }),
+    metrics: makeMetrics({
+      hours_live: 4,
+      spend_cny: 52,
+      impressions: 1200, // CPM = ¥43
+      clicks: 120,
+      ctr: 0.1,
+      platform_conversions: 90, // CPA = ¥0.58
+      naked_d1_roas: 0.04, // 4% < 10%
+    }),
+  });
+  assert.equal(lowRoasBleed.length, 1);
+  assert.equal(lowRoasBleed[0].decision_type, 'emergency_pause');
+  assert.match(lowRoasBleed[0].title, /低ROI血亏急刹/);
+
+  // 6) Healthy IAA feed traffic during cold start must NOT be false-killed
+  const healthyFeed = evaluateCampaignForDecisions({
+    campaign: makeCampaign({ platform: 'ocean_engine', daily_budget_cny: 100, target_cpi_cny: 0.4 }),
+    metrics: makeMetrics({
+      hours_live: 3,
+      spend_cny: 35,
+      impressions: 1400, // CPM = ¥25
+      clicks: 42,
+      ctr: 0.03,
+      platform_conversions: 100, // CPA = ¥0.35
+      naked_d1_roas: 0.28,
+    }),
+    todaySpendCny: 35,
+    realtimeAccountSpendCny: 35,
+  });
+  assert.equal(healthyFeed.length, 0);
+});

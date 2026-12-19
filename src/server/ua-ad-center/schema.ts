@@ -277,6 +277,18 @@ export async function ensureUaAdCenterSchemaOnly(): Promise<void> {
   `);
 
   await pool.query(`
+    CREATE TABLE IF NOT EXISTS ua_account_daily_cash_baselines (
+      account_id BIGINT NOT NULL,
+      baseline_date VARCHAR(16) NOT NULL,
+      opening_cash_cny DECIMAL(12,2) NOT NULL DEFAULT 0,
+      latest_cash_cny DECIMAL(12,2) NOT NULL DEFAULT 0,
+      updated_at BIGINT NOT NULL,
+      PRIMARY KEY (account_id, baseline_date),
+      KEY idx_ua_cash_base_date (baseline_date)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  `);
+
+  await pool.query(`
     CREATE TABLE IF NOT EXISTS ua_operator_sessions (
       id BIGINT AUTO_INCREMENT PRIMARY KEY,
       platform VARCHAR(32) NOT NULL DEFAULT 'tencent_ads',

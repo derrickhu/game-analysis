@@ -20,10 +20,14 @@ import { getMysqlPool } from '../db';
 import { listPromoCreatives } from '../publishing-db';
 import { toShanghaiDateKey } from '../time';
 import { getWxChannelsOverview } from '../wx-channels-db';
-import { ensureUaAdCenterTables } from './accounts';
+import { ensureUaAdCenterTables, getTodayAccountCashDropMap } from './accounts';
 import { createUaCampaignDraft, generateAiCampaignDraft, transitionUaCampaign } from './campaigns';
 import { isApprovalPinRequired, verifyApprovalPin } from './crypto';
-import { aggregateCampaignMetrics, computeCampaignHourlyBurnMap } from './metrics-sync';
+import {
+  aggregateCampaignMetrics,
+  computeCampaignHourlyBurnMap,
+  computeCampaignTodaySpendMap,
+} from './metrics-sync';
 import { loadPostbackHealthAndRecent } from './postbacks';
 import {
   fetchTencentCampaignRemoteDeliveries,
@@ -425,7 +429,11 @@ export async function runUaAutopilotScan(): Promise<{
   );
 
   const createdIds: number[] = [];
-  const hourlyBurnMap = await computeCampaignHourlyBurnMap(ov.campaigns).catch(() => new Map<number, number>());
+  const [hourlyBurnMap, todaySpendMap, accountCashDropMap] = await Promise.all([
+    computeCampaignHourlyBurnMap(ov.campaigns).catch(() => new Map<number, number>()),
+    computeCampaignTodaySpendMap(ov.campaigns).catch(() => new Map<number, number>()),
+    getTodayAccountCashDropMap(now).catch(() => new Map<number, number>()),
+  ]);
   const accCapMap = new Map<number, number>(
     ov.accounts.map((a) => [a.id, Number(a.daily_budget_cap_cny || 0)]),
   );
@@ -433,9 +441,11 @@ export async function runUaAutopilotScan(): Promise<{
     ov.accounts.map((a) => [a.id, Boolean(a.auto_emergency_pause)]),
   );
   const activeBudgetByAcc = new Map<number, number>();
+  const activeCountByAcc = new Map<number, number>();
   for (const c of ov.campaigns) {
     if (c.status === 'active' && c.account_id) {
       activeBudgetByAcc.set(c.account_id, round2((activeBudgetByAcc.get(c.account_id) || 0) + c.daily_budget_cny));
+      activeCountByAcc.set(c.account_id, (activeCountByAcc.get(c.account_id) || 0) + 1);
     }
   }
 
@@ -446,10 +456,15 @@ export async function runUaAutopilotScan(): Promise<{
       camp.account_id && activeBudgetByAcc.has(camp.account_id)
         ? Math.max(0, round2((activeBudgetByAcc.get(camp.account_id) || 0) - camp.daily_budget_cny))
         : 0;
+    const accCashDropToday = camp.account_id ? accountCashDropMap.get(camp.account_id) ?? null : null;
+    const isSoleActiveOnAccount = Boolean(camp.account_id && activeCountByAcc.get(camp.account_id) === 1);
     const generated = evaluateCampaignForDecisions({
       campaign: camp,
       metrics: camp.metrics,
       hourlyBurnRatio: hourlyBurnMap.get(camp.id) ?? null,
+      todaySpendCny: todaySpendMap.get(camp.id) ?? null,
+      realtimeAccountSpendCny: isSoleActiveOnAccount ? accCashDropToday : null,
+      accountCashDropTodayCny: accCashDropToday,
       postbackSuccessRate: ov.postback_health.success_rate,
       accountDailyCapCny: accCap,
       otherActiveBudgetsSumCny: otherActive,
