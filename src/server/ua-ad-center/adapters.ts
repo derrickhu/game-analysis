@@ -16,6 +16,7 @@ import {
   maskSecretValue,
   type UaCredentialsPayload,
 } from './crypto';
+import { parseOceanJson, stringifyOceanJson } from './ocean-json';
 
 export {
   hasLiveApiCredentials,
@@ -1237,8 +1238,9 @@ export async function syncApprovedCampaignToRemote(params: {
         return { ok: false, message: '巨量引擎单组出价调整接口暂未接入，请先在巨量后台操作' };
       }
       // 巨量广告升级版 OpenAPI v3.0 广告（promotion）状态 / 预算更新接口（替代已下线的 v2 ad/update）
+      // 严禁对 19 位 promotion_id / project_id 调用 Number(...)，统一走无损 int64 编解码防截断！
       const isStatus = params.action !== 'scale_budget';
-      const promoId = Number(params.remoteCampaignId) || params.remoteCampaignId;
+      const promoIdStr = String(params.remoteCampaignId || '').trim();
 
       // 关键防坑闭环：推巨量草稿时项目与广告均为 DISABLE，激活广告前先自动探测并开启其父项目（project/status/update），
       // 防止出现“广告 ENABLE 但父项目仍 DISABLE 导致 0 曝光空挂”！
@@ -1247,7 +1249,7 @@ export async function syncApprovedCampaignToRemote(params: {
         try {
           const listQs = new URLSearchParams({
             advertiser_id: advId,
-            filtering: JSON.stringify({ ids: [Number(promoId) || promoId] }),
+            filtering: stringifyOceanJson({ ids: [promoIdStr] }),
             page: '1',
             page_size: '5',
           });
@@ -1255,26 +1257,28 @@ export async function syncApprovedCampaignToRemote(params: {
             headers: { 'Access-Token': accessToken },
             signal: AbortSignal.timeout(10_000),
           });
-          const listJson = (await listRes.json()) as {
+          const listJson = parseOceanJson<{
             code?: number;
             data?: { list?: Array<{ project_id?: number | string }> };
-          };
-          const parentProjectId = listJson.data?.list?.[0]?.project_id;
+          }>(await listRes.text());
+          const parentProjectId = listJson.data?.list?.[0]?.project_id
+            ? String(listJson.data.list[0].project_id).trim()
+            : '';
           if (parentProjectId) {
             const pRes = await fetch('https://api.oceanengine.com/open_api/v3.0/project/status/update/', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', 'Access-Token': accessToken },
-              body: JSON.stringify({
-                advertiser_id: Number(advId) || advId,
-                data: [{ project_id: Number(parentProjectId) || parentProjectId, opt_status: 'ENABLE' }],
+              body: stringifyOceanJson({
+                advertiser_id: advId,
+                data: [{ project_id: parentProjectId, opt_status: 'ENABLE' }],
               }),
               signal: AbortSignal.timeout(10_000),
             });
-            const pJson = (await pRes.json()) as {
+            const pJson = parseOceanJson<{
               code?: number;
               message?: string;
               data?: { errors?: Array<{ error_message?: string }> };
-            };
+            }>(await pRes.text());
             const pSubErr = pJson.data?.errors?.[0]?.error_message;
             if (pJson.code === 0 && !pSubErr) {
               projectSyncNote = `；已同步开启父项目 #${parentProjectId}`;
@@ -1292,29 +1296,29 @@ export async function syncApprovedCampaignToRemote(params: {
         : 'https://api.oceanengine.com/open_api/v3.0/promotion/budget/update/';
       const body = isStatus
         ? {
-            advertiser_id: Number(advId) || advId,
+            advertiser_id: advId,
             data: [
               {
-                promotion_id: promoId,
+                promotion_id: promoIdStr,
                 opt_status: params.action === 'activate' ? 'ENABLE' : 'DISABLE',
               },
             ],
           }
         : {
-            advertiser_id: Number(advId) || advId,
-            data: [{ promotion_id: promoId, budget: params.dailyBudgetCny }],
+            advertiser_id: advId,
+            data: [{ promotion_id: promoIdStr, budget: params.dailyBudgetCny }],
           };
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Access-Token': accessToken },
-        body: JSON.stringify(body),
+        body: stringifyOceanJson(body),
         signal: AbortSignal.timeout(10_000),
       });
-      const json = (await res.json()) as {
+      const json = parseOceanJson<{
         code?: number;
         message?: string;
         data?: { errors?: Array<{ error_message?: string }> };
-      };
+      }>(await res.text());
       const subErr = json.data?.errors?.[0]?.error_message;
       if (json.code === 0 && !subErr) {
         return {

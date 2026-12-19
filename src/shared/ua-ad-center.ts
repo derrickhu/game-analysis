@@ -1667,7 +1667,8 @@ export function classifyTencentCreativeStatus(params: {
     (sys.includes('ACTIVE') && !sys.includes('INACTIVE')) ||
     sys.includes('NORMAL') ||
     sys.includes('DELIVERING') ||
-    sys.includes('APPROVED')
+    sys.includes('APPROVED') ||
+    sys.includes('USING')
   ) {
     return { badge: 'approved', label: '过审在投' };
   }
@@ -1692,7 +1693,7 @@ export function classifyTencentAdgroupStatus(params: {
   const sys = String(params.systemStatus || '').toUpperCase();
   const { creativesTotal, creativesApproved, creativesPending, creativesRejected } = params;
 
-  if (cfg === 'AD_STATUS_SUSPEND' || sys === 'ADGROUP_STATUS_SUSPEND') {
+  if (cfg === 'AD_STATUS_SUSPEND' || sys.includes('SUSPEND')) {
     return { badge: 'paused', label: '远端已暂停' };
   }
   if (sys.includes('NOT_IN_DELIVERY_TIME') || sys.includes('ENDED')) {
@@ -1725,6 +1726,7 @@ export function classifyTencentAdgroupStatus(params: {
     (sys.includes('ACTIVE') && !sys.includes('INACTIVE')) ||
     sys.includes('NORMAL') ||
     sys.includes('DELIVERING') ||
+    sys.includes('USING') ||
     creativesApproved > 0
   ) {
     const suffix =

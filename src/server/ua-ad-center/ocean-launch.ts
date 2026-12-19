@@ -20,6 +20,7 @@ import { listPromoCreatives } from '../publishing-db';
 import { ensureUaAdCenterTables, loadAccountCredentials } from './accounts';
 import { refreshPlatformAccessToken } from './adapters';
 import { encryptCredentialsPayload, verifyApprovalPin } from './crypto';
+import { parseOceanJson, stringifyOceanJson } from './ocean-json';
 import { cleanNum, cleanStr, mapCampaignRow, recordUaAuditLog, round2 } from './schema';
 
 interface OceanApiResponse<T = Record<string, unknown>> {
@@ -112,7 +113,7 @@ async function oceanRequest<T = Record<string, unknown>>(params: {
     body = params.formData;
   } else if (params.jsonBody) {
     headers['Content-Type'] = 'application/json';
-    body = JSON.stringify(params.jsonBody);
+    body = stringifyOceanJson(params.jsonBody);
   }
   const res = await fetch(u.toString(), {
     method: params.method,
@@ -122,7 +123,7 @@ async function oceanRequest<T = Record<string, unknown>>(params: {
   });
   const text = await res.text();
   try {
-    return JSON.parse(text) as OceanApiResponse<T>;
+    return parseOceanJson<OceanApiResponse<T>>(text);
   } catch {
     return { code: res.status || -1, message: text.slice(0, 240) };
   }
@@ -310,8 +311,8 @@ export async function fetchOceanCampaignRemoteDeliveries(
       }
 
       const promoIds = camps
-        .map((c) => Number(c.remote_campaign_id))
-        .filter((n) => Number.isFinite(n) && n > 0);
+        .map((c) => String(c.remote_campaign_id || '').trim())
+        .filter((s) => /^\d+$/.test(s));
       if (!promoIds.length) return;
 
       try {
@@ -334,7 +335,7 @@ export async function fetchOceanCampaignRemoteDeliveries(
           accessToken: tokenInfo.accessToken,
           query: {
             advertiser_id: tokenInfo.advertiserId,
-            filtering: JSON.stringify({ ids: promoIds }),
+            filtering: stringifyOceanJson({ ids: promoIds }),
             page: '1',
             page_size: '50',
           },
@@ -580,7 +581,7 @@ export async function pushCampaignToOceanEngine(input: {
   const bidCny = round2(Math.max(0.1, Math.min(5, cleanNum(input.bidAmountCny, camp.target_cpi_cny || 0.8))));
 
   const projectPayload: Record<string, unknown> = {
-    advertiser_id: Number(advertiserId) || advertiserId,
+    advertiser_id: String(advertiserId).trim(),
     operation,
     landing_type: 'MICRO_GAME',
     marketing_goal: 'VIDEO_AND_IMAGE',
@@ -627,8 +628,8 @@ export async function pushCampaignToOceanEngine(input: {
     .slice(0, 5);
 
   const promoPayload: Record<string, unknown> = {
-    advertiser_id: Number(advertiserId) || advertiserId,
-    project_id: Number(projectId) || projectId,
+    advertiser_id: String(advertiserId).trim(),
+    project_id: String(projectId).trim(),
     operation,
     name: `${sanitizeOceanAdName(camp.campaign_name, 30)}_AD`,
     budget_mode: 'BUDGET_MODE_DAY',
@@ -643,7 +644,7 @@ export async function pushCampaignToOceanEngine(input: {
       title_material_list: titles.map((title) => ({ title })),
       mini_program_info: {
         app_id: douyinAppId,
-        instance_id: Number(matchedMicroGame.instance_id) || matchedMicroGame.instance_id,
+        instance_id: String(matchedMicroGame.instance_id).trim(),
       },
       call_to_action_buttons: ['立即玩'],
     },
