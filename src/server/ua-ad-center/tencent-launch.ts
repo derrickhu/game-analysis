@@ -804,17 +804,21 @@ export async function pushCampaignToTencentAds(input: {
     : camp.bid_strategy === 'DIRECT_PLAY_REGISTER'
       ? 'OPTIMIZATIONGOAL_MOBILE_APP_REGISTER'
       : 'OPTIMIZATIONGOAL_MOBILE_APP_AD_INCOME';
+  // 纯 IAA 小步慢跑出价红线：彻底移除旧的 Math.max(100, ...) 1元底价陷阱；测款池默认锁定 ¥0.10–¥0.50
+  const maxSafeBidFen = camp.pool_type === 'test_pool' ? 50 : 120;
   const bidAmount = Math.max(
     1,
     Math.round(
       input.bidAmountFen ||
         (useRoiDoubleBid
-          ? 10
+          ? Math.min(30, Math.max(10, Math.round((camp.target_cpi_cny || 0.2) * 100)))
           : optGoal === 'OPTIMIZATIONGOAL_MOBILE_APP_AD_INCOME'
             ? 4
-            : Math.max(100, camp.target_cpi_cny * 100)),
+            : Math.max(10, Math.min(maxSafeBidFen, Math.round((camp.target_cpi_cny || 0.25) * 100)))),
     ),
   );
+  // 仅白天 07:00-24:00 投放（00:00-07:00 = 14 个半小时全 0，07:00-24:00 = 34 个半小时全 1，共 336 位）
+  const daytimeTimeSeries = `${'0'.repeat(14)}${'1'.repeat(34)}`.repeat(7);
 
   // 腾讯广告 v3.0 微信小游戏建组强制使用 marketing_asset_outer_spec（与 marketing_asset_id 互斥）
   const agBody: Record<string, unknown> = {
@@ -834,7 +838,7 @@ export async function pushCampaignToTencentAds(input: {
     automatic_site_enabled: true,
     begin_date: today,
     end_date: endDate,
-    time_series: '1'.repeat(336),
+    time_series: daytimeTimeSeries,
     daily_budget: Math.round(camp.daily_budget_cny * 100),
     bid_mode: 'BID_MODE_OCPM',
     bid_scene: 'BID_SCENE_NORMAL_AVERAGE',

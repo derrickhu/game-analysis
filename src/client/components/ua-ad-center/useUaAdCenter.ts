@@ -95,7 +95,7 @@ export function useUaAdCenter(params: {
   const [csvForm] = Form.useForm();
 
   const [scaleModalCamp, setScaleModalCamp] = useState<UaCampaignRecord | null>(null);
-  const [scaleNextBudget, setScaleNextBudget] = useState<number>(250);
+  const [scaleNextBudget, setScaleNextBudget] = useState<number>(65);
 
   const [bidModalCamp, setBidModalCamp] = useState<UaCampaignRecord | null>(null);
   const [bidNextCny, setBidNextCny] = useState<number>(0.15);
@@ -276,7 +276,7 @@ export function useUaAdCenter(params: {
             platform: vals.platform || 'tencent_ads',
             pool_type: vals.pool_type || 'test_pool',
             funding_source: vals.funding_source || (vals.platform === 'ocean_engine' ? 'cash' : 'incentive_credit'),
-            daily_budget_cny: vals.daily_budget_cny || 200,
+            daily_budget_cny: vals.daily_budget_cny || 50,
             creative_ids: vals.creative_ids || [],
           }),
         },
@@ -512,7 +512,7 @@ export function useUaAdCenter(params: {
           platform: targetPlatform,
           account_id: matchedAcc?.id || null,
           funding_source: fundingSource,
-          daily_budget_cny: 100,
+          daily_budget_cny: 50,
         }),
       });
       if (!res?.ok) throw new Error(res?.error || '素材晋升建草稿失败');

@@ -56,7 +56,8 @@ export function PublishingUaAdCenterPanel({
             account_id: defaultAcc?.id || undefined,
             pool_type: 'test_pool',
             funding_source: defaultPlat === 'ocean_engine' ? 'cash' : 'incentive_credit',
-            daily_budget_cny: defaultPlat === 'ocean_engine' ? 50 : 200,
+            daily_budget_cny: 50,
+            target_cpi_cny: 0.3,
             creative_ids: [],
           });
           state.setAiPreview(null);

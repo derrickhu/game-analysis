@@ -435,7 +435,7 @@ export function UaModals({
             </Col>
             <Col span={6}>
               <Form.Item name="target_cpi_cny" label="目标 CPI (¥)">
-                <InputNumber min={0.2} max={20} step={0.1} style={{ width: '100%' }} />
+                <InputNumber min={0.1} max={2} step={0.05} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
             <Col span={6}>
@@ -588,7 +588,7 @@ export function UaModals({
               <Alert
                 type="info"
                 showIcon
-                message="实盘护栏：单次出价需在 ¥0.01 ~ ¥2.00 安全范围内；确认后实时写入腾讯广告 v3.0 广告组并记录审计日志。"
+                message="纯 IAA 小步慢跑护栏：推荐单人出价控制在 ¥0.10 ~ ¥0.35（最高限 ¥2.00），确认后实时写入远端计划并记录审计日志。"
               />
               <Space wrap align="center">
                 <Text>新出价（¥ / {curMeta.unit_label}）：</Text>

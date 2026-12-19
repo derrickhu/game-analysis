@@ -158,7 +158,7 @@ export async function generateAiCampaignDraft(input: {
     platform,
     pool_type: poolType,
     funding_source: fundingSource,
-    daily_budget_cny: cleanNum(input.daily_budget_cny, 200),
+    daily_budget_cny: cleanNum(input.daily_budget_cny, 50),
     creative_ids: Array.isArray(input.creative_ids)
       ? input.creative_ids.map((s) => cleanStr(s, 128)).filter(Boolean)
       : [],
@@ -214,8 +214,8 @@ export async function createUaCampaignDraft(input: CreateUaCampaignInput): Promi
   const bidStrategy: UaBidStrategy = VALID_BID.has(input.bid_strategy as UaBidStrategy)
     ? (input.bid_strategy as UaBidStrategy)
     : 'KEY_ACTION_AD_VIEW';
-  const dailyBudget = round2(cleanNum(input.daily_budget_cny, 200));
-  const targetCpi = round2(Math.max(0.2, cleanNum(input.target_cpi_cny, 0.8)));
+  const dailyBudget = round2(cleanNum(input.daily_budget_cny, 50));
+  const targetCpi = round2(Math.max(0.1, cleanNum(input.target_cpi_cny, 0.3)));
   const targetD1Roas = round4(Math.max(0.05, cleanNum(input.target_d1_roas, 0.35)));
   const name =
     cleanStr(input.campaign_name, 191) ||

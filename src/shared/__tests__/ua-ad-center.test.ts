@@ -94,6 +94,32 @@ test('buildAiCampaignDraftSpec blocks >¥300 cash budget when oCPX gates are not
   assert.ok(draft.safety_warnings.some((w) => w.includes('硬风控拦截')));
 });
 
+test('buildAiCampaignDraftSpec enforces pure-IAA small-step defaults (¥50 budget, ¥0.30 CPI, exclude ad networks, daytime only)', () => {
+  const draft = buildAiCampaignDraftSpec({
+    game_key: 'petTower',
+    display_name: '灵宠消消塔',
+    platform: 'ocean_engine',
+    pool_type: 'test_pool',
+    funding_source: 'cash',
+    daily_budget_cny: 0, // triggers small-step default
+    creative_ids: ['pettower_pad_v12_pure_showcase'],
+    d1_retention_rate: null,
+    est_ecpm_cny: null,
+    est_d7_ltv_cash_cny: null,
+    breakeven_cpi_incentive_cny: null,
+    ocpx_ready: true,
+    ocpx_blocking_reasons: [],
+  });
+
+  assert.equal(draft.daily_budget_cny, 50);
+  assert.equal(draft.target_cpi_cny, 0.3);
+  assert.equal(draft.recommended_max_budget_cny, 100);
+  assert.equal(draft.targeting.exclude_ad_network, true);
+  assert.equal(draft.targeting.daytime_only, '07:00-24:00');
+  const placements = draft.targeting.placements as string[];
+  assert.equal(placements.some((p) => p.includes('穿山甲') || p.includes('优量汇')), false);
+});
+
 test('validateBudgetScaleGuardrail enforces <= +30% step and >= 24h cooldown', () => {
   const now = 1_800_000_000_000;
   const tooHigh = validateBudgetScaleGuardrail({

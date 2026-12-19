@@ -475,7 +475,12 @@ export async function enrichUaMetricsWithAttribution(days = 14): Promise<{
           game_key,
           first_seen_date AS cohort_date,
           CASE
-            WHEN channel_group = 'paid_douyin' OR analytics_platform = 'douyin' OR LOWER(provider) LIKE '%ocean%' OR LOWER(provider) LIKE '%douyin%'
+            WHEN channel_group = 'paid_douyin'
+              OR analytics_platform = 'douyin'
+              OR LOWER(provider) LIKE '%ocean%'
+              OR LOWER(provider) LIKE '%douyin%'
+              OR LOWER(provider) LIKE '%juliang%'
+              OR LOWER(provider) LIKE '%bytedance%'
               THEN 'ocean_engine'
             ELSE 'tencent_ads'
           END AS ua_platform,
@@ -487,9 +492,9 @@ export async function enrichUaMetricsWithAttribution(days = 14): Promise<{
         FROM attributed_user_daily
        WHERE first_seen_date >= ?
          AND (
-           channel_group IN ('paid_wechat', 'paid_douyin')
-           OR attribution_type = 'click_id'
-           OR LOWER(provider) IN ('tencent_ads', 'gdt', 'ocean_engine', 'douyin_ads')
+           channel_group IN ('paid_wechat', 'paid_douyin', 'paid_ua')
+           OR attribution_type IN ('click', 'click_id')
+           OR LOWER(provider) IN ('tencent_ads', 'gdt', 'ocean_engine', 'oceanengine', 'douyin_ads', 'juliang', 'bytedance')
          )
        GROUP BY game_key, first_seen_date, ua_platform`,
       [fromDate],

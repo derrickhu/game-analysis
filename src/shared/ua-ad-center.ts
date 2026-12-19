@@ -821,7 +821,7 @@ export function buildAiCampaignDraftSpec(input: AiCampaignDraftInput): AiCampaig
   const poolLabel = input.pool_type === 'test_pool' ? '测款池30%' : '放量池70%';
   const rawBudget = Math.min(
     MAX_SINGLE_CAMPAIGN_DAILY_BUDGET_CNY,
-    Math.max(MIN_DAILY_BUDGET_CNY, Number(input.daily_budget_cny) || 200),
+    Math.max(MIN_DAILY_BUDGET_CNY, Number(input.daily_budget_cny) || 50),
   );
 
   const hasRealLtv = input.est_d7_ltv_cash_cny !== null && input.est_d7_ltv_cash_cny > 0;
@@ -833,9 +833,10 @@ export function buildAiCampaignDraftSpec(input: AiCampaignDraftInput): AiCampaig
         ? round2(ltvCash)
         : null;
 
-  // 有真实样本时锚定回本线的 85%（下限 ¥0.30、上限 ¥4.50）；无真实样本时采用保守试投上限 ¥0.80 并明确标注待实测
+  // 纯 IAA 小步慢跑出价：有真实样本时锚定回本线 85%（下限 ¥0.15、测款上限 ¥0.50 / 放量上限 ¥1.20）；无样本时严控试投上限 ¥0.30
+  const maxCpiCap = input.pool_type === 'test_pool' ? 0.5 : 1.2;
   const targetCpi =
-    breakevenCpi !== null ? round2(Math.min(4.5, Math.max(0.3, breakevenCpi * 0.85))) : 0.8;
+    breakevenCpi !== null ? round2(Math.min(maxCpiCap, Math.max(0.15, breakevenCpi * 0.85))) : 0.3;
   // 目标 D1 ROAS：纯现金测试 ≥ 35%，使用微信 180 天广告金滚动可放宽至 ≥ 25%
   const targetD1Roas = input.funding_source === 'incentive_credit' ? 0.25 : 0.35;
 
@@ -870,11 +871,11 @@ export function buildAiCampaignDraftSpec(input: AiCampaignDraftInput): AiCampaig
 
   if (ltvCash === null && input.funding_source !== 'incentive_credit') {
     safetyWarnings.push(
-      '当前尚无足够真实变现样本测算 D7 LTV，目标 CPI 仅设保守试投上限 ¥0.80；建议先用广告金或小额预算实测 CTR/CPI，切勿直接放量。',
+      '当前尚无足够真实变现样本测算 D7 LTV，目标 CPI 严格压在纯 IAA 小步试投上限 ¥0.30；建议单日 ¥30–¥50 小步测通 CTR/CPI，切勿高价放量。',
     );
-  } else if (ltvCash !== null && ltvCash < 0.5 && input.funding_source !== 'incentive_credit') {
+  } else if (ltvCash !== null && ltvCash < 0.25 && input.funding_source !== 'incentive_credit') {
     safetyWarnings.push(
-      `当前实测单新变现约 ¥${ltvCash.toFixed(2)}，低于国内常规买量价（¥0.80–¥2.50）；建议仅用免费广告金小额测素材 CTR，待留存/变现提上来再开现金放量。`,
+      `当前实测单新变现约 ¥${ltvCash.toFixed(2)}，低于纯 IAA 盈利门槛（≥ ¥0.25）；建议先做极小额（¥30–¥50）验证或优先优化游戏变现后再投现金。`,
     );
   }
 
@@ -883,10 +884,10 @@ export function buildAiCampaignDraftSpec(input: AiCampaignDraftInput): AiCampaig
   }
 
   const recommendedMaxBudget = !input.ocpx_ready
-    ? 300
+    ? 100
     : input.pool_type === 'test_pool'
-      ? 500
-      : 2000;
+      ? 100
+      : 500;
 
   const finalBudget = gateBlocked ? Math.min(rawBudget, 300) : round2(rawBudget);
 
@@ -895,12 +896,14 @@ export function buildAiCampaignDraftSpec(input: AiCampaignDraftInput): AiCampaig
     age_range: '18-45',
     optimization_goal: bidStrategy,
     exclude_existing_players: true,
+    exclude_ad_network: true,
+    daytime_only: '07:00-24:00',
     isolation_mode: input.pool_type === 'test_pool' ? '1_creative_per_adgroup' : 'winner_bundle_stable',
     placements:
       input.platform === 'tencent_ads'
-        ? ['微信朋友圈', '微信视频号', '优量汇激励视频', '微信公众号底部']
+        ? ['微信朋友圈', '微信视频号', '微信小游戏官方推荐']
         : input.platform === 'ocean_engine'
-          ? ['抖音信息流', '抖音小游戏推荐流', '穿山甲激励视频']
+          ? ['抖音信息流', '抖音小游戏推荐流']
           : ['微信视频号加热', '微信小游戏官方推荐'],
   };
 
@@ -1715,8 +1718,23 @@ export function evaluateCreativeRaceVerdict(input: {
   const ctr = imp > 0 ? clicks / imp : null;
   const cpa = conv > 0 ? spend / conv : null;
   const roas = spend > 0 ? rev / spend : null;
-  const targetCpi = Number(input.target_cpi_cny || 1.8);
+  const cpm = imp > 0 ? (spend / imp) * 1000 : null;
+  const targetCpi = Number(input.target_cpi_cny || 0.35);
   const targetRoas = Number(input.target_d1_roas || 0.35);
+
+  // 严防穿山甲/优量汇误触流（CTR > 25%）或天价 CPM（> ¥100）被误判为“赢家素材”！
+  if (spend >= 10 && imp >= 50 && ctr !== null && ctr > 0.25) {
+    return {
+      verdict: 'loser',
+      suggestion: `CTR ${(ctr * 100).toFixed(1)}% 异常畸高（>25%），疑似命中联盟误触插屏位，严禁放量并立即关停排查版位`,
+    };
+  }
+  if (spend >= 15 && imp >= 30 && cpm !== null && cpm > 100) {
+    return {
+      verdict: 'loser',
+      suggestion: `实测 CPM ¥${cpm.toFixed(0)} 击穿 IAA 安全线（¥100），立即止损淘汰并降低出价/排除高价联盟位`,
+    };
+  }
 
   if (imp < 500 && spend < 30) {
     return {
@@ -1758,8 +1776,9 @@ export function evaluateCreativeRaceVerdict(input: {
     imp >= 500 &&
     ctr !== null &&
     ctr >= 0.022 &&
+    ctr <= 0.25 &&
     (cpa === null || cpa <= targetCpi * 1.15) &&
-    (roas === null || rev === 0 || roas >= targetRoas * 0.9)
+    (spend < 30 || (rev > 0 && roas !== null && roas >= targetRoas * 0.9))
   ) {
     return {
       verdict: 'winner',
@@ -1883,13 +1902,18 @@ export function classifyTencentAdgroupStatus(params: {
 export function classifyOceanPromotionStatus(params: {
   optStatus?: string;
   statusFirst?: string;
-  statusSecond?: string[];
+  statusSecond?: string[] | string;
   status?: string;
 }): { badge: UaRemoteReviewBadge; label: string } {
   const opt = String(params.optStatus || '').toUpperCase();
   const first = String(params.statusFirst || '').toUpperCase();
   const raw = String(params.status || '').toUpperCase();
-  const seconds = (params.statusSecond || []).map((s) => String(s || '').toUpperCase());
+  const rawSeconds = Array.isArray(params.statusSecond)
+    ? params.statusSecond
+    : params.statusSecond
+      ? [params.statusSecond]
+      : [];
+  const seconds = rawSeconds.map((s) => String(s || '').toUpperCase());
   const all = [first, raw, ...seconds].join(' ');
 
   if (opt === 'DISABLE' || all.includes('DISABLE') || all.includes('FROZEN') || all.includes('DELETE')) {

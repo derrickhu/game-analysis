@@ -317,29 +317,29 @@ export async function fetchOceanCampaignRemoteDeliveries(
 
       try {
         type OceanPromoRow = {
+          id?: number | string;
           promotion_id?: number | string;
           promotion_name?: string;
           opt_status?: string;
           status?: string;
           status_first?: string;
-          status_second?: string[];
+          status_second?: string[] | string;
           budget?: number;
           bid?: number;
           deep_cpabid?: number;
           roi_goal?: number;
         };
+        // 巨量 v3.0 promotion/list 的 page_size 上限为 10~20（传 50 会被 40002 拒收），先按无过滤拉 20 条精确匹配
         let res = await oceanRequest<{ list?: OceanPromoRow[] }>({
           method: 'GET',
           url: 'https://api.oceanengine.com/open_api/v3.0/promotion/list/',
           accessToken: tokenInfo.accessToken,
           query: {
             advertiser_id: tokenInfo.advertiserId,
-            filtering: stringifyOceanJson({ ids: promoIds, status: 'ALL' }),
             page: '1',
-            page_size: '50',
+            page_size: '20',
           },
         });
-        // 兜底：部分 UBMax 广告带 filtering.ids 查询时返回空，回退无过滤拉近 50 条按 promotion_id 精确匹配
         if (res.code !== 0 || !(res.data?.list && res.data.list.length > 0)) {
           res = await oceanRequest<{ list?: OceanPromoRow[] }>({
             method: 'GET',
@@ -347,14 +347,19 @@ export async function fetchOceanCampaignRemoteDeliveries(
             accessToken: tokenInfo.accessToken,
             query: {
               advertiser_id: tokenInfo.advertiserId,
+              filtering: stringifyOceanJson({ ids: promoIds }),
               page: '1',
-              page_size: '50',
+              page_size: '10',
             },
           });
         }
+        if (res.code !== 0) {
+          console.warn(`[ocean-launch] promotion/list failed acc=${accId}: code=${res.code} msg=${res.message || ''}`);
+        }
         const byPromoId = new Map<string, OceanPromoRow>();
         for (const item of res.data?.list || []) {
-          if (item.promotion_id) byPromoId.set(String(item.promotion_id), item);
+          const rid = item.promotion_id ?? item.id;
+          if (rid) byPromoId.set(String(rid), item);
         }
 
         for (const camp of camps) {
@@ -586,11 +591,13 @@ export async function pushCampaignToOceanEngine(input: {
     });
   }
 
-  // 2) 创建巨量 v3.0 项目（默认严格 DISABLE 暂停态，零消耗！）
+  // 2) 创建巨量 v3.0 项目（默认严格 DISABLE 暂停态，零消耗！纯 IAA 小步慢跑：默认 ¥0.30、排除穿山甲、仅白天 07:00-24:00）
   const operation: 'ENABLE' | 'DISABLE' = input.launchActive ? 'ENABLE' : 'DISABLE';
   const todayKey = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
   const endDate = new Date(Date.now() + 2 * 86_400_000).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
-  const bidCny = round2(Math.max(0.1, Math.min(5, cleanNum(input.bidAmountCny, camp.target_cpi_cny || 0.8))));
+  const maxSafeBidCny = camp.pool_type === 'test_pool' ? 0.5 : 1.5;
+  const bidCny = round2(Math.max(0.1, Math.min(maxSafeBidCny, cleanNum(input.bidAmountCny, camp.target_cpi_cny || 0.3))));
+  const daytimeScheduleMask = `${'0'.repeat(14)}${'1'.repeat(34)}`.repeat(7);
 
   const projectPayload: Record<string, unknown> = {
     advertiser_id: String(advertiserId).trim(),
@@ -608,11 +615,16 @@ export async function pushCampaignToOceanEngine(input: {
         ? { deep_external_action: 'AD_CONVERT_TYPE_LT_ROI' }
         : {}),
     },
-    delivery_range: { inventory_catalog: 'UNIVERSAL_SMART' },
+    // 纯 IAA 防穿山甲高价误触红线：默认仅投抖音主站信息流（MANUAL + INVENTORY_AWEME_FEED），严禁新户裸跑通投智选
+    delivery_range: {
+      inventory_catalog: 'MANUAL',
+      inventory_type: ['INVENTORY_AWEME_FEED'],
+    },
     delivery_setting: {
       schedule_type: 'SCHEDULE_START_END',
-      start_time: `${todayKey} 00:00:00`,
-      end_time: `${endDate} 23:59:59`,
+      start_time: todayKey,
+      end_time: endDate,
+      schedule_time: daytimeScheduleMask,
       budget_mode: 'BUDGET_MODE_DAY',
       budget: camp.daily_budget_cny,
       pricing: 'PRICING_OCPM',

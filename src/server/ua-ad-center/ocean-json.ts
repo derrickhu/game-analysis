@@ -7,7 +7,7 @@
  */
 
 const OCEAN_INT64_KEY_PATTERN =
-  /"(instance_id|project_id|promotion_id|asset_id|advertiser_id|material_id|campaign_id|ad_id|id)"\s*:\s*(\d{16,20})(?=\s*[,}\]])/g;
+  /"(instance_id|project_id|promotion_id|cdp_project_id|cdp_promotion_id|asset_id|advertiser_id|material_id|campaign_id|ad_id|id)"\s*:\s*(\d{16,20})(?=\s*[,}\]])/g;
 
 const OCEAN_INT64_ARRAY_KEY_PATTERN =
   /"(ids|project_ids|promotion_ids|asset_ids|instance_ids|advertiser_ids)"\s*:\s*\[([^\]]*)\]/g;
@@ -16,6 +16,8 @@ const OCEAN_INT64_OUTBOUND_KEYS = new Set([
   'instance_id',
   'project_id',
   'promotion_id',
+  'cdp_project_id',
+  'cdp_promotion_id',
   'asset_id',
   'advertiser_id',
   'material_id',

@@ -726,7 +726,7 @@ export async function fetchOceanEngineDailyAdvertiserReport(params: {
       headers: { 'Access-Token': params.accessToken },
       signal: AbortSignal.timeout(12_000),
     });
-    return (await res.json()) as {
+    return parseOceanJson<{
       code?: number;
       message?: string;
       data?: {
@@ -747,7 +747,7 @@ export async function fetchOceanEngineDailyAdvertiserReport(params: {
           convert_cnt?: number | string;
         }>;
       };
-    };
+    }>(await res.text());
   };
 
   try {
@@ -919,14 +919,14 @@ export async function fetchOceanEngineTodayHourlyReport(params: {
       headers: { 'Access-Token': params.accessToken },
       signal: AbortSignal.timeout(10_000),
     });
-    return (await res.json()) as {
+    return parseOceanJson<{
       code?: number;
       message?: string;
       data?: {
         rows?: Array<{ dimensions?: Record<string, unknown>; metrics?: Record<string, unknown> }>;
         list?: Array<Record<string, unknown>>;
       };
-    };
+    }>(await res.text());
   };
 
   try {
@@ -1263,8 +1263,8 @@ export async function syncApprovedCampaignToRemote(params: {
           }>(await listRes.text());
           const directPid = listJson.data?.list?.[0]?.project_id;
           if (directPid) return String(directPid).trim();
-          // 兼容兜底：部分 UBMax 广告 filtering.ids 无返回时无过滤拉近 50 条精确比对 promotion_id
-          const fbQs = new URLSearchParams({ advertiser_id: advId, page: '1', page_size: '50' });
+          // 兼容兜底：部分 UBMax 广告 filtering.ids 无返回时无过滤拉近 20 条（巨量 v3.0 上限）精确比对 promotion_id
+          const fbQs = new URLSearchParams({ advertiser_id: advId, page: '1', page_size: '20' });
           const fbRes = await fetch(`https://api.oceanengine.com/open_api/v3.0/promotion/list/?${fbQs.toString()}`, {
             headers: { 'Access-Token': accessToken },
             signal: AbortSignal.timeout(10_000),

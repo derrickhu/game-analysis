@@ -376,7 +376,7 @@ export async function registerUaAdCenterRoutes(app: FastifyInstance): Promise<vo
         pool_type: 'test_pool',
         funding_source:
           body.funding_source || (platform === 'tencent_ads' || platform === 'wx_mp_boost' ? 'incentive_credit' : 'cash'),
-        daily_budget_cny: body.daily_budget_cny ?? 200,
+        daily_budget_cny: body.daily_budget_cny ?? 50,
         creative_ids: body.creative_id ? [body.creative_id] : [],
       });
       const campaign = await createUaCampaignDraft({
