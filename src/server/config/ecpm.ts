@@ -167,6 +167,7 @@ const ECPM_TABLE: Record<string, number> = {
   'sanguozc.reward.emergency_airdrop': 28,
   'sanguozc.reward.shop_refresh': 24,
   'sanguozc.reward.arena_ticket_refill': 25,
+  'sanguozc.reward.season_pass_unlock': 29,
   'sanguozc.reward': 27,
   'sanguozc._default': 18,
 
